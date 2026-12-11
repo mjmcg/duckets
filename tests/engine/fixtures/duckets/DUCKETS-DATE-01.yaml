@@ -15,4 +15,4 @@ expected:
     acc-t:
       keyframes:
         - { date: 2025-01-02, cash: { USD: "300" } }
-  diagnostics: []
+  diagnostics: [MIXED_DATE_KINDS]
