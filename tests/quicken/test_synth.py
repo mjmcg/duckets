@@ -4,6 +4,8 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
+import pytest
+
 from tests.quicken.synth import (
     SAccount,
     SLot,
@@ -132,6 +134,35 @@ def test_institution_is_shared_and_transfer_is_text(tmp_path: Path) -> None:
             "from ZCASHFLOWTRANSACTIONENTRY order by Z_PK"
         ),
     ) == [
-        (1, -5.0, 0, "2", "text"),
-        (2, 5.0, 0, "1", "text"),
+        (1, -5.0, 0, "500002", "text"),
+        (2, 5.0, 0, "500001", "text"),
     ]
+
+
+def test_transfer_names_counterpart_line_quickenid(tmp_path: Path) -> None:
+    spec = SynthQuicken(
+        accounts=(SAccount("a1", "One"), SAccount("a2", "Two")),
+        transactions=(
+            STxn("t1", "a1", 1, date(2024, 1, 2), amount=-5.0, transfer="t2"),
+            STxn("t2", "a2", 1, date(2024, 1, 2), amount=5.0, transfer="t1"),
+        ),
+    )
+    bundle = build_quicken(tmp_path, spec)
+    rows = _rows(
+        bundle,
+        "select e.ZTRANSFER = cast(o.ZQUICKENID as text), "
+        "(select count(*) from ZTRANSACTION t where cast(t.ZQUICKENID as text) = e.ZTRANSFER), "
+        "e.ZQUICKENID != o.ZQUICKENID "
+        "from ZCASHFLOWTRANSACTIONENTRY e join ZCASHFLOWTRANSACTIONENTRY o on o.Z_PK != e.Z_PK",
+    )
+    assert rows == [(1, 0, 1), (1, 0, 1)]
+
+
+def test_unknown_transfer_raises_value_error(tmp_path: Path) -> None:
+    spec = SynthQuicken(
+        accounts=(SAccount("a1", "One"),),
+        transactions=(STxn("t1", "a1", 1, date(2024, 1, 2), transfer="secret-guid"),),
+    )
+    with pytest.raises(ValueError, match="transfer") as exc:
+        build_quicken(tmp_path, spec)
+    assert "secret-guid" not in str(exc.value)

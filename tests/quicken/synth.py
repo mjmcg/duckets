@@ -137,6 +137,19 @@ class SynthQuicken:
     lot_assignments: tuple[SLotAssignment, ...] = ()
 
 
+# Entry lines get ZQUICKENIDs in their own range, apart from the transactions' ids.
+_ENTRY_ID_BASE = 500000
+
+
+def _transfer_text(txn: STxn, txn_pk: dict[str, int]) -> str | None:
+    """Quicken's ZTRANSFER: the counterpart entry line's ZQUICKENID, as text."""
+    if not txn.transfer:
+        return None
+    if txn.transfer not in txn_pk:
+        raise ValueError("transfer names a transaction that is not in the spec")
+    return str(_ENTRY_ID_BASE + txn_pk[txn.transfer])
+
+
 def _seconds(day: date | None) -> int | None:
     """Core Data timestamp: seconds since 2001-01-01 UTC, at noon."""
     if day is None:
@@ -246,8 +259,8 @@ def _fill(con: sqlite3.Connection, spec: SynthQuicken) -> None:
         pk = txn_pk[t.guid]
         _insert(
             con, "ZCASHFLOWTRANSACTIONENTRY", "CashFlowTransactionEntry", pk,
-            ZGUID=f"{t.guid}-entry", ZPARENT=pk, ZAMOUNT=t.amount, ZSEQUENCENUMBER=0,
-            ZTRANSFER=str(txn_pk[t.transfer]) if t.transfer else None,
+            ZGUID=f"{t.guid}-entry", ZQUICKENID=_ENTRY_ID_BASE + pk, ZPARENT=pk,
+            ZAMOUNT=t.amount, ZSEQUENCENUMBER=0, ZTRANSFER=_transfer_text(t, txn_pk),
         )  # fmt: skip
 
     for i, lot in enumerate(spec.lots, 1):
