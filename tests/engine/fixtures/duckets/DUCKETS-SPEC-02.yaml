@@ -50,4 +50,4 @@ expected:
           cash: { USD: "4110" }
           positions:
             abc: { quantity: "13", total_cost_basis: "1210", average_cost: "93.07692308" }
-  diagnostics: [LOT_ASSIGNMENT_UNMATCHED]
+  diagnostics: ["LOT_ASSIGNMENT_UNMATCHED sell-2"]

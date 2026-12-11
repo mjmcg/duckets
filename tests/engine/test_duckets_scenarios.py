@@ -1,7 +1,6 @@
 """Duckets' own engine scenarios: Wealthfolio's schema plus opening states, business dates and
 lot assignments, each carrying its own `expected:` block."""
 
-from collections import Counter
 from datetime import date
 from decimal import Decimal as D
 
@@ -38,9 +37,28 @@ def test_duckets_scenario(path):
         for day, row in (sections.get("valuations_on") or {}).items():
             assert day in by_date, f"{account}: no valuation on {day}"
             assert_subset(by_date[day], row, f"{account}.valuations_on.{day}")
-    codes = Counter(d.code for d in result.diagnostics)
-    for code, count in Counter(expected.get("diagnostics") or []).items():
-        assert codes[code] >= count, f"{code}: {codes[code]} < {count}"
+    assert_diagnostics(result.diagnostics, expected.get("diagnostics") or [])
+
+
+# Carried quotes depend only on the quote calendar; a scenario checks them only if it lists one.
+INCIDENTAL = {"CARRIED_QUOTE"}
+
+
+def assert_diagnostics(diagnostics, expected: list[str]) -> None:
+    """Each expected entry is "CODE" or "CODE activity-id" and matches one diagnostic; every
+    diagnostic must be matched, except incidental codes the scenario doesn't list."""
+    left = [(d.code, d.activity_id) for d in diagnostics]
+    for entry in expected:
+        code, _, activity = entry.partition(" ")
+        match = next(
+            (item for item in left if item[0] == code and (not activity or item[1] == activity)),
+            None,
+        )
+        assert match is not None, f"expected diagnostic {entry!r}; got {left}"
+        left.remove(match)
+    listed = {entry.partition(" ")[0] for entry in expected}
+    extra = [item for item in left if item[0] not in INCIDENTAL - listed]
+    assert not extra, f"unexpected diagnostics {extra}"
 
 
 def test_scenarios_exist():

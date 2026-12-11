@@ -70,4 +70,4 @@ expected:
       valuations_on:
         2025-01-31: { cash_balance: "1000", investment_market_value: "3600", total_value: "4600", cost_basis: "2500" }
         2025-03-31: { cash_balance: "3995", investment_market_value: "780", total_value: "4775", cost_basis: "600" }
-  diagnostics: [OPENING_STATE_SUPERSEDES, OPENING_STATE_SUPERSEDES]
+  diagnostics: ["OPENING_STATE_SUPERSEDES dep-0", "OPENING_STATE_SUPERSEDES add-0"]
