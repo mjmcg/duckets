@@ -78,7 +78,8 @@ def normalize(raw: RawFacts) -> Normalized:
                 Diagnostic(
                     Code.UNSUPPORTED_COST_BASIS,
                     f"account {account.id}'s cost basis method {code.strip()!r} is not one "
-                    "Phase 1 computes (FIFO, WAC, SPECIFIC); the account is not computed",
+                    "Phase 1 computes (FIFO, WAC, SPECIFIC); the account has no results (it is "
+                    "folded first in, first out only for its transfers)",
                     account_id=account.id,
                 )
             )

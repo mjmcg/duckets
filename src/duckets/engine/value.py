@@ -19,7 +19,7 @@ from duckets.engine.project import (
     frame,
     holdings_accounts,
     observed_frames,
-    projected_accounts,
+    reported_accounts,
 )
 from duckets.engine.resolve import ResolvedSurfaces
 from duckets.engine.results import DailyValuation
@@ -207,7 +207,7 @@ def value(
     from observed snapshots), and the diagnostics of pricing."""
     series: dict[str, list[DailyValuation]] = {}
     diagnostics: list[Diagnostic] = []
-    frames = {account: frames_for(account, bundle, end) for account in projected_accounts(facts)}
+    frames = {account: frames_for(account, bundle, end) for account in reported_accounts(facts)}
     frames.update({a: observed_frames(facts, a, end) for a in holdings_accounts(facts)})
     for account in sorted(frames):
         valuer = Valuer(facts, surfaces, account)

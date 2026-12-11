@@ -27,6 +27,8 @@ def test_duckets_scenario(path):
     expected = raw["expected"]
     result = run(facts)
     actual = project_result(result)
+    for account in expected.get("no_results") or []:
+        assert account not in result.accounts, f"{account}: unexpected result"
     for account, sections in expected.get("accounts", {}).items():
         assert account in actual["accounts"], f"{account}: no result"
         got = actual["accounts"][account]

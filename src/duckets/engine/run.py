@@ -17,7 +17,7 @@ from duckets.engine.project import (
     lot_records,
     observed_frames,
     project,
-    projected_accounts,
+    reported_accounts,
 )
 from duckets.engine.resolve import resolve_surfaces
 from duckets.engine.results import AccountResult, EngineResult
@@ -41,7 +41,7 @@ def run(raw: RawFacts) -> EngineResult:
         lots = lot_records(bundle, facts)
         valuations, pricing = value(facts, surfaces, bundle, as_of)
         accounts = {}
-        for id in projected_accounts(facts):
+        for id in reported_accounts(facts):
             disposals = sorted(
                 bundle.disposals.get(id, []), key=lambda d: (d.date, d.activity_id, d.id)
             )

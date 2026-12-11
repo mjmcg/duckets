@@ -618,14 +618,19 @@ def opening_position(facts: CanonicalFacts, state: AccountState, opening) -> Non
 
 
 def projected_accounts(facts: CanonicalFacts) -> list[str]:
-    """Transactions-mode accounts the fold computes: not archived, with a supported method."""
+    """Transactions-mode accounts the fold computes: those not archived. An account whose
+    cost-basis method Phase 1 doesn't compute is folded first in, first out, so its transfer
+    partners get their lots (R7.2), but it is not reported."""
     return sorted(
         id
         for id, account in facts.accounts.items()
-        if not account.archived
-        and account.tracking is not TrackingMode.HOLDINGS
-        and account.cost_basis_method is not None
+        if not account.archived and account.tracking is not TrackingMode.HOLDINGS
     )
+
+
+def reported_accounts(facts: CanonicalFacts) -> list[str]:
+    """Projected accounts with results: those with a supported cost-basis method."""
+    return [id for id in projected_accounts(facts) if facts.accounts[id].cost_basis_method]
 
 
 def project(
