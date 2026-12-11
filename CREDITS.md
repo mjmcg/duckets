@@ -6,6 +6,7 @@ original copyright notice and names its source file and commit.
 | Source | License | What was used | Files |
 |---|---|---|---|
 | [Wealthfolio](https://github.com/afadil/wealthfolio) at `b756a98` | AGPL-3.0 | Portfolio engine (`crates/portfolio-engine`), ported to Python; its engine scenarios and goldens | see below |
+| [hardkoded/quicken-skills](https://github.com/hardkoded/quicken-skills) at `2d14295` | MIT | Empty Quicken for Mac 9.x schema, for test fixtures | `tests/quicken/quicken-schema.sql` |
 
 ### Wealthfolio portfolio engine
 
