@@ -1,0 +1,192 @@
+# Which Wealthfolio scenarios Duckets runs, and why the others are skipped.
+commit: b756a987c23852221c9af1f385296a2ee92d8d90
+run:
+  core:
+  - EDGE-CASH-01
+  - EDGE-CASH-02
+  - EDGE-CUR-01
+  - EDGE-DUP-01
+  - EDGE-MAG-02
+  - EDGE-ORD-01
+  - EDGE-ORD-04
+  - EDGE-OVERRIDE-01
+  - EDGE-POS-01
+  - EDGE-POS-03
+  - EDGE-POS-04
+  - EDGE-QT-02
+  - EDGE-QT-03
+  - EDGE-QT-06
+  - EDGE-QT-07
+  - EDGE-STATUS-01
+  - LIFE-EMPTY-01
+  - LIFE-INC-01
+  - LIFE-INC-02
+  - LIFE-INC-03
+  - LIFE-INC-04
+  - LIFE-INC-05
+  - LIFE-STATE-01
+  - NOM-CASH-01
+  - NOM-CASH-02
+  - NOM-CASH-03
+  - NOM-CASH-04
+  - NOM-CB-01
+  - NOM-DIK-01
+  - NOM-DIV-01
+  - NOM-DRIP-01
+  - NOM-DRIP-02
+  - NOM-TRADE-02
+  - NOM-TRADE-03
+  - NOM-TRADE-05
+  - PERF-FLOW-02
+  - PERF-IRR-01
+  - PERF-RISK-01
+  - PERF-TWR-01
+  - PERF-TWR-02
+  - REG-1388
+  - REG-1425
+  splits:
+  - EDGE-CB-03
+  - EDGE-QT-04
+  - EDGE-QT-05
+  - EDGE-SPLIT-02
+  - EDGE-TZ-01
+  - NOM-SPLIT-01
+  - NOM-SPLIT-02
+  - NOM-SPLIT-03
+  transfers:
+  - EDGE-ARCH-01
+  - EDGE-CB-02
+  - EDGE-ORD-02
+  - EDGE-ORD-03
+  - EDGE-POS-05
+  - EDGE-TXF-01
+  - EDGE-TXF-02
+  - EDGE-TXF-03
+  - EDGE-TXF-04
+  - EDGE-TXF-06
+  - EDGE-TXF-09
+  - EDGE-TXF-11
+  - EDGE-TXF-12
+  - EDGE-TXF-14
+  - LIFE-CHK-01
+  - LIFE-CHK-02
+  - NOM-TXF-01
+  - NOM-TXF-02
+  - NOM-TXF-03
+  - NOM-TXF-05
+  - PERF-FLOW-01
+  - PERF-FLOW-03
+  - PERF-TWR-03
+  - REG-1229
+  adjustments:
+  - EDGE-ROC-01
+  - EDGE-ROC-03
+  - EDGE-ROC-04
+  holdings:
+  - EDGE-MIX-01
+  - EDGE-MIX-02
+  - EDGE-MIX-03
+  - EDGE-MIX-04
+  - EDGE-MIX-05
+  - EDGE-MIX-08
+  - EDGE-SPLIT-01
+  - EDGE-SPLIT-03
+  - EDGE-SPLIT-04
+  - NOM-MIX-01
+  - NOM-OBS-01
+  - PERF-HOLD-01
+  - PERF-HOLD-02
+  - PERF-HOLD-03
+  - PERF-MIX-01
+skipped:
+  EDGE-CB-01: foreign currency (Phase 1 is USD only)
+  EDGE-CB-04: short positions (Phase 1 relieves only what is held)
+  EDGE-CB-05: foreign currency (Phase 1 is USD only)
+  EDGE-CB-06: LIFO/HIFO (not a Quicken method in Phase 1)
+  EDGE-CB-07: LIFO/HIFO (not a Quicken method in Phase 1)
+  EDGE-CB-08: LIFO/HIFO (not a Quicken method in Phase 1)
+  EDGE-CB-09: LIFO/HIFO (not a Quicken method in Phase 1)
+  EDGE-CC-01: credit card accounts
+  EDGE-CCY-01: foreign currency (Phase 1 is USD only)
+  EDGE-CCY-02: foreign currency (Phase 1 is USD only)
+  EDGE-CCY-03: foreign currency (Phase 1 is USD only)
+  EDGE-CCY-04: foreign currency (Phase 1 is USD only)
+  EDGE-CONV-01: foreign currency (Phase 1 is USD only)
+  EDGE-CONV-02: conversions (R7.5, deferred to Plan 3's corporate actions)
+  EDGE-CONV-03: LIFO/HIFO (not a Quicken method in Phase 1)
+  EDGE-CONV-04: conversions (R7.5, deferred to Plan 3's corporate actions)
+  EDGE-CONV-05: foreign currency (Phase 1 is USD only)
+  EDGE-CONV-06: conversions (R7.5, deferred to Plan 3's corporate actions)
+  EDGE-CUR-02: foreign currency (Phase 1 is USD only)
+  EDGE-CUR-03: foreign currency (Phase 1 is USD only)
+  EDGE-DEC-01: no kernel golden (shell-level scenario)
+  EDGE-DEC-02: no kernel golden (shell-level scenario)
+  EDGE-DRIP-01: foreign currency (Phase 1 is USD only)
+  EDGE-FX-01: foreign currency (Phase 1 is USD only)
+  EDGE-FX-02: foreign currency (Phase 1 is USD only)
+  EDGE-FX-03: foreign currency (Phase 1 is USD only)
+  EDGE-FX-04: foreign currency (Phase 1 is USD only)
+  EDGE-FX-05: foreign currency (Phase 1 is USD only)
+  EDGE-FX-06: foreign currency (Phase 1 is USD only)
+  EDGE-FX-07: foreign currency (Phase 1 is USD only)
+  EDGE-FX-08: foreign currency (Phase 1 is USD only)
+  EDGE-FX-09: foreign currency (Phase 1 is USD only)
+  EDGE-FX-10: foreign currency (Phase 1 is USD only)
+  EDGE-FX-11: foreign currency (Phase 1 is USD only)
+  EDGE-FX-12: foreign currency (Phase 1 is USD only)
+  EDGE-LIVE-01: no kernel golden (shell-level scenario)
+  EDGE-MAG-01: foreign currency (Phase 1 is USD only)
+  EDGE-MAG-03: foreign currency (Phase 1 is USD only)
+  EDGE-MIX-06: short positions (Phase 1 relieves only what is held)
+  EDGE-MIX-07: short positions (Phase 1 relieves only what is held)
+  EDGE-OPT-02: options
+  EDGE-OPT-03: options
+  EDGE-POS-02: short positions (Phase 1 relieves only what is held)
+  EDGE-POS-06: short positions (Phase 1 relieves only what is held)
+  EDGE-QT-01: foreign currency (Phase 1 is USD only)
+  EDGE-ROC-02: foreign currency (Phase 1 is USD only)
+  EDGE-ROC-05: foreign currency (Phase 1 is USD only)
+  EDGE-TXF-05: foreign currency (Phase 1 is USD only)
+  EDGE-TXF-07: short positions (Phase 1 relieves only what is held)
+  EDGE-TXF-08: short positions (Phase 1 relieves only what is held)
+  EDGE-TXF-10: short positions (Phase 1 relieves only what is held)
+  EDGE-TXF-13: foreign currency (Phase 1 is USD only)
+  EDGE-TXF-15: short positions (Phase 1 relieves only what is held)
+  EDGE-TXF-16: foreign currency (Phase 1 is USD only)
+  EDGE-TXF-17: foreign currency (Phase 1 is USD only)
+  EDGE-TXF-18: short positions (Phase 1 relieves only what is held)
+  EDGE-TXF-19: foreign currency (Phase 1 is USD only)
+  EDGE-TXF-20: foreign currency (Phase 1 is USD only)
+  EDGE-TXF-21: foreign currency (Phase 1 is USD only)
+  EDGE-TXF-22: foreign currency (Phase 1 is USD only)
+  EDGE-TXF-23: short positions (Phase 1 relieves only what is held)
+  EDGE-TXF-24: foreign currency (Phase 1 is USD only)
+  LIFE-CONC-01: no kernel golden (shell-level scenario)
+  LIFE-FUT-02: no kernel golden (shell-level scenario)
+  LIFE-IDLE-01: foreign currency (Phase 1 is USD only)
+  LIFE-MIG-01: no kernel golden (shell-level scenario)
+  LIFE-START-01: no kernel golden (shell-level scenario)
+  LIFE-SYNC-01: no kernel golden (shell-level scenario)
+  NOM-ACB-01: foreign currency (Phase 1 is USD only)
+  NOM-ACB-02: foreign currency (Phase 1 is USD only)
+  NOM-ACB-03: foreign currency (Phase 1 is USD only)
+  NOM-ACB-04: foreign currency (Phase 1 is USD only)
+  NOM-CB-02: LIFO/HIFO (not a Quicken method in Phase 1)
+  NOM-CB-03: LIFO/HIFO (not a Quicken method in Phase 1)
+  NOM-CONV-01: conversions (R7.5, deferred to Plan 3's corporate actions)
+  NOM-FX-01: foreign currency (Phase 1 is USD only)
+  NOM-FX-02: foreign currency (Phase 1 is USD only)
+  NOM-OPT-01: options
+  NOM-SHORT-01: short positions (Phase 1 relieves only what is held)
+  NOM-STAKE-01: crypto
+  NOM-TRADE-01: foreign currency (Phase 1 is USD only)
+  NOM-TRADE-04: no kernel golden (shell-level scenario)
+  NOM-TXF-04: short positions (Phase 1 relieves only what is held)
+  NOM-TXF-06: foreign currency (Phase 1 is USD only)
+  PERF-ATTR-01: foreign currency (Phase 1 is USD only)
+  PERF-ATTR-02: foreign currency (Phase 1 is USD only)
+  PERF-CASH-01: foreign currency (Phase 1 is USD only)
+  REG-0913: no kernel golden (shell-level scenario)
+  REG-1178: no kernel golden (shell-level scenario)
+  REG-COAL: no kernel golden (shell-level scenario)
+  REG-UTC: foreign currency (Phase 1 is USD only)
