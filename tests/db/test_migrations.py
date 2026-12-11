@@ -1,7 +1,7 @@
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 
 from duckets.db import migrate, session_factory
 from duckets.db.base import Base
@@ -86,3 +86,52 @@ def test_upgrade_with_rows_present(settings):
         assert conn.exec_driver_sql("SELECT count(*) FROM account_owner").scalar() == 1
         assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
     eng.dispose()
+
+
+def test_migration_0004_upgrades_and_downgrades(engine):
+    from alembic import command
+
+    from duckets.db.engine import alembic_config
+
+    new_tables = {
+        "lot_assignment",
+        "position_method",
+        "engine_run",
+        "account_valuation",
+        "engine_diagnostic",
+        "reconciliation_row",
+    }
+    new_columns = {
+        "activity": {"subtype", "unit_price", "is_placeholder", "acquired"},
+        "account": {"mapping_confirmed", "opening_mode"},
+        "security": {"quote_symbol", "cusip"},
+        "price": {"fetched_at"},
+    }
+
+    cfg = alembic_config()
+    with engine.begin() as conn:
+        upgraded = inspect(conn)
+        assert new_tables <= set(upgraded.get_table_names())
+        for table, names in new_columns.items():
+            assert names <= {column["name"] for column in upgraded.get_columns(table)}
+        activity_columns = {column["name"]: column for column in upgraded.get_columns("activity")}
+        assert activity_columns["activity_type"]["type"].length == 24
+
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0003")
+
+        downgraded = inspect(conn)
+        assert new_tables.isdisjoint(downgraded.get_table_names())
+        for table, names in new_columns.items():
+            assert names.isdisjoint(column["name"] for column in downgraded.get_columns(table))
+        activity_columns = {column["name"]: column for column in downgraded.get_columns("activity")}
+        assert activity_columns["activity_type"]["type"].length == 16
+        checks = {
+            check["name"]: check["sqltext"]
+            for check in downgraded.get_check_constraints("activity")
+        }
+        assert checks["ck_activity_activity_type"] == (
+            "activity_type IN ('buy', 'sell', 'dividend', 'reinvest', 'interest', 'deposit', "
+            "'withdrawal', 'transfer_in', 'transfer_out', 'split', 'fee', 'tax', 'add_shares', "
+            "'remove_shares', 'other')"
+        )

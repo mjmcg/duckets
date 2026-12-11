@@ -30,7 +30,17 @@ from duckets.models.household_extras import (
     RealEstateImprovement,
     validate_income_stream,
 )
-from duckets.models.portfolio import Activity, HoldingSnapshot, ImportRun, Lot, Price, Security
+from duckets.models.portfolio import (
+    Activity,
+    HoldingSnapshot,
+    ImportRun,
+    Lot,
+    LotAssignment,
+    PositionMethod,
+    Price,
+    Security,
+)
+from duckets.models.results import AccountValuation, EngineDiagnostic, EngineRun, ReconciliationRow
 
 __all__ = [
     "AwardTranche",
@@ -49,8 +59,14 @@ __all__ = [
     "HoldingSnapshot",
     "ImportRun",
     "Lot",
+    "LotAssignment",
+    "PositionMethod",
     "Price",
     "Security",
+    "AccountValuation",
+    "EngineDiagnostic",
+    "EngineRun",
+    "ReconciliationRow",
     "Account",
     "AccountOwner",
     "AccountSource",

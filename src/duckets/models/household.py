@@ -6,13 +6,14 @@ from collections.abc import Collection
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import CheckConstraint, ForeignKey, String, UniqueConstraint, select
+from sqlalchemy import CheckConstraint, ForeignKey, String, UniqueConstraint, false, select, text
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from duckets.db.base import Base, Provenance, Timestamps
 from duckets.db.types import Money, Quantity
 
 TRACKING_MODES = ("transactions", "holdings")
+OPENING_MODES = ("full_history", "quicken_lots")
 SOURCE_KINDS = ("whole", "pre_tax", "roth", "after_tax")
 LIABILITIES = "liabilities"
 
@@ -59,6 +60,7 @@ class Account(Provenance, Timestamps, Base):
     __table_args__ = (
         UniqueConstraint("source", "source_ref"),
         CheckConstraint(_in("tracking_mode", TRACKING_MODES), name="tracking_mode"),
+        CheckConstraint(_in("opening_mode", OPENING_MODES), name="opening_mode"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -70,6 +72,10 @@ class Account(Provenance, Timestamps, Base):
     is_closed: Mapped[bool] = mapped_column(default=False)
     is_included: Mapped[bool] = mapped_column(default=True)
     tracking_mode: Mapped[str] = mapped_column(String(16))
+    mapping_confirmed: Mapped[bool] = mapped_column(default=False, server_default=false())
+    opening_mode: Mapped[str] = mapped_column(
+        String(16), default="full_history", server_default=text("'full_history'")
+    )
     notes: Mapped[str | None]
 
     owners: Mapped[list[AccountOwner]] = relationship(
