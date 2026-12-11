@@ -41,7 +41,22 @@ def alembic_config() -> Config:
 
 
 def migrate(engine: Engine) -> None:
+    """Upgrade to the latest schema. Foreign keys are off while migrations run, because SQLite
+    batch migrations rebuild tables (DROP and re-create) that other rows still point at; the
+    result is checked with PRAGMA foreign_key_check before they go back on."""
     cfg = alembic_config()
-    with engine.begin() as conn:
-        cfg.attributes["connection"] = conn
-        command.upgrade(cfg, "head")
+    with engine.connect() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        conn.commit()
+        try:
+            with conn.begin():
+                cfg.attributes["connection"] = conn
+                command.upgrade(cfg, "head")
+                broken = conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+                if broken:
+                    raise RuntimeError(
+                        f"migration left {len(broken)} row(s) pointing at missing rows"
+                    )
+        finally:
+            conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+            conn.commit()

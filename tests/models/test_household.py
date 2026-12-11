@@ -96,3 +96,32 @@ def test_reorder_buckets_keeps_liabilities_last(session):
             session,
             ["tax_free", "taxable", "tax_deferred", "employer", "real_estate", "liabilities"],
         )
+
+
+def test_owner_added_by_id_is_validated(session):
+    a, b = _people(session)
+    acct = Account(
+        name="Joint", account_type="brokerage", tracking_mode="transactions", source="manual"
+    )
+    acct.owners = [AccountOwner(person=a, share=Decimal("1"))]
+    session.add(acct)
+    session.flush()
+    session.add(AccountOwner(account_id=acct.id, person_id=b.id, share=Decimal("0.4")))
+    with pytest.raises(ValueError):
+        session.flush()
+
+
+def test_deleting_an_owner_revalidates(session):
+    a, b = _people(session)
+    acct = Account(
+        name="Joint", account_type="brokerage", tracking_mode="transactions", source="manual"
+    )
+    acct.owners = [
+        AccountOwner(person=a, share=Decimal("0.5")),
+        AccountOwner(person=b, share=Decimal("0.5")),
+    ]
+    session.add(acct)
+    session.flush()
+    session.delete(acct.owners[1])
+    with pytest.raises(ValueError):
+        session.flush()

@@ -166,3 +166,175 @@ def test_missing_denylist_stops_commit(repo, env, tmp_path):
     r = _commit(repo, env, "ok.txt", "fine\n")
     assert r.returncode != 0
     assert "denylist" in (r.stdout + r.stderr).lower()
+
+
+# --- final-review findings: unit checks --------------------------------------------------------
+
+check_magic = getattr(datacheck, "check_magic", None)
+mask = getattr(datacheck, "mask", None)
+
+
+@pytest.mark.parametrize(
+    "text", ["[100,9876543]", "2025-12-31,9876543.00,x", "US$9876543", "amt:9,876,543"]
+)
+def test_number_found_next_to_commas_and_symbols(text):
+    assert len(check_denylist({"f": text}, ["9,876,543"])) == 1
+
+
+def test_number_not_found_inside_longer_number():
+    assert check_denylist({"f": "1,009,876,543"}, ["9,876,543"]) == []
+
+
+@pytest.mark.parametrize("text", ["zelda_ira = 1", "Zelda_W2.txt", "Zelda2025", "x-zelda-y"])
+def test_name_found_next_to_underscores_and_digits(text):
+    assert len(check_denylist({"f": text}, ["Zelda"])) == 1
+
+
+def test_multi_word_entry_across_whitespace_and_lines():
+    e = ["Acme Widgets"]
+    assert len(check_denylist({"f": "Acme  Widgets"}, e)) == 1
+    (f,) = check_denylist({"f": "one\nAcme\nWidgets"}, e)
+    assert "2" in f.detail
+
+
+def test_denylist_with_bom(tmp_path):
+    p = tmp_path / "d.txt"
+    p.write_bytes("﻿Zelda\n".encode())
+    assert load_denylist(p) == ["Zelda"]
+
+
+def test_utf16_text_is_scanned():
+    data = "notes about Zelda\n".encode("utf-16")
+    findings = datacheck._check_files({"notes.txt": data}, ["Zelda"])
+    assert [f.check for f in findings] == ["denylist"]
+
+
+def test_binary_is_scanned_raw():
+    data = b"\x00\x01\x02 header Zelda \x00\x00" + "Bram".encode("utf-16-le")
+    findings = datacheck._check_files({"blob.bin": data}, ["Zelda", "Bram"])
+    assert len([f for f in findings if f.check == "denylist"]) >= 1
+
+
+@pytest.mark.parametrize(
+    "path,data",
+    [
+        ("data", b"SQLite format 3\x00" + b"\x00" * 100),
+        ("notes.txt", b"%PDF-1.7\n"),
+        ("bundle", b"PK\x03\x04" + b"\x00" * 30),
+        ("old", bytes.fromhex("D0CF11E0A1B11AE1") + b"\x00" * 8),
+        ("pic", b"\x89PNG\r\n\x1a\n" + b"\x00" * 8),
+        ("photo", b"\xff\xd8\xff\xe0" + b"\x00" * 8),
+        ("movie", b"\x00\x00\x00\x18ftypheic" + b"\x00" * 8),
+        ("archive", b"\x1f\x8b\x08\x00" + b"\x00" * 8),
+    ],
+)
+def test_magic_bytes_blocked(path, data):
+    assert [f.check for f in check_magic({path: data})] == ["blocked-content"]
+
+
+def test_magic_png_allowed_in_brand():
+    assert check_magic({"assets/brand/reggie.png": b"\x89PNG\r\n\x1a\n"}) == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "duckets.sqlite3-wal",
+        "x.db-journal",
+        "a.zip",
+        "a.docx",
+        "a.tiff",
+        "a.numbers",
+        "a.svg",
+        "a.mov",
+        "a.ods",
+        "a.gz",
+    ],
+)
+def test_more_blocked_extensions(path):
+    assert len(check_paths([path])) == 1
+
+
+def test_mask_hides_entries():
+    assert mask("notes-zelda.txt", ["Zelda"]) == "notes-*****.txt"
+
+
+# --- final-review findings: hooks ---------------------------------------------------------------
+
+
+def test_type_change_symlink_to_file_blocked(repo, env):
+    os.symlink("target", repo / "link.txt")
+    _git(repo, "add", "link.txt", env=env)
+    assert _git(repo, "commit", "-q", "-m", "link", check=False, env=env).returncode == 0
+    (repo / "link.txt").unlink()
+    (repo / "link.txt").write_text("Zelda 9,876,543\n")
+    _git(repo, "add", "link.txt", env=env)
+    r = _git(repo, "commit", "-q", "-m", "swap", check=False, env=env)
+    assert r.returncode != 0
+
+
+def test_evil_merge_blocked_at_push(repo, env, bare_remote):
+    assert _commit(repo, env, "a.txt", "clean\n").returncode == 0
+    _git(repo, "checkout", "-q", "-b", "side", env=env)
+    assert _commit(repo, env, "b.txt", "clean b\n").returncode == 0
+    _git(repo, "checkout", "-q", "main", env=env)
+    assert _commit(repo, env, "c.txt", "clean c\n").returncode == 0
+    _git(repo, "merge", "-q", "--no-commit", "--no-ff", "side", env=env)
+    (repo / "evil.txt").write_text("Zelda\n")
+    _git(repo, "add", "evil.txt", env=env)
+    _git(repo, "commit", "-q", "--no-verify", "-m", "merge side", env=env)
+    r = _git(repo, "push", "origin", "main", check=False, env=env)
+    assert r.returncode != 0
+
+
+def test_commit_message_hash_line_kept_by_git_is_checked(repo, env):
+    (repo / "ok.txt").write_text("fine\n")
+    _git(repo, "add", "ok.txt", env=env)
+    r = _git(repo, "commit", "-q", "-m", "fix", "-m", "# Zelda notes", check=False, env=env)
+    assert r.returncode != 0
+
+
+def test_push_to_second_remote_checks_commits_on_other_remotes(repo, env, bare_remote, tmp_path):
+    assert _commit(repo, env, "a.txt", "Zelda\n", verify=False).returncode == 0
+    _git(repo, "push", "-q", "--no-verify", "origin", "main", env=env)
+    public = tmp_path / "public.git"
+    _git(tmp_path, "init", "-q", "--bare", str(public), env=env)
+    _git(repo, "remote", "add", "public", str(public), env=env)
+    r = _git(repo, "push", "public", "main", check=False, env=env)
+    assert r.returncode != 0
+
+
+def test_annotated_tag_message_checked_at_push(repo, env, bare_remote):
+    assert _commit(repo, env, "a.txt", "clean\n").returncode == 0
+    assert _git(repo, "push", "-q", "origin", "main", check=False, env=env).returncode == 0
+    _git(repo, "tag", "-a", "v1", "-m", "release for Zelda", env=env)
+    r = _git(repo, "push", "origin", "v1", check=False, env=env)
+    assert r.returncode != 0
+
+
+def test_file_name_finding_is_masked(repo, env):
+    r = _commit(repo, env, "notes-zelda.txt", "clean\n")
+    assert r.returncode != 0
+    out = (r.stdout + r.stderr).lower()
+    assert "zelda" not in out and "notes-" in out
+
+
+def test_branch_name_checked_at_push(repo, env, bare_remote):
+    assert _commit(repo, env, "a.txt", "clean\n").returncode == 0
+    _git(repo, "checkout", "-q", "-b", "zelda-notes", env=env)
+    r = _git(repo, "push", "origin", "zelda-notes", check=False, env=env)
+    assert r.returncode != 0
+    guard = [ln for ln in (r.stdout + r.stderr).splitlines() if ln.startswith("data guard")]
+    assert any("(ref name)" in ln for ln in guard)
+    assert not any("zelda" in ln.lower() for ln in guard)
+
+
+def test_webp_by_content(tmp_path):
+    data = b"RIFF\x00\x00\x00\x00WEBPVP8 "
+    assert len(check_magic({"x": data})) == 1
+    assert check_magic({"assets/brand/x": data}) == []
+
+
+def test_number_not_found_inside_a_hash():
+    assert check_denylist({"f": "url = /cb8c3d9876543df2f/x"}, ["9,876,543"]) == []
+    assert len(check_denylist({"f": "bal_9876543"}, ["9,876,543"])) == 1

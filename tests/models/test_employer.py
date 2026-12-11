@@ -162,3 +162,16 @@ def test_account_can_name_its_employer(session, employer):
     session.commit()
     session.expire_all()
     assert session.get(Account, acct.id).employer_id == employer.id
+
+
+def test_tranche_added_by_id_is_validated(session, person, employer):
+    award = _award(person, employer, units=Decimal("10"))
+    session.add(award)
+    session.flush()
+    session.add(
+        AwardTranche(
+            award_id=award.id, vest_date=date(2026, 2, 1), units=Decimal("50"), status="unvested"
+        )
+    )
+    with pytest.raises(ValueError):
+        session.flush()

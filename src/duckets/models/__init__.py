@@ -63,19 +63,40 @@ __all__ = [
 ]
 
 
+def _parent(session: Session, obj, attr: str, model):
+    """The object's parent, attached through the relationship so the parent's collection
+    includes obj even when obj was created with only the parent's id."""
+    parent = getattr(obj, attr)
+    if parent is None:
+        parent_id = getattr(obj, f"{attr}_id")
+        if parent_id is None:
+            return None
+        parent = session.get(model, parent_id)
+        if parent is not None and obj not in session.deleted:
+            setattr(obj, attr, parent)
+    return parent
+
+
 @event.listens_for(Session, "before_flush")
 def _validate(session: Session, _context, _instances) -> None:
-    """Validators run on every flush, so no code path can save an invalid row."""
-    for obj in list(session.new) + list(session.dirty):
-        if isinstance(obj, (Account, AccountOwner)):
-            account = obj if isinstance(obj, Account) else obj.account
-            if account is not None:
-                validate_owner_shares(account)
-        elif isinstance(obj, (EquityAward, AwardTranche)):
-            award = obj if isinstance(obj, EquityAward) else obj.award
-            if award is not None:
-                validate_award(award)
+    deleted = set(session.deleted)
+    accounts, awards = set(), set()
+    for obj in list(session.new) + list(session.dirty) + list(deleted):
+        if isinstance(obj, Account):
+            accounts.add(obj)
+        elif isinstance(obj, AccountOwner):
+            accounts.add(_parent(session, obj, "account", Account))
+        elif isinstance(obj, EquityAward):
+            awards.add(obj)
+        elif isinstance(obj, AwardTranche):
+            awards.add(_parent(session, obj, "award", EquityAward))
+        elif obj in deleted:
+            continue
         elif isinstance(obj, DeferredCompPlan):
             validate_deferred_comp(obj)
         elif isinstance(obj, IncomeStream):
             validate_income_stream(obj)
+    for account in accounts - deleted - {None}:
+        validate_owner_shares(account, exclude=deleted)
+    for award in awards - deleted - {None}:
+        validate_award(award, exclude=deleted)

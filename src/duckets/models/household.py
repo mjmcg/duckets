@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import date
 from decimal import Decimal
 
@@ -109,12 +110,13 @@ class AccountSource(Provenance, Base):
     bucket: Mapped[Bucket] = relationship()
 
 
-def validate_owner_shares(account: Account) -> None:
+def validate_owner_shares(account: Account, exclude: Collection[object] = ()) -> None:
     """An owned account's shares must total exactly 1. An account with no owners yet is allowed
-    (it is waiting for the household to map it)."""
-    if not account.owners:
+    (it is waiting for the household to map it). Owners in exclude (being deleted) don't count."""
+    owners = [o for o in account.owners if o not in exclude]
+    if not owners:
         return
-    total = sum((o.share for o in account.owners), Decimal(0))
+    total = sum((o.share for o in owners), Decimal(0))
     if total != 1:
         raise ValueError(f"ownership shares of account {account.name!r} total {total}, not 1")
 

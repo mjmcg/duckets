@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import date
 from decimal import Decimal
 
@@ -90,12 +91,12 @@ class DeferredCompPayout(Base):
     plan: Mapped[DeferredCompPlan] = relationship(back_populates="payouts")
 
 
-def validate_award(award: EquityAward) -> None:
+def validate_award(award: EquityAward, exclude: Collection[object] = ()) -> None:
     if award.award_type in STRIKE_TYPES and award.strike is None:
         raise ValueError(f"a {award.award_type} award needs a strike price")
     if award.award_type not in STRIKE_TYPES and award.strike is not None:
         raise ValueError(f"a {award.award_type} award has no strike price")
-    total = sum((t.units for t in award.tranches), Decimal(0))
+    total = sum((t.units for t in award.tranches if t not in exclude), Decimal(0))
     if award.units is not None and total > award.units:
         raise ValueError(f"tranches total {total} units, more than the award's {award.units}")
 
