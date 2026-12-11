@@ -33,3 +33,8 @@ def test_golden(sid):
 def test_passing_is_a_subset_of_scope():
     running = {sid for ids in SCOPE["run"].values() for sid in ids}
     assert set(PASSING) <= running
+
+
+def test_every_running_scenario_passes():
+    running = {sid for ids in SCOPE["run"].values() for sid in ids}
+    assert set(PASSING) == running
