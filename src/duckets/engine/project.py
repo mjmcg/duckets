@@ -50,6 +50,7 @@ from duckets.engine.lots import (
     pool_lots,
     positive_effective,
     proportional,
+    recalculate_aggregates,
     relieve,
 )
 from duckets.engine.resolve import ResolvedSurfaces
@@ -246,9 +247,11 @@ class Projector:
                 self.buy(event, state, action)
             else:
                 self.sell(event, state, action, effects)
+        elif isinstance(action, Split):
+            self.split(event, state, action)
         elif isinstance(action, OptionExpiry):
             raise Rejection("options are not supported in Phase 1")
-        elif isinstance(action, Split | SecurityTransfer | ReturnOfCapital | NotionalDistribution):
+        elif isinstance(action, SecurityTransfer | ReturnOfCapital | NotionalDistribution):
             raise NotImplementedError(type(action).__name__)  # later tasks of the port
 
     # ------------------------------------------------------------------ cash
@@ -335,6 +338,20 @@ class Projector:
                 delivered=lambda lot: lot.source_event in self.transfers_in,
             )
         return relieve(position, requested, False, method)
+
+    def split(self, event: EconomicEvent, state: AccountState, split: Split) -> None:
+        """Lots acquired before the split's business date take its ratio (rules R1.5): an
+        account's lots split only on a split that account records."""
+        position = state.positions.get(split.asset)
+        if position is None:
+            return
+        for lot in position.lots:
+            if lot.acquisition.astimezone(self.facts.zone).date() < event.date:
+                ratio = checked(arith.mul(lot.split_ratio, split.ratio), "split ratio")
+                # Keeps Lot.effective_quantity in range for every later read.
+                checked(arith.mul(lot.quantity, ratio), "split-adjusted quantity")
+                lot.split_ratio = ratio
+        recalculate_aggregates(position, any(lot.quantity < 0 for lot in position.lots))
 
     # ------------------------------------------------------------------ disposals
 
