@@ -12,7 +12,12 @@ from tests.engine.harness import (
     scenario_path,
 )
 
-PASSING: list[str] = [*SCOPE["run"]["core"], *SCOPE["run"]["splits"], *SCOPE["run"]["transfers"]]
+PASSING: list[str] = [
+    *SCOPE["run"]["core"],
+    *SCOPE["run"]["splits"],
+    *SCOPE["run"]["transfers"],
+    *SCOPE["run"]["adjustments"],
+]
 
 
 @pytest.mark.parametrize("sid", PASSING)

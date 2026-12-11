@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 
 from duckets.engine import arith
 from duckets.engine.arith import is_significant
@@ -23,6 +23,16 @@ def checked(value: Decimal | None, what: str) -> Decimal:
     if value is None:
         raise Rejection(f"{what} is outside the kernel range")
     return value
+
+
+STORED = Decimal("1e-8")
+
+
+def round8(value: Decimal) -> Decimal:
+    """Rust round_dp(8): banker's rounding, exact for values up to the kernel's 1e20 range."""
+    with localcontext() as wide:
+        wide.prec = 60
+        return value.quantize(STORED, rounding=ROUND_HALF_EVEN)
 
 
 def proportional(amount: Decimal, part: Decimal, total: Decimal) -> Decimal:

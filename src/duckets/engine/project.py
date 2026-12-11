@@ -13,9 +13,10 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal, localcontext
+from decimal import Decimal
 
 from duckets.engine import arith
+from duckets.engine.adjust import AdjustmentRules
 from duckets.engine.arith import is_significant
 from duckets.engine.canonical import (
     ActivityKind,
@@ -53,6 +54,7 @@ from duckets.engine.lots import (
     proportional,
     recalculate_aggregates,
     relieve,
+    round8,
 )
 from duckets.engine.resolve import ResolvedSurfaces
 from duckets.engine.results import Keyframe, LotDisposal, LotRecord, PositionView
@@ -65,15 +67,7 @@ from duckets.engine.transfers import (
     promote_independent_same_instant,
 )
 
-STORED = Decimal("1e-8")
 SHORTS_REFUSED = "short positions are not supported in Phase 1"
-
-
-def round8(value: Decimal) -> Decimal:
-    """Rust round_dp(8): banker's rounding, exact for values up to the kernel's 1e20 range."""
-    with localcontext() as wide:
-        wide.prec = 60
-        return value.quantize(STORED)
 
 
 @dataclass(frozen=True)
@@ -142,7 +136,7 @@ def _footprint(event: EconomicEvent) -> list[str]:
     return [action.asset] if action is not None else []
 
 
-class Projector(TransferRules):
+class Projector(TransferRules, AdjustmentRules):
     def __init__(self, ledger: CompiledLedger, facts: CanonicalFacts, surfaces: ResolvedSurfaces):
         self.facts = facts
         self.surfaces = surfaces
@@ -269,8 +263,13 @@ class Projector(TransferRules):
                 self.transfer_in(event, state, action, effects)
             else:
                 self.transfer_out(event, state, action, effects)
-        elif isinstance(action, ReturnOfCapital | NotionalDistribution):
-            raise NotImplementedError(type(action).__name__)  # later tasks of the port
+        elif isinstance(action, ReturnOfCapital):
+            self.apply_cash_only(
+                event, state
+            )  # a cash distribution of capital books its cash first
+            self.return_of_capital(event, state, action, effects)
+        elif isinstance(action, NotionalDistribution):
+            self.notional_distribution(event, state, action)
 
     # ------------------------------------------------------------------ cash
 
@@ -345,16 +344,20 @@ class Projector(TransferRules):
         self.record_reduction(state.account, asset, event, reduction, Shared(proceeds), effects)
         self.report_shortfall(event, "SELL", asset, quantity, reduction.quantity_reduced)
 
+    def pool(self, account: str, event, position: Position) -> None:
+        """Merges a WAC position's long lots into one pool before a disposal (rules R7.2)."""
+        pool_lots(
+            position,
+            event,
+            negative=False,
+            split_today=(account, position.asset, event.date) in self.split_days,
+            delivered=lambda lot: lot.source_event in self.transfers_in,
+        )
+
     def relieve_lots(self, account: str, event, position: Position, requested: Decimal):
         method = self.method(account)
         if method is CostBasisMethod.WAC:
-            pool_lots(
-                position,
-                event,
-                negative=False,
-                split_today=(account, position.asset, event.date) in self.split_days,
-                delivered=lambda lot: lot.source_event in self.transfers_in,
-            )
+            self.pool(account, event, position)
         return relieve(position, requested, False, method)
 
     def split(self, event: EconomicEvent, state: AccountState, split: Split) -> None:
