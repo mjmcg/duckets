@@ -1,6 +1,6 @@
 """The engine's entry point: facts in, per-account results out.
 
-Stages, each a port of Wealthfolio's: normalize → compile → resolve → project (→ value).
+Stages, each a port of Wealthfolio's: normalize → compile → resolve → project → value.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from duckets.engine.normalize import normalize
 from duckets.engine.project import lot_records, project, projected_accounts
 from duckets.engine.resolve import resolve_surfaces
 from duckets.engine.results import AccountResult, EngineResult
+from duckets.engine.value import value
 
 
 def run(raw: RawFacts) -> EngineResult:
@@ -32,6 +33,7 @@ def run(raw: RawFacts) -> EngineResult:
         surfaces = resolve_surfaces(facts, start, as_of)
         bundle = project(ledger, facts, surfaces, start, as_of)
         lots = lot_records(bundle, facts)
+        valuations, pricing = value(facts, surfaces, bundle, as_of)
         accounts = {}
         for id in projected_accounts(facts):
             disposals = sorted(
@@ -40,9 +42,15 @@ def run(raw: RawFacts) -> EngineResult:
             accounts[id] = AccountResult(
                 account_id=id,
                 tracking_mode=str(facts.accounts[id].tracking or TrackingMode.TRANSACTIONS),
-                keyframes=bundle.keyframes[id],
+                keyframes=[f.keyframe() for f in bundle.keyframes[id]],
                 lots=lots.get(id, []),
                 disposals=disposals,
+                valuations=valuations.get(id, []),
             )
-        diagnostics = [*normalized.diagnostics, *ledger.diagnostics, *bundle.diagnostics]
+        diagnostics = [
+            *normalized.diagnostics,
+            *ledger.diagnostics,
+            *bundle.diagnostics,
+            *pricing,
+        ]
         return EngineResult(as_of=as_of, accounts=accounts, diagnostics=diagnostics)

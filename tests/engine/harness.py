@@ -33,8 +33,8 @@ WF = FIXTURES / "wealthfolio"
 DUCKETS = FIXTURES / "duckets"
 SCOPE = yaml.safe_load((WF / "SCOPE.yaml").read_text())
 # The sections compared against goldens; Task 5 adds valuations.
-SECTIONS: tuple[str, ...] = ("keyframes", "lots", "disposals")
 ALL_SECTIONS = ("keyframes", "lots", "disposals", "valuations")
+SECTIONS: tuple[str, ...] = ALL_SECTIONS
 
 LOT_FIELDS = (
     "id", "asset_id", "open_date", "open_activity_id", "close_date", "close_activity_id",

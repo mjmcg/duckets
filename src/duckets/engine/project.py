@@ -102,7 +102,7 @@ class _Effects:
 
 @dataclass
 class ProjectionBundle:
-    keyframes: dict[str, list[Keyframe]]
+    keyframes: dict[str, list[Frame]]
     states: dict[str, AccountState]  # each account's state at the end of the range
     disposals: dict[str, list[LotDisposal]]
     closures: list[LotClosure]
@@ -428,16 +428,59 @@ def _effective_unit_price(quantity, gross_abs, unit_price, multiplier) -> Decima
     return checked(arith.mul(unit_price, multiplier), "unit price")
 
 
-def keyframe(day: date, state: AccountState, source: str = "CALCULATED") -> Keyframe:
-    return Keyframe(
+@dataclass(frozen=True)
+class FramePosition:
+    """A position as a keyframe keeps it: what the results show, plus what valuation reads."""
+
+    quantity: Decimal
+    average_cost: Decimal
+    total_cost_basis: Decimal
+    alternative: bool
+    contract_multiplier: Decimal
+    cost_basis_account: Decimal | None  # the lots' book cost, when it has lots
+
+
+@dataclass(frozen=True)
+class Frame:
+    """An account's state at the end of a day (Wealthfolio's keyframe, without lots)."""
+
+    date: date
+    cash: dict[str, Decimal]
+    cost_basis: Decimal
+    positions: dict[str, FramePosition]
+    observed: bool = False
+    source: str = "CALCULATED"
+
+    def keyframe(self) -> Keyframe:
+        return Keyframe(
+            date=self.date,
+            source=self.source,
+            cash=dict(self.cash),
+            cost_basis=self.cost_basis,
+            positions={
+                asset: PositionView(p.quantity, p.average_cost, p.total_cost_basis)
+                for asset, p in self.positions.items()
+            },
+        )
+
+
+def frame(day: date, state: AccountState, source: str = "CALCULATED") -> Frame:
+    return Frame(
         date=day,
-        source=source,
         cash=dict(state.cash),
         cost_basis=state.cost_basis,
         positions={
-            asset: PositionView(p.quantity, p.average_cost, p.total_cost_basis)
+            asset: FramePosition(
+                p.quantity,
+                p.average_cost,
+                p.total_cost_basis,
+                p.alternative,
+                p.contract_multiplier,
+                p.cost_basis_account,
+            )
             for asset, p in sorted(state.positions.items())
         },
+        source=source,
     )
 
 
@@ -464,7 +507,7 @@ def project(
         if start <= event.date <= end and event.account in accounts:
             by_account_day.setdefault(event.account, {}).setdefault(event.date, []).append(event)
     states = {id: AccountState(id, facts.accounts[id].currency) for id in accounts}
-    keyframes: dict[str, list[Keyframe]] = {id: [] for id in accounts}
+    keyframes: dict[str, list[Frame]] = {id: [] for id in accounts}
     days = sorted({day for days in by_account_day.values() for day in days})
     for day in days:
         for account_id in accounts:
@@ -474,7 +517,7 @@ def project(
             state = states[account_id]
             projector.apply_activities(state, events)
             projector.close_day(state)
-            keyframes[account_id].append(keyframe(day, state))
+            keyframes[account_id].append(frame(day, state))
     return ProjectionBundle(
         keyframes=keyframes,
         states=states,
