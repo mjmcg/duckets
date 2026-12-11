@@ -99,6 +99,7 @@ def normalize(raw: RawFacts) -> Normalized:
             raise EngineError(f"duplicate asset id {asset.id}")
         assets[asset.id] = _asset_facts(asset, diagnostics)
 
+    openings = _opening_states(raw, accounts)
     seen: set[str] = set()
     activities: list[Activity] = []
     for activity in raw.activities:
@@ -125,7 +126,22 @@ def normalize(raw: RawFacts) -> Normalized:
                 )
             )
             continue
-        activities.append(_canonical_activity(activity, account, zone, diagnostics))
+        canonical = _canonical_activity(activity, account, zone, diagnostics)
+        opening = openings.get(account.id)
+        if opening is not None and canonical.date <= opening.date:
+            # The opening state already holds what this activity did. Dropping it here, before
+            # pairing, unpairs a transfer partner, which then folds as an external transfer.
+            diagnostics.append(
+                Diagnostic(
+                    Code.OPENING_STATE_SUPERSEDES,
+                    f"activity on {canonical.date} is on or before {account.id}'s opening "
+                    f"state of {opening.date}; ignored",
+                    activity_id=activity.id,
+                    account_id=account.id,
+                )
+            )
+            continue
+        activities.append(canonical)
 
     # Same-instant activities apply splits, then inflows/openings, then mid-lifecycle
     # adjustments, then outflows/closings, before falling back to created_at and id.
@@ -200,7 +216,7 @@ def normalize(raw: RawFacts) -> Normalized:
             transfer_pairs=transfer_pairs,
             quotes=quotes,
             observed_snapshots=snapshots,
-            opening_states=_opening_states(raw, accounts),
+            opening_states=openings,
         ),
         diagnostics=diagnostics,
     )
@@ -214,6 +230,11 @@ def _opening_states(raw: RawFacts, accounts: dict[str, AccountFacts]) -> dict[st
             raise EngineError(f"opening state for unknown account {state.account_id}")
         if state.account_id in states:
             raise EngineError(f"account {state.account_id} has more than one opening state")
+        if accounts[state.account_id].tracking is TrackingMode.HOLDINGS:
+            raise EngineError(
+                f"opening state for holdings account {state.account_id}: holdings accounts "
+                "start from their snapshots"
+            )
         for currency in state.cash:
             _require_usd(currency, f"opening cash of {state.account_id}")
         lot_ids: set[str] = set()

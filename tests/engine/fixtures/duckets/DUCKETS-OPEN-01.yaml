@@ -1,0 +1,73 @@
+# DUCKETS-SYNTHETIC-DATA (made-up facts)
+id: DUCKETS-OPEN-01
+title: An opening state seeds an account's cash and lots; earlier activities are superseded (FIFO)
+intent: >
+  acc-q starts at the end of 2025-01-31 with $1000 and two lots of vti, acquired in 2020 and
+  2022. The deposit and the external TRANSFER_IN that brought those shares (both dated on or
+  before the opening date) are dropped with OPENING_STATE_SUPERSEDES each, so nothing counts
+  twice. The February sale of 12 relieves L1's 10 and 2 of L2 first in, first out; the $2995
+  of net proceeds share 10:2.
+policy: { base_currency: USD, timezone: UTC, as_of: 2025-03-31 }
+accounts:
+  - { id: acc-q, currency: USD }
+assets:
+  - { id: vti, quote_ccy: USD }
+opening_states:
+  - account: acc-q
+    date: 2025-01-31
+    cash: { USD: 1000 }
+    lots:
+      - { id: L1, asset: vti, acquired: 2020-06-01, quantity: 10, cost_basis: 1500 }
+      - { id: L2, asset: vti, acquired: 2022-03-15, quantity: 5, cost_basis: 1000 }
+activities:
+  - { id: dep-0, account: acc-q, type: DEPOSIT, date: 2025-01-15T10:00:00Z, amount: 500 }
+  - id: add-0
+    account: acc-q
+    type: TRANSFER_IN
+    date: 2025-01-31T10:00:00Z
+    asset: vti
+    quantity: 15
+    unit_price: 160
+    amount: 2400
+    metadata: { flow: { is_external: true } }
+  - { id: sell-1, account: acc-q, type: SELL, date: 2025-02-10T15:00:00Z, asset: vti, quantity: 12, unit_price: 250, amount: 2995, fee: 5 }
+quotes:
+  - { asset: vti, day: 2025-01-31, close: 240 }
+  - { asset: vti, day: 2025-02-10, close: 250 }
+  - { asset: vti, day: 2025-03-31, close: 260 }
+expected:
+  accounts:
+    acc-q:
+      keyframes:
+        - date: 2025-01-31
+          source: OPENING
+          cash: { USD: "1000" }
+          positions:
+            vti: { quantity: "15", total_cost_basis: "2500", average_cost: "166.66666667" }
+        - date: 2025-02-10
+          source: CALCULATED
+          cash: { USD: "3995" }
+          positions:
+            vti: { quantity: "3", total_cost_basis: "600", average_cost: "200" }
+      lots:
+        - id: L1
+          open_date: 2020-06-01
+          open_activity_id: null
+          original_quantity: "10"
+          remaining_quantity: "0"
+          remaining_cost_basis: "0"
+          is_closed: true
+          close_activity_id: sell-1
+          close_date: 2025-02-10
+        - id: L2
+          original_quantity: "5"
+          remaining_quantity: "3"
+          remaining_cost_basis: "600"
+          is_closed: false
+      disposals:
+        - { id: "sell-1:L1:0", quantity: "10", proceeds: "2495.83333333", cost_basis: "1500", realized_pnl: "995.83333333" }
+        - { id: "sell-1:L2:1", quantity: "2", proceeds: "499.16666667", cost_basis: "400", realized_pnl: "99.16666667" }
+      valuations_on:
+        2025-01-31: { cash_balance: "1000", investment_market_value: "3600", total_value: "4600", cost_basis: "2500" }
+        2025-03-31: { cash_balance: "3995", investment_market_value: "780", total_value: "4775", cost_basis: "600" }
+  diagnostics: [OPENING_STATE_SUPERSEDES, OPENING_STATE_SUPERSEDES]

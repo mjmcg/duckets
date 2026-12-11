@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 
 from duckets.engine import arith
@@ -55,6 +55,7 @@ from duckets.engine.lots import (
     recalculate_aggregates,
     relieve,
     round8,
+    sort_lots,
 )
 from duckets.engine.resolve import ResolvedSurfaces
 from duckets.engine.results import Keyframe, LotDisposal, LotRecord, PositionView
@@ -561,6 +562,45 @@ def observed_frames(facts: CanonicalFacts, account: str, end: date) -> list[Fram
     return [by_date[day] for day in sorted(by_date)]
 
 
+def opening_position(facts: CanonicalFacts, state: AccountState, opening) -> None:
+    """Seeds `state` with an opening state's cash and lots (Duckets). Each lot keeps its id and
+    acquisition date and opens no activity; its cost basis includes its fee, as a buy's does."""
+    state.cash = dict(opening.cash)
+    for lot in opening.lots:
+        info = facts.assets.get(lot.asset) or AssetFacts.fallback(lot.asset, state.currency)
+        position = state.positions.get(lot.asset)
+        if position is None:
+            position = Position(
+                asset=lot.asset,
+                currency=info.quote_currency or state.currency,
+                alternative=info.alternative,
+                contract_multiplier=info.contract_multiplier,
+            )
+            state.positions[lot.asset] = position
+        price = checked(arith.div(lot.cost_basis - lot.fee, lot.quantity), "opening lot price")
+        position.lots.append(
+            Lot(
+                id=lot.id,
+                # Acquired on a business date: it sorts at local noon, as a dated activity does.
+                acquisition=datetime.combine(lot.acquired, time(12), facts.zone).astimezone(UTC),
+                acquisition_date=lot.acquired,
+                quantity=lot.quantity,
+                original_quantity=lot.quantity,
+                cost_basis=lot.cost_basis,
+                acquisition_price=price,
+                fees=lot.fee,
+                original_fees=lot.fee,
+                taxes=ZERO,
+                original_taxes=ZERO,
+                source_event=None,
+                opening_cost_basis=lot.cost_basis,
+            )
+        )
+    for position in state.positions.values():
+        sort_lots(position)
+        recalculate_aggregates(position, False)
+
+
 def projected_accounts(facts: CanonicalFacts) -> list[str]:
     """Transactions-mode accounts the fold computes: not archived, with a supported method."""
     return sorted(
@@ -591,6 +631,16 @@ def project(
     states = {id: AccountState(id, facts.accounts[id].currency) for id in accounts}
     keyframes: dict[str, list[Frame]] = {id: [] for id in accounts}
     first_day = {id: min(days) for id, days in by_account_day.items()}
+    for id in accounts:
+        opening = facts.opening_states.get(id)
+        if opening is None:
+            continue
+        # The account starts at the end of its opening date; normalize dropped every earlier
+        # activity of it.
+        opening_position(facts, states[id], opening)
+        projector.close_day(states[id])
+        keyframes[id].append(frame(opening.date, states[id], source="OPENING"))
+        first_day[id] = opening.date
     for day in sorted({day for days in by_account_day.values() for day in days}):
         eligible = [id for id in accounts if id in first_day and first_day[id] <= day]
         events_today = {id: by_account_day[id].get(day, []) for id in eligible}
