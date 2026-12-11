@@ -41,6 +41,7 @@ from duckets.engine.events import (
     Trade,
 )
 from duckets.engine.lots import (
+    AT_COST,
     Reduction,
     Rejection,
     add_lot,
@@ -56,6 +57,13 @@ from duckets.engine.lots import (
 from duckets.engine.resolve import ResolvedSurfaces
 from duckets.engine.results import Keyframe, LotDisposal, LotRecord, PositionView
 from duckets.engine.state import ZERO, AccountState, Lot, Position
+from duckets.engine.transfers import (
+    TransferEffects,
+    TransferRules,
+    order_by_transfer_dependencies,
+    promote_funded_same_instant_outgoing_transfer,
+    promote_independent_same_instant,
+)
 
 STORED = Decimal("1e-8")
 SHORTS_REFUSED = "short positions are not supported in Phase 1"
@@ -92,11 +100,8 @@ class Shared:
     local: Decimal
 
 
-AT_COST = "AT_COST"  # each lot its own cost: a transfer leg realizes nothing (rules R2.4)
-
-
 @dataclass
-class _Effects:
+class _Effects(TransferEffects):
     disposals: list[tuple[str, LotDisposal]] = field(default_factory=list)
     closures: list[LotClosure] = field(default_factory=list)
 
@@ -137,10 +142,14 @@ def _footprint(event: EconomicEvent) -> list[str]:
     return [action.asset] if action is not None else []
 
 
-class Projector:
+class Projector(TransferRules):
     def __init__(self, ledger: CompiledLedger, facts: CanonicalFacts, surfaces: ResolvedSurfaces):
         self.facts = facts
         self.surfaces = surfaces
+        self.projected = set(projected_accounts(facts))
+        self.event_dates = {e.source: e.date for e in ledger.events}
+        # Lots a paired TRANSFER_OUT staged for its incoming leg, by transfer group.
+        self.cache: dict[str, list[Lot]] = {}
         self.split_days = {
             (e.account, e.action.asset, e.date)
             for e in ledger.events
@@ -214,6 +223,10 @@ class Projector:
             for account_id, disposal in effects.disposals:
                 self.disposals.setdefault(account_id, []).append(disposal)
             self.closures.extend(effects.closures)
+            for group, lots in effects.cache_inserts:
+                self.cache[group] = lots
+            for group in effects.cache_removals:
+                self.cache.pop(group, None)
 
     def close_day(self, account: AccountState) -> None:
         """The day's book cost: each position's lots, summed over open positions."""
@@ -251,7 +264,12 @@ class Projector:
             self.split(event, state, action)
         elif isinstance(action, OptionExpiry):
             raise Rejection("options are not supported in Phase 1")
-        elif isinstance(action, SecurityTransfer | ReturnOfCapital | NotionalDistribution):
+        elif isinstance(action, SecurityTransfer):
+            if action.direction is Direction.IN:
+                self.transfer_in(event, state, action, effects)
+            else:
+                self.transfer_out(event, state, action, effects)
+        elif isinstance(action, ReturnOfCapital | NotionalDistribution):
             raise NotImplementedError(type(action).__name__)  # later tasks of the port
 
     # ------------------------------------------------------------------ cash
@@ -515,26 +533,85 @@ def projected_accounts(facts: CanonicalFacts) -> list[str]:
 def project(
     ledger: CompiledLedger, facts: CanonicalFacts, surfaces: ResolvedSurfaces, start, end
 ) -> ProjectionBundle:
+    """Folds each projected account's events day by day. On each day the accounts fold in
+    transfer order, and one waits at an incoming security transfer whose outgoing leg another
+    account folds later that day: lots must leave before they arrive. When every account
+    waits, an independent same-timestamp activity is promoted, then a funded outgoing
+    transfer; only then does the first waiting account go on regardless."""
     if start > end:
         raise ValueError(f"inverted range {start}..{end}")
     projector = Projector(ledger, facts, surfaces)
     accounts = projected_accounts(facts)
     by_account_day: dict[str, dict[date, list[EconomicEvent]]] = {}
     for event in ledger.events:
-        if start <= event.date <= end and event.account in accounts:
+        if start <= event.date <= end and event.account in projector.projected:
             by_account_day.setdefault(event.account, {}).setdefault(event.date, []).append(event)
     states = {id: AccountState(id, facts.accounts[id].currency) for id in accounts}
     keyframes: dict[str, list[Frame]] = {id: [] for id in accounts}
-    days = sorted({day for days in by_account_day.values() for day in days})
-    for day in days:
-        for account_id in accounts:
-            events = by_account_day.get(account_id, {}).get(day)
-            if not events:
-                continue
-            state = states[account_id]
-            projector.apply_activities(state, events)
-            projector.close_day(state)
-            keyframes[account_id].append(frame(day, state))
+    first_day = {id: min(days) for id, days in by_account_day.items()}
+    for day in sorted({day for days in by_account_day.values() for day in days}):
+        eligible = [id for id in accounts if id in first_day and first_day[id] <= day]
+        events_today = {id: by_account_day[id].get(day, []) for id in eligible}
+        # [account, events, next, waiting]
+        folds = [
+            [id, list(events_today[id]), 0, True]
+            for id in order_by_transfer_dependencies(eligible, events_today, facts.transfer_pairs)
+            if events_today[id]
+        ]
+        today = {e.source for fold in folds for e in fold[1]}
+        applied: set[str] = set()
+        force = False
+        while any(fold[3] for fold in folds):
+            moved = False
+            for fold in folds:
+                account_id, events, _, waiting = fold
+                if not waiting:
+                    continue
+                state = states[account_id]
+                while fold[2] < len(events):
+                    first = fold[2]
+                    if force:
+                        force = False
+                        stop = first
+                        while stop < len(events) and events[stop].source == events[first].source:
+                            stop += 1
+                    else:
+                        stop = next(
+                            (
+                                first + offset
+                                for offset, e in enumerate(events[first:])
+                                if projector.awaits_outgoing_leg(e, today, applied)
+                            ),
+                            len(events),
+                        )
+                    if stop == first:
+                        break
+                    projector.apply_activities(state, events[first:stop])
+                    applied.update(e.source for e in events[first:stop])
+                    fold[2] = stop
+                    moved = True
+                if fold[2] < len(events):
+                    continue
+                moved = True
+                projector.close_day(state)
+                keyframes[account_id].append(frame(day, state))
+                fold[3] = False
+            if moved:
+                force = False
+            elif any(
+                fold[3]
+                and promote_independent_same_instant(fold[1], fold[2], projector, today, applied)
+                for fold in folds
+            ):
+                force = False
+            else:
+                promoted = False
+                for fold in folds:
+                    if fold[3] and promote_funded_same_instant_outgoing_transfer(
+                        fold[1], fold[2], states[fold[0]], projector, today, applied
+                    ):
+                        promoted = True
+                force = not promoted
     return ProjectionBundle(
         keyframes=keyframes,
         states=states,

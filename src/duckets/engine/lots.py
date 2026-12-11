@@ -31,6 +31,9 @@ def proportional(amount: Decimal, part: Decimal, total: Decimal) -> Decimal:
     return checked(arith.proportional(amount, part, total), "pro-rated amount")
 
 
+AT_COST = "AT_COST"  # each lot its own cost: a transfer leg realizes nothing (rules R2.4)
+
+
 @dataclass
 class Reduction:
     quantity_reduced: Decimal = ZERO
@@ -50,6 +53,17 @@ def original_taxes(lot: Lot) -> Decimal:
     if lot.original_taxes.is_zero() and not lot.taxes.is_zero():
         return lot.taxes
     return lot.original_taxes
+
+
+def add_fee(lot: Lot, fee: Decimal) -> None:
+    """Adds a transfer fee to a delivered lot's basis, its opening cost included."""
+    if fee.is_zero():
+        return
+    if lot.opening_cost_basis is not None:
+        lot.opening_cost_basis += fee
+    lot.cost_basis += fee
+    lot.fees += fee
+    lot.original_fees += fee
 
 
 def positive_effective(position: Position) -> Decimal:

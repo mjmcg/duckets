@@ -24,8 +24,17 @@ def is_significant(quantity: Decimal) -> bool:
     return abs(quantity) >= QUANTITY_THRESHOLD
 
 
+# rust_decimal keeps at most 28 decimal places: anything finer rounds away (half to even).
+MAX_SCALE = Decimal("1e-28")
+
+
 def bounded(value: Decimal) -> Decimal | None:
-    return value if abs(value) <= MAX_MAGNITUDE else None
+    """`value` in rust_decimal's shape (at most 28 places), or None outside the kernel range."""
+    if abs(value) > MAX_MAGNITUDE:
+        return None
+    if value.as_tuple().exponent < -28:
+        return value.quantize(MAX_SCALE, rounding=ROUND_HALF_EVEN)
+    return value
 
 
 def mul(left: Decimal, right: Decimal) -> Decimal | None:
