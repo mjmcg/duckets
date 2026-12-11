@@ -1,0 +1,36 @@
+# DUCKETS-SYNTHETIC-DATA (made-up facts)
+id: DUCKETS-HOLD-01
+title: A 401(k) collective fund with no public ticker, priced only from its snapshots
+intent: >
+  acc-h is holdings-tracked (spec 8.3). Its two snapshots give the units, and the prices they
+  carry are entered as quotes; between them the last price is carried, and a carry past seven
+  days is reported once.
+policy: { base_currency: USD, timezone: UTC, as_of: 2025-03-15 }
+accounts:
+  - { id: acc-h, currency: USD, tracking_mode: HOLDINGS }
+assets:
+  - { id: cf, quote_ccy: USD }
+observed_snapshots:
+  - { account: acc-h, date: 2025-01-31, cash: { USD: 0 }, positions: [{ asset: cf, quantity: 100, average_cost: 10 }] }
+  - { account: acc-h, date: 2025-02-28, cash: { USD: 50 }, positions: [{ asset: cf, quantity: 102, average_cost: "10.1" }] }
+quotes:
+  - { asset: cf, day: 2025-01-31, close: 12, source: SNAPSHOT }
+  - { asset: cf, day: 2025-02-28, close: "12.5", source: SNAPSHOT }
+expected:
+  accounts:
+    acc-h:
+      keyframes:
+        - date: 2025-01-31
+          source: OBSERVED
+          positions:
+            cf: { quantity: "100", total_cost_basis: "1000" }
+        - date: 2025-02-28
+          source: OBSERVED
+          cash: { USD: "50" }
+          positions:
+            cf: { quantity: "102", total_cost_basis: "1030.2" }
+      valuations_on:
+        2025-02-15: { investment_market_value: "1200", total_value: "1200" }
+        2025-02-28: { investment_market_value: "1275", cash_balance: "50", total_value: "1325" }
+        2025-03-15: { investment_market_value: "1275", total_value: "1325" }
+  diagnostics: [CARRIED_QUOTE]

@@ -1,0 +1,27 @@
+# DUCKETS-SYNTHETIC-DATA (made-up facts)
+id: DUCKETS-OVERSELL-01
+title: Selling more than is held disposes what is held and reports the rest
+policy: { base_currency: USD, timezone: UTC, as_of: 2025-01-03 }
+accounts:
+  - { id: acc-f, currency: USD }
+assets:
+  - { id: abc, quote_ccy: USD }
+activities:
+  - { id: dep-1, account: acc-f, type: DEPOSIT, date: 2025-01-02T09:00:00Z, amount: 2000 }
+  - { id: buy-1, account: acc-f, type: BUY, date: 2025-01-02T10:00:00Z, asset: abc, quantity: 10, unit_price: 100, amount: 1000 }
+  - { id: sell-1, account: acc-f, type: SELL, date: 2025-01-03T10:00:00Z, asset: abc, quantity: 15, unit_price: 110, amount: 1650 }
+quotes:
+  - { asset: abc, day: 2025-01-02, close: 100 }
+  - { asset: abc, day: 2025-01-03, close: 110 }
+expected:
+  accounts:
+    acc-f:
+      disposals:
+        - { id: "sell-1:buy-1:0", quantity: "10", proceeds: "1100", cost_basis: "1000", realized_pnl: "100" }
+      keyframes:
+        - { date: 2025-01-02 }
+        - date: 2025-01-03
+          cash: { USD: "2650" }
+          positions:
+            abc: { quantity: "0", total_cost_basis: "0" }
+  diagnostics: [INSUFFICIENT_QUANTITY]

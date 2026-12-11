@@ -90,3 +90,15 @@ def test_rejected_activity_changes_nothing():
     assert last.cash == {"USD": D(500)}
     assert "opt" not in last.positions
     assert [lot.asset_id for lot in out.accounts["a1"].lots] == ["abc"]
+
+
+def test_lot_assignments_on_a_fifo_account_are_ignored():
+    from duckets.engine import RawLotAssignment
+
+    sell = act("sell", "SELL", "2025-01-03T10:00:00Z", asset_id="abc", quantity=D(2),
+               unit_price=D(110), amount=D(220),
+               lot_assignments=(RawLotAssignment("buy", D(2)),))  # fmt: skip
+    out = run(facts(sell))
+    unmatched = [d for d in out.diagnostics if d.code == "LOT_ASSIGNMENT_UNMATCHED"]
+    assert [d.activity_id for d in unmatched] == ["sell"]
+    assert [(d.lot_id, d.quantity) for d in out.accounts["a1"].disposals] == [("buy", D(2))]

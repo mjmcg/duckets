@@ -357,9 +357,25 @@ class Projector(TransferRules, AdjustmentRules):
 
     def relieve_lots(self, account: str, event, position: Position, requested: Decimal):
         method = self.method(account)
+        assignments = event.lot_assignments
+        if assignments and method is not CostBasisMethod.SPECIFIC:
+            self.diagnose(
+                Code.LOT_ASSIGNMENT_UNMATCHED,
+                event,
+                f"lot assignments of {event.source} ignored: {account} uses {method}",
+            )
+            assignments = ()
         if method is CostBasisMethod.WAC:
             self.pool(account, event, position)
-        return relieve(position, requested, False, method)
+        reduction = relieve(position, requested, False, method, assignments)
+        if reduction.unmatched:
+            self.diagnose(
+                Code.LOT_ASSIGNMENT_UNMATCHED,
+                event,
+                f"lot assignments of {event.source} did not all match open lots; the rest "
+                "was relieved first in, first out",
+            )
+        return reduction
 
     def split(self, event: EconomicEvent, state: AccountState, split: Split) -> None:
         """Lots acquired before the split's business date take its ratio (rules R1.5): an

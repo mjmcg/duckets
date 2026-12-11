@@ -1,0 +1,18 @@
+# DUCKETS-SYNTHETIC-DATA (made-up facts)
+id: DUCKETS-DATE-01
+title: A business date and an evening timestamp in the account's timezone fall on the same day
+intent: >
+  In Los Angeles, dep-a is dated 2025-01-02 (no time) and dep-b at 05:00 UTC on 01-03, which is
+  21:00 on 01-02 locally: one keyframe, on 01-02, with both.
+policy: { base_currency: USD, timezone: America/Los_Angeles, as_of: 2025-01-03 }
+accounts:
+  - { id: acc-t, currency: USD }
+activities:
+  - { id: dep-a, account: acc-t, type: DEPOSIT, business_date: 2025-01-02, amount: 100 }
+  - { id: dep-b, account: acc-t, type: DEPOSIT, date: 2025-01-03T05:00:00Z, amount: 200 }
+expected:
+  accounts:
+    acc-t:
+      keyframes:
+        - { date: 2025-01-02, cash: { USD: "300" } }
+  diagnostics: []

@@ -49,6 +49,9 @@ class Reduction:
     quantity_reduced: Decimal = ZERO
     removed_lots: list[Lot] = field(default_factory=list)
     fully_consumed: list[Lot] = field(default_factory=list)
+    # SPECIFIC: an assignment named a lot not open on this side, or got fewer units than it
+    # named (the lot held fewer, or the disposal ran out first).
+    unmatched: bool = False
 
 
 def sort_lots(position: Position) -> None:
@@ -135,6 +138,40 @@ def relief_order(lots: list[Lot], method: CostBasisMethod) -> list[int]:
     return list(range(len(lots)))
 
 
+def specific_takes(lots, eligible, units: Decimal, assignments):
+    """SPECIFIC (Duckets): the units each lot gives, the order they were taken in, and whether
+    every assignment matched. Assignments go first, in order, each taking min(assigned, what the
+    named open lot still has, units still to relieve); the rest goes first in, first out."""
+    held = [abs(lot.effective_quantity()) if eligible(lot) else ZERO for lot in lots]
+    index = {lot.id: i for i, lot in enumerate(lots) if held[i] > 0}
+    takes = [ZERO] * len(lots)
+    order: list[int] = []
+    remaining = units
+    unmatched = False
+    for assignment in assignments:
+        i = index.get(assignment.lot_id)
+        take = (
+            ZERO
+            if i is None
+            else max(min(assignment.quantity, held[i] - takes[i], remaining), ZERO)
+        )
+        if take < assignment.quantity:
+            unmatched = True
+        if take > 0:
+            takes[i] += take
+            remaining -= take
+            if i not in order:
+                order.append(i)
+    for i in range(len(lots)):
+        take = max(min(held[i] - takes[i], remaining), ZERO)
+        if take > 0:
+            takes[i] += take
+            remaining -= take
+            if i not in order:
+                order.append(i)
+    return takes, order, unmatched
+
+
 def units_taken(lots, eligible, units: Decimal, method: CostBasisMethod) -> list[Decimal]:
     """The effective units each lot gives to a disposal of `units` (rules R7.1)."""
 
@@ -168,7 +205,9 @@ def units_taken(lots, eligible, units: Decimal, method: CostBasisMethod) -> list
     return takes
 
 
-def relieve(position: Position, requested: Decimal, negative: bool, method) -> Reduction:
+def relieve(
+    position: Position, requested: Decimal, negative: bool, method, assignments=()
+) -> Reduction:
     if requested <= 0:
         raise Rejection("quantity to reduce must be positive")
 
@@ -177,16 +216,21 @@ def relieve(position: Position, requested: Decimal, negative: bool, method) -> R
 
     available = sum((abs(lot.effective_quantity()) for lot in position.lots if side_ok(lot)), ZERO)
     if not is_significant(available) or available <= 0:
-        return Reduction()
+        return Reduction(unmatched=bool(assignments))
     sort_lots(position)
     to_reduce = min(requested, available)
-    taken = units_taken(position.lots, side_ok, to_reduce, method)
+    if method is CostBasisMethod.SPECIFIC:
+        taken, order, unmatched = specific_takes(position.lots, side_ok, to_reduce, assignments)
+    else:
+        taken = units_taken(position.lots, side_ok, to_reduce, method)
+        order, unmatched = list(range(len(position.lots))), False
     # A lot left with less than the dust closes. Under WAC every lot keeps a share, so dust is
     # the side's: its lots close only when what the side keeps is dust.
     lot_dust_closes = method is not CostBasisMethod.WAC or not is_significant(available - to_reduce)
-    reduction = Reduction()
+    reduction = Reduction(unmatched=unmatched)
+    removed: dict[int, Lot] = {}
     keep: list[Lot] = []
-    for lot, consume in zip(position.lots, taken, strict=True):
+    for index, (lot, consume) in enumerate(zip(position.lots, taken, strict=True)):
         if consume <= 0:
             keep.append(lot)
             continue
@@ -200,22 +244,20 @@ def relieve(position: Position, requested: Decimal, negative: bool, method) -> R
         taxes_removed = lot.taxes * share
         removed_signed = -acquired_abs if negative else acquired_abs
         if not acquired_abs.is_zero():
-            reduction.removed_lots.append(
-                Lot(
-                    id=lot.id,
-                    acquisition=lot.acquisition,
-                    acquisition_date=lot.acquisition_date,
-                    quantity=removed_signed,
-                    original_quantity=removed_signed,
-                    cost_basis=basis_removed,
-                    acquisition_price=lot.acquisition_price,
-                    fees=fees_removed,
-                    original_fees=fees_removed,
-                    taxes=taxes_removed,
-                    original_taxes=taxes_removed,
-                    source_event=lot.source_event,
-                    split_ratio=ratio,
-                )
+            removed[index] = Lot(
+                id=lot.id,
+                acquisition=lot.acquisition,
+                acquisition_date=lot.acquisition_date,
+                quantity=removed_signed,
+                original_quantity=removed_signed,
+                cost_basis=basis_removed,
+                acquisition_price=lot.acquisition_price,
+                fees=fees_removed,
+                original_fees=fees_removed,
+                taxes=taxes_removed,
+                original_taxes=taxes_removed,
+                source_event=lot.source_event,
+                split_ratio=ratio,
             )
         reduction.quantity_reduced += consume
         remaining = lot.quantity - removed_signed
@@ -230,6 +272,8 @@ def relieve(position: Position, requested: Decimal, negative: bool, method) -> R
             lot.fees -= fees_removed
             lot.taxes -= taxes_removed
             keep.append(lot)
+    # Disposals number their slices in relief order.
+    reduction.removed_lots = [removed[i] for i in order if i in removed]
     if reduction.fully_consumed:
         position.last_closed_lot = reduction.fully_consumed[-1].id
     position.lots = keep
