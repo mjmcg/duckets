@@ -61,3 +61,20 @@ def test_rounding_is_bankers():
 def test_assert_subset_list_length():
     with pytest.raises(AssertionError, match="length"):
         assert_subset({"a": [1, 2]}, {"a": [1, 2, 3]})
+
+
+def test_assert_subset_cash_keys_are_exact():
+    with pytest.raises(AssertionError, match="cash"):
+        assert_subset({"k": [{"cash": {"USD": "1", "EUR": "0"}}]}, {"k": [{"cash": {"USD": "1"}}]})
+
+
+def test_assert_subset_positions_keys_are_exact():
+    with pytest.raises(AssertionError, match="positions"):
+        assert_subset(
+            {"k": [{"positions": {"vti": {"quantity": "1"}, "abc": {"quantity": "2"}}}]},
+            {"k": [{"positions": {"vti": {"quantity": "1"}}}]},
+        )
+
+
+def test_assert_subset_other_mappings_stay_subsets():
+    assert_subset({"lot": {"id": "x", "extra": 1}}, {"lot": {"id": "x"}})
