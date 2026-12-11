@@ -21,9 +21,9 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Iterable, Mapping, Sequence
 
 BLOCKED_EXTENSIONS = frozenset(
     """.quicken .quickenbackup .qdf .qxf .qif .qfx .ofx .csv .tsv .xlsx .xlsm .xls .pdf
@@ -72,7 +72,8 @@ def check_paths(paths: Iterable[str]) -> list[Finding]:
                 allowed = exts
         for suffix in _suffixes(path):
             if suffix in BLOCKED_EXTENSIONS and suffix not in allowed:
-                findings.append(Finding("blocked-type", path, f"{suffix} files are not allowed here"))
+                detail = f"{suffix} files are not allowed here"
+                findings.append(Finding("blocked-type", path, detail))
                 break
     return findings
 
@@ -173,9 +174,8 @@ def commits_in_range(old: str, new: str) -> list[str]:
 
 
 def commit_files(sha: str) -> dict[str, bytes]:
-    names = git(
-        "diff-tree", "--root", "--no-commit-id", "-r", "--name-only", "-z", "--diff-filter=ACMR", sha
-    ).split(b"\0")
+    args = ["--root", "--no-commit-id", "-r", "--name-only", "-z", "--diff-filter=ACMR", sha]
+    names = git("diff-tree", *args).split(b"\0")
     return {n.decode(): git("show", f"{sha}:{n.decode()}") for n in names if n}
 
 
@@ -232,7 +232,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return code or (1 if leaks else 0)
         if mode == "msg":
             message = Path(rest[0]).read_text(encoding="utf-8", errors="replace")
-            message = "\n".join(l for l in message.splitlines() if not l.startswith("#"))
+            message = "\n".join(ln for ln in message.splitlines() if not ln.startswith("#"))
             if entries is None:
                 return 0
             return _report(check_denylist({"(commit message)": message}, entries))
