@@ -27,6 +27,7 @@ from duckets.engine.results import (
     LotRecord,
     PositionView,
 )
+from duckets.engine.run import run
 
 __all__ = [
     "AccountResult",
@@ -49,4 +50,5 @@ __all__ = [
     "RawOpeningLot",
     "RawOpeningState",
     "RawQuote",
+    "run",
 ]

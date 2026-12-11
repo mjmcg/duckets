@@ -8,7 +8,7 @@ The scenario schema and its defaults follow Wealthfolio's tests/support/mod.rs
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from pathlib import Path
 from typing import Any
 
@@ -231,7 +231,9 @@ def load_golden(path: Path) -> dict:
 
 def fmt_decimal(value: Decimal) -> str:
     """Rust `round_dp(8)` (banker's rounding), trailing zeros trimmed, zero as "0"."""
-    rounded = value.quantize(Decimal("1e-8"), rounding=ROUND_HALF_EVEN)
+    with localcontext() as wide:  # 1e20 at 8 places needs 29 digits; round_dp keeps it
+        wide.prec = 60
+        rounded = value.quantize(Decimal("1e-8"), rounding=ROUND_HALF_EVEN)
     if rounded.is_zero():
         return "0"
     return format(rounded.normalize(), "f")

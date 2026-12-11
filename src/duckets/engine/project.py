@@ -1,0 +1,544 @@
+# Ported from Wealthfolio (https://github.com/afadil/wealthfolio),
+# crates/portfolio-engine/src/project.rs at commit b756a98, AGPL-3.0. Copyright the Wealthfolio
+# contributors. Modified for Duckets: USD only, no short positions or options, no net
+# contribution or incremental checkpoints; LIFO/HIFO refused; opening states and SPECIFIC lots.
+"""Stage 4: fold economic events into daily account state.
+
+Every activity is applied whole or not at all: a rejected one contributes a diagnostic and no
+change. Keyframes are emitted on each day an account's activities change it.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal, localcontext
+
+from duckets.engine import arith
+from duckets.engine.arith import is_significant
+from duckets.engine.canonical import (
+    ActivityKind,
+    AssetFacts,
+    CanonicalFacts,
+    CostBasisMethod,
+    InstrumentClass,
+    TrackingMode,
+)
+from duckets.engine.compile import CompiledLedger
+from duckets.engine.diagnostics import Code, Diagnostic
+from duckets.engine.events import (
+    Contribution,
+    Direction,
+    EconomicEvent,
+    Intent,
+    NotionalDistribution,
+    OptionExpiry,
+    ReturnOfCapital,
+    SecurityTransfer,
+    Side,
+    Split,
+    Trade,
+)
+from duckets.engine.lots import (
+    Reduction,
+    Rejection,
+    add_lot,
+    checked,
+    original_fees,
+    original_taxes,
+    pool_lots,
+    positive_effective,
+    proportional,
+    relieve,
+)
+from duckets.engine.resolve import ResolvedSurfaces
+from duckets.engine.results import Keyframe, LotDisposal, LotRecord, PositionView
+from duckets.engine.state import ZERO, AccountState, Lot, Position
+
+STORED = Decimal("1e-8")
+SHORTS_REFUSED = "short positions are not supported in Phase 1"
+
+
+def round8(value: Decimal) -> Decimal:
+    """Rust round_dp(8): banker's rounding, exact for values up to the kernel's 1e20 range."""
+    with localcontext() as wide:
+        wide.prec = 60
+        return value.quantize(STORED)
+
+
+@dataclass(frozen=True)
+class LotClosure:
+    lot_id: str
+    account: str
+    asset: str
+    close_date: date
+    close_event: str
+    open_event: str | None
+    open_date: date
+    original_quantity: Decimal
+    cost_per_unit: Decimal
+    original_cost_basis: Decimal
+    fee_allocated: Decimal
+    tax_allocated: Decimal
+    split_ratio: Decimal
+
+
+@dataclass(frozen=True)
+class Shared:
+    """A total shared by the units removed (a sale's proceeds)."""
+
+    local: Decimal
+
+
+AT_COST = "AT_COST"  # each lot its own cost: a transfer leg realizes nothing (rules R2.4)
+
+
+@dataclass
+class _Effects:
+    disposals: list[tuple[str, LotDisposal]] = field(default_factory=list)
+    closures: list[LotClosure] = field(default_factory=list)
+
+
+@dataclass
+class ProjectionBundle:
+    keyframes: dict[str, list[Keyframe]]
+    states: dict[str, AccountState]  # each account's state at the end of the range
+    disposals: dict[str, list[LotDisposal]]
+    closures: list[LotClosure]
+    diagnostics: list[Diagnostic]
+
+    def rejected_activities(self) -> set[str]:
+        return {d.activity_id for d in self.diagnostics if d.code == Code.ACTIVITY_REJECTED}
+
+
+class _Savepoint:
+    """Everything one activity may change: cash, the account total, and its legs' positions."""
+
+    def __init__(self, account: AccountState, legs: list[EconomicEvent]) -> None:
+        self.cash = dict(account.cash)
+        self.cost_basis = account.cost_basis
+        assets = {asset for leg in legs for asset in _footprint(leg)}
+        self.positions = {a: copy.deepcopy(account.positions.get(a)) for a in assets}
+
+    def restore(self, account: AccountState) -> None:
+        account.cash = self.cash
+        account.cost_basis = self.cost_basis
+        for asset, position in self.positions.items():
+            if position is None:
+                account.positions.pop(asset, None)
+            else:
+                account.positions[asset] = position
+
+
+def _footprint(event: EconomicEvent) -> list[str]:
+    action = event.action
+    return [action.asset] if action is not None else []
+
+
+class Projector:
+    def __init__(self, ledger: CompiledLedger, facts: CanonicalFacts, surfaces: ResolvedSurfaces):
+        self.facts = facts
+        self.surfaces = surfaces
+        self.split_days = {
+            (e.account, e.action.asset, e.date)
+            for e in ledger.events
+            if isinstance(e.action, Split)
+        }
+        self.transfers_in = {
+            e.id
+            for e in ledger.events
+            if isinstance(e.action, SecurityTransfer) and e.action.direction is Direction.IN
+        }
+        self.diagnostics: list[Diagnostic] = []
+        self.disposals: dict[str, list[LotDisposal]] = {}
+        self.closures: list[LotClosure] = []
+
+    # ------------------------------------------------------------------ helpers
+
+    def method(self, account: str) -> CostBasisMethod:
+        return self.facts.accounts[account].cost_basis_method or CostBasisMethod.FIFO
+
+    def asset_facts(self, asset: str, currency: str) -> AssetFacts:
+        return self.facts.assets.get(asset) or AssetFacts.fallback(asset, currency)
+
+    def diagnose(self, code: str, event: EconomicEvent, message: str) -> None:
+        self.diagnostics.append(
+            Diagnostic(code, message, activity_id=event.source, account_id=event.account)
+        )
+
+    def position_mut(self, state: AccountState, asset: str, info: AssetFacts, event) -> Position:
+        position = state.positions.get(asset)
+        if position is None:
+            # An asset without a quote currency is priced in its opening activity's currency.
+            position = Position(
+                asset=asset,
+                currency=info.quote_currency or event.currency,
+                alternative=info.alternative,
+                contract_multiplier=info.contract_multiplier,
+                inception=event.timestamp,
+            )
+            state.positions[asset] = position
+        return position
+
+    # ------------------------------------------------------------------ the day
+
+    def apply_activities(self, account: AccountState, events: list[EconomicEvent]) -> None:
+        """Applies the day's activities in order; an activity's legs apply whole or not at all."""
+        groups: list[list[EconomicEvent]] = []
+        for event in events:
+            if groups and groups[-1][-1].source == event.source:
+                groups[-1].append(event)
+            else:
+                groups.append([event])
+        for legs in groups:
+            savepoint = _Savepoint(account, legs)
+            reported = len(self.diagnostics)
+            effects = _Effects()
+            try:
+                for leg in legs:
+                    self.apply(leg, account, effects)
+            except Rejection as rejection:
+                savepoint.restore(account)
+                del self.diagnostics[reported:]
+                self.diagnostics.append(
+                    Diagnostic(
+                        Code.ACTIVITY_REJECTED,
+                        str(rejection),
+                        activity_id=legs[0].source,
+                        account_id=account.account,
+                    )
+                )
+                continue
+            for account_id, disposal in effects.disposals:
+                self.disposals.setdefault(account_id, []).append(disposal)
+            self.closures.extend(effects.closures)
+
+    def close_day(self, account: AccountState) -> None:
+        """The day's book cost: each position's lots, summed over open positions."""
+        cost_basis = ZERO
+        for position in account.positions.values():
+            position.cost_basis_account = (
+                sum((lot.cost_basis for lot in position.lots if not lot.quantity.is_zero()), ZERO)
+                if position.lots
+                else None
+            )
+            if position.quantity.is_zero() or position.alternative:
+                continue
+            if position.cost_basis_account is not None:
+                cost_basis += position.cost_basis_account
+            else:
+                cost_basis += position.total_cost_basis
+        account.cost_basis = cost_basis
+
+    def apply(self, event: EconomicEvent, state: AccountState, effects: _Effects) -> None:
+        if event.rejection:
+            raise Rejection(event.rejection)
+        action = event.action
+        if action is None:
+            if event.kind is ActivityKind.ADJUSTMENT:
+                for d in event.diagnostics:
+                    if d.code == Code.UNKNOWN_ASSET:
+                        raise Rejection(d.message)
+            self.apply_cash_only(event, state)
+        elif isinstance(action, Trade):
+            if action.side is Side.BUY:
+                self.buy(event, state, action)
+            else:
+                self.sell(event, state, action, effects)
+        elif isinstance(action, OptionExpiry):
+            raise Rejection("options are not supported in Phase 1")
+        elif isinstance(action, Split | SecurityTransfer | ReturnOfCapital | NotionalDistribution):
+            raise NotImplementedError(type(action).__name__)  # later tasks of the port
+
+    # ------------------------------------------------------------------ cash
+
+    def apply_cash_only(self, event: EconomicEvent, state: AccountState) -> None:
+        cash = event.cash
+        if cash is None:
+            return
+        if cash.amount.is_zero() and event.contribution is Contribution.NONE:
+            return  # charges of zero: no cash change
+        self.book_cash(state, event, cash.amount)
+
+    def book_cash(self, state: AccountState, event: EconomicEvent, amount: Decimal) -> None:
+        state.cash[event.currency] = state.cash.get(event.currency, ZERO) + amount
+
+    # ------------------------------------------------------------------ trades
+
+    def buy(self, event: EconomicEvent, state: AccountState, trade: Trade) -> None:
+        info = self.asset_facts(trade.asset, event.currency)
+        if info.instrument is InstrumentClass.OPTION:
+            raise Rejection("options are not supported in Phase 1")
+        if info.allows_negative_lots and trade.intent is Intent.CLOSE:
+            raise Rejection(
+                f"BUY {event.source} is marked POSITION_CLOSE for {trade.asset}: {SHORTS_REFUSED}"
+            )
+        position = self.position_mut(state, trade.asset, info, event)
+        gross = event.cash.gross if event.cash and event.cash.gross is not None else ZERO
+        price = _effective_unit_price(
+            trade.quantity, abs(gross), trade.unit_price, info.contract_multiplier
+        )
+        add_lot(position, event.id, trade.quantity, price, event.charges.fee,
+                event.charges.tax, event)  # fmt: skip
+        if event.cash is not None:
+            amount = proportional(event.cash.amount, trade.quantity, trade.quantity)
+            self.book_cash(state, event, amount)
+
+    def sell(self, event: EconomicEvent, state: AccountState, trade: Trade, effects) -> None:
+        asset, quantity = trade.asset, trade.quantity
+        info = self.asset_facts(asset, event.currency)
+        if info.instrument is InstrumentClass.OPTION:
+            raise Rejection("options are not supported in Phase 1")
+        if info.allows_negative_lots and trade.intent is Intent.OPEN:
+            raise Rejection(
+                f"SELL {event.source} is marked POSITION_OPEN for {asset}: {SHORTS_REFUSED}"
+            )
+        if info.allows_negative_lots and trade.intent is Intent.CLOSE:
+            held = positive_effective(state.positions[asset]) if asset in state.positions else ZERO
+            if held.is_zero():
+                raise Rejection(
+                    f"SELL {event.source} is marked POSITION_CLOSE for {asset} but no long "
+                    "position exists"
+                )
+            if quantity > held:
+                raise Rejection(
+                    f"SELL {event.source} is marked POSITION_CLOSE for {quantity} units of {asset} "
+                    f"but only {held} are long"
+                )
+        if event.cash is not None:
+            self.book_cash(state, event, event.cash.amount)
+        total_proceeds = event.cash.amount if event.cash is not None else ZERO
+        position = state.positions.get(asset)
+        if position is None:
+            self.diagnose(
+                Code.NO_POSITION_TO_REDUCE,
+                event,
+                f"SELL of non-existent position {asset}; cash effect only",
+            )
+            return
+        reduction = self.relieve_lots(state.account, event, position, quantity)
+        # The proceeds belong to every unit sold: units beyond the position have no lot, so only
+        # their share of the proceeds is realised against the lots that were held.
+        proceeds = proportional(total_proceeds, reduction.quantity_reduced, quantity)
+        self.record_reduction(state.account, asset, event, reduction, Shared(proceeds), effects)
+        self.report_shortfall(event, "SELL", asset, quantity, reduction.quantity_reduced)
+
+    def relieve_lots(self, account: str, event, position: Position, requested: Decimal):
+        method = self.method(account)
+        if method is CostBasisMethod.WAC:
+            pool_lots(
+                position,
+                event,
+                negative=False,
+                split_today=(account, position.asset, event.date) in self.split_days,
+                delivered=lambda lot: lot.source_event in self.transfers_in,
+            )
+        return relieve(position, requested, False, method)
+
+    # ------------------------------------------------------------------ disposals
+
+    def record_reduction(self, account, asset, event, reduction: Reduction, proceeds, effects):
+        self.record_disposals(
+            account, asset, event, reduction.removed_lots, proceeds,
+            reduction.quantity_reduced, effects,
+        )  # fmt: skip
+        for lot in reduction.fully_consumed:
+            effects.closures.append(self.closure(account, asset, lot, event))
+
+    def closure(self, account: str, asset: str, lot: Lot, event: EconomicEvent) -> LotClosure:
+        original_quantity = lot.original_quantity
+        if original_quantity.is_zero():
+            original_quantity = lot.quantity
+        fees, taxes = original_fees(lot), original_taxes(lot)
+        original_cost = lot.opening_cost_basis
+        if original_cost is None:
+            original_cost = (
+                checked(arith.mul(lot.acquisition_price, original_quantity), "closed lot cost")
+                + fees
+                + taxes
+            )
+        return LotClosure(
+            lot_id=lot.id,
+            account=account,
+            asset=asset,
+            close_date=event.date,
+            close_event=event.id,
+            open_event=lot.source_event,
+            open_date=lot.acquisition_date,
+            original_quantity=original_quantity,
+            cost_per_unit=lot.acquisition_price,
+            original_cost_basis=original_cost,
+            fee_allocated=fees,
+            tax_allocated=taxes,
+            split_ratio=lot.split_ratio,
+        )
+
+    def record_disposals(self, account, asset, event, removed, proceeds, total_quantity, effects):
+        if not removed or total_quantity.is_zero():
+            return
+        for index, lot in enumerate(removed):
+            effective = lot.effective_quantity()
+            cost_basis = lot.cost_basis
+            if proceeds == AT_COST:
+                amount = cost_basis
+            else:
+                amount = checked(
+                    arith.proportional(proceeds.local, effective, total_quantity),
+                    "disposal proceeds",
+                )
+            stored_proceeds, stored_cost = round8(amount), round8(cost_basis)
+            effects.disposals.append(
+                (
+                    account,
+                    LotDisposal(
+                        id=f"{event.id}:{lot.id}:{index}",
+                        activity_id=event.id,
+                        lot_id=lot.id,
+                        asset_id=asset,
+                        date=event.date,
+                        quantity=effective,
+                        proceeds=stored_proceeds,
+                        cost_basis=stored_cost,
+                        realized_pnl=round8(stored_proceeds - stored_cost),
+                    ),
+                )
+            )
+
+    def report_shortfall(self, event, verb: str, asset: str, requested, reduced) -> None:
+        """Reports a reduction that found fewer units than requested (I10)."""
+        if reduced.is_zero():
+            self.diagnose(
+                Code.NO_POSITION_TO_REDUCE,
+                event,
+                f"{verb} of {asset} with no units held; nothing disposed",
+            )
+        elif is_significant(requested - reduced):
+            self.diagnose(
+                Code.INSUFFICIENT_QUANTITY,
+                event,
+                f"{verb} of {requested} {asset} with only {reduced} held; the "
+                f"{requested - reduced} units beyond the position have no lot",
+            )
+
+
+def _effective_unit_price(quantity, gross_abs, unit_price, multiplier) -> Decimal:
+    if not quantity.is_zero() and not gross_abs.is_zero():
+        return checked(arith.div(gross_abs, quantity), "unit price")
+    return checked(arith.mul(unit_price, multiplier), "unit price")
+
+
+def keyframe(day: date, state: AccountState, source: str = "CALCULATED") -> Keyframe:
+    return Keyframe(
+        date=day,
+        source=source,
+        cash=dict(state.cash),
+        cost_basis=state.cost_basis,
+        positions={
+            asset: PositionView(p.quantity, p.average_cost, p.total_cost_basis)
+            for asset, p in sorted(state.positions.items())
+        },
+    )
+
+
+def projected_accounts(facts: CanonicalFacts) -> list[str]:
+    """Transactions-mode accounts the fold computes: not archived, with a supported method."""
+    return sorted(
+        id
+        for id, account in facts.accounts.items()
+        if not account.archived
+        and account.tracking is not TrackingMode.HOLDINGS
+        and account.cost_basis_method is not None
+    )
+
+
+def project(
+    ledger: CompiledLedger, facts: CanonicalFacts, surfaces: ResolvedSurfaces, start, end
+) -> ProjectionBundle:
+    if start > end:
+        raise ValueError(f"inverted range {start}..{end}")
+    projector = Projector(ledger, facts, surfaces)
+    accounts = projected_accounts(facts)
+    by_account_day: dict[str, dict[date, list[EconomicEvent]]] = {}
+    for event in ledger.events:
+        if start <= event.date <= end and event.account in accounts:
+            by_account_day.setdefault(event.account, {}).setdefault(event.date, []).append(event)
+    states = {id: AccountState(id, facts.accounts[id].currency) for id in accounts}
+    keyframes: dict[str, list[Keyframe]] = {id: [] for id in accounts}
+    days = sorted({day for days in by_account_day.values() for day in days})
+    for day in days:
+        for account_id in accounts:
+            events = by_account_day.get(account_id, {}).get(day)
+            if not events:
+                continue
+            state = states[account_id]
+            projector.apply_activities(state, events)
+            projector.close_day(state)
+            keyframes[account_id].append(keyframe(day, state))
+    return ProjectionBundle(
+        keyframes=keyframes,
+        states=states,
+        disposals=projector.disposals,
+        closures=projector.closures,
+        diagnostics=projector.diagnostics,
+    )
+
+
+def lot_records(bundle: ProjectionBundle, facts: CanonicalFacts) -> dict[str, list[LotRecord]]:
+    """Lots in storage shape per account: open lots from the final state plus closed lots, a
+    closure replacing the open row with the same id; sorted by open date, then id."""
+    activity_ids = {a.id for a in facts.activities}
+
+    def open_activity(event: str | None) -> str | None:
+        return event if event in activity_ids else None
+
+    records: dict[tuple[str, str], LotRecord] = {}
+    for account_id, state in bundle.states.items():
+        for position in state.positions.values():
+            for lot in position.lots:
+                original_quantity = (
+                    lot.quantity if lot.original_quantity.is_zero() else lot.original_quantity
+                )
+                fees, taxes = original_fees(lot), original_taxes(lot)
+                original_cost = lot.opening_cost_basis
+                if original_cost is None:
+                    original_cost = lot.acquisition_price * original_quantity + fees + taxes
+                records[(account_id, lot.id)] = LotRecord(
+                    id=lot.id,
+                    asset_id=position.asset,
+                    open_date=lot.acquisition_date,
+                    open_activity_id=open_activity(lot.source_event),
+                    original_quantity=original_quantity,
+                    remaining_quantity=lot.quantity,
+                    original_cost_basis=original_cost,
+                    remaining_cost_basis=lot.cost_basis,
+                    cost_per_unit=lot.acquisition_price,
+                    fee_allocated=fees,
+                    tax_allocated=taxes,
+                    split_ratio=lot.split_ratio,
+                    is_closed=False,
+                )
+    for c in bundle.closures:
+        records[(c.account, c.lot_id)] = LotRecord(
+            id=c.lot_id,
+            asset_id=c.asset,
+            open_date=c.open_date,
+            open_activity_id=open_activity(c.open_event),
+            original_quantity=c.original_quantity,
+            remaining_quantity=ZERO,
+            original_cost_basis=c.original_cost_basis,
+            remaining_cost_basis=ZERO,
+            cost_per_unit=c.cost_per_unit,
+            fee_allocated=c.fee_allocated,
+            tax_allocated=c.tax_allocated,
+            split_ratio=c.split_ratio,
+            is_closed=True,
+            close_date=c.close_date,
+            close_activity_id=c.close_event,
+        )
+    out: dict[str, list[LotRecord]] = {}
+    for (account_id, _), record in sorted(
+        records.items(), key=lambda kv: (kv[0][0], kv[1].open_date, kv[1].id)
+    ):
+        out.setdefault(account_id, []).append(record)
+    return out

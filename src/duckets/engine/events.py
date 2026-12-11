@@ -27,6 +27,16 @@ class Intent(StrEnum):
     CLOSE = "CLOSE"
 
 
+class Contribution(StrEnum):
+    """How the event moves net contribution. Phase 1 computes no net contribution, but a
+    zero-cash row with a contribution still opens its cash bucket (as Wealthfolio's fold does)."""
+
+    NONE = "NONE"
+    CASH_GROSS = "CASH_GROSS"
+    SECURITY_IN = "SECURITY_IN"
+    SECURITY_OUT = "SECURITY_OUT"
+
+
 class Direction(StrEnum):
     IN = "IN"
     OUT = "OUT"
@@ -108,6 +118,9 @@ class EconomicEvent:
     cash: CashEffect | None
     charges: Charges
     action: Action | None
+    contribution: Contribution = Contribution.NONE
     external_transfer: bool | None = None
+    # Set when compile already knows the projection must reject the activity (conversions).
+    rejection: str | None = None
     diagnostics: list[Diagnostic] = field(default_factory=list)
     lot_assignments: tuple[RawLotAssignment, ...] = ()

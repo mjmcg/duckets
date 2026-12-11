@@ -24,6 +24,7 @@ from duckets.engine.events import (
     Action,
     CashEffect,
     Charges,
+    Contribution,
     Direction,
     EconomicEvent,
     Intent,
@@ -99,8 +100,10 @@ def _compile_leg(
     asset = facts.assets.get(activity.asset) if activity.asset else None
     multiplier = asset.contract_multiplier if asset else Decimal(1)
     diagnostics: list[Diagnostic] = []
+    rejection = None
     if activity.subtype in (Subtype.CONVERSION_IN, Subtype.CONVERSION_OUT):
         cash, action = None, None  # refused at normalize; the projection rejects it
+        rejection = "conversions are not supported in Phase 1"
     else:
         cash = _resolve_cash(activity, account, multiplier, diagnostics)
         action = _action_for(activity, diagnostics)
@@ -116,10 +119,34 @@ def _compile_leg(
         cash=cash,
         charges=Charges(activity.fee, activity.tax),
         action=action,
+        contribution=_contribution_for(activity),
         external_transfer=activity.external_transfer,
+        rejection=rejection,
         diagnostics=diagnostics,
         lot_assignments=activity.lot_assignments,
     )
+
+
+def _credit_is_external(activity: Activity) -> bool:
+    """A CREDIT crosses the boundary when its row says so; unmarked, only BONUS is new money."""
+    if activity.external_transfer is not None:
+        return activity.external_transfer
+    return activity.subtype is Subtype.BONUS
+
+
+def _contribution_for(activity: Activity) -> Contribution:
+    kind = activity.kind
+    if kind in (K.DEPOSIT, K.WITHDRAWAL):
+        return Contribution.CASH_GROSS
+    if kind is K.CREDIT and _credit_is_external(activity):
+        return Contribution.CASH_GROSS
+    if kind is K.TRANSFER_IN and activity.is_security_transfer:
+        return Contribution.SECURITY_IN
+    if kind is K.TRANSFER_OUT and activity.is_security_transfer:
+        return Contribution.SECURITY_OUT
+    if kind.is_transfer:
+        return Contribution.CASH_GROSS
+    return Contribution.NONE
 
 
 def _resolve_cash(
