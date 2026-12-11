@@ -1,3 +1,7 @@
+# Ported from Wealthfolio (https://github.com/afadil/wealthfolio),
+# crates/portfolio-engine/src/compile.rs (its tests) at commit b756a98, AGPL-3.0. Copyright the
+# Wealthfolio contributors. Modified for Duckets: attribution, contribution and flow assertions
+# dropped (Phase 2); Duckets' own tests added.
 """compile: ported from Wealthfolio compile.rs's tests (b756a98), plus Duckets' own.
 
 Attribution, contribution and flow are not ported (Phase 2), so their assertions are dropped.

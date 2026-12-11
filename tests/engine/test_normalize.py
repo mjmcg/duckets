@@ -1,3 +1,7 @@
+# Ported from Wealthfolio (https://github.com/afadil/wealthfolio),
+# crates/portfolio-engine/src/normalize.rs (its tests) at commit b756a98, AGPL-3.0. Copyright the
+# Wealthfolio contributors. Modified for Duckets: USD only (fixture account a2 is USD, not CAD);
+# Duckets' own tests added.
 """normalize: ported from Wealthfolio normalize.rs's tests (b756a98), plus Duckets' own.
 
 Wealthfolio's fixture account a2 is CAD; here it is USD (Phase 1 computes USD only).

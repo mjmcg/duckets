@@ -46,7 +46,13 @@ PUBLIC = {
     "RawOpeningLot",
 }
 NOT_PORTED = {"__init__.py", "facts.py", "results.py", "errors.py", "run.py"}
-CREDITS = Path(__file__).resolve().parents[2] / "CREDITS.md"
+ROOT = Path(__file__).resolve().parents[2]
+CREDITS = ROOT / "CREDITS.md"
+# Tests that port Wealthfolio's own Rust tests carry the same header.
+PORTED_TESTS = [
+    ROOT / "tests" / "engine" / name
+    for name in ("test_normalize.py", "test_compile.py", "test_resolve.py")
+]
 
 
 def test_public_surface():
@@ -71,7 +77,7 @@ def test_ported_files_carry_the_header():
     credits = CREDITS.read_text()
     ported = sorted(p for p in ENGINE.glob("*.py") if p.name not in NOT_PORTED)
     assert ported
-    for path in ported:
+    for path in [*ported, *PORTED_TESTS]:
         header = _header(path)
         assert header.startswith(
             "Ported from Wealthfolio (https://github.com/afadil/wealthfolio), "
@@ -81,4 +87,4 @@ def test_ported_files_carry_the_header():
             path.name
         )
         assert "Modified for Duckets:" in header, path.name
-        assert f"src/duckets/engine/{path.name}" in credits, path.name
+        assert str(path.relative_to(ROOT)) in credits, path.name

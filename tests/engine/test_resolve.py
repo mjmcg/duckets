@@ -1,3 +1,7 @@
+# Ported from Wealthfolio (https://github.com/afadil/wealthfolio),
+# crates/portfolio-engine/src/normalize.rs (a_stored_split_row_reads_as_normalize_reads_it) at
+# commit b756a98, AGPL-3.0. Copyright the Wealthfolio contributors. Modified for Duckets: the other
+# tests are Duckets' own.
 """resolve: quote surface and split grouping. The split-row test is ported from Wealthfolio
 normalize.rs's a_stored_split_row_reads_as_normalize_reads_it (b756a98); the rest are Duckets'."""
 

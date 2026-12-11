@@ -28,5 +28,8 @@ Each file's header says what was changed for Duckets. `facts.py`, `results.py`, 
 | `src/duckets/engine/adjust.py` | `project.rs` (returns of capital, notional distributions) |
 | `src/duckets/engine/project.py` | `project.rs` |
 | `src/duckets/engine/value.py` | `value.rs` |
+| `tests/engine/test_normalize.py` | `normalize.rs` (its tests) |
+| `tests/engine/test_compile.py` | `compile.rs` (its tests) |
+| `tests/engine/test_resolve.py` | `normalize.rs` (one test) |
 | `tests/engine/fixtures/wealthfolio/` | `crates/portfolio-engine/tests/fixtures` (scenarios and kernel goldens, copied) |
 | `scripts/engine/import_wealthfolio_fixtures.py` | Duckets' own; copies the fixtures above |
