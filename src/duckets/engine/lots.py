@@ -141,13 +141,16 @@ def relief_order(lots: list[Lot], method: CostBasisMethod) -> list[int]:
 def specific_takes(lots, eligible, units: Decimal, assignments):
     """SPECIFIC (Duckets): the units each lot gives, the order they were taken in, and whether
     every assignment matched. Assignments go first, in order, each taking min(assigned, what the
-    named open lot still has, units still to relieve); the rest goes first in, first out."""
+    named open lot still has, units still to relieve); the rest goes first in, first out.
+    Assignments match if they cover the disposal to within the dust: Quicken keeps quantities as
+    doubles, so a remainder below the dust comes from the last assigned lot instead."""
     held = [abs(lot.effective_quantity()) if eligible(lot) else ZERO for lot in lots]
     index = {lot.id: i for i, lot in enumerate(lots) if held[i] > 0}
     takes = [ZERO] * len(lots)
     order: list[int] = []
     remaining = units
     unmatched = False
+    last = None
     for assignment in assignments:
         i = index.get(assignment.lot_id)
         take = (
@@ -155,13 +158,20 @@ def specific_takes(lots, eligible, units: Decimal, assignments):
             if i is None
             else max(min(assignment.quantity, held[i] - takes[i], remaining), ZERO)
         )
-        if take < assignment.quantity:
+        if is_significant(assignment.quantity - take):
             unmatched = True
         if take > 0:
             takes[i] += take
             remaining -= take
+            last = i
             if i not in order:
                 order.append(i)
+    if last is not None and not is_significant(remaining):
+        dust = max(min(held[last] - takes[last], remaining), ZERO)
+        takes[last] += dust
+        remaining -= dust
+    if assignments and is_significant(remaining):
+        unmatched = True
     for i in range(len(lots)):
         take = max(min(held[i] - takes[i], remaining), ZERO)
         if take > 0:
