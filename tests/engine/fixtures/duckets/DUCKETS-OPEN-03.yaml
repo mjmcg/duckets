@@ -1,0 +1,43 @@
+# DUCKETS-SYNTHETIC-DATA (made-up facts)
+id: DUCKETS-OPEN-03
+title: A dormant account whose whole history is inside its opening state still runs
+intent: >
+  acc-d opens on 2025-01-31 with 100 cash and 10 vti at 1500 and never has another activity.
+  acc-b, another account, deposits on 2025-03-10. acc-d keeps its opening holdings to as_of
+  and is valued every day; the other account's activity doesn't disturb it.
+policy: { base_currency: USD, timezone: UTC, as_of: 2025-03-31 }
+accounts:
+  - { id: acc-d, currency: USD, cost_basis_method: FIFO }
+  - { id: acc-b, currency: USD, cost_basis_method: FIFO }
+assets:
+  - { id: vti, quote_ccy: USD }
+opening_states:
+  - account: acc-d
+    date: 2025-01-31
+    cash: { USD: 100 }
+    lots:
+      - { id: L1, asset: vti, acquired: 2020-06-01, quantity: 10, cost_basis: 1500 }
+activities:
+  - { id: dep-1, account: acc-b, type: DEPOSIT, date: 2025-03-10T15:00:00Z, amount: 500 }
+quotes:
+  - { asset: vti, day: 2025-01-31, close: 160 }
+  - { asset: vti, day: 2025-03-31, close: 170 }
+expected:
+  accounts:
+    acc-d:
+      keyframes:
+        - date: 2025-01-31
+          source: OPENING
+          cash: { USD: "100" }
+          positions:
+            vti: { quantity: "10", total_cost_basis: "1500", average_cost: "150" }
+      lots:
+        - { id: L1, remaining_quantity: "10", remaining_cost_basis: "1500", is_closed: false }
+      valuations_on:
+        2025-03-10: { cash_balance: "100", investment_market_value: "1600", total_value: "1700", cost_basis: "1500" }
+        2025-03-31: { cash_balance: "100", investment_market_value: "1700", total_value: "1800", cost_basis: "1500" }
+    acc-b:
+      keyframes:
+        - date: 2025-03-10
+          cash: { USD: "500" }
+  diagnostics: []

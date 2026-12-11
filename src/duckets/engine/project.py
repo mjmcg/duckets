@@ -659,7 +659,7 @@ def project(
         first_day[id] = opening.date
     for day in sorted({day for days in by_account_day.values() for day in days}):
         eligible = [id for id in accounts if id in first_day and first_day[id] <= day]
-        events_today = {id: by_account_day[id].get(day, []) for id in eligible}
+        events_today = {id: by_account_day.get(id, {}).get(day, []) for id in eligible}
         # [account, events, next, waiting]
         folds = [
             [id, list(events_today[id]), 0, True]
