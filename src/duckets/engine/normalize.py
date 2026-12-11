@@ -103,6 +103,8 @@ def normalize(raw: RawFacts) -> Normalized:
     openings = _opening_states(raw, accounts)
     seen: set[str] = set()
     activities: list[Activity] = []
+    # Transfer group -> the leg an opening state superseded, and that state's account and date.
+    superseded: dict[str, tuple[str, str, date]] = {}
     for activity in raw.activities:
         if activity.id in seen:
             raise EngineError(f"duplicate activity id {activity.id}")
@@ -141,13 +143,15 @@ def normalize(raw: RawFacts) -> Normalized:
                     account_id=account.id,
                 )
             )
+            if canonical.kind.is_transfer and canonical.source_group_id:
+                superseded[canonical.source_group_id] = (activity.id, account.id, opening.date)
             continue
         activities.append(canonical)
 
     # Same-instant activities apply splits, then inflows/openings, then mid-lifecycle
     # adjustments, then outflows/closings, before falling back to created_at and id.
     activities.sort(key=lambda a: (a.date, a.timestamp, same_instant_rank(a), a.created_at, a.id))
-    transfer_pairs = _resolve_transfer_pairs(activities, diagnostics)
+    transfer_pairs = _resolve_transfer_pairs(activities, superseded, diagnostics)
     quotes = normalize_quotes(raw.quotes, assets, diagnostics)
 
     snapshots: list[ObservedSnapshot] = []
@@ -588,7 +592,7 @@ def _canonical_subtype(kind, raw, activity_id, diagnostics) -> Subtype | None:
     return parsed
 
 
-def _resolve_transfer_pairs(activities: list[Activity], diagnostics) -> TransferPairs:
+def _resolve_transfer_pairs(activities: list[Activity], superseded, diagnostics) -> TransferPairs:
     groups: dict[str, list[Activity]] = {}
     for activity in activities:
         if activity.kind.is_transfer and activity.source_group_id:
@@ -596,6 +600,19 @@ def _resolve_transfer_pairs(activities: list[Activity], diagnostics) -> Transfer
     pairs = TransferPairs()
     for group in sorted(groups):
         legs = groups[group]
+        if len(legs) == 1 and group in superseded:
+            # Duckets: the partner is inside an opening state, so this leg folds alone.
+            partner, account, opened = superseded[group]
+            diagnostics.append(
+                Diagnostic(
+                    Code.TRANSFER_PARTNER_SUPERSEDED,
+                    f"its partner {partner} is inside {account}'s opening state of {opened}; "
+                    "this leg folds as an external transfer at its own price, dated on arrival",
+                    activity_id=legs[0].id,
+                    account_id=legs[0].account,
+                )
+            )
+            continue
         try:
             pairs.insert(_build_pair(group, legs))
         except ValueError as reason:

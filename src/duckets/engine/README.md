@@ -36,7 +36,9 @@ holdings-tracked accounts (valued from snapshots); FIFO, average cost (WAC) and 
 Out in Phase 1:
 - Any currency but USD (`EngineError`); FX is not ported.
 - Short positions (rejected), options, crypto, credit cards, minor units.
-- LIFO and HIFO (the account gets no results and an `UNSUPPORTED_COST_BASIS` diagnostic).
+- LIFO and HIFO (the account gets no results and an `UNSUPPORTED_COST_BASIS` diagnostic). It is
+  still folded first in, first out, so lots it transfers to another account keep their dates and
+  cost (R7.2).
 - Conversions (rejected; Plan 3 handles corporate actions).
 - Performance (TWR, money-weighted, attribution), flows and net contribution, and the incremental
   invalidation machinery. Duckets reruns from the start each time.
@@ -52,15 +54,21 @@ cash and lots are as given. Each opening lot keeps its id, acquisition date, qua
 basis (the fee is part of the cost basis, as for a buy). A keyframe with source `OPENING` is
 emitted on that date. Every activity of that account on or before the date is already inside the
 opening state, so it is dropped with one `OPENING_STATE_SUPERSEDES` diagnostic each. A transfer
-leg dropped this way leaves its partner to fold as an external transfer. An opening state on a
-holdings account is an `EngineError`.
+leg dropped this way leaves its partner to fold as an external transfer, at its own price and
+dated on arrival, with a `TRANSFER_PARTNER_SUPERSEDED` diagnostic. To keep the original lot's
+date and cost, the host gives the partner account an opening state too, on or after the
+transfer. An opening state on a holdings account is an `EngineError`.
 
 **Specific lots (`SPECIFIC`).** A sell or transfer out first relieves its lot assignments in
 order: each takes the smallest of the units assigned, the lot's remaining units and the units
 still to relieve. Whatever is left goes FIFO. An unknown or closed lot, assignments that fall
 short, or assignments beyond the quantity each give one `LOT_ASSIGNMENT_UNMATCHED` per activity.
-A specific-lot sale without assignments is FIFO with no diagnostic. Assignments on a FIFO or WAC
-account are ignored, with `LOT_ASSIGNMENT_UNMATCHED`.
+Assignments count as covering the sale when they fall short by less than the dust (1e-8), as
+Quicken's floating-point quantities can; that remainder comes from the last assigned lot. A
+specific-lot sale without assignments is FIFO with no diagnostic. Assignments on a FIFO or WAC
+account are ignored, with `LOT_ASSIGNMENT_UNMATCHED`. Assignments name the engine's lot ids: an
+opening lot's own id, or the id of the activity that opened the lot (a transferred lot takes the
+incoming activity's id, with `_lotN` when it brings several).
 
 **Business dates.** An activity's timestamp may be a date rather than an instant, because Quicken
 records dates. A date is taken as given in the household's time zone and sorts as local noon on
