@@ -117,7 +117,7 @@ def normalize(raw: RawFacts) -> Normalized:
                 )
             )
             continue
-        reason = _activity_out_of_range(activity)
+        reason = activity_out_of_range(activity)
         if reason:
             diagnostics.append(
                 Diagnostic(
@@ -385,7 +385,7 @@ def _asset_facts(asset: RawAsset, diagnostics: list[Diagnostic]) -> AssetFacts:
     )
 
 
-def _activity_out_of_range(raw: RawActivity) -> str | None:
+def activity_out_of_range(raw: RawActivity) -> str | None:
     for name in ("quantity", "unit_price", "amount", "fee", "tax"):
         value = getattr(raw, name)
         if value is not None and abs(value) > MAX_MAGNITUDE:
