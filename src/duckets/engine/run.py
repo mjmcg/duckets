@@ -12,7 +12,13 @@ from duckets.engine.canonical import TrackingMode
 from duckets.engine.compile import compile_ledger
 from duckets.engine.facts import RawFacts
 from duckets.engine.normalize import normalize
-from duckets.engine.project import lot_records, project, projected_accounts
+from duckets.engine.project import (
+    holdings_accounts,
+    lot_records,
+    observed_frames,
+    project,
+    projected_accounts,
+)
 from duckets.engine.resolve import resolve_surfaces
 from duckets.engine.results import AccountResult, EngineResult
 from duckets.engine.value import value
@@ -47,6 +53,14 @@ def run(raw: RawFacts) -> EngineResult:
                 disposals=disposals,
                 valuations=valuations.get(id, []),
             )
+        for id in holdings_accounts(facts):
+            accounts[id] = AccountResult(
+                account_id=id,
+                tracking_mode=str(TrackingMode.HOLDINGS),
+                keyframes=[f.keyframe() for f in observed_frames(facts, id, as_of)],
+                valuations=valuations.get(id, []),
+            )
+        accounts = dict(sorted(accounts.items()))
         diagnostics = [
             *normalized.diagnostics,
             *ledger.diagnostics,

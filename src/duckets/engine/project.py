@@ -522,6 +522,45 @@ def frame(day: date, state: AccountState, source: str = "CALCULATED") -> Frame:
     )
 
 
+def holdings_accounts(facts: CanonicalFacts) -> list[str]:
+    """Holdings-tracked accounts: not folded from activities, keyframed from their snapshots."""
+    return sorted(
+        id
+        for id, account in facts.accounts.items()
+        if not account.archived and account.tracking is TrackingMode.HOLDINGS
+    )
+
+
+def observed_frames(facts: CanonicalFacts, account: str, end: date) -> list[Frame]:
+    """A holdings account's keyframes: its snapshots up to `end`, quantities as of their own
+    date (rules R1.2; later splits scale them when valued, R1.5). A later snapshot of one day
+    replaces an earlier one."""
+    by_date: dict[date, Frame] = {}
+    for snapshot in facts.observed_snapshots:
+        if snapshot.account != account or snapshot.date > end:
+            continue
+        positions = {}
+        for asset, observed in sorted(snapshot.positions.items()):
+            info = facts.assets.get(asset)
+            positions[asset] = FramePosition(
+                quantity=observed.quantity,
+                average_cost=observed.average_cost,
+                total_cost_basis=observed.total_cost_basis,
+                alternative=info is not None and info.alternative,
+                contract_multiplier=info.contract_multiplier if info is not None else Decimal(1),
+                cost_basis_account=None,
+            )
+        by_date[snapshot.date] = Frame(
+            date=snapshot.date,
+            cash=dict(snapshot.cash),
+            cost_basis=snapshot.cost_basis,
+            positions=positions,
+            observed=True,
+            source="OBSERVED",
+        )
+    return [by_date[day] for day in sorted(by_date)]
+
+
 def projected_accounts(facts: CanonicalFacts) -> list[str]:
     """Transactions-mode accounts the fold computes: not archived, with a supported method."""
     return sorted(

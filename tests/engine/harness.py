@@ -249,19 +249,23 @@ def _text(value: Any) -> Any:
 
 def _pick(record: Any, fields: tuple[str, ...]) -> dict:
     if isinstance(record, dict):
-        return {f: _text(record.get(f)) for f in fields}
+        # A golden states only what its capture wrote: a holdings keyframe's positions carry
+        # quantity and total cost, no average.
+        return {f: _text(record[f]) for f in fields if f in record}
     return {f: _text(getattr(record, f)) for f in fields}
 
 
 def _keyframe(frame: Any) -> dict:
     get = frame.get if isinstance(frame, dict) else lambda k: getattr(frame, k)
     positions = get("positions") or {}
-    return {
+    out = {
         "date": _text(get("date")),
         "cash": {c: _text(v) for c, v in (get("cash") or {}).items()},
-        "cost_basis": _text(get("cost_basis")),
         "positions": {a: _pick(p, POSITION_FIELDS) for a, p in positions.items()},
     }
+    if not isinstance(frame, dict) or "cost_basis" in frame:  # holdings captures write none
+        out["cost_basis"] = _text(get("cost_basis"))
+    return out
 
 
 def project_golden(baseline: dict, sections: tuple[str, ...] = ALL_SECTIONS) -> dict:

@@ -17,6 +17,7 @@ PASSING: list[str] = [
     *SCOPE["run"]["splits"],
     *SCOPE["run"]["transfers"],
     *SCOPE["run"]["adjustments"],
+    *SCOPE["run"]["holdings"],
 ]
 
 

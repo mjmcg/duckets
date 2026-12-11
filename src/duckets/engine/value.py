@@ -17,6 +17,8 @@ from duckets.engine.project import (
     FramePosition,
     ProjectionBundle,
     frame,
+    holdings_accounts,
+    observed_frames,
     projected_accounts,
 )
 from duckets.engine.resolve import ResolvedSurfaces
@@ -201,11 +203,14 @@ def value_series(frames: list[Frame], valuer: Valuer, end: date) -> list[DailyVa
 def value(
     facts: CanonicalFacts, surfaces: ResolvedSurfaces, bundle: ProjectionBundle, end: date
 ) -> tuple[dict[str, list[DailyValuation]], list[Diagnostic]]:
-    """Dense daily valuations per transactions-mode account, and the diagnostics of pricing."""
+    """Dense daily valuations per account (transactions-mode from the projection, holdings-mode
+    from observed snapshots), and the diagnostics of pricing."""
     series: dict[str, list[DailyValuation]] = {}
     diagnostics: list[Diagnostic] = []
-    for account in projected_accounts(facts):
+    frames = {account: frames_for(account, bundle, end) for account in projected_accounts(facts)}
+    frames.update({a: observed_frames(facts, a, end) for a in holdings_accounts(facts)})
+    for account in sorted(frames):
         valuer = Valuer(facts, surfaces, account)
-        series[account] = value_series(frames_for(account, bundle, end), valuer, end)
+        series[account] = value_series(frames[account], valuer, end)
         diagnostics.extend(valuer.diagnostics)
     return series, diagnostics
