@@ -14,8 +14,15 @@ from duckets.models.household import (
     reorder_buckets,
     validate_owner_shares,
 )
+from duckets.models.portfolio import Activity, HoldingSnapshot, ImportRun, Lot, Price, Security
 
 __all__ = [
+    "Activity",
+    "HoldingSnapshot",
+    "ImportRun",
+    "Lot",
+    "Price",
+    "Security",
     "Account",
     "AccountOwner",
     "AccountSource",

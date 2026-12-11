@@ -1,0 +1,137 @@
+"""Securities, prices, activities, lots, holdings and import runs."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+
+from sqlalchemy import (
+    CheckConstraint,
+    ForeignKey,
+    Index,
+    String,
+    UniqueConstraint,
+    func,
+    literal_column,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from duckets.db.base import Base, Provenance, Timestamps
+from duckets.db.types import Money, Quantity, UtcDateTime
+from duckets.models.household import _in
+
+SECURITY_TYPES = ("stock", "etf", "mutual_fund", "bond", "cash", "collective_fund", "other")
+ACTIVITY_TYPES = (
+    "buy", "sell", "dividend", "reinvest", "interest", "deposit", "withdrawal", "transfer_in",
+    "transfer_out", "split", "fee", "tax", "add_shares", "remove_shares", "other",
+)  # fmt: skip
+LOT_ORIGINS = ("quicken", "snapshot", "engine")
+IMPORT_STATUSES = ("running", "ok", "failed")
+
+
+class Security(Provenance, Base):
+    __tablename__ = "security"
+    __table_args__ = (
+        UniqueConstraint("source", "source_ref"),
+        CheckConstraint(_in("security_type", SECURITY_TYPES), name="security_type"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    symbol: Mapped[str | None] = mapped_column(String(32))
+    name: Mapped[str] = mapped_column(String(200))
+    security_type: Mapped[str] = mapped_column(String(16))
+    currency: Mapped[str] = mapped_column(String(3), default="USD")
+
+
+class Price(Base):
+    __tablename__ = "price"
+    __table_args__ = (UniqueConstraint("security_id", "date", "provider"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    security_id: Mapped[int] = mapped_column(ForeignKey("security.id"))
+    date: Mapped[date]
+    close: Mapped[Decimal] = mapped_column(Money)
+    provider: Mapped[str] = mapped_column(String(32))
+
+
+class Activity(Provenance, Timestamps, Base):
+    __tablename__ = "activity"
+    __table_args__ = (
+        UniqueConstraint("source", "source_ref"),
+        CheckConstraint(_in("activity_type", ACTIVITY_TYPES), name="activity_type"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("account.id"))
+    security_id: Mapped[int | None] = mapped_column(ForeignKey("security.id"))
+    date: Mapped[date]
+    activity_type: Mapped[str] = mapped_column(String(16))
+    quantity: Mapped[Decimal | None] = mapped_column(Quantity)
+    amount: Mapped[Decimal | None] = mapped_column(Money)
+    fee: Mapped[Decimal | None] = mapped_column(Money)
+    transfer_pair_id: Mapped[int | None] = mapped_column(ForeignKey("activity.id"))
+    memo: Mapped[str | None]
+
+
+class Lot(Provenance, Base):
+    """A tax lot. Quicken's, a snapshot's and the engine's lots are kept side by side."""
+
+    __tablename__ = "lot"
+    __table_args__ = (
+        UniqueConstraint("source", "source_ref"),
+        CheckConstraint(_in("origin", LOT_ORIGINS), name="origin"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("account.id"))
+    security_id: Mapped[int] = mapped_column(ForeignKey("security.id"))
+    origin: Mapped[str] = mapped_column(String(16))
+    acquired: Mapped[date]
+    quantity: Mapped[Decimal] = mapped_column(Quantity)
+    cost_basis: Mapped[Decimal] = mapped_column(Money)
+    open_quantity: Mapped[Decimal] = mapped_column(Quantity)
+
+
+class HoldingSnapshot(Base):
+    """Units held in an account on a date. security_id NULL is the account's cash."""
+
+    __tablename__ = "holding_snapshot"
+    __table_args__ = (
+        CheckConstraint(_in("origin", LOT_ORIGINS), name="origin"),
+        # NULLs are distinct in a plain UNIQUE, so cash rows need the COALESCE.
+        Index(
+            "uq_holding_snapshot_key",
+            "account_id",
+            func.coalesce(literal_column("security_id"), 0),
+            "date",
+            "origin",
+            unique=True,
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("account.id"))
+    security_id: Mapped[int | None] = mapped_column(ForeignKey("security.id"))
+    date: Mapped[date]
+    quantity: Mapped[Decimal] = mapped_column(Quantity)
+    cost_basis: Mapped[Decimal | None] = mapped_column(Money)
+    market_value: Mapped[Decimal | None] = mapped_column(Money)
+    origin: Mapped[str] = mapped_column(String(16))
+
+
+class ImportRun(Base):
+    """One run of an importer. file_label is a display name, never a full path."""
+
+    __tablename__ = "import_run"
+    __table_args__ = (CheckConstraint(_in("status", IMPORT_STATUSES), name="status"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source: Mapped[str] = mapped_column(String(32))
+    started_at: Mapped[datetime] = mapped_column(UtcDateTime)
+    finished_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
+    file_label: Mapped[str | None] = mapped_column(String(200))
+    added: Mapped[int] = mapped_column(default=0)
+    changed: Mapped[int] = mapped_column(default=0)
+    removed: Mapped[int] = mapped_column(default=0)
+    status: Mapped[str] = mapped_column(String(16))
+    summary: Mapped[str | None]
