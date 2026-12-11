@@ -1,0 +1,29 @@
+# DUCKETS-SYNTHETIC-DATA (made-up facts)
+id: DUCKETS-OPEN-05
+title: An opening state dated after as_of isn't applied
+intent: >
+  acc-x opens after as_of, so its opening cash and lots do not enter the projection.
+  The earlier deposit is still superseded by the opening state.
+policy: { base_currency: USD, timezone: UTC, as_of: 2025-01-15 }
+accounts:
+  - { id: acc-x, currency: USD, cost_basis_method: FIFO }
+assets:
+  - { id: vti, quote_ccy: USD }
+opening_states:
+  - account: acc-x
+    date: 2025-01-31
+    cash: { USD: 100 }
+    lots:
+      - { id: L1, asset: vti, acquired: 2020-06-01, quantity: 10, cost_basis: 1500 }
+activities:
+  - { id: dep-0, account: acc-x, type: DEPOSIT, date: 2025-01-10T15:00:00Z, amount: 50 }
+quotes:
+  - { asset: vti, day: 2025-01-10, close: 150 }
+expected:
+  accounts:
+    acc-x:
+      keyframes: []
+      lots: []
+      valuations_on:
+        2025-01-15: { cash_balance: "0", investment_market_value: "0", total_value: "0", cost_basis: "0" }
+  diagnostics: ["OPENING_STATE_SUPERSEDES dep-0", "OPENING_STATE_AFTER_AS_OF"]
