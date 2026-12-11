@@ -656,6 +656,15 @@ def project(
         opening = facts.opening_states.get(id)
         if opening is None:
             continue
+        if opening.date > end:
+            projector.diagnostics.append(
+                Diagnostic(
+                    Code.OPENING_STATE_AFTER_AS_OF,
+                    f"{id}'s opening state of {opening.date} is after as_of {end}; not applied",
+                    account_id=id,
+                )
+            )
+            continue
         # The account starts at the end of its opening date; normalize dropped every earlier
         # activity of it.
         opening_position(facts, states[id], opening)

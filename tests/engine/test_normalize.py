@@ -232,3 +232,22 @@ def test_opening_state_duplicate_lot_ids_refused():
     opening = RawOpeningState("a1", date(2025, 1, 31), {"USD": Decimal(0)}, (lot, lot))
     with pytest.raises(EngineError, match="lot id L1"):
         normalize(facts([], opening_states=(opening,)))
+
+
+def test_opening_cash_with_empty_currency_is_the_accounts():
+    opening = RawOpeningState("a1", date(2025, 1, 31), {"": Decimal(100)}, ())
+    out = normalize(facts([], opening_states=(opening,)))
+    assert out.facts.opening_states["a1"].cash == {"USD": Decimal(100)}
+
+
+def test_opening_cash_naming_the_account_currency_twice_is_refused():
+    opening = RawOpeningState("a1", date(2025, 1, 31), {"": Decimal(1), "USD": Decimal(2)}, ())
+    with pytest.raises(EngineError, match="twice"):
+        normalize(facts([], opening_states=(opening,)))
+
+
+def test_opening_lot_fee_above_cost_basis_refused():
+    lot = RawOpeningLot("L1", "vti", date(2020, 1, 1), Decimal(1), Decimal(10), Decimal(11))
+    opening = RawOpeningState("a1", date(2025, 1, 31), {}, (lot,))
+    with pytest.raises(EngineError, match="fee"):
+        normalize(facts([], opening_states=(opening,)))

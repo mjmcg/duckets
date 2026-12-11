@@ -305,10 +305,14 @@ def project_result(result: Any, sections: tuple[str, ...] = ALL_SECTIONS) -> dic
 
 
 def assert_subset(actual: Any, expected: Any, path: str = "") -> None:
-    """Every key of `expected` (recursively) must be in `actual` with an equal value; lists must
-    match in length and item by item."""
+    """Check values recursively, requiring exact keys for cash and positions maps and subset
+    keys elsewhere. Lists must match in length and item by item."""
     if isinstance(expected, dict):
         assert isinstance(actual, dict), f"{path or '<root>'}: expected a mapping, got {actual!r}"
+        if path.rsplit(".", 1)[-1] in ("cash", "positions"):
+            assert actual.keys() == expected.keys(), (
+                f"{path}: keys {list(actual)!r} != expected {list(expected)!r}"
+            )
         for key, value in expected.items():
             where = f"{path}.{key}" if path else str(key)
             assert key in actual, f"{where}: missing"

@@ -57,7 +57,8 @@ opening state, so it is dropped with one `OPENING_STATE_SUPERSEDES` diagnostic e
 leg dropped this way leaves its partner to fold as an external transfer, at its own price and
 dated on arrival, with a `TRANSFER_PARTNER_SUPERSEDED` diagnostic. To keep the original lot's
 date and cost, the host gives the partner account an opening state too, on or after the
-transfer. An opening state on a holdings account is an `EngineError`.
+transfer. An opening state dated after `as_of` is not applied and emits
+`OPENING_STATE_AFTER_AS_OF`. An opening state on a holdings account is an `EngineError`.
 
 **Specific lots (`SPECIFIC`).** A sell or transfer out first relieves its lot assignments in
 order: each takes the smallest of the units assigned, the lot's remaining units and the units

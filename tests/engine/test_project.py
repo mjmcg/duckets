@@ -1,9 +1,12 @@
 """project: Duckets' rules for what the Phase 1 fold refuses or reports."""
 
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal as D
 
-from duckets.engine import run
+import pytest
+
+from duckets.engine import RawLotAssignment, run
 from duckets.engine.facts import Policy, RawAccount, RawActivity, RawAsset, RawFacts
 
 
@@ -93,12 +96,38 @@ def test_rejected_activity_changes_nothing():
 
 
 def test_lot_assignments_on_a_fifo_account_are_ignored():
-    from duckets.engine import RawLotAssignment
-
     sell = act("sell", "SELL", "2025-01-03T10:00:00Z", asset_id="abc", quantity=D(2),
                unit_price=D(110), amount=D(220),
                lot_assignments=(RawLotAssignment("buy", D(2)),))  # fmt: skip
     out = run(facts(sell))
     unmatched = [d for d in out.diagnostics if d.code == "LOT_ASSIGNMENT_UNMATCHED"]
     assert [d.activity_id for d in unmatched] == ["sell"]
+    assert [(d.lot_id, d.quantity) for d in out.accounts["a1"].disposals] == [("buy", D(2))]
+
+
+@pytest.mark.parametrize(
+    "lot_assignments",
+    [
+        pytest.param((RawLotAssignment("buy", D(-5)),), id="fifo-fallback"),
+        pytest.param(
+            (RawLotAssignment("buy", D(-5)), RawLotAssignment("buy", D(2))),
+            id="fully-assigned",
+        ),
+    ],
+)
+def test_negative_lot_assignment_is_reported_and_relieved_first_in_first_out(lot_assignments):
+    sell = act(
+        "sell",
+        "SELL",
+        "2025-01-03T10:00:00Z",
+        asset_id="abc",
+        quantity=D(2),
+        unit_price=D(110),
+        amount=D(220),
+        lot_assignments=lot_assignments,
+    )
+    raw = replace(facts(sell), accounts=(RawAccount("a1", cost_basis_method="SPECIFIC"),))
+    out = run(raw)
+    codes = [(d.code, d.activity_id) for d in out.diagnostics]
+    assert ("LOT_ASSIGNMENT_UNMATCHED", "sell") in codes
     assert [(d.lot_id, d.quantity) for d in out.accounts["a1"].disposals] == [("buy", D(2))]
