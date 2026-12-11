@@ -5,9 +5,10 @@ labels, and so on) and nothing else: never a name, GUID, amount, date, ticker or
 number. The output is meant to be pasted into a session transcript, so it must not reveal
 anything about the household whose file it reads.
 
-Run it on a copy only: ``uv run python scripts/local/quicken_survey.py <name>.quicken``.
-It copies ``data`` (and ``data-wal``, ``data-shm`` when present) into a temporary directory
-outside the repo and opens the copy read-only. Standard library only.
+Run it with ``uv run python scripts/local/quicken_survey.py <name>.quicken``.
+It never touches the original: it copies ``data`` (and ``data-wal``, ``data-shm`` when
+present) into a temporary directory outside the repo and opens the copy read-only.
+Standard library only.
 """
 
 import json
@@ -16,12 +17,14 @@ import shutil
 import sqlite3
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 _MAGIC = b"SQLite format 3\x00"
 _LOCKED = "Quicken's file is locked while Quicken is closed. Open Quicken, then read again."
 _MISSING = "No Quicken data file at the given path."
+_NOT_QUICKEN = "This file doesn't look like a Quicken data file."
+_UNREADABLE = "Could not read the Quicken file."
 
 _LIVE = "COALESCE(ZDELETIONCOUNT, 0) = 0"
 _COST_BASIS_KINDS = ("STOCK", "MUTUALFUND", "ETF", "DEBT", "OPTION", "OTHER", "COMMODITY", "CRYPTO")
@@ -70,49 +73,11 @@ def _entity_counts(conn: sqlite3.Connection) -> dict[str, int]:
     return counts
 
 
-def survey(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
-    """Return counts keyed by code or label, section by section. No identifying values."""
-    ents = _entity_numbers(conn)
-    txn_ents = [ents[n] for n in ("CashFlowTransaction", "InvestmentTransaction") if n in ents]
-    in_ents = ", ".join(str(int(e)) for e in txn_ents) or "NULL"
-    # Live regular transactions: the only ones the import will read.
-    txn = f"ZTRANSACTION WHERE {_LIVE} AND Z_ENT IN ({in_ents}) AND ZACCOUNT IS NOT NULL"
-    live_txn = f"{_LIVE} AND Z_ENT IN ({in_ents}) AND ZACCOUNT IS NOT NULL"
+class NotQuickenFileError(Exception):
+    """The file has no Z_PRIMARYKEY or ZTRANSACTION table."""
 
-    result: dict[str, dict[str, int]] = {}
-    result["ztype"] = _by_label(conn, f"SELECT {_label('ZTYPE')}, COUNT(*) FROM {txn} GROUP BY 1")
-    result["entity"] = _entity_counts(conn)
-    result["account_type"] = _by_label(
-        conn,
-        f"SELECT {_label('ZTYPENAME')}, COUNT(*) FROM ZACCOUNT WHERE {_LIVE} GROUP BY 1",
-    )
-    for kind in _COST_BASIS_KINDS:
-        col = f"ZCOSTBASISALGORITHM{kind}"
-        result[f"cb_account_{kind.lower()}"] = _by_label(
-            conn, f"SELECT {_label(col)}, COUNT(*) FROM ZACCOUNT WHERE {_LIVE} GROUP BY 1"
-        )
-    col = "ZCOSTBASISALGORITHM"
-    result["cb_position"] = _by_label(
-        conn, f"SELECT {_label(col)}, COUNT(*) FROM ZPOSITION WHERE {_LIVE} GROUP BY 1"
-    )
-    result["cb_security"] = _by_label(
-        conn, f"SELECT {_label(col)}, COUNT(*) FROM ZSECURITY WHERE {_LIVE} GROUP BY 1"
-    )
-    result["cb_transaction"] = _by_label(
-        conn, f"SELECT {_label(col)}, COUNT(*) FROM {txn} GROUP BY 1"
-    )
-    result["security_type"] = _by_label(
-        conn, f"SELECT {_label('ZTYPE')}, COUNT(*) FROM ZSECURITY WHERE {_LIVE} GROUP BY 1"
-    )
-    result["security_id_type"] = _by_label(
-        conn,
-        f"SELECT {_label('ZUNIQUEIDTYPE')}, COUNT(*) FROM ZSECURITYID WHERE {_LIVE} GROUP BY 1",
-    )
-    for column in ("ZAMOUNT", "ZUNITS", "ZCOSTBASIS"):
-        result[f"storage_{column.lower()}"] = _by_label(
-            conn, f"SELECT typeof({column}), COUNT(*) FROM {txn} GROUP BY 1"
-        )
 
+def _sells(conn: sqlite3.Connection, live_txn: str) -> dict[str, int]:
     sells = {f"{z}:{w}": 0 for z in (19, 20) for w in ("with", "without")}
     for ztype, has_assignment, n in conn.execute(
         f"""SELECT ZTYPE,
@@ -123,9 +88,51 @@ def survey(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
             FROM ZTRANSACTION t WHERE {live_txn} AND ZTYPE IN (19, 20) GROUP BY 1, 2"""
     ):
         sells[f"{ztype}:{'with' if has_assignment else 'without'}"] = int(n)
-    result["sells"] = sells
+    return sells
 
-    result["lot_assignment_cross_account"] = _count(
+
+def survey(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
+    """Return counts keyed by code or label, section by section. No identifying values.
+
+    A section whose table or column is missing from the file is ``{"unavailable": 1}``; no
+    error text is kept. A file without Z_PRIMARYKEY or ZTRANSACTION raises NotQuickenFileError.
+    """
+    try:
+        ents = _entity_numbers(conn)
+        conn.execute("SELECT 1 FROM ZTRANSACTION LIMIT 1")
+    except sqlite3.OperationalError as exc:
+        raise NotQuickenFileError from exc
+    txn_ents = [ents[n] for n in ("CashFlowTransaction", "InvestmentTransaction") if n in ents]
+    in_ents = ", ".join(str(int(e)) for e in txn_ents) or "NULL"
+    # Live regular transactions: the only ones the import will read.
+    live_txn = f"{_LIVE} AND Z_ENT IN ({in_ents}) AND ZACCOUNT IS NOT NULL"
+    txn = f"ZTRANSACTION WHERE {live_txn}"
+    col = "ZCOSTBASISALGORITHM"
+
+    def grouped(column: str, table_where: str) -> Callable[[], dict[str, int]]:
+        return lambda: _by_label(
+            conn, f"SELECT {_label(column)}, COUNT(*) FROM {table_where} GROUP BY 1"
+        )
+
+    live_acct = f"ZACCOUNT WHERE {_LIVE}"
+    sections: dict[str, Callable[[], dict[str, int]]] = {
+        "ztype": grouped("ZTYPE", txn),
+        "entity": lambda: _entity_counts(conn),
+        "account_type": grouped("ZTYPENAME", live_acct),
+    }
+    for kind in _COST_BASIS_KINDS:
+        sections[f"cb_account_{kind.lower()}"] = grouped(f"{col}{kind}", live_acct)
+    sections["cb_position"] = grouped(col, f"ZPOSITION WHERE {_LIVE}")
+    sections["cb_security"] = grouped(col, f"ZSECURITY WHERE {_LIVE}")
+    sections["cb_transaction"] = grouped(col, txn)
+    sections["security_type"] = grouped("ZTYPE", f"ZSECURITY WHERE {_LIVE}")
+    sections["security_id_type"] = grouped("ZUNIQUEIDTYPE", f"ZSECURITYID WHERE {_LIVE}")
+    for column in ("ZAMOUNT", "ZUNITS", "ZCOSTBASIS"):
+        sections[f"storage_{column.lower()}"] = lambda c=column: _by_label(
+            conn, f"SELECT typeof({c}), COUNT(*) FROM {txn} GROUP BY 1"
+        )
+    sections["sells"] = lambda: _sells(conn, live_txn)
+    sections["lot_assignment_cross_account"] = lambda: _count(
         conn,
         """SELECT COUNT(*) FROM ZLOTASSIGNMENT la
             JOIN ZTRANSACTION s ON s.Z_PK = la.ZSOURCETRANSACTION
@@ -134,29 +141,29 @@ def survey(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
               AND s.ZACCOUNT IS NOT NULL AND d.ZACCOUNT IS NOT NULL
               AND s.ZACCOUNT <> d.ZACCOUNT""",
     )
-    result["shares_moves_with_target"] = _count(
+    sections["shares_moves_with_target"] = lambda: _count(
         conn,
         f"""SELECT COUNT(*) FROM {txn} AND ZTYPE IN (2, 17)
             AND (ZTARGETACCOUNT IS NOT NULL OR ZSENDACCOUNT IS NOT NULL)""",
     )
-    result["placeholders"] = _count(
+    sections["placeholders"] = lambda: _count(
         conn,
         f"""SELECT COUNT(*) FROM {txn} AND ZNOTE LIKE '%laceholder%'
             AND COALESCE(ZUNITS, 0) <> 0""",
     )
-    result["cash_transfer_lines"] = _count(
+    sections["cash_transfer_lines"] = lambda: _count(
         conn,
         """SELECT COUNT(*) FROM ZCASHFLOWTRANSACTIONENTRY e
             JOIN ZTRANSACTION p ON p.Z_PK = e.ZPARENT
             WHERE COALESCE(e.ZDELETIONCOUNT, 0) = 0 AND COALESCE(p.ZDELETIONCOUNT, 0) = 0
               AND e.ZTRANSFER IS NOT NULL""",
     )
-    result["account_numbers_present"] = _count(
+    sections["account_numbers_present"] = lambda: _count(
         conn,
         f"""SELECT COUNT(*) FROM ZACCOUNT WHERE {_LIVE}
             AND COALESCE(ZONLINEBANKINGACCOUNTNUMBER, '') <> ''""",
     )
-    result["positions_without_lots"] = _count(
+    sections["positions_without_lots"] = lambda: _count(
         conn,
         """SELECT COUNT(*) FROM ZPOSITION p WHERE COALESCE(p.ZDELETIONCOUNT, 0) = 0
             AND EXISTS (SELECT 1 FROM ZTRANSACTION t
@@ -164,6 +171,13 @@ def survey(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
             AND NOT EXISTS (SELECT 1 FROM ZLOT l
                             WHERE l.ZPOSITION = p.Z_PK AND COALESCE(l.ZDELETIONCOUNT, 0) = 0)""",
     )
+
+    result: dict[str, dict[str, int]] = {}
+    for name, run in sections.items():
+        try:
+            result[name] = run()
+        except sqlite3.OperationalError:
+            result[name] = {"unavailable": 1}  # never keep the error text
     return result
 
 
@@ -179,19 +193,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "data"
-        for suffix in ("", "-wal", "-shm"):
-            part = Path(f"{source}{suffix}")
-            if part.is_file():
-                shutil.copyfile(part, Path(f"{copy}{suffix}"))
-        with copy.open("rb") as fh:
-            if fh.read(16) != _MAGIC:
-                print(_LOCKED, file=sys.stderr)
-                return 1
-        conn = sqlite3.connect(f"file:{copy}?mode=ro", uri=True)
         try:
-            result = survey(conn)
-        finally:
-            conn.close()
+            for suffix in ("", "-wal", "-shm"):
+                part = Path(f"{source}{suffix}")
+                if part.is_file():
+                    shutil.copyfile(part, Path(f"{copy}{suffix}"))
+            with copy.open("rb") as fh:
+                magic = fh.read(16)
+        except OSError:
+            print(_UNREADABLE, file=sys.stderr)
+            return 1
+        if magic != _MAGIC:
+            print(_LOCKED, file=sys.stderr)
+            return 1
+        try:
+            conn = sqlite3.connect(f"file:{copy}?mode=ro", uri=True)
+            try:
+                result = survey(conn)
+            finally:
+                conn.close()
+        except NotQuickenFileError:
+            print(_NOT_QUICKEN, file=sys.stderr)
+            return 1
+        except sqlite3.DatabaseError:
+            print(_UNREADABLE, file=sys.stderr)
+            return 1
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 

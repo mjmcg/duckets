@@ -161,3 +161,67 @@ def test_main_prints_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
         assert printed == quicken_survey.survey(con)
     finally:
         con.close()
+
+
+def test_survey_degrades_per_section(tmp_path: Path) -> None:
+    bundle = build_quicken(tmp_path, _spec_distinctive())
+    full = _survey_of(bundle)
+    con = sqlite3.connect(bundle / "data")
+    try:
+        cols = [r[1] for r in con.execute("PRAGMA table_info(ZACCOUNT)")]
+        keep = ", ".join(c for c in cols if c != "ZCOSTBASISALGORITHMCRYPTO")
+        con.executescript(
+            f"CREATE TABLE acct_new AS SELECT {keep} FROM ZACCOUNT;"
+            "DROP TABLE ZACCOUNT; ALTER TABLE acct_new RENAME TO ZACCOUNT;"
+            "DROP TABLE ZLOTASSIGNMENT;"
+        )
+        con.commit()
+    finally:
+        con.close()
+    result = _survey_of(bundle)
+    gone = {"cb_account_crypto", "sells", "lot_assignment_cross_account"}
+    for name in gone:
+        assert result[name] == {"unavailable": 1}
+    for name, counts in full.items():
+        if name == "entity":  # entities whose table is gone are skipped by design
+            assert result[name] == {k: v for k, v in counts.items() if k != "LotAssignment"}
+        elif name not in gone:
+            assert result[name] == counts, name
+
+
+def _survey_of(bundle: Path) -> dict[str, dict[str, int]]:
+    con = sqlite3.connect(bundle / "data")
+    try:
+        return quicken_survey.survey(con)
+    finally:
+        con.close()
+
+
+def test_main_not_a_quicken_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    bundle = tmp_path / "ZZ-Secret.quicken"
+    bundle.mkdir()
+    con = sqlite3.connect(bundle / "data")
+    con.execute("CREATE TABLE other (x INTEGER)")
+    con.commit()
+    con.close()
+    assert quicken_survey.main([str(bundle)]) == 1
+    out = capsys.readouterr()
+    assert out.err.strip() == "This file doesn't look like a Quicken data file."
+    assert "Traceback" not in out.err
+
+
+def test_main_copy_failure_prints_no_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = build_quicken(tmp_path, SynthQuicken(), name="ZZ-Secret-Name")
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise PermissionError(13, "Permission denied", str(bundle / "data"))
+
+    monkeypatch.setattr(quicken_survey.shutil, "copyfile", boom)
+    assert quicken_survey.main([str(bundle)]) == 1
+    out = capsys.readouterr()
+    assert out.err.strip() == "Could not read the Quicken file."
+    assert out.out == ""
+    assert "ZZ-Secret-Name" not in out.err + out.out
+    assert str(tmp_path) not in out.err + out.out
