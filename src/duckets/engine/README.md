@@ -74,7 +74,8 @@ incoming activity's id, with `_lotN` when it brings several).
 **Business dates.** An activity's timestamp may be a date rather than an instant, because Quicken
 records dates. A date is taken as given in the household's time zone and sorts as local noon on
 that date. An instant is converted to the household's zone first, so a UTC time near midnight
-lands on its local date.
+lands on its local date. A host should supply an account's activities all as dates or all as
+instants. Mixing them on the same local day gives `MIXED_DATE_KINDS`.
 
 ## Tests
 

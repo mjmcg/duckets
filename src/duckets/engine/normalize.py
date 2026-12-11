@@ -103,6 +103,8 @@ def normalize(raw: RawFacts) -> Normalized:
     openings = _opening_states(raw, accounts)
     seen: set[str] = set()
     activities: list[Activity] = []
+    business_days: set[tuple[str, date]] = set()
+    instant_days: set[tuple[str, date]] = set()
     # Transfer group -> the leg an opening state superseded, and that state's account and date.
     superseded: dict[str, tuple[str, str, date]] = {}
     for activity in raw.activities:
@@ -147,6 +149,18 @@ def normalize(raw: RawFacts) -> Normalized:
                 superseded[canonical.source_group_id] = (activity.id, account.id, opening.date)
             continue
         activities.append(canonical)
+        days = instant_days if isinstance(activity.timestamp, datetime) else business_days
+        days.add((account.id, canonical.date))
+
+    for account_id, local_date in sorted(business_days & instant_days):
+        diagnostics.append(
+            Diagnostic(
+                Code.MIXED_DATE_KINDS,
+                f"{account_id} on {local_date} mixes business dates (sorted at local noon) and "
+                "timestamped activities; their order may not be the one intended",
+                account_id=account_id,
+            )
+        )
 
     # Same-instant activities apply splits, then inflows/openings, then mid-lifecycle
     # adjustments, then outflows/closings, before falling back to created_at and id.
