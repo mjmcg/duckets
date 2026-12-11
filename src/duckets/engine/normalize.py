@@ -235,13 +235,19 @@ def _opening_states(raw: RawFacts, accounts: dict[str, AccountFacts]) -> dict[st
             raise EngineError(f"opening state for unknown account {state.account_id}")
         if state.account_id in states:
             raise EngineError(f"account {state.account_id} has more than one opening state")
-        if accounts[state.account_id].tracking is TrackingMode.HOLDINGS:
+        account = accounts[state.account_id]
+        if account.tracking is TrackingMode.HOLDINGS:
             raise EngineError(
                 f"opening state for holdings account {state.account_id}: holdings accounts "
                 "start from their snapshots"
             )
-        for currency in state.cash:
+        cash: dict[str, Decimal] = {}
+        for code, amount in state.cash.items():
+            currency = code.strip() or account.currency
             _require_usd(currency, f"opening cash of {state.account_id}")
+            if currency in cash:
+                raise EngineError(f"opening cash of {state.account_id} names {currency} twice")
+            cash[currency] = amount
         lot_ids: set[str] = set()
         lots = []
         for lot in state.lots:
@@ -252,6 +258,8 @@ def _opening_states(raw: RawFacts, accounts: dict[str, AccountFacts]) -> dict[st
                 raise EngineError(f"opening lot {lot.id} must have a positive quantity")
             if lot.cost_basis < 0 or lot.fee < 0:
                 raise EngineError(f"opening lot {lot.id} must not have a negative cost")
+            if lot.fee > lot.cost_basis:
+                raise EngineError(f"opening lot {lot.id} has a fee above its cost basis")
             lots.append(
                 OpeningLot(
                     lot.id, lot.asset_id, lot.acquired, lot.quantity, lot.cost_basis, lot.fee
@@ -260,7 +268,7 @@ def _opening_states(raw: RawFacts, accounts: dict[str, AccountFacts]) -> dict[st
         states[state.account_id] = OpeningState(
             account=state.account_id,
             date=state.date,
-            cash={c.strip(): v for c, v in state.cash.items()},
+            cash=cash,
             lots=tuple(lots),
         )
     return states
