@@ -1,0 +1,3 @@
+#!/bin/sh
+# Duckets data guard: check the commit message.
+exec python3 "$(dirname "$0")/../datacheck.py" msg "$1"

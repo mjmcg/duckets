@@ -1,0 +1,7 @@
+#!/bin/sh
+# Duckets data guard: check every commit being pushed, including ones committed with --no-verify.
+status=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  python3 "$(dirname "$0")/../datacheck.py" range "$remote_sha" "$local_sha" || status=1
+done
+exit $status
