@@ -127,8 +127,10 @@ def main(clone: Path) -> int:
         + yaml.safe_dump(scope, sort_keys=False, width=100)
     )
     total = sum(len(v) for v in run.values())
-    print(f"run {total} ({', '.join(f'{k} {len(v)}' for k, v in run.items())}), "
-          f"skipped {len(skipped)}")
+    print(
+        f"run {total} ({', '.join(f'{k} {len(v)}' for k, v in run.items())}), "
+        f"skipped {len(skipped)}"
+    )
     return 0
 
 
