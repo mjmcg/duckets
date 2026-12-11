@@ -1,0 +1,44 @@
+# DUCKETS-SYNTHETIC-DATA (made-up facts)
+id: DUCKETS-SPEC-01
+title: A SPECIFIC account relieves the lots a sale names
+intent: >
+  acc-s holds three lots of abc (100, 120 and 90 a share). The sale of 12 names 10 of buy-2 and
+  2 of buy-3, so buy-1, the oldest, stays whole; disposals number their slices in relief order.
+policy: { base_currency: USD, timezone: UTC, as_of: 2025-01-31 }
+accounts:
+  - { id: acc-s, currency: USD, cost_basis_method: SPECIFIC }
+assets:
+  - { id: abc, quote_ccy: USD }
+activities:
+  - { id: dep-1, account: acc-s, type: DEPOSIT, date: 2025-01-02T09:00:00Z, amount: 5000 }
+  - { id: buy-1, account: acc-s, type: BUY, date: 2025-01-02T10:00:00Z, asset: abc, quantity: 10, unit_price: 100, amount: 1000 }
+  - { id: buy-2, account: acc-s, type: BUY, date: 2025-01-03T10:00:00Z, asset: abc, quantity: 10, unit_price: 120, amount: 1200 }
+  - { id: buy-3, account: acc-s, type: BUY, date: 2025-01-06T10:00:00Z, asset: abc, quantity: 10, unit_price: 90, amount: 900 }
+  - id: sell-1
+    account: acc-s
+    type: SELL
+    date: 2025-01-10T10:00:00Z
+    asset: abc
+    quantity: 12
+    unit_price: 130
+    amount: 1560
+    lots: [{ lot: buy-2, quantity: 10 }, { lot: buy-3, quantity: 2 }]
+quotes:
+  - { asset: abc, day: 2025-01-02, close: 100 }
+  - { asset: abc, day: 2025-01-03, close: 120 }
+  - { asset: abc, day: 2025-01-06, close: 90 }
+  - { asset: abc, day: 2025-01-10, close: 130 }
+  - { asset: abc, day: 2025-01-31, close: 135 }
+expected:
+  accounts:
+    acc-s:
+      disposals:
+        - { id: "sell-1:buy-2:0", lot_id: buy-2, quantity: "10", proceeds: "1300", cost_basis: "1200", realized_pnl: "100" }
+        - { id: "sell-1:buy-3:1", lot_id: buy-3, quantity: "2", proceeds: "260", cost_basis: "180", realized_pnl: "80" }
+      lots:
+        - { id: buy-1, remaining_quantity: "10", remaining_cost_basis: "1000", is_closed: false }
+        - { id: buy-2, is_closed: true, close_activity_id: sell-1 }
+        - { id: buy-3, remaining_quantity: "8", remaining_cost_basis: "720", is_closed: false }
+      valuations_on:
+        2025-01-31: { cash_balance: "3460", investment_market_value: "2430", total_value: "5890", cost_basis: "1720" }
+  diagnostics: []

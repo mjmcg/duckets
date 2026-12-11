@@ -1,0 +1,43 @@
+# DUCKETS-SYNTHETIC-DATA (made-up facts)
+id: DUCKETS-OPEN-02
+title: An opening state under average cost pools its lots at the first sale
+intent: >
+  acc-w (WAC) opens on 2025-01-31 with no cash and two lots of fund, 10 at 1000 and 10 at
+  1400: 20 units at an average of 120. Selling 5 pools both lots under the earliest one's id
+  (R7.2) and relieves 5 at 120.
+policy: { base_currency: USD, timezone: UTC, as_of: 2025-02-28 }
+accounts:
+  - { id: acc-w, currency: USD, cost_basis_method: WAC }
+assets:
+  - { id: fund, quote_ccy: USD }
+opening_states:
+  - account: acc-w
+    date: 2025-01-31
+    cash: { USD: 0 }
+    lots:
+      - { id: A, asset: fund, acquired: 2019-01-01, quantity: 10, cost_basis: 1000 }
+      - { id: B, asset: fund, acquired: 2021-01-01, quantity: 10, cost_basis: 1400 }
+activities:
+  - { id: sell-1, account: acc-w, type: SELL, date: 2025-02-03T15:00:00Z, asset: fund, quantity: 5, unit_price: 130, amount: 650 }
+quotes:
+  - { asset: fund, day: 2025-01-31, close: 125 }
+  - { asset: fund, day: 2025-02-03, close: 130 }
+  - { asset: fund, day: 2025-02-28, close: 128 }
+expected:
+  accounts:
+    acc-w:
+      keyframes:
+        - date: 2025-01-31
+          source: OPENING
+          positions:
+            fund: { quantity: "20", total_cost_basis: "2400", average_cost: "120" }
+        - date: 2025-02-03
+          source: CALCULATED
+          cash: { USD: "650" }
+          positions:
+            fund: { quantity: "15", total_cost_basis: "1800", average_cost: "120" }
+      disposals:
+        - { id: "sell-1:A:0", quantity: "5", proceeds: "650", cost_basis: "600", realized_pnl: "50" }
+      valuations_on:
+        2025-02-28: { cash_balance: "650", investment_market_value: "1920", total_value: "2570", cost_basis: "1800" }
+  diagnostics: []

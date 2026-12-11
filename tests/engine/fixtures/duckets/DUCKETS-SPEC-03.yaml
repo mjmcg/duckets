@@ -1,0 +1,42 @@
+# DUCKETS-SYNTHETIC-DATA (made-up facts)
+id: DUCKETS-SPEC-03
+title: Assignments that cover less than the sale relieve the rest first in, first out, and say so
+intent: >
+  acc-s sells 12 abc but names only 10 of buy-2. Those 10 come from buy-2, the other 2 from
+  buy-1 (the oldest), and LOT_ASSIGNMENT_UNMATCHED tells the user the assignments fell short.
+policy: { base_currency: USD, timezone: UTC, as_of: 2025-01-31 }
+accounts:
+  - { id: acc-s, currency: USD, cost_basis_method: SPECIFIC }
+assets:
+  - { id: abc, quote_ccy: USD }
+activities:
+  - { id: dep-1, account: acc-s, type: DEPOSIT, date: 2025-01-02T09:00:00Z, amount: 5000 }
+  - { id: buy-1, account: acc-s, type: BUY, date: 2025-01-02T10:00:00Z, asset: abc, quantity: 10, unit_price: 100, amount: 1000 }
+  - { id: buy-2, account: acc-s, type: BUY, date: 2025-01-03T10:00:00Z, asset: abc, quantity: 10, unit_price: 120, amount: 1200 }
+  - { id: buy-3, account: acc-s, type: BUY, date: 2025-01-06T10:00:00Z, asset: abc, quantity: 10, unit_price: 90, amount: 900 }
+  - id: sell-1
+    account: acc-s
+    type: SELL
+    date: 2025-01-10T10:00:00Z
+    asset: abc
+    quantity: 12
+    unit_price: 130
+    amount: 1560
+    lots: [{ lot: buy-2, quantity: 10 }]
+quotes:
+  - { asset: abc, day: 2025-01-02, close: 100 }
+  - { asset: abc, day: 2025-01-03, close: 120 }
+  - { asset: abc, day: 2025-01-06, close: 90 }
+  - { asset: abc, day: 2025-01-10, close: 130 }
+  - { asset: abc, day: 2025-01-31, close: 135 }
+expected:
+  accounts:
+    acc-s:
+      disposals:
+        - { id: "sell-1:buy-1:1", lot_id: buy-1, quantity: "2", proceeds: "260", cost_basis: "200", realized_pnl: "60" }
+        - { id: "sell-1:buy-2:0", lot_id: buy-2, quantity: "10", proceeds: "1300", cost_basis: "1200", realized_pnl: "100" }
+      lots:
+        - { id: buy-1, remaining_quantity: "8", remaining_cost_basis: "800", is_closed: false }
+        - { id: buy-2, is_closed: true, close_activity_id: sell-1 }
+        - { id: buy-3, remaining_quantity: "10", remaining_cost_basis: "900", is_closed: false }
+  diagnostics: ["LOT_ASSIGNMENT_UNMATCHED sell-1"]
