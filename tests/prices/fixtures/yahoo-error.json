@@ -1,0 +1,9 @@
+{
+  "chart": {
+    "result": null,
+    "error": {
+      "code": "Not Found",
+      "description": "ABCX had no results for ?symbol=ABCX&crumb=crumb-xyz (A1=test-cookie)"
+    }
+  }
+}

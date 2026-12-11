@@ -1,0 +1,10 @@
+{
+  "chart": {
+    "result": [{
+      "meta": {"symbol": "ABCX", "gmtoffset": 0, "currency": "USD"},
+      "timestamp": [1767623400, 1767709800, 1767796200],
+      "indicators": {"quote": [{"close": [101.25, null, null]}]}
+    }],
+    "error": null
+  }
+}
