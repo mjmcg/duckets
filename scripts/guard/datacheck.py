@@ -69,6 +69,10 @@ MIN_ENTRY = 3
 ZERO_SHA = "0" * 40
 SCISSORS = "# ------------------------ >8 ------------------------"
 NUMBER_RE = re.compile(r"^[\d,.$]+$")
+# An account number: digits, spaces and dashes only, with at least ACCOUNT_DIGITS digits. It
+# matches however spaces or dashes separate its digits, so 9876543210 also finds 9876-543-210.
+ACCOUNT_RE = re.compile(r"^\d[\d -]*\d$")
+ACCOUNT_DIGITS = 6
 
 
 @dataclass(frozen=True)
@@ -184,7 +188,11 @@ def _compile(entries: Sequence[str]) -> tuple[list[re.Pattern], list[re.Pattern]
     removed (see _plain), so 9,876,543 and 9876543 are the same."""
     words, numbers = [], []
     for entry in entries:
-        if NUMBER_RE.match(entry):
+        digits = re.sub(r"[ -]", "", entry)
+        if ACCOUNT_RE.match(entry) and len(digits) >= ACCOUNT_DIGITS:
+            key = "[ -]?".join(digits)
+            numbers.append(re.compile(rf"(?<![^\W_])(?<!\.){key}(?:\.0+)?(?![^\W_]|\.\d)"))
+        elif NUMBER_RE.match(entry):
             key = re.escape(_number_key(entry))
             # a whole number also matches when written with cents
             # Letters and digits may not touch it (so digits inside a hash don't match);
