@@ -338,3 +338,32 @@ def test_webp_by_content(tmp_path):
 def test_number_not_found_inside_a_hash():
     assert check_denylist({"f": "url = /cb8c3d9876543df2f/x"}, ["9,876,543"]) == []
     assert len(check_denylist({"f": "bal_9876543"}, ["9,876,543"])) == 1
+
+
+# --- account numbers written with spaces or dashes -------------------------------------------
+
+ACCOUNT_FORMS = ["9876543210", "9876-543-210", "9876 543 210"]
+
+
+@pytest.mark.parametrize("entry", ACCOUNT_FORMS)
+@pytest.mark.parametrize(
+    "text", ["acct 9876543210 x", "acct 9876-543-210 x", "acct 9876 543 210 x", "#98-76-54-3210"]
+)
+def test_account_number_found_however_it_is_separated(entry, text):
+    assert len(check_denylist({"f": text}, [entry])) == 1
+
+
+def test_separated_account_number_not_found_inside_longer_number():
+    e = ["9876543210"]
+    assert check_denylist({"f": "19876-543-210"}, e) == []
+    assert check_denylist({"f": "9876 543 2101"}, e) == []
+    assert check_denylist({"f": "id cb9876-543-210df"}, e) == []
+
+
+def test_short_numbers_and_amounts_keep_exact_forms():
+    assert check_denylist({"f": "98 765"}, ["98765"]) == []
+    assert check_denylist({"f": "9 876 543"}, ["$9,876,543"]) == []
+
+
+def test_mask_hides_separated_account_number():
+    assert mask("acct 9876-543-210 x", ["9876543210"]) == "acct ************ x"

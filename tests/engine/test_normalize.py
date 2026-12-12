@@ -14,6 +14,7 @@ from decimal import Decimal
 import pytest
 
 from duckets.engine.canonical import ActivityKind, CostBasisMethod, Subtype
+from duckets.engine.diagnostics import Code, Diagnostic
 from duckets.engine.errors import EngineError
 from duckets.engine.facts import (
     Policy,
@@ -219,6 +220,54 @@ def test_business_date_is_kept_in_any_zone():
     }
     assert out["d"].date == date(2025, 1, 2)
     assert out["t"].date == date(2025, 1, 3)
+
+
+def test_mixed_date_kinds_in_one_account_on_one_day_warns():
+    on_date = replace(
+        activity("d", "a1", "DEPOSIT", "2025-01-10T12:00:00Z"), timestamp=date(2025, 1, 10)
+    )
+    at_instant = activity("t", "a1", "WITHDRAWAL", "2025-01-10T09:00:00Z")
+    out = normalize(facts([on_date, at_instant]))
+
+    assert out.diagnostics == [
+        Diagnostic(
+            "MIXED_DATE_KINDS",
+            "a1 on 2025-01-10 mixes business dates (sorted at local noon) and timestamped "
+            "activities; their order may not be the one intended",
+            account_id="a1",
+        )
+    ]
+    assert [a.id for a in out.facts.activities] == ["t", "d"]
+
+
+def test_mixed_date_kinds_across_accounts_or_days_is_quiet():
+    on_date = replace(
+        activity("d", "a1", "DEPOSIT", "2025-01-10T12:00:00Z"), timestamp=date(2025, 1, 10)
+    )
+    other_account = activity("t1", "a2", "WITHDRAWAL", "2025-01-10T09:00:00Z")
+    other_day = activity("t2", "a1", "WITHDRAWAL", "2025-01-11T09:00:00Z")
+
+    for at_instant in (other_account, other_day):
+        out = normalize(facts([on_date, at_instant]))
+        assert Code.MIXED_DATE_KINDS not in {d.code for d in out.diagnostics}
+
+
+def test_mixed_date_kinds_warns_once_per_account_and_day():
+    on_date = replace(
+        activity("d1", "a1", "DEPOSIT", "2025-01-10T12:00:00Z"), timestamp=date(2025, 1, 10)
+    )
+    out = normalize(
+        facts(
+            [
+                on_date,
+                replace(on_date, id="d2"),
+                activity("t1", "a1", "WITHDRAWAL", "2025-01-10T09:00:00Z"),
+                activity("t2", "a1", "WITHDRAWAL", "2025-01-10T10:00:00Z"),
+            ]
+        )
+    )
+
+    assert [d.code for d in out.diagnostics].count("MIXED_DATE_KINDS") == 1
 
 
 def test_specific_is_a_method():
