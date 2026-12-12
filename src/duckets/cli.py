@@ -15,6 +15,12 @@ from duckets.settings import Settings
 
 NETWORK_REFUSED = "Serving on the network needs a password, which isn't available yet."
 _LONG_NUMBER = re.compile(r"\d(?:[ -]?\d){4,}")
+_MAX_ACCOUNT_ID = 2**63 - 1
+_ARGUMENT_HEAD = re.compile(r"argument (?:-{1,2})?[A-Za-z][\w-]*(?=: )")
+_KNOWN_USAGE_MESSAGE = re.compile(
+    r"argument (?:-{1,2})?[A-Za-z][\w-]*: expected (?:one argument|2 arguments)"
+    r"|the following arguments are required: [A-Za-z][\w-]*(?:, [A-Za-z-][\w-]*)*"
+)
 
 
 def mask_numbers(name: str) -> str:
@@ -155,14 +161,14 @@ class _Parser(argparse.ArgumentParser):
     """argparse echoes the offending argument; a path or name in it must not reach the terminal."""
 
     def error(self, message: str):
-        if message.startswith("the following arguments are required:") or message.endswith(
-            ("expected one argument", "expected 2 arguments")
-        ):
-            safe = message
-        elif message.startswith("unrecognized arguments"):
+        # Only whole messages of a known shape are kept; a suffix or prefix match could be
+        # user text (a crafted file name), so everything else becomes fixed wording.
+        if message.startswith("unrecognized arguments"):
             safe = "unrecognized arguments"
-        elif message.startswith("argument ") and ": " in message:
-            safe = message.split(": ", 1)[0] + ": invalid value"
+        elif _KNOWN_USAGE_MESSAGE.fullmatch(message):
+            safe = message
+        elif head := _ARGUMENT_HEAD.match(message):
+            safe = f"{head.group()}: invalid value"
         else:
             safe = "invalid arguments"
         _usage_error(self, safe)
@@ -178,9 +184,15 @@ class _OpeningMode(argparse.Action):
                 parser,
                 f"argument --opening-mode: invalid MODE (choose from {', '.join(OPENING_MODES)})",
             )
-        if not (account_id.isascii() and account_id.isdecimal() and len(account_id) <= 18):
+        digits = account_id.lstrip("0") or "0"
+        if not (
+            account_id.isascii()
+            and account_id.isdecimal()
+            and len(digits) <= len(str(_MAX_ACCOUNT_ID))
+            and int(digits) <= _MAX_ACCOUNT_ID
+        ):
             _usage_error(parser, "argument --opening-mode: ID must be a whole number")
-        setattr(namespace, self.dest, (int(account_id), mode))
+        setattr(namespace, self.dest, (int(digits), mode))
 
 
 def main(argv: list[str] | None = None) -> int:

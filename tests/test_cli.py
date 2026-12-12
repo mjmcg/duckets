@@ -149,6 +149,88 @@ def test_cli_serve_usage_errors_still_exit_2(capsys):
     assert "usage:" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("phrase", ["expected one argument", "expected 2 arguments"])
+@pytest.mark.parametrize("command", [["read-quicken"], ["import-snapshot", "{x}"]])
+def test_cli_usage_error_ignores_trusted_looking_suffix(cli_env, tmp_path, capsys, command, phrase):
+    crafted = str(tmp_path / f"Marmoset Zanzibar {phrase}")
+    argv = [part.format(x="data.csv") for part in command] + [crafted]
+
+    with pytest.raises(SystemExit) as stop:
+        main(argv)
+
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert err.endswith("error: unrecognized arguments\n")
+    for private in (crafted, "Marmoset", "Zanzibar"):
+        assert private not in err
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["read-quicken", "--file"], "argument --file: expected one argument"),
+        (["accounts", "--opening-mode", "1"], "argument --opening-mode: expected 2 arguments"),
+        (["import-snapshot"], "the following arguments are required: file"),
+    ],
+)
+def test_cli_missing_arguments_keep_their_fixed_message(cli_env, capsys, argv, expected):
+    with pytest.raises(SystemExit) as stop:
+        main(argv)
+
+    assert stop.value.code == 2
+    assert capsys.readouterr().err.endswith(f"error: {expected}\n")
+
+
+def test_cli_ambiguous_serve_option_never_echoes_it(capsys, tmp_path):
+    crafted = f"--h={tmp_path}/Marmoset Zanzibar"
+
+    with pytest.raises(SystemExit) as stop:
+        main(["serve", crafted])
+
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert err.endswith("error: invalid arguments\n")
+    for private in (crafted, "Marmoset", "Zanzibar"):
+        assert private not in err
+
+
+def test_cli_opening_mode_accepts_any_int64_id(cli_env, capsys):
+    big = 10**18
+    with _db_session(cli_env) as session:
+        session.add(
+            Account(
+                id=big,
+                name="Test Big",
+                account_type="brokerage",
+                tracking_mode="transactions",
+                source="manual",
+            )
+        )
+        padded = Account(
+            name="Test Padded",
+            account_type="brokerage",
+            tracking_mode="transactions",
+            source="manual",
+        )
+        session.add(padded)
+        session.commit()
+        padded_id = padded.id
+
+    assert main(["accounts", "--opening-mode", str(big), "quicken_lots"]) == 0
+    assert capsys.readouterr().out == f"Account {big}: opening mode quicken_lots.\n"
+    assert main(["accounts", "--opening-mode", f"{'0' * 50}{padded_id}", "quicken_lots"]) == 0
+    assert capsys.readouterr().out == f"Account {padded_id}: opening mode quicken_lots.\n"
+    top = "9223372036854775807"
+    assert main(["accounts", "--opening-mode", top, "quicken_lots"]) == 1
+    assert capsys.readouterr().err == f"No account with id {top}.\n"
+    with pytest.raises(SystemExit) as stop:
+        main(["accounts", "--opening-mode", "9223372036854775808", "quicken_lots"])
+    assert stop.value.code == 2
+    with _db_session(cli_env) as session:
+        assert session.get(Account, big).opening_mode == "quicken_lots"
+        assert session.get(Account, padded_id).opening_mode == "quicken_lots"
+
+
 def test_cli_unexpected_error_prints_class_only(cli_env, tmp_path, capsys, monkeypatch):
     bundle = _distinctive_bundle(tmp_path)
 
