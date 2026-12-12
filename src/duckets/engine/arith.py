@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from decimal import ROUND_HALF_EVEN, Context, Decimal
 
-# rust_decimal keeps 28 significant digits; differences sit far below the 8 places compared.
+# Python's context keeps 28 significant digits; rust_decimal instead caps scale at 28 places.
 CONTEXT = Context(prec=28, rounding=ROUND_HALF_EVEN)
 ZERO = Decimal(0)
 ONE = Decimal(1)
