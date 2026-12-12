@@ -1,0 +1,284 @@
+from datetime import UTC, date, datetime
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import select
+
+from duckets.models.household import Account
+from duckets.models.portfolio import HoldingSnapshot, Price, Security
+from duckets.prices.provider import Quote
+from duckets.prices.service import PricePoint, PriceRefresh, current_price, refresh_prices
+from duckets.settings import Settings
+
+FRIDAY = date(2026, 6, 5)
+SATURDAY = date(2026, 6, 6)
+MONDAY = date(2026, 6, 8)
+
+
+class FakeRegistry:
+    def __init__(self, *, latest: Quote | None = None, history: tuple[Quote, ...] = ()):
+        self.quote = latest
+        self.quotes = history
+        self.latest_requests: list[str] = []
+        self.history_requests: list[tuple[str, date, date]] = []
+
+    def latest(self, symbol: str) -> Quote | None:
+        self.latest_requests.append(symbol)
+        return self.quote
+
+    def history(self, symbol: str, start: date, end: date) -> list[Quote]:
+        self.history_requests.append((symbol, start, end))
+        return list(self.quotes)
+
+
+def _account(session, name="Test account", *, included=True, closed=False):
+    account = Account(
+        name=name,
+        account_type="brokerage",
+        tracking_mode="holdings",
+        is_included=included,
+        is_closed=closed,
+        source="manual",
+    )
+    session.add(account)
+    session.flush()
+    return account
+
+
+def _security(session, symbol, *, quote_symbol=None):
+    security = Security(
+        name="Test fund",
+        symbol=symbol,
+        quote_symbol=quote_symbol,
+        security_type="etf",
+        source="manual",
+    )
+    session.add(security)
+    session.flush()
+    return security
+
+
+def _hold(session, account, security, day=FRIDAY, origin="quicken", quantity="2"):
+    session.add(
+        HoldingSnapshot(
+            account_id=account.id,
+            security_id=security.id if security is not None else None,
+            date=day,
+            quantity=Decimal(quantity),
+            origin=origin,
+        )
+    )
+
+
+def _price(session, security, day, provider):
+    price = Price(security_id=security.id, date=day, provider=provider, close=Decimal("10"))
+    session.add(price)
+    return price
+
+
+@pytest.fixture
+def held_security(session):
+    security = _security(session, "vti")
+    _hold(session, _account(session), security)
+    return security
+
+
+def test_disabled_makes_no_request():
+    class Untouchable:
+        def __getattribute__(self, name):
+            raise AssertionError(f"disabled refresh accessed {name}")
+
+    assert refresh_prices(Untouchable(), Untouchable(), MONDAY, enabled=False) == PriceRefresh(
+        0, [], True
+    )
+
+
+def test_fetches_held_symbols_only(session):
+    open_account = _account(session)
+    other_account = _account(session, "Other test account")
+    excluded = _account(session, "Excluded test account", included=False)
+    closed = _account(session, "Closed test account", closed=True)
+    overridden = _security(session, "vti", quote_symbol="fund")
+    shorted = _security(session, "abc")
+    older_origin = _security(session, "cf")
+    shared = _security(session, "shared")
+    same_quote_symbol = _security(session, "fund")
+    sold = _security(session, "sold")
+    old = _security(session, "old")
+    excluded_only = _security(session, "excluded")
+    closed_only = _security(session, "closed")
+    symbol_less = _security(session, None)
+
+    _hold(session, open_account, shorted, MONDAY, "engine", "-2")
+    _hold(session, open_account, shared, MONDAY, "engine")
+    _hold(session, open_account, sold, FRIDAY, "engine")
+    _hold(session, open_account, sold, MONDAY, "engine", "0.00")
+    _hold(session, open_account, old, FRIDAY, "engine")
+    _hold(session, open_account, None, MONDAY, "engine")
+    _hold(session, open_account, older_origin, FRIDAY, "snapshot")
+    _hold(session, open_account, overridden)
+    _hold(session, other_account, shared, MONDAY)
+    _hold(session, other_account, same_quote_symbol, MONDAY)
+    _hold(session, other_account, symbol_less, MONDAY)
+    _hold(session, excluded, excluded_only, MONDAY)
+    _hold(session, closed, closed_only, MONDAY)
+
+    registry = FakeRegistry()
+    result = refresh_prices(session, registry, MONDAY, enabled=True)
+    assert registry.latest_requests == ["fund", "abc", "cf", "shared", "fund"]
+    assert result.failed == ["abc", "cf", "fund", "shared"]
+    assert result.fetched == 0
+    assert result.skipped_disabled is False
+    assert registry.history_requests == []
+
+
+def test_latest_stored_on_the_quotes_day(session, held_security):
+    session.commit()
+    registry = FakeRegistry(latest=Quote("vti", FRIDAY, Decimal("10"), "yahoo"))
+
+    assert refresh_prices(session, registry, SATURDAY, enabled=True) == PriceRefresh(1, [], False)
+    assert not session.new
+    (price,) = session.scalars(select(Price))
+    assert (price.security_id, price.date, price.provider, price.close) == (
+        held_security.id,
+        FRIDAY,
+        "yahoo",
+        Decimal("10"),
+    )
+    assert price.fetched_at is not None and price.fetched_at.tzinfo == UTC
+    session.rollback()
+    assert session.scalars(select(Price)).first() is None
+
+
+def test_unchanged_close_is_not_counted(session, held_security, monkeypatch):
+    first = datetime(2026, 6, 6, 12, 0, tzinfo=UTC)
+    second = datetime(2026, 6, 6, 12, 15, tzinfo=UTC)
+    times = iter((first, second))
+    monkeypatch.setattr("duckets.prices.service.utcnow", lambda: next(times))
+    registry = FakeRegistry(latest=Quote("vti", FRIDAY, Decimal("10"), "yahoo"))
+
+    assert refresh_prices(session, registry, SATURDAY, enabled=True).fetched == 1
+    assert session.scalars(select(Price.fetched_at)).one() == first
+
+    assert refresh_prices(session, registry, SATURDAY, enabled=True).fetched == 0
+    assert session.scalars(select(Price.fetched_at)).one() == second
+
+
+def test_first_refresh_with_nothing_stored_fetches_no_history(session, held_security):
+    registry = FakeRegistry(latest=Quote("vti", FRIDAY, Decimal("10"), "yahoo"))
+
+    assert refresh_prices(session, registry, MONDAY, enabled=True) == PriceRefresh(1, [], False)
+    assert registry.history_requests == []
+    assert current_price(session, held_security.id, MONDAY) == PricePoint(
+        held_security.id, Decimal("10"), FRIDAY, "yahoo", True
+    )
+
+
+def test_upserts_and_backfills_gaps(session, held_security):
+    start = date(2026, 6, 1)
+    tuesday = date(2026, 6, 2)
+    wednesday = date(2026, 6, 3)
+    thursday = date(2026, 6, 4)
+    _price(session, held_security, start, "quicken")
+    _price(session, held_security, wednesday, "snapshot")
+    registry = FakeRegistry(
+        latest=Quote("vti", MONDAY, Decimal("10"), "yahoo"),
+        history=(
+            Quote("vti", tuesday, Decimal("10"), "finnhub"),
+            Quote("vti", wednesday, Decimal("10"), "finnhub"),
+            Quote("vti", thursday, Decimal("10"), "finnhub"),
+            Quote("vti", FRIDAY, Decimal("10"), "finnhub"),
+        ),
+    )
+
+    assert refresh_prices(session, registry, MONDAY, enabled=True) == PriceRefresh(5, [], False)
+    assert registry.history_requests == [("vti", tuesday, FRIDAY)]
+    first = session.scalars(select(Price).where(Price.date == MONDAY)).one()
+    first_id = first.id
+
+    registry.quote = Quote("vti", MONDAY, Decimal("20"), "yahoo")
+    assert refresh_prices(session, registry, MONDAY, enabled=True) == PriceRefresh(1, [], False)
+    assert registry.history_requests == [("vti", tuesday, FRIDAY)]
+    rows = {(row.date, row.provider): (row.id, row.close) for row in session.scalars(select(Price))}
+    assert set(rows) == {
+        (start, "quicken"),
+        (tuesday, "finnhub"),
+        (wednesday, "snapshot"),
+        (wednesday, "finnhub"),
+        (thursday, "finnhub"),
+        (FRIDAY, "finnhub"),
+        (MONDAY, "yahoo"),
+    }
+    assert rows[MONDAY, "yahoo"] == (first_id, Decimal("20"))
+
+
+def test_no_history_call_when_nothing_is_missing(session, held_security):
+    thursday = date(2026, 6, 4)
+    sunday = date(2026, 6, 7)
+    _price(session, held_security, date(2026, 5, 29), "quicken")
+    _price(session, held_security, thursday, "quicken")
+    _price(session, held_security, FRIDAY, "snapshot")
+    registry = FakeRegistry()
+
+    refresh_prices(session, registry, sunday, enabled=True, history_from=SATURDAY)
+    refresh_prices(session, registry, sunday, enabled=True, history_from=thursday)
+
+    assert registry.latest_requests == ["vti", "vti"]
+    assert registry.history_requests == []
+
+
+def test_falls_back_to_stored_price_and_flags_stale(session, held_security):
+    _price(session, held_security, FRIDAY, "quicken")
+    registry = FakeRegistry()
+
+    assert refresh_prices(session, registry, MONDAY, enabled=True) == PriceRefresh(
+        0, ["vti"], False
+    )
+    assert registry.history_requests == [("vti", MONDAY, MONDAY)]
+    assert current_price(session, held_security.id, MONDAY) == PricePoint(
+        held_security.id, Decimal("10"), FRIDAY, "quicken", True
+    )
+
+
+def test_precedence_on_same_day(session, held_security):
+    security_id = held_security.id
+    assert current_price(session, security_id, SATURDAY) is None
+    thursday = date(2026, 6, 4)
+    _price(session, held_security, thursday, "yahoo")
+    expected_order = ("yahoo", "finnhub", "quicken", "snapshot", "manual", "abc", "xyz")
+    rows = {
+        provider: _price(session, held_security, FRIDAY, provider)
+        for provider in reversed(expected_order)
+    }
+    session.flush()
+    for provider in expected_order:
+        assert current_price(session, security_id, SATURDAY) == PricePoint(
+            security_id, Decimal("10"), FRIDAY, provider, False
+        )
+        session.delete(rows[provider])
+    assert current_price(session, security_id, SATURDAY) == PricePoint(
+        security_id, Decimal("10"), thursday, "yahoo", True
+    )
+
+
+def test_no_registry_fails_every_symbol(session, held_security):
+    account = _account(session)
+    _hold(session, account, _security(session, None, quote_symbol="abc"))
+    _hold(session, account, _security(session, held_security.symbol))
+
+    assert refresh_prices(session, None, MONDAY, enabled=True) == PriceRefresh(
+        0, ["abc", "vti"], False
+    )
+    assert session.scalars(select(Price)).first() is None
+
+
+def test_settings_defaults_and_env(monkeypatch, tmp_path):
+    for name in ("DUCKETS_PRICES_ENABLED", "DUCKETS_FINNHUB_API_KEY", "DUCKETS_TIMEZONE"):
+        monkeypatch.delenv(name, raising=False)
+    defaults = Settings(data_dir=tmp_path)
+    assert defaults.prices_enabled is True
+    assert defaults.finnhub_api_key is None
+    assert defaults.timezone == "America/New_York"
+
+    monkeypatch.setenv("DUCKETS_PRICES_ENABLED", "false")
+    assert Settings(data_dir=tmp_path).prices_enabled is False
