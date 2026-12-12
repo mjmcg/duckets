@@ -1,6 +1,7 @@
 # Ported from Wealthfolio (https://github.com/afadil/wealthfolio),
 # crates/market-data/src/provider/finnhub/mod.rs at commit b756a98, AGPL-3.0. Copyright the
-# Wealthfolio contributors. Modified for Duckets: US tickers and daily close prices only.
+# Wealthfolio contributors. Modified for Duckets: US tickers and daily closes, with distinct
+# errors for missing prices and unavailable candles.
 """Finnhub quotes and daily candles."""
 
 import re
@@ -11,10 +12,13 @@ from urllib.parse import urlencode
 from duckets.prices.provider import (
     _DAY_SECONDS,
     Fetcher,
+    NoData,
+    NotSupported,
     ProviderError,
     Quote,
     _fetch,
     _json_object,
+    _raise_sanitized_error,
     _utc_day,
     _utc_midnight,
     urllib_fetcher,
@@ -46,17 +50,19 @@ class FinnhubProvider:
             self._fetcher,
             "Finnhub",
             f"{_BASE_URL}{path}?{query}",
-            {"X-Finnhub-Token": self._api_key},
+            {"X-Finnhub-Token": self._api_key, "User-Agent": "duckets"},
         )
+        if path == "/stock/candle" and status == 403:
+            raise NotSupported("Finnhub candle access is not available")
         if status != 200:
-            raise ProviderError(f"Finnhub returned HTTP {status}")
+            raise ProviderError("Finnhub request failed")
         return _json_object(body, "Finnhub", parse_float=Decimal)
 
     def latest(self, symbol: str) -> Quote:
         payload = self._request("/quote", symbol)
         close = payload.get("c")
         if close is None or close == 0:
-            raise ProviderError("Finnhub returned no current close")
+            raise NoData("Finnhub returned no current close")
         return self._quote(symbol, payload.get("t"), close)
 
     def history(self, symbol: str, start: date, end: date) -> list[Quote]:
@@ -72,7 +78,10 @@ class FinnhubProvider:
                 ("to", _utc_midnight(end) + _DAY_SECONDS),
             ),
         )
-        if payload.get("s") != "ok":
+        status = payload.get("s")
+        if status == "no_data":
+            raise NoData("Finnhub did not return candle data")
+        if status != "ok":
             raise ProviderError("Finnhub did not return candle data")
         timestamps, closes = payload.get("t"), payload.get("c")
         if not isinstance(timestamps, list) or not isinstance(closes, list):
@@ -85,7 +94,7 @@ class FinnhubProvider:
             if start <= quote.day <= end:
                 quotes.append(quote)
         if not quotes:
-            raise ProviderError("Finnhub candles had no closes in the requested dates")
+            raise NoData("Finnhub candles had no closes in the requested dates")
         return sorted(quotes, key=lambda quote: quote.day)
 
     def _quote(self, symbol: str, timestamp: object, close: object) -> Quote:
@@ -94,5 +103,7 @@ class FinnhubProvider:
         try:
             day = _utc_day(timestamp)
         except (ValueError, OverflowError, OSError):
-            raise ProviderError("Finnhub returned an invalid quote timestamp") from None
-        return Quote(symbol, day, Decimal(close), self.id)
+            pass
+        else:
+            return Quote(symbol, day, Decimal(close), self.id)
+        _raise_sanitized_error("Finnhub returned an invalid quote timestamp")

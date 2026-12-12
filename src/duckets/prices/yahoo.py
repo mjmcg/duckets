@@ -1,6 +1,7 @@
 # Ported from Wealthfolio (https://github.com/afadil/wealthfolio),
 # crates/market-data/src/provider/yahoo/mod.rs at commit b756a98, AGPL-3.0. Copyright the
-# Wealthfolio contributors. Modified for Duckets: chart-only quotes and instance-local auth.
+# Wealthfolio contributors. Modified for Duckets: USD chart-only quotes and instance-local
+# auth with one refresh attempt when rejected.
 """Yahoo Finance daily closes."""
 
 import re
@@ -11,10 +12,13 @@ from urllib.parse import quote, urlencode
 from duckets.prices.provider import (
     _DAY_SECONDS,
     Fetcher,
+    NoData,
+    NotSupported,
     ProviderError,
     Quote,
     _fetch,
     _json_object,
+    _raise_sanitized_error,
     _utc_day,
     _utc_midnight,
     urllib_fetcher,
@@ -42,7 +46,9 @@ class YahooProvider:
             return self._auth
 
         # The cookie endpoint can return a usable cookie even on HTTP 404.
-        _, headers, _ = _fetch(self._fetcher, "Yahoo cookie", "https://fc.yahoo.com", {})
+        _, headers, _ = _fetch(
+            self._fetcher, "Yahoo cookie", "https://fc.yahoo.com", {"User-Agent": _USER_AGENT}
+        )
         cookie = headers.get("set-cookie", "").partition(";")[0].strip()
         if not cookie:
             raise ProviderError("Yahoo did not return a cookie")
@@ -54,11 +60,13 @@ class YahooProvider:
             {"Cookie": cookie, "User-Agent": _USER_AGENT},
         )
         if status != 200:
-            raise ProviderError(f"Yahoo crumb returned HTTP {status}")
+            raise ProviderError("Yahoo crumb request failed")
         try:
             crumb = body.decode("utf-8").strip()
         except UnicodeError:
-            raise ProviderError("Yahoo returned an invalid crumb") from None
+            crumb = None
+        if crumb is None:
+            _raise_sanitized_error("Yahoo returned an invalid crumb")
         if not crumb:
             raise ProviderError("Yahoo did not return a crumb")
         self._auth = (cookie, crumb)
@@ -74,33 +82,47 @@ class YahooProvider:
         if start > end:
             raise ProviderError("Yahoo history start is after end")
 
-        cookie, crumb = self._authenticate()
-        query = urlencode(
-            {
-                "interval": "1d",
-                "period1": _utc_midnight(start),
-                "period2": _utc_midnight(end) + _DAY_SECONDS,
-                "crumb": crumb,
-            }
-        )
-        status, _, body = _fetch(
-            self._fetcher,
-            "Yahoo chart",
-            f"{_QUERY_URL}/v8/finance/chart/{quote(symbol, safe='')}?{query}",
-            {"Cookie": cookie, "User-Agent": _USER_AGENT},
-        )
+        for _ in range(2):
+            cookie, crumb = self._authenticate()
+            query = urlencode(
+                {
+                    "interval": "1d",
+                    "period1": _utc_midnight(start),
+                    "period2": _utc_midnight(end) + _DAY_SECONDS,
+                    "crumb": crumb,
+                }
+            )
+            status, _, body = _fetch(
+                self._fetcher,
+                "Yahoo chart",
+                f"{_QUERY_URL}/v8/finance/chart/{quote(symbol, safe='')}?{query}",
+                {"Cookie": cookie, "User-Agent": _USER_AGENT},
+            )
+            if status not in (401, 403):
+                break
+            self._auth = None
+        else:
+            raise ProviderError("Yahoo chart authentication failed")
+        if status == 404:
+            raise NoData("Yahoo found no chart")
         if status != 200:
-            raise ProviderError(f"Yahoo chart returned HTTP {status}")
+            raise ProviderError("Yahoo chart request failed")
         chart = _json_object(body, "Yahoo chart").get("chart")
         if not isinstance(chart, dict):
             raise ProviderError("Yahoo returned an invalid chart")
-        if chart.get("error") is not None:
+        error = chart.get("error")
+        if isinstance(error, dict) and error.get("code") == "Not Found":
+            raise NoData("Yahoo found no chart")
+        if error is not None:
             raise ProviderError("Yahoo rejected the chart request")
 
         quotes: list[tuple[int, Quote]] = []
         try:
             result = chart["result"][0]
-            offset = result["meta"]["gmtoffset"]
+            meta = result["meta"]
+            if "currency" in meta and meta["currency"] != "USD":
+                raise NotSupported("Yahoo chart currency is not USD")
+            offset = meta["gmtoffset"]
             timestamps = result["timestamp"]
             closes = result["indicators"]["quote"][0]["close"]
             if (
@@ -125,10 +147,12 @@ class YahooProvider:
             OSError,
             DecimalException,
         ):
-            raise ProviderError("Yahoo returned invalid chart data") from None
-        if not quotes:
-            raise ProviderError("Yahoo chart had no closes")
-        return [item for _, item in sorted(quotes, key=lambda row: row[0])]
+            pass
+        else:
+            if not quotes:
+                raise NoData("Yahoo chart had no closes")
+            return [item for _, item in sorted(quotes, key=lambda row: row[0])]
+        _raise_sanitized_error("Yahoo returned invalid chart data")
 
 
 def _close_price(raw: int | float) -> Decimal:

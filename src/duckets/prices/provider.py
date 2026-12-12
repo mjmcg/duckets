@@ -1,6 +1,7 @@
 # Ported from Wealthfolio (https://github.com/afadil/wealthfolio),
 # crates/market-data/src/provider/traits.rs at commit b756a98, AGPL-3.0. Copyright the
-# Wealthfolio contributors. Modified for Duckets: synchronous daily closes and injectable HTTP.
+# Wealthfolio contributors. Modified for Duckets: synchronous daily closes, injectable HTTP,
+# and sanitized errors that distinguish no data from provider failures.
 """Shared interfaces and HTTP transport for daily market prices."""
 
 import json
@@ -9,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal, DecimalException
 from http.client import HTTPException
-from typing import Protocol
+from typing import Never, Protocol
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -27,6 +28,14 @@ class Quote:
 
 class ProviderError(Exception):
     """A provider failure described without credentials or request URLs."""
+
+
+class NoData(ProviderError):
+    """The provider answered but has no prices for the requested symbol or range."""
+
+
+class NotSupported(ProviderError):
+    """The provider cannot serve this request."""
 
 
 class Fetcher(Protocol):
@@ -60,13 +69,23 @@ class PriceProvider(Protocol):
     def history(self, symbol: str, start: date, end: date) -> list[Quote]: ...
 
 
+def _raise_sanitized_error(message: str) -> Never:
+    try:
+        raise ProviderError(message)
+    except ProviderError as error:
+        # Even outside our handlers, Python may chain an exception the caller is handling.
+        error.__context__ = None
+        raise
+
+
 def _fetch(
     fetcher: Fetcher, operation: str, url: str, headers: dict[str, str]
 ) -> tuple[int, dict[str, str], bytes]:
     try:
         return fetcher(url, headers)
     except (OSError, HTTPException, ValueError, ProviderError):
-        raise ProviderError(f"{operation} request failed") from None
+        pass
+    _raise_sanitized_error(f"{operation} request failed")
 
 
 def _json_object(
@@ -75,10 +94,12 @@ def _json_object(
     try:
         payload = json.loads(body, parse_float=parse_float)
     except (ValueError, DecimalException, RecursionError):
-        raise ProviderError(f"{operation} returned invalid JSON") from None
-    if not isinstance(payload, dict):
+        pass
+    else:
+        if isinstance(payload, dict):
+            return payload
         raise ProviderError(f"{operation} returned an invalid response")
-    return payload
+    _raise_sanitized_error(f"{operation} returned invalid JSON")
 
 
 def _utc_midnight(day: date) -> int:

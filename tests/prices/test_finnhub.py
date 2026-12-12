@@ -13,11 +13,15 @@ END = date(2026, 1, 7)
 
 def test_finnhub_latest() -> None:
     from duckets.prices.finnhub import FinnhubProvider
-    from duckets.prices.provider import Quote
+    from duckets.prices.provider import ProviderError, Quote
 
     fetcher = RecordingFetcher()
     provider = FinnhubProvider(TOKEN, fetcher)
     assert provider.latest("ABCX") == Quote("ABCX", END, Decimal("103.25"), "finnhub")
+    fetcher.responses[FINNHUB_QUOTE] = (200, {}, b'{"c":101.25}')
+    with pytest.raises(ProviderError) as failure:
+        provider.latest("ABCX")
+    assert type(failure.value) is ProviderError
 
 
 def test_finnhub_token_in_header_not_url() -> None:
@@ -48,24 +52,59 @@ def test_finnhub_token_in_header_not_url() -> None:
     for url, headers in fetcher.calls:
         assert TOKEN not in url
         assert urlsplit(url).netloc == "finnhub.io"
-        assert headers == {"X-Finnhub-Token": TOKEN}
+        assert headers["X-Finnhub-Token"] == TOKEN
     assert [parse_qs(urlsplit(url).query) for url, _ in fetcher.calls] == [
         {"symbol": ["ABCX"]},
         {"symbol": ["ABCX"], "resolution": ["D"], "from": ["1767571200"], "to": ["1767830400"]},
     ]
 
 
-def test_finnhub_no_data_raises() -> None:
+def test_finnhub_candle_403_is_not_supported() -> None:
     from duckets.prices.finnhub import FinnhubProvider
     from duckets.prices.provider import ProviderError
 
     fetcher = RecordingFetcher()
+    fetcher.serve(CANDLES, "finnhub-forbidden.json", 403)
+    fetcher.serve(FINNHUB_QUOTE, "finnhub-forbidden.json", 403)
     provider = FinnhubProvider(TOKEN, fetcher)
-    for status, fixture in ((200, "finnhub-no-data.json"), (403, "finnhub-forbidden.json")):
-        fetcher.serve(CANDLES, fixture, status)
-        with pytest.raises(ProviderError):
-            provider.history("ABCX", START, END)
-    for body in (b'{"t":1767796200}', b'{"c":0,"o":101.25,"t":1767796200}', b'{"c":101.25}'):
-        fetcher.responses[FINNHUB_QUOTE] = (200, {}, body)
-        with pytest.raises(ProviderError):
-            provider.latest("ABCX")
+    with pytest.raises(ProviderError) as candle_failure:
+        provider.history("ABCX", START, END)
+    assert type(candle_failure.value).__name__ == "NotSupported"
+    with pytest.raises(ProviderError) as quote_failure:
+        provider.latest("ABCX")
+    assert type(quote_failure.value) is ProviderError
+
+
+@pytest.mark.parametrize("fixture", ["finnhub-no-data.json", "finnhub-candles.json"])
+def test_finnhub_no_data_is_no_data(fixture: str) -> None:
+    from duckets.prices.finnhub import FinnhubProvider
+    from duckets.prices.provider import ProviderError
+
+    fetcher = RecordingFetcher()
+    fetcher.serve(CANDLES, fixture)
+    outside_candle_dates = date(2026, 1, 12)
+    with pytest.raises(ProviderError) as failure:
+        FinnhubProvider(TOKEN, fetcher).history("ABCX", outside_candle_dates, outside_candle_dates)
+    assert type(failure.value).__name__ == "NoData"
+
+
+@pytest.mark.parametrize("body", [b'{"t":1767796200}', b'{"c":0,"o":101.25,"t":1767796200}'])
+def test_finnhub_unknown_symbol_latest_is_no_data(body: bytes) -> None:
+    from duckets.prices.finnhub import FinnhubProvider
+    from duckets.prices.provider import ProviderError
+
+    fetcher = RecordingFetcher()
+    fetcher.responses[FINNHUB_QUOTE] = (200, {}, body)
+    with pytest.raises(ProviderError) as failure:
+        FinnhubProvider(TOKEN, fetcher).latest("ABCX")
+    assert type(failure.value).__name__ == "NoData"
+
+
+def test_finnhub_sends_user_agent() -> None:
+    from duckets.prices.finnhub import FinnhubProvider
+
+    fetcher = RecordingFetcher()
+    provider = FinnhubProvider(TOKEN, fetcher)
+    provider.latest("ABCX")
+    provider.history("ABCX", START, END)
+    assert [headers.get("User-Agent") for _, headers in fetcher.calls] == ["duckets"] * 2
