@@ -643,6 +643,107 @@ def test_wal_append_during_copy_still_reads(
     assert appends == 1
 
 
+def test_wal_restart_during_copy_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from duckets.importers.quicken.reader import open_readonly, snapshot_copy
+
+    bundle = build_quicken(tmp_path, SynthQuicken())
+    wal = bundle / "data-wal"
+    copyfile = shutil.copyfile
+    wal_copies = 0
+    query = "SELECT (SELECT value FROM t1), (SELECT value FROM t2)"
+    with closing(sqlite3.connect(bundle / "data")) as writer:
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.executescript(
+            """
+            CREATE TABLE t1(value);
+            CREATE TABLE t2(value);
+            CREATE TABLE t3(value);
+            INSERT INTO t1 VALUES ('t1-0');
+            INSERT INTO t2 VALUES ('t2-0');
+            """
+        )
+        assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+        with writer:
+            writer.execute("UPDATE t1 SET value = 't1-A'")
+        prefix_size = wal.stat().st_size
+        with writer:
+            writer.execute("UPDATE t1 SET value = 't1-B'")
+            writer.execute("UPDATE t2 SET value = 't2-B'")
+        assert writer.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone() == (0, 3, 3)
+        inode = wal.stat().st_ino
+
+        def copy_across_restart(source: Path, target: Path) -> str:
+            nonlocal wal_copies
+            if source != wal:
+                return copyfile(source, target)
+            wal_copies += 1
+            if wal_copies > 1:
+                return copyfile(source, target)
+
+            # Keep A's WAL prefix over B's already-checkpointed pages, then restart in place.
+            with source.open("rb", buffering=0) as original, target.open("wb") as staged:
+                staged.write(original.read(prefix_size))
+                with writer:
+                    writer.execute("UPDATE t1 SET value = 't1-C'")
+                    writer.execute("UPDATE t2 SET value = 't2-C'")
+                    writer.execute("INSERT INTO t3 VALUES (1)")
+                assert wal.stat().st_ino == inode
+                staged.write(original.read())
+            return str(target)
+
+        monkeypatch.setattr(shutil, "copyfile", copy_across_restart)
+        snapshot = snapshot_copy(bundle, tmp_path / "copy")
+        assert writer.execute(query).fetchone() == ("t1-C", "t2-C")
+        with closing(open_readonly(snapshot)) as conn:
+            assert conn.execute(query).fetchone() == ("t1-C", "t2-C")
+    assert wal_copies == 2
+
+
+@pytest.mark.parametrize("short_header", [False, True], ids=["checkpoint-sequence", "short-header"])
+def test_staged_wal_header_mismatch_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short_header: bool
+) -> None:
+    import shutil
+
+    from duckets.importers.quicken.reader import open_readonly, read_quicken, snapshot_copy
+
+    bundle = build_quicken(tmp_path, SynthQuicken(accounts=(SAccount("a1", "Before"),)))
+    wal = bundle / "data-wal"
+    copyfile = shutil.copyfile
+    wal_copies = 0
+    with closing(sqlite3.connect(bundle / "data")) as writer:
+        writer.execute("PRAGMA journal_mode = WAL")
+        with writer:
+            writer.execute("UPDATE ZACCOUNT SET ZNAME = 'In WAL'")
+
+        def copy_with_mismatched_header(source: Path, target: Path) -> str:
+            nonlocal wal_copies
+            copied = copyfile(source, target)
+            if source == wal:
+                wal_copies += 1
+                if wal_copies == 1:
+                    with target.open("r+b") as staged:
+                        if short_header:
+                            staged.truncate(24)
+                        else:
+                            staged.seek(12)
+                            byte = staged.read(1)[0]
+                            staged.seek(12)
+                            staged.write(bytes([byte ^ 1]))
+            return copied
+
+        monkeypatch.setattr(shutil, "copyfile", copy_with_mismatched_header)
+        snapshot = snapshot_copy(bundle, tmp_path / "copy")
+        assert wal_copies == 2
+        with closing(open_readonly(snapshot)) as conn:
+            assert [account.name for account in read_quicken(conn).accounts] == ["In WAL"]
+
+
 @pytest.mark.parametrize(
     "keeps_changing", [False, True], ids=["retry-succeeds", "retries-exhausted"]
 )

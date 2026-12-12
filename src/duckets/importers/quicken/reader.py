@@ -179,17 +179,30 @@ def _split_ratio(numerator: _Number, denominator: _Number) -> Decimal | None:
         return _rounded(top / bottom, Decimal("1e-6"))
 
 
-def _snapshot_state(bundle: Path) -> tuple[tuple[int, int, int, int, int], int | None] | None:
+def _wal_generation(path: Path) -> bytes | None:
+    try:
+        with path.open("rb") as file:
+            header = file.read(32)
+    except FileNotFoundError:
+        return None
+    # The checkpoint sequence and both salts change when SQLite restarts a WAL in place.
+    return header[12:24] if len(header) == 32 else None
+
+
+def _snapshot_state(
+    bundle: Path,
+) -> tuple[tuple[int, int, int, int, int], int | None, bytes | None] | None:
     try:
         info = (bundle / "data").stat()
     except FileNotFoundError:
         return None
     data = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    wal = bundle / "data-wal"
     try:
-        wal_inode = (bundle / "data-wal").stat().st_ino
+        wal_inode = wal.stat().st_ino
     except FileNotFoundError:
-        wal_inode = None
-    return data, wal_inode
+        return data, None, None
+    return data, wal_inode, _wal_generation(wal)
 
 
 def snapshot_copy(bundle: Path, dest_dir: Path) -> Path:
@@ -216,12 +229,13 @@ def _copy_snapshot(bundle: Path, dest_dir: Path) -> Path:
             state = _snapshot_state(bundle)
         if state is None:
             continue
+        _, wal_inode, wal_generation = state
 
         with TemporaryDirectory(dir=dest_dir) as staging:
             staged = Path(staging)
             try:
                 shutil.copyfile(bundle / "data", staged / "data")
-                if state[1] is not None:
+                if wal_inode is not None:
                     shutil.copyfile(bundle / "data-wal", staged / "data-wal")
             except FileNotFoundError:
                 continue
@@ -230,8 +244,9 @@ def _copy_snapshot(bundle: Path, dest_dir: Path) -> Path:
             except FileNotFoundError:
                 pass
 
-            # WAL appends are safe: SQLite ignores a torn or uncommitted tail.
-            if _snapshot_state(bundle) != state:
+            # Appends preserve the generation; a restart can overwrite already-copied frames.
+            staged_generation = _wal_generation(staged / "data-wal")
+            if staged_generation != wal_generation or _snapshot_state(bundle) != state:
                 continue
             with (staged / "data").open("rb") as file:
                 if file.read(len(_SQLITE_HEADER)) != _SQLITE_HEADER:
