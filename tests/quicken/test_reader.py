@@ -1,9 +1,11 @@
 """Exercise the Quicken reader with synthetic bundles only."""
 
 import sqlite3
+import traceback
 from contextlib import closing
 from datetime import date
 from decimal import Decimal
+from os import stat_result
 from pathlib import Path
 
 import pytest
@@ -35,10 +37,32 @@ def test_qdec_rounds_float_noise() -> None:
     assert qdec("2.50") == Decimal("2.5")
     assert str(qdec(10.0)) == "10"
     assert str(qdec(1500.0)) == "1500"
-    assert str(qdec(1e-9)) == "0.000000001"
+    assert format(qdec(1e-9), "f") == "0.000000001"
     assert str(qdec("-0.0000000005")) == "0"
     assert qdec("0.0000000015") == Decimal("0.000000002")
     assert qdec("123456789012345678901234567890.5") == Decimal("123456789012345678901234567890.5")
+
+
+def test_qdec_uses_float_repr_for_half_even_tie() -> None:
+    from duckets.importers.quicken.reader import qdec
+
+    assert qdec(2.5e-9) == Decimal("0.000000002")
+
+
+def test_qdec_returns_plain_decimal() -> None:
+    from duckets.importers.quicken.reader import qdec
+
+    result = qdec(1e-9)
+    assert type(result) is Decimal
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_qdec_rejects_nonfinite_float(value: float) -> None:
+    from duckets.importers.quicken.reader import QuickenError, qdec
+
+    with pytest.raises(QuickenError) as error:
+        qdec(value)
+    assert str(error.value) == "This isn't a Quicken file."
 
 
 def test_qdate_is_the_utc_date() -> None:
@@ -107,6 +131,66 @@ def test_not_a_quicken_file(tmp_path: Path) -> None:
     assert str(error.value) == "This isn't a Quicken file."
 
 
+def test_missing_entity_is_not_a_quicken_file(tmp_path: Path) -> None:
+    from duckets.importers.quicken.reader import QuickenError, read_quicken
+
+    bundle = build_quicken(tmp_path, SynthQuicken())
+    with closing(sqlite3.connect(bundle / "data")) as conn:
+        conn.execute("DELETE FROM Z_PRIMARYKEY WHERE Z_NAME = 'LotAssignment'")
+        with pytest.raises(QuickenError) as error:
+            read_quicken(conn)
+
+    assert str(error.value) == "This isn't a Quicken file."
+    assert error.value.__cause__ is error.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        pytest.param("copy-permission", "Could not read the Quicken file.", id="copy-permission"),
+        pytest.param("stat-permission", "Could not read the Quicken file.", id="stat-permission"),
+        pytest.param(
+            "disappeared-copy-source",
+            "Quicken's file changed while it was being copied. Read again.",
+            id="disappeared-copy-source",
+        ),
+    ],
+)
+def test_errors_carry_no_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, message: str
+) -> None:
+    import shutil
+
+    from duckets.importers.quicken.reader import QuickenError, snapshot_copy
+
+    bundle = build_quicken(tmp_path, SynthQuicken(), name="Private Bundle")
+    original = bundle / "data"
+    if failure == "stat-permission":
+        stat = Path.stat
+
+        def stat_denied(path: Path, **kwargs: bool) -> stat_result:
+            if path == original:
+                raise PermissionError(f"Denied: {path}")
+            return stat(path, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", stat_denied)
+    else:
+
+        def copy_failed(source: Path, target: Path) -> str:
+            if failure == "disappeared-copy-source":
+                raise FileNotFoundError(f"Disappeared: {source}")
+            raise PermissionError(f"Denied: {source}")
+
+        monkeypatch.setattr(shutil, "copyfile", copy_failed)
+
+    with pytest.raises(QuickenError) as error:
+        snapshot_copy(bundle, tmp_path / "copy")
+
+    assert str(error.value) == message
+    assert str(bundle) not in "".join(traceback.format_exception(error.value))
+    assert error.value.__cause__ is error.value.__context__ is None
+
+
 def test_original_not_modified(tmp_path: Path) -> None:
     from duckets.importers.quicken.reader import open_readonly, read_quicken, snapshot_copy
 
@@ -131,22 +215,28 @@ def test_reads_live_rows_only(tmp_path: Path) -> None:
             accounts=(
                 SAccount("a1", "Checking", institution="Old Bank"),
                 SAccount("a2", "Old Account"),
+                SAccount("wrong-entity", "Other Account"),
             ),
             securities=(
                 SSecurity("s1", "Fund", ids=(("CUSIP", "OLD-ID"),)),
                 SSecurity("s2", "Old Fund"),
             ),
-            quotes=(SQuote("s1", day, 10.0), SQuote("s2", day, 20.0)),
-            splits=(SSplit("s1", day, 2.0, 1.0), SSplit("s2", day, 2.0, 1.0)),
+            quotes=(SQuote("s1", day, 10.0), SQuote("s2", day, 20.0), SQuote("s1", day, 30.0)),
+            splits=(
+                SSplit("s1", day, 2.0, 1.0),
+                SSplit("s2", day, 2.0, 1.0),
+                SSplit("s1", day, 3.0, 1.0),
+            ),
             positions=(
                 SPosition("p1", "a1", "s1"),
                 SPosition("p2", "a1", "s2"),
                 SPosition("p3", "a2", "s1"),
+                SPosition("p4", "a1", "s1"),
             ),
             transactions=(
                 STxn("buy", "a1", 2, day, position="p1"),
                 STxn("sell", "a1", 3, day, position="p1"),
-                STxn("deleted", "a1", 1, day, deleted=True),
+                STxn("deleted", "a1", 2, day, position="p1"),
                 STxn("scheduled", "a1", 1, day, scheduled=True),
                 STxn("orphan", "a1", 1, day),
                 STxn("dead-account", "a2", 1, day),
@@ -161,6 +251,7 @@ def test_reads_live_rows_only(tmp_path: Path) -> None:
                 SLot("l1", "p1", day, 2.0, 20.0, 1.0, 10.0),
                 SLot("l2", "p2", day, 2.0, 40.0, 2.0, 40.0),
                 SLot("l3", "p3", day, 2.0, 20.0, 2.0, 20.0),
+                SLot("l4", "p1", day, 2.0, 20.0, 2.0, 20.0),
             ),
             lot_assignments=(
                 SLotAssignment("good", "buy", "sell", 1.0),
@@ -168,6 +259,7 @@ def test_reads_live_rows_only(tmp_path: Path) -> None:
                 SLotAssignment("scheduled-dest", "buy", "scheduled", 1.0),
                 SLotAssignment("orphan-source", "orphan", "sell", 1.0),
                 SLotAssignment("dead-account-dest", "buy", "dead-account", 1.0),
+                SLotAssignment("deleted-assignment", "buy", "sell", 2.0),
             ),
         ),
     )
@@ -176,10 +268,18 @@ def test_reads_live_rows_only(tmp_path: Path) -> None:
             conn.executescript(
                 """
                 UPDATE ZTRANSACTION SET ZACCOUNT = NULL WHERE ZGUID = 'orphan';
+                UPDATE ZTRANSACTION SET ZDELETIONCOUNT = 1 WHERE ZGUID = 'deleted';
                 UPDATE ZACCOUNT SET ZDELETIONCOUNT = 1 WHERE ZGUID = 'a2';
+                UPDATE ZACCOUNT SET Z_ENT = (SELECT Z_ENT FROM Z_PRIMARYKEY WHERE Z_NAME = 'Lot')
+                    WHERE ZGUID = 'wrong-entity';
                 UPDATE ZFINANCIALINSTITUTION SET ZDELETIONCOUNT = 1;
                 UPDATE ZSECURITY SET ZDELETIONCOUNT = 1 WHERE ZGUID = 's2';
                 UPDATE ZSECURITYID SET ZDELETIONCOUNT = 1;
+                UPDATE ZSECURITYQUOTE SET ZDELETIONCOUNT = 1 WHERE ZCLOSINGPRICE = 30;
+                UPDATE ZSECURITYSPLIT SET ZDELETIONCOUNT = 1 WHERE ZNUMERATOR = 3;
+                UPDATE ZPOSITION SET ZDELETIONCOUNT = 1 WHERE ZGUID = 'p4';
+                UPDATE ZLOT SET ZDELETIONCOUNT = 1 WHERE ZGUID = 'l4';
+                UPDATE ZLOTASSIGNMENT SET ZDELETIONCOUNT = 1 WHERE ZGUID = 'deleted-assignment';
                 UPDATE ZCASHFLOWTRANSACTIONENTRY SET ZDELETIONCOUNT = 1
                     WHERE ZGUID = 'deleted-entry-entry';
                 """
@@ -448,31 +548,145 @@ def test_read_quicken_fields(tmp_path: Path) -> None:
     assert data.accounts[1].closed is False
 
 
-def test_snapshot_rejects_checkpoint_during_copy(
+def test_reprs_carry_no_household_data(tmp_path: Path) -> None:
+    from duckets.importers.quicken.reader import read_quicken
+
+    day = date(2024, 1, 2)
+    spec = SynthQuicken(
+        accounts=(
+            SAccount(
+                "guid-account",
+                "Privacy Account",
+                account_number="fake-number",
+                institution="Privacy Bank",
+                cost_basis={"STOCK": 42},
+            ),
+        ),
+        securities=(
+            SSecurity(
+                "guid-security",
+                "Privacy Fund",
+                "fund",
+                cost_basis=43,
+                ids=(("QCSSYMBOL", "quote-fund"), ("CUSIP", "fake-cusip")),
+            ),
+        ),
+        quotes=(SQuote("guid-security", day, 110.0),),
+        splits=(SSplit("guid-security", day, 2.5, 1.0),),
+        positions=(SPosition("guid-position", "guid-account", "guid-security", 44),),
+        transactions=(
+            STxn(
+                "guid-buy",
+                "guid-account",
+                2,
+                day,
+                220.0,
+                5.5,
+                "guid-position",
+                330.0,
+                6.5,
+                note="Privacy Note",
+                numerator=3.5,
+                denominator=1.0,
+            ),
+            STxn("guid-sell", "guid-account", 3, day, position="guid-position"),
+        ),
+        lots=(SLot("guid-lot", "guid-position", day, 7.5, 440.0, 8.5, 550.0),),
+        lot_assignments=(SLotAssignment("guid-assignment", "guid-buy", "guid-sell", 9.5),),
+    )
+    bundle = build_quicken(tmp_path, spec)
+    with closing(sqlite3.connect(bundle / "data")) as conn:
+        rendered = repr(read_quicken(conn))
+
+    private = (
+        "guid-account", "guid-security", "guid-position", "guid-buy", "guid-sell",
+        "guid-lot", "guid-assignment", "Privacy Account", "fake-number", "Privacy Bank",
+        "Privacy Fund", "'fund'", "quote-fund", "fake-cusip", "Privacy Note",
+        "cost_basis=", "'110'", "'2.5'", "'220'", "'5.5'", "'330'", "'6.5'", "'3.5'",
+        "'7.5'", "'440'", "'8.5'", "'550'", "'9.5'",
+    )  # fmt: skip
+    assert [value for value in private if value in rendered] == []
+
+
+def test_wal_append_during_copy_still_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import shutil
 
-    from duckets.importers.quicken.reader import QuickenError, snapshot_copy
+    from duckets.importers.quicken.reader import open_readonly, read_quicken, snapshot_copy
+
+    bundle = build_quicken(tmp_path, SynthQuicken(accounts=(SAccount("a1", "Before"),)))
+    source_db = bundle / "data"
+    copyfile = shutil.copyfile
+    appends = 0
+    with closing(sqlite3.connect(source_db)) as writer:
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("UPDATE ZACCOUNT SET ZNAME = 'In WAL'")
+        writer.commit()
+        with closing(sqlite3.connect(source_db)) as appender:
+
+            def copy_then_append(source: Path, target: Path) -> str:
+                nonlocal appends
+                copied = copyfile(source, target)
+                if source == source_db:
+                    with appender:
+                        appender.execute("UPDATE ZACCOUNT SET ZNAME = 'Committed during copy'")
+                    appends += 1
+                return copied
+
+            monkeypatch.setattr(shutil, "copyfile", copy_then_append)
+            snapshot = snapshot_copy(bundle, tmp_path / "copy")
+            with closing(open_readonly(snapshot)) as conn:
+                assert [account.name for account in read_quicken(conn).accounts] == [
+                    "Committed during copy"
+                ]
+    assert appends == 1
+
+
+@pytest.mark.parametrize(
+    "keeps_changing", [False, True], ids=["retry-succeeds", "retries-exhausted"]
+)
+def test_snapshot_retries_checkpoint_during_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keeps_changing: bool
+) -> None:
+    import shutil
+
+    from duckets.importers.quicken.reader import (
+        QuickenError,
+        open_readonly,
+        read_quicken,
+        snapshot_copy,
+    )
 
     bundle = build_quicken(tmp_path, SynthQuicken(accounts=(SAccount("a1", "Before"),)))
     dest = tmp_path / "copy"
     copyfile = shutil.copyfile
+    attempts = 0
     with closing(sqlite3.connect(bundle / "data")) as writer:
         writer.execute("PRAGMA journal_mode = WAL")
-        writer.execute("UPDATE ZACCOUNT SET ZNAME = 'After'")
-        writer.commit()
 
         def copy_then_checkpoint(source: Path, target: Path) -> str:
+            nonlocal attempts
             copied = copyfile(source, target)
             if source == bundle / "data":
-                assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+                attempts += 1
+                if attempts == 1 or keeps_changing:
+                    with writer:
+                        writer.execute("UPDATE ZACCOUNT SET ZNAME = ZNAME || 'x'")
+                    assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
             return copied
 
         monkeypatch.setattr(shutil, "copyfile", copy_then_checkpoint)
-        with pytest.raises(QuickenError, match="changed while it was being copied"):
-            snapshot_copy(bundle, dest)
-    assert not (dest / "data").exists()
+        if keeps_changing:
+            with pytest.raises(QuickenError, match="changed while it was being copied"):
+                snapshot_copy(bundle, dest)
+            assert attempts == 4  # The initial copy plus three retries.
+            assert not list(dest.iterdir())
+        else:
+            snapshot = snapshot_copy(bundle, dest)
+            assert attempts == 2
+            with closing(open_readonly(snapshot)) as conn:
+                assert [account.name for account in read_quicken(conn).accounts] == ["Beforex"]
 
 
 @pytest.mark.parametrize("inside_bundle", [True, False], ids=["inside-bundle", "stale-sidecar"])

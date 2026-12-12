@@ -3,7 +3,7 @@
 import shutil
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from os.path import lexists
@@ -44,67 +44,67 @@ class QuickenEncrypted(QuickenError):
 @dataclass(frozen=True)
 class QAccount:
     pk: int
-    guid: str
-    name: str
+    guid: str = field(repr=False)
+    name: str = field(repr=False)
     type_name: str
     currency: str
     closed: bool
-    account_number: str | None
-    institution: str | None
-    cost_basis: dict[str, int]
+    account_number: str | None = field(repr=False)
+    institution: str | None = field(repr=False)
+    cost_basis: dict[str, int] = field(repr=False)
 
 
 @dataclass(frozen=True)
 class QSecurity:
     pk: int
-    guid: str
-    name: str
-    ticker: str | None
-    quote_symbol: str | None
-    cusip: str | None
+    guid: str = field(repr=False)
+    name: str = field(repr=False)
+    ticker: str | None = field(repr=False)
+    quote_symbol: str | None = field(repr=False)
+    cusip: str | None = field(repr=False)
     type_code: int
-    cost_basis: int | None
+    cost_basis: int | None = field(repr=False)
 
 
 @dataclass(frozen=True)
 class QQuote:
     security_pk: int
     day: date | None
-    close: Decimal | None
+    close: Decimal | None = field(repr=False)
 
 
 @dataclass(frozen=True)
 class QSplit:
     security_pk: int
     day: date | None
-    ratio: Decimal | None
+    ratio: Decimal | None = field(repr=False)
 
 
 @dataclass(frozen=True)
 class QPosition:
     pk: int
-    guid: str
+    guid: str = field(repr=False)
     account_pk: int
     security_pk: int
-    cost_basis: int | None
+    cost_basis: int | None = field(repr=False)
 
 
 @dataclass(frozen=True)
 class QTransaction:
     pk: int
-    guid: str
+    guid: str = field(repr=False)
     kind: _Kind
     account_pk: int
     position_pk: int | None
     ztype: int
     day: date | None
-    amount: Decimal | None
-    units: Decimal | None
-    cost_basis: Decimal | None
-    commission: Decimal | None
+    amount: Decimal | None = field(repr=False)
+    units: Decimal | None = field(repr=False)
+    cost_basis: Decimal | None = field(repr=False)
+    commission: Decimal | None = field(repr=False)
     acquired: date | None
-    ratio: Decimal | None
-    note: str | None
+    ratio: Decimal | None = field(repr=False)
+    note: str | None = field(repr=False)
     target_account_pk: int | None
     send_account_pk: int | None
     transfer_partner_pk: int | None
@@ -113,21 +113,21 @@ class QTransaction:
 @dataclass(frozen=True)
 class QLot:
     pk: int
-    guid: str
+    guid: str = field(repr=False)
     position_pk: int
     acquired: date | None
-    initial_units: Decimal | None
-    initial_cost: Decimal | None
-    latest_units: Decimal | None
-    latest_cost: Decimal | None
+    initial_units: Decimal | None = field(repr=False)
+    initial_cost: Decimal | None = field(repr=False)
+    latest_units: Decimal | None = field(repr=False)
+    latest_cost: Decimal | None = field(repr=False)
 
 
 @dataclass(frozen=True)
 class QLotAssignment:
-    guid: str
+    guid: str = field(repr=False)
     source_txn_pk: int
     dest_txn_pk: int
-    units: Decimal | None
+    units: Decimal | None = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -142,13 +142,6 @@ class QuickenData:
     lot_assignments: tuple[QLotAssignment, ...]
 
 
-class _FixedPointDecimal(Decimal):
-    """Keep small values in fixed-point notation when converted to text."""
-
-    def __str__(self) -> str:
-        return format(self, "f")
-
-
 def _rounded(value: Decimal, quantum: Decimal) -> Decimal:
     with localcontext() as ctx:
         # Allow every integer digit, the fractional places, and a possible rounding carry.
@@ -156,14 +149,17 @@ def _rounded(value: Decimal, quantum: Decimal) -> Decimal:
         rounded = value.quantize(quantum, rounding=ROUND_HALF_EVEN)
     if not rounded:
         return Decimal(0)
-    return _FixedPointDecimal(format(rounded, "f").rstrip("0").rstrip("."))
+    return Decimal(format(rounded, "f").rstrip("0").rstrip("."))
 
 
 def qdec(value: _Number) -> Decimal | None:
-    """Round a SQLite number to at most nine fractional places."""
+    """Round a SQLite number to nine fractional places; use format(value, "f") for fixed point."""
     if value is None:
         return None
-    return _rounded(Decimal(repr(value) if isinstance(value, float) else value), Decimal("1e-9"))
+    number = Decimal(repr(value) if isinstance(value, float) else value)
+    if not number.is_finite():
+        raise QuickenError("This isn't a Quicken file.")
+    return _rounded(number, Decimal("1e-9"))
 
 
 def qdate(seconds: float | int | None) -> date | None:
@@ -183,21 +179,31 @@ def _split_ratio(numerator: _Number, denominator: _Number) -> Decimal | None:
         return _rounded(top / bottom, Decimal("1e-6"))
 
 
-def _snapshot_state(bundle: Path) -> dict[str, tuple[int, int, int, int, int]]:
-    state = {}
-    for name in _SNAPSHOT_FILES:
-        try:
-            info = (bundle / name).stat()
-        except FileNotFoundError:
-            continue
-        state[name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-    return state
+def _snapshot_state(bundle: Path) -> tuple[tuple[int, int, int, int, int], int | None] | None:
+    try:
+        info = (bundle / "data").stat()
+    except FileNotFoundError:
+        return None
+    data = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    try:
+        wal_inode = (bundle / "data-wal").stat().st_ino
+    except FileNotFoundError:
+        wal_inode = None
+    return data, wal_inode
 
 
 def snapshot_copy(bundle: Path, dest_dir: Path) -> Path:
     """Copy the store and sidecars into a fresh snapshot directory outside the bundle."""
+    try:
+        return _copy_snapshot(bundle, dest_dir)
+    except OSError:
+        pass
+    raise QuickenError("Could not read the Quicken file.") from None
+
+
+def _copy_snapshot(bundle: Path, dest_dir: Path) -> Path:
     state = _snapshot_state(bundle)
-    if "data" not in state:
+    if state is None:
         raise QuickenNotFound(f"Quicken data file not found: {bundle / 'data'}")
     if dest_dir.resolve().is_relative_to(bundle.resolve()) or any(
         lexists(dest_dir / name) for name in _SNAPSHOT_FILES
@@ -205,26 +211,39 @@ def snapshot_copy(bundle: Path, dest_dir: Path) -> Path:
         raise QuickenError("Choose a fresh snapshot directory outside the Quicken bundle.")
 
     dest_dir.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=dest_dir) as staging:
-        staged = Path(staging)
-        try:
-            for name in state:
-                shutil.copyfile(bundle / name, staged / name)
-        except FileNotFoundError as error:
-            raise QuickenError(_COPY_CHANGED) from error
-        if _snapshot_state(bundle) != state:
-            raise QuickenError(_COPY_CHANGED)
+    for attempt in range(4):  # Initial copy plus up to three retries.
+        if attempt:
+            state = _snapshot_state(bundle)
+        if state is None:
+            continue
 
-        with (staged / "data").open("rb") as file:
-            if file.read(len(_SQLITE_HEADER)) != _SQLITE_HEADER:
-                raise QuickenEncrypted(
-                    "Quicken's file is locked while Quicken is closed. "
-                    "Open Quicken, then read again."
-                )
-        for name in state:
-            (staged / name).replace(dest_dir / name)
+        with TemporaryDirectory(dir=dest_dir) as staging:
+            staged = Path(staging)
+            try:
+                shutil.copyfile(bundle / "data", staged / "data")
+                if state[1] is not None:
+                    shutil.copyfile(bundle / "data-wal", staged / "data-wal")
+            except FileNotFoundError:
+                continue
+            try:
+                shutil.copyfile(bundle / "data-shm", staged / "data-shm")
+            except FileNotFoundError:
+                pass
 
-    return dest_dir / "data"
+            # WAL appends are safe: SQLite ignores a torn or uncommitted tail.
+            if _snapshot_state(bundle) != state:
+                continue
+            with (staged / "data").open("rb") as file:
+                if file.read(len(_SQLITE_HEADER)) != _SQLITE_HEADER:
+                    raise QuickenEncrypted(
+                        "Quicken's file is locked while Quicken is closed. "
+                        "Open Quicken, then read again."
+                    )
+            for path in staged.iterdir():
+                path.replace(dest_dir / path.name)
+            return dest_dir / "data"
+
+    raise QuickenError(_COPY_CHANGED) from None
 
 
 def open_readonly(path: Path) -> sqlite3.Connection:
@@ -388,7 +407,11 @@ def read_quicken(conn: sqlite3.Connection) -> QuickenData:
         ).fetchone()
         if account_table is None:
             raise QuickenError("This isn't a Quicken file.")
-        return _read_records(cursor, entity_numbers(conn))
+        try:
+            return _read_records(cursor, entity_numbers(conn))
+        except KeyError:
+            pass
+    raise QuickenError("This isn't a Quicken file.") from None
 
 
 def _read_records(cursor: sqlite3.Cursor, entities: dict[str, int]) -> QuickenData:
