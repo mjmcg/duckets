@@ -56,6 +56,7 @@ def test_foreign_keys_enforced_in_every_transaction(session, engine):
             with pytest.raises(IntegrityError, match="FOREIGN KEY constraint failed"):
                 session.flush()
             session.rollback()
+            session.connection()  # Start an empty physical transaction.
             session.commit()
 
 
