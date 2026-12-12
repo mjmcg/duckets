@@ -1,0 +1,477 @@
+"""Read a copied Quicken for Mac Core Data store without modifying it."""
+
+import shutil
+import sqlite3
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import date, timedelta
+from decimal import ROUND_HALF_EVEN, Decimal, localcontext
+from os.path import lexists
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Literal
+
+_EPOCH = date(2001, 1, 1)
+_SQLITE_HEADER = b"SQLite format 3\x00"
+_SNAPSHOT_FILES = ("data", "data-wal", "data-shm")
+_COPY_CHANGED = "Quicken's file changed while it was being copied. Read again."
+_COST_BASIS_SUFFIXES = (
+    "STOCK",
+    "MUTUALFUND",
+    "ETF",
+    "DEBT",
+    "OPTION",
+    "OTHER",
+    "COMMODITY",
+    "CRYPTO",
+)
+_Number = float | int | str | None
+_Kind = Literal["cashflow", "investment"]
+
+
+class QuickenError(Exception):
+    """A Quicken file could not be read."""
+
+
+class QuickenNotFound(QuickenError):
+    """The bundle's data file is missing."""
+
+
+class QuickenEncrypted(QuickenError):
+    """The bundle's data file is not unlocked SQLite."""
+
+
+@dataclass(frozen=True)
+class QAccount:
+    pk: int
+    guid: str
+    name: str
+    type_name: str
+    currency: str
+    closed: bool
+    account_number: str | None
+    institution: str | None
+    cost_basis: dict[str, int]
+
+
+@dataclass(frozen=True)
+class QSecurity:
+    pk: int
+    guid: str
+    name: str
+    ticker: str | None
+    quote_symbol: str | None
+    cusip: str | None
+    type_code: int
+    cost_basis: int | None
+
+
+@dataclass(frozen=True)
+class QQuote:
+    security_pk: int
+    day: date | None
+    close: Decimal | None
+
+
+@dataclass(frozen=True)
+class QSplit:
+    security_pk: int
+    day: date | None
+    ratio: Decimal | None
+
+
+@dataclass(frozen=True)
+class QPosition:
+    pk: int
+    guid: str
+    account_pk: int
+    security_pk: int
+    cost_basis: int | None
+
+
+@dataclass(frozen=True)
+class QTransaction:
+    pk: int
+    guid: str
+    kind: _Kind
+    account_pk: int
+    position_pk: int | None
+    ztype: int
+    day: date | None
+    amount: Decimal | None
+    units: Decimal | None
+    cost_basis: Decimal | None
+    commission: Decimal | None
+    acquired: date | None
+    ratio: Decimal | None
+    note: str | None
+    target_account_pk: int | None
+    send_account_pk: int | None
+    transfer_partner_pk: int | None
+
+
+@dataclass(frozen=True)
+class QLot:
+    pk: int
+    guid: str
+    position_pk: int
+    acquired: date | None
+    initial_units: Decimal | None
+    initial_cost: Decimal | None
+    latest_units: Decimal | None
+    latest_cost: Decimal | None
+
+
+@dataclass(frozen=True)
+class QLotAssignment:
+    guid: str
+    source_txn_pk: int
+    dest_txn_pk: int
+    units: Decimal | None
+
+
+@dataclass(frozen=True)
+class QuickenData:
+    accounts: tuple[QAccount, ...]
+    securities: tuple[QSecurity, ...]
+    quotes: tuple[QQuote, ...]
+    splits: tuple[QSplit, ...]
+    positions: tuple[QPosition, ...]
+    transactions: tuple[QTransaction, ...]
+    lots: tuple[QLot, ...]
+    lot_assignments: tuple[QLotAssignment, ...]
+
+
+class _FixedPointDecimal(Decimal):
+    """Keep small values in fixed-point notation when converted to text."""
+
+    def __str__(self) -> str:
+        return format(self, "f")
+
+
+def _rounded(value: Decimal, quantum: Decimal) -> Decimal:
+    with localcontext() as ctx:
+        # Allow every integer digit, the fractional places, and a possible rounding carry.
+        ctx.prec = max(1, value.adjusted() - quantum.adjusted() + 2)
+        rounded = value.quantize(quantum, rounding=ROUND_HALF_EVEN)
+    if not rounded:
+        return Decimal(0)
+    return _FixedPointDecimal(format(rounded, "f").rstrip("0").rstrip("."))
+
+
+def qdec(value: _Number) -> Decimal | None:
+    """Round a SQLite number to at most nine fractional places."""
+    if value is None:
+        return None
+    return _rounded(Decimal(repr(value) if isinstance(value, float) else value), Decimal("1e-9"))
+
+
+def qdate(seconds: float | int | None) -> date | None:
+    """Return the UTC day of a Core Data timestamp."""
+    if seconds is None:
+        return None
+    return _EPOCH + timedelta(days=seconds // 86400)
+
+
+def _split_ratio(numerator: _Number, denominator: _Number) -> Decimal | None:
+    top, bottom = qdec(numerator), qdec(denominator)
+    if top is None or not bottom:
+        return None
+    with localcontext() as ctx:
+        # Retain enough guard digits that division cannot create a six-place rounding tie.
+        ctx.prec = len(top.as_tuple().digits) + len(bottom.as_tuple().digits) + 18
+        return _rounded(top / bottom, Decimal("1e-6"))
+
+
+def _snapshot_state(bundle: Path) -> dict[str, tuple[int, int, int, int, int]]:
+    state = {}
+    for name in _SNAPSHOT_FILES:
+        try:
+            info = (bundle / name).stat()
+        except FileNotFoundError:
+            continue
+        state[name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return state
+
+
+def snapshot_copy(bundle: Path, dest_dir: Path) -> Path:
+    """Copy the store and sidecars into a fresh snapshot directory outside the bundle."""
+    state = _snapshot_state(bundle)
+    if "data" not in state:
+        raise QuickenNotFound(f"Quicken data file not found: {bundle / 'data'}")
+    if dest_dir.resolve().is_relative_to(bundle.resolve()) or any(
+        lexists(dest_dir / name) for name in _SNAPSHOT_FILES
+    ):
+        raise QuickenError("Choose a fresh snapshot directory outside the Quicken bundle.")
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=dest_dir) as staging:
+        staged = Path(staging)
+        try:
+            for name in state:
+                shutil.copyfile(bundle / name, staged / name)
+        except FileNotFoundError as error:
+            raise QuickenError(_COPY_CHANGED) from error
+        if _snapshot_state(bundle) != state:
+            raise QuickenError(_COPY_CHANGED)
+
+        with (staged / "data").open("rb") as file:
+            if file.read(len(_SQLITE_HEADER)) != _SQLITE_HEADER:
+                raise QuickenEncrypted(
+                    "Quicken's file is locked while Quicken is closed. "
+                    "Open Quicken, then read again."
+                )
+        for name in state:
+            (staged / name).replace(dest_dir / name)
+
+    return dest_dir / "data"
+
+
+def open_readonly(path: Path) -> sqlite3.Connection:
+    """Open the snapshot, not the original Quicken store."""
+    return sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)
+
+
+def entity_numbers(conn: sqlite3.Connection) -> dict[str, int]:
+    """Resolve the entity numbers in this store's Core Data model."""
+    with closing(conn.cursor()) as cursor:
+        cursor.row_factory = None
+        return dict(cursor.execute("SELECT Z_NAME, Z_ENT FROM Z_PRIMARYKEY"))
+
+
+def _accounts(cursor: sqlite3.Cursor, entities: dict[str, int]) -> tuple[QAccount, ...]:
+    basis_columns = ", ".join(f"a.ZCOSTBASISALGORITHM{suffix}" for suffix in _COST_BASIS_SUFFIXES)
+    rows = cursor.execute(
+        f"""
+        SELECT a.Z_PK, a.ZGUID, a.ZNAME, a.ZTYPENAME, a.ZCURRENCY, a.ZCLOSED,
+               a.ZONLINEBANKINGACCOUNTNUMBER, i.ZNAME, {basis_columns}
+        FROM ZACCOUNT AS a
+        LEFT JOIN ZFINANCIALINSTITUTION AS i ON i.Z_PK = a.ZFINANCIALINSTITUTION
+            AND i.Z_ENT = ? AND COALESCE(i.ZDELETIONCOUNT, 0) = 0
+        WHERE a.Z_ENT = ? AND COALESCE(a.ZDELETIONCOUNT, 0) = 0
+        ORDER BY a.Z_PK
+        """,
+        (entities["FinancialInstitution"], entities["Account"]),
+    )
+    return tuple(
+        QAccount(
+            pk,
+            guid,
+            name,
+            type_name,
+            currency,
+            bool(closed),
+            account_number,
+            institution,
+            {
+                suffix: code
+                for suffix, code in zip(_COST_BASIS_SUFFIXES, basis, strict=True)
+                if code is not None
+            },
+        )
+        for pk, guid, name, type_name, currency, closed, account_number, institution, *basis in rows
+    )
+
+
+def _securities(cursor: sqlite3.Cursor, entities: dict[str, int]) -> tuple[QSecurity, ...]:
+    rows = cursor.execute(
+        """
+        SELECT s.Z_PK, s.ZGUID, s.ZNAME, s.ZTICKER,
+               MAX(CASE WHEN i.ZUNIQUEIDTYPE = 'QCSSYMBOL' THEN i.ZUNIQUEID END),
+               MAX(CASE WHEN i.ZUNIQUEIDTYPE = 'CUSIP' THEN i.ZUNIQUEID END),
+               s.ZTYPE, s.ZCOSTBASISALGORITHM
+        FROM ZSECURITY AS s
+        LEFT JOIN ZSECURITYID AS i ON i.ZSECURITY = s.Z_PK
+            AND i.Z_ENT = ? AND COALESCE(i.ZDELETIONCOUNT, 0) = 0
+        WHERE s.Z_ENT = ? AND COALESCE(s.ZDELETIONCOUNT, 0) = 0
+        GROUP BY s.Z_PK
+        ORDER BY s.Z_PK
+        """,
+        (entities["SecurityID"], entities["Security"]),
+    )
+    return tuple(QSecurity(*row) for row in rows)
+
+
+def _transactions(
+    cursor: sqlite3.Cursor, entities: dict[str, int], account_pks: set[int]
+) -> tuple[QTransaction, ...]:
+    kinds: dict[int, _Kind] = {
+        entities["CashFlowTransaction"]: "cashflow",
+        entities["InvestmentTransaction"]: "investment",
+    }
+    rows = cursor.execute(
+        """
+        WITH entries AS MATERIALIZED (
+            SELECT Z_PK, ZPARENT, ZSEQUENCENUMBER, ZTRANSFER,
+                   CAST(ZQUICKENID AS TEXT) AS quicken_id
+            FROM ZCASHFLOWTRANSACTIONENTRY
+            WHERE Z_ENT = ? AND COALESCE(ZDELETIONCOUNT, 0) = 0
+        ),
+        ordered_transfers AS (
+            SELECT ZPARENT, ZTRANSFER,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY ZPARENT ORDER BY ZSEQUENCENUMBER, Z_PK
+                   ) AS ordinal
+            FROM entries
+            WHERE ZTRANSFER IS NOT NULL
+        ),
+        counterparts AS (
+            SELECT quicken_id, MIN(ZPARENT) AS parent
+            FROM entries
+            WHERE quicken_id IS NOT NULL
+            GROUP BY quicken_id
+            HAVING COUNT(*) = 1
+        )
+        SELECT t.Z_PK, t.ZGUID, t.Z_ENT, t.ZACCOUNT, t.ZPOSITION, t.ZTYPE, t.ZENTEREDDATE,
+               t.ZAMOUNT, t.ZUNITS, t.ZCOSTBASIS, t.ZCOMMISSION, t.ZACQUISITIONDATE,
+               t.ZNUMERATOR, t.ZDENOMINATOR, t.ZNOTE, t.ZTARGETACCOUNT, t.ZSENDACCOUNT,
+               partner.parent
+        FROM ZTRANSACTION AS t
+        LEFT JOIN ordered_transfers AS line ON line.ZPARENT = t.Z_PK AND line.ordinal = 1
+        LEFT JOIN counterparts AS partner ON partner.quicken_id = line.ZTRANSFER
+        WHERE t.Z_ENT IN (?, ?) AND COALESCE(t.ZDELETIONCOUNT, 0) = 0 AND t.ZACCOUNT IS NOT NULL
+        ORDER BY t.Z_PK
+        """,
+        (entities["CashFlowTransactionEntry"], *kinds),
+    ).fetchall()
+    txn_pks = {row[0] for row in rows if row[3] in account_pks}
+    return tuple(
+        QTransaction(
+            pk,
+            guid,
+            kinds[entity],
+            account,
+            position,
+            ztype,
+            qdate(entered),
+            qdec(amount),
+            qdec(units),
+            qdec(cost_basis),
+            qdec(commission),
+            qdate(acquired),
+            _split_ratio(numerator, denominator),
+            note,
+            target,
+            send,
+            partner if partner in txn_pks else None,
+        )
+        for (
+            pk,
+            guid,
+            entity,
+            account,
+            position,
+            ztype,
+            entered,
+            amount,
+            units,
+            cost_basis,
+            commission,
+            acquired,
+            numerator,
+            denominator,
+            note,
+            target,
+            send,
+            partner,
+        ) in rows
+        if pk in txn_pks
+    )
+
+
+def read_quicken(conn: sqlite3.Connection) -> QuickenData:
+    """Read live Quicken records, using primary keys only to relate this snapshot's rows."""
+    with closing(conn.cursor()) as cursor:
+        cursor.row_factory = None
+        account_table = cursor.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'ZACCOUNT' COLLATE NOCASE"
+        ).fetchone()
+        if account_table is None:
+            raise QuickenError("This isn't a Quicken file.")
+        return _read_records(cursor, entity_numbers(conn))
+
+
+def _read_records(cursor: sqlite3.Cursor, entities: dict[str, int]) -> QuickenData:
+    accounts = _accounts(cursor, entities)
+    securities = _securities(cursor, entities)
+    account_pks = {account.pk for account in accounts}
+    security_pks = {security.pk for security in securities}
+
+    quotes = tuple(
+        QQuote(security, qdate(day), qdec(close))
+        for security, day, close in cursor.execute(
+            """
+            SELECT ZSECURITY, ZQUOTEDATE, ZCLOSINGPRICE FROM ZSECURITYQUOTE
+            WHERE Z_ENT = ? AND COALESCE(ZDELETIONCOUNT, 0) = 0
+            ORDER BY ZSECURITY, ZQUOTEDATE, Z_PK
+            """,
+            (entities["SecurityQuote"],),
+        )
+        if security in security_pks
+    )
+    splits = tuple(
+        QSplit(security, qdate(day), _split_ratio(numerator, denominator))
+        for security, day, numerator, denominator in cursor.execute(
+            """
+            SELECT ZSECURITY, ZSPLITDATE, ZNUMERATOR, ZDENOMINATOR FROM ZSECURITYSPLIT
+            WHERE Z_ENT = ? AND COALESCE(ZDELETIONCOUNT, 0) = 0
+            ORDER BY ZSECURITY, ZSPLITDATE, Z_PK
+            """,
+            (entities["SecuritySplit"],),
+        )
+        if security in security_pks
+    )
+    positions = tuple(
+        QPosition(pk, guid, account, security, cost_basis)
+        for pk, guid, account, security, cost_basis in cursor.execute(
+            """
+            SELECT Z_PK, ZGUID, ZACCOUNT, ZSECURITY, ZCOSTBASISALGORITHM FROM ZPOSITION
+            WHERE Z_ENT = ? AND COALESCE(ZDELETIONCOUNT, 0) = 0
+            ORDER BY Z_PK
+            """,
+            (entities["Position"],),
+        )
+        if account in account_pks and security in security_pks
+    )
+    position_pks = {position.pk for position in positions}
+    lot_rows = cursor.execute(
+        """
+        SELECT Z_PK, ZGUID, ZPOSITION, ZACQUISITIONDATE, ZINITIALUNITS, ZINITIALCOSTBASIS,
+               ZLATESTUNITS, ZLATESTCOSTBASIS
+        FROM ZLOT
+        WHERE Z_ENT = ? AND COALESCE(ZDELETIONCOUNT, 0) = 0
+        ORDER BY Z_PK
+        """,
+        (entities["Lot"],),
+    )
+    lots = tuple(
+        QLot(
+            pk,
+            guid,
+            position,
+            qdate(acquired),
+            qdec(initial_units),
+            qdec(initial_cost),
+            qdec(units),
+            qdec(cost),
+        )
+        for pk, guid, position, acquired, initial_units, initial_cost, units, cost in lot_rows
+        if position in position_pks
+    )
+    transactions = _transactions(cursor, entities, account_pks)
+    txn_pks = {txn.pk for txn in transactions}
+    lot_assignments = tuple(
+        QLotAssignment(guid, source, dest, qdec(units))
+        for guid, source, dest, units in cursor.execute(
+            """
+            SELECT ZGUID, ZSOURCETRANSACTION, ZDESTINATIONTRANSACTION, ZUNITS FROM ZLOTASSIGNMENT
+            WHERE Z_ENT = ? AND COALESCE(ZDELETIONCOUNT, 0) = 0
+            ORDER BY Z_PK
+            """,
+            (entities["LotAssignment"],),
+        )
+        if source in txn_pks and dest in txn_pks
+    )
+    return QuickenData(
+        accounts, securities, quotes, splits, positions, transactions, lots, lot_assignments
+    )
