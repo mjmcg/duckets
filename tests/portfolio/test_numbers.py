@@ -126,6 +126,27 @@ def test_cost_differ(session, account, securities, engine_run):
 
 
 @pytest.mark.parametrize(
+    ("quicken_units", "engine_units", "engine_cost", "status"),
+    [
+        ("0", "0.0000010000000000000000000000000001", "100", "only_in_engine"),
+        ("10", "10.0000010000000000000000000000000001", "100", "units_differ"),
+        ("10", "10", "100.010000000000000000000000000001", "cost_differ"),
+    ],
+    ids=["zero-threshold", "units-tolerance", "cost-tolerance"],
+)
+def test_reconcile_preserves_exact_decimal_boundaries(
+    session, account, securities, engine_run, quicken_units, engine_units, engine_cost, status
+):
+    from duckets.portfolio.numbers import reconcile
+
+    vti = securities[0]
+    _holding(session, account, vti, "quicken", quicken_units, "100")
+    _holding(session, account, vti, "engine", engine_units, engine_cost)
+
+    assert [row.status for row in reconcile(session, engine_run)] == [status]
+
+
+@pytest.mark.parametrize(
     "engine_units",
     [None, "0.0000000001", "-0.000001"],
     ids=["missing", "tiny", "negative-at-tolerance"],
@@ -324,3 +345,26 @@ def test_shown_cost_prefers_quicken_lots_then_snapshot_then_engine(
         ShownHolding(account.id, fund.id, Decimal("10"), "quicken", Decimal("300"), "engine"),
         ShownHolding(account.id, cf.id, Decimal("10"), "quicken", None, None),
     ]
+
+
+def test_shown_cost_sums_quicken_lots_exactly(session, account, securities, engine_run):
+    from duckets.portfolio.numbers import shown_holdings
+
+    vti = securities[0]
+    _holding(session, account, vti, "quicken", "2")
+    for cost in ("100", "0.0000000000000000000000000001"):
+        session.add(
+            Lot(
+                account_id=account.id,
+                security_id=vti.id,
+                origin="quicken",
+                source="quicken",
+                acquired=OLDER,
+                quantity=Decimal("1"),
+                open_quantity=Decimal("1"),
+                cost_basis=Decimal(cost),
+            )
+        )
+
+    (holding,) = shown_holdings(session, account.id, engine_run)
+    assert holding.cost_basis == Decimal("100.0000000000000000000000000001")

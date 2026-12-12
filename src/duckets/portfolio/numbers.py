@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from itertools import groupby
 
 from sqlalchemy import and_, delete, func, or_, select
@@ -29,7 +29,19 @@ def _cash_first(security_id: int | None) -> tuple[bool, int]:
 
 
 def _is_zero(quantity: Decimal) -> bool:
-    return abs(quantity) <= UNITS_TOLERANCE
+    return quantity.copy_abs() <= UNITS_TOLERANCE
+
+
+def _add_exact(left: Decimal, right: Decimal) -> Decimal:
+    # Keep every digit of the stored Decimals, with one extra place for a carry.
+    least_place = min(int(left.as_tuple().exponent), int(right.as_tuple().exponent))
+    precision = max(left.adjusted(), right.adjusted()) - least_place + 2
+    with localcontext(prec=precision):
+        return left + right
+
+
+def _differs(left: Decimal, right: Decimal, tolerance: Decimal) -> bool:
+    return _add_exact(left, right.copy_negate()).copy_abs() > tolerance
 
 
 def _comparison_status(
@@ -41,13 +53,13 @@ def _comparison_status(
         return "only_in_quicken"
     if quicken is None or _is_zero(quicken.quantity):
         return "only_in_engine"
-    if abs(quicken.quantity - engine.quantity) > UNITS_TOLERANCE:
+    if _differs(quicken.quantity, engine.quantity, UNITS_TOLERANCE):
         return "units_differ"
     if (
         quicken.security_id is not None
         and quicken.cost_basis is not None
         and engine.cost_basis is not None
-        and abs(quicken.cost_basis - engine.cost_basis) > COST_TOLERANCE
+        and _differs(quicken.cost_basis, engine.cost_basis, COST_TOLERANCE)
     ):
         return "cost_differ"
     return "match"
@@ -150,8 +162,8 @@ def _costs(
     ):
         # Scanning the lots in Python keeps comparisons numeric; quantities are stored as text.
         if lot.open_quantity > UNITS_TOLERANCE:
-            quicken_costs[lot.security_id] = (
-                quicken_costs.get(lot.security_id, Decimal(0)) + lot.cost_basis
+            quicken_costs[lot.security_id] = _add_exact(
+                quicken_costs.get(lot.security_id, Decimal(0)), lot.cost_basis
             )
     costs = {security_id: (cost, "quicken") for security_id, cost in quicken_costs.items()}
     missing = security_ids - costs.keys()
