@@ -263,7 +263,7 @@ def _to_front(events: list[EconomicEvent], start: int, i: int, n: int) -> None:
     events[start : i + n] = events[i : i + n] + events[start:i]
 
 
-def _footprint(event: EconomicEvent) -> list[str]:
+def footprint(event: EconomicEvent) -> list[str]:
     return [event.action.asset] if event.action is not None else []
 
 
@@ -277,11 +277,11 @@ def promote_independent_same_instant(events, start, rules, today, applied) -> bo
         group = events[i : i + n]
         if i > start:
             blocked = any(rules.awaits_outgoing_leg(e, today, applied) for e in group)
-            overlaps = any(a in blocked_assets for e in group for a in _footprint(e))
+            overlaps = any(a in blocked_assets for e in group for a in footprint(e))
             if not blocked and not overlaps:
                 _to_front(events, start, i, n)
                 return True
-        blocked_assets.update(a for e in group for a in _footprint(e))
+        blocked_assets.update(a for e in group for a in footprint(e))
     return False
 
 
