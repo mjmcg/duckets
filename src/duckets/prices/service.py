@@ -115,11 +115,11 @@ def _upsert_quotes(
                     fetched_at=now,
                 )
             )
-        elif existing.close != quote.close or existing.fetched_at != now:
-            existing.close = quote.close
-            existing.fetched_at = now
         else:
-            continue
+            existing.fetched_at = now
+            if existing.close == quote.close:
+                continue
+            existing.close = quote.close
         changed += 1
     return changed
 
@@ -150,6 +150,7 @@ def refresh_prices(
             for price in session.scalars(select(Price).where(Price.security_id == security_id))
         }
         priced_days = {day for day, _ in prices}
+        start = history_from if history_from is not None else min(priced_days, default=None)
         quotes = []
         if latest is None:
             failed.add(symbol)
@@ -157,7 +158,6 @@ def refresh_prices(
             quotes.append(latest)
             priced_days.add(latest.day)
 
-        start = history_from if history_from is not None else min(priced_days, default=None)
         if start is not None:
             gap = _history_gap(priced_days, start, end)
             if gap is not None:

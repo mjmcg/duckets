@@ -1,4 +1,4 @@
-from datetime import UTC, date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
@@ -102,6 +102,7 @@ def test_fetches_held_symbols_only(session):
     shorted = _security(session, "abc")
     older_origin = _security(session, "cf")
     shared = _security(session, "shared")
+    same_quote_symbol = _security(session, "fund")
     sold = _security(session, "sold")
     old = _security(session, "old")
     excluded_only = _security(session, "excluded")
@@ -117,14 +118,17 @@ def test_fetches_held_symbols_only(session):
     _hold(session, open_account, older_origin, FRIDAY, "snapshot")
     _hold(session, open_account, overridden)
     _hold(session, other_account, shared, MONDAY)
+    _hold(session, other_account, same_quote_symbol, MONDAY)
     _hold(session, other_account, symbol_less, MONDAY)
     _hold(session, excluded, excluded_only, MONDAY)
     _hold(session, closed, closed_only, MONDAY)
 
     registry = FakeRegistry()
     result = refresh_prices(session, registry, MONDAY, enabled=True)
-    assert registry.latest_requests == ["fund", "abc", "cf", "shared"]
-    assert result == PriceRefresh(0, ["abc", "cf", "fund", "shared"], False)
+    assert registry.latest_requests == ["fund", "abc", "cf", "shared", "fund"]
+    assert result.failed == ["abc", "cf", "fund", "shared"]
+    assert result.fetched == 0
+    assert result.skipped_disabled is False
     assert registry.history_requests == []
 
 
@@ -144,6 +148,30 @@ def test_latest_stored_on_the_quotes_day(session, held_security):
     assert price.fetched_at is not None and price.fetched_at.tzinfo == UTC
     session.rollback()
     assert session.scalars(select(Price)).first() is None
+
+
+def test_unchanged_close_is_not_counted(session, held_security, monkeypatch):
+    first = datetime(2026, 6, 6, 12, 0, tzinfo=UTC)
+    second = datetime(2026, 6, 6, 12, 15, tzinfo=UTC)
+    times = iter((first, second))
+    monkeypatch.setattr("duckets.prices.service.utcnow", lambda: next(times))
+    registry = FakeRegistry(latest=Quote("vti", FRIDAY, Decimal("10"), "yahoo"))
+
+    assert refresh_prices(session, registry, SATURDAY, enabled=True).fetched == 1
+    assert session.scalars(select(Price.fetched_at)).one() == first
+
+    assert refresh_prices(session, registry, SATURDAY, enabled=True).fetched == 0
+    assert session.scalars(select(Price.fetched_at)).one() == second
+
+
+def test_first_refresh_with_nothing_stored_fetches_no_history(session, held_security):
+    registry = FakeRegistry(latest=Quote("vti", FRIDAY, Decimal("10"), "yahoo"))
+
+    assert refresh_prices(session, registry, MONDAY, enabled=True) == PriceRefresh(1, [], False)
+    assert registry.history_requests == []
+    assert current_price(session, held_security.id, MONDAY) == PricePoint(
+        held_security.id, Decimal("10"), FRIDAY, "yahoo", True
+    )
 
 
 def test_upserts_and_backfills_gaps(session, held_security):

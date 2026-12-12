@@ -51,6 +51,8 @@ def _holidays(year: int) -> frozenset[date]:
         _observed(date(year, 12, 25)),
     }
     new_year = date(year, 1, 1)
+    # Saturday New Year's is not observed. Its preceding Friday is in the previous year,
+    # whose holidays are computed separately.
     if new_year.weekday() != SATURDAY:
         holidays.add(_observed(new_year))
     if year >= 2022:
