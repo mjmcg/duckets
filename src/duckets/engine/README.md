@@ -24,8 +24,12 @@ Each stage is a port of Wealthfolio's module of the same name.
 | project | `project.py`, `lots.py`, `transfers.py`, `adjust.py` | Folds events per account, day by day: cash, positions, lots, disposals, keyframes. |
 | value | `value.py` | Values every day for every account. |
 
-`run.py` wires them together under one decimal context (28 digits, banker's rounding).
-Diagnostics from every stage come back with the result and are never dropped.
+`run.py` wires them together under one decimal context (28 significant digits, banker's rounding).
+Wealthfolio's `rust_decimal` keeps up to 28 decimal places instead, so results can differ far
+below the 8 places compared.
+Diagnostics from every stage come back with the result, except that when an activity is rejected,
+the diagnostics it raised before rejection are replaced by a single `ACTIVITY_REJECTED`, as in
+Wealthfolio.
 
 ## Scope
 

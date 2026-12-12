@@ -1,7 +1,11 @@
 # Ported from Wealthfolio (https://github.com/afadil/wealthfolio),
 # crates/portfolio-engine/src/diagnostics.rs at commit b756a98, AGPL-3.0. Copyright the Wealthfolio
 # contributors. Modified for Duckets: Duckets' codes added; no severity or structured reasons.
-"""Diagnostics: what the engine noticed but could still compute around. Never dropped."""
+"""Diagnostics: what the engine noticed but could still compute around.
+
+Diagnostics from every stage come back with the result. As in Wealthfolio, a rejected activity
+gets a single ACTIVITY_REJECTED in place of any diagnostics it raised before rejection.
+"""
 
 from __future__ import annotations
 
