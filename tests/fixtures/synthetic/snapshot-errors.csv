@@ -1,0 +1,10 @@
+# DUCKETS-SYNTHETIC-DATA (made-up facts)
+account,security,units,cost_basis,price,as_of,lot_acquired,lot_units,lot_cost_basis
+Example Plan,abc,,,,2026-06-30,,,
+Example Plan,abc,10,$100,,2026-06-30,,,
+Example Plan,abc,10,,,2026-02-30,,,
+Example Plan,abc,,,,2026-06-30,2025-01-02,10,100
+Example Plan,abc,10,,,2026-06-30,,,
+Example Plan,abc,,,,2026-06-30,2025-01-02,8,80
+Example Plan,CASH,25,,,2026-06-30,,,
+Example Plan,cash,30,,,2026-06-30,,,
