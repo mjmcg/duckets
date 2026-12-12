@@ -34,10 +34,6 @@ _ZERO = Decimal(0)
 _BATCH_SIZE = 400
 
 
-class UnsafeSQLiteSavepoint(Exception):
-    """The importer cannot verify a physical transaction under a caller's SQLite savepoint."""
-
-
 @dataclass
 class _Upserts:
     added: int = 0
@@ -474,21 +470,6 @@ def _store(session: Session, data: QuickenData, read_at: datetime, summary: _Sum
     summary.snapshots = _snapshots(session, data, accounts, holdings, read_at.date())
 
 
-def _start_sqlite_transaction(session: Session) -> None:
-    if session.get_bind().dialect.name != "sqlite":
-        return
-    root = session.get_transaction()
-    # Use the root connection so a pending caller savepoint is not opened before BEGIN.
-    connection = root.connection(None) if root is not None else session.connection()
-    driver = connection.connection.driver_connection
-    # Legacy SQLite reports in_transaction even for a SAVEPOINT without a physical root BEGIN.
-    if connection.in_nested_transaction() and driver.autocommit is not False:
-        raise UnsafeSQLiteSavepoint
-    if not driver.in_transaction:
-        # Releasing SQLite's outermost savepoint commits it if no physical BEGIN preceded it.
-        connection.exec_driver_sql("BEGIN")
-
-
 def import_quicken(
     session: Session,
     data: QuickenData,
@@ -502,9 +483,6 @@ def import_quicken(
     Callers must use SQLAlchemy-managed transaction and savepoint APIs. Raw SQLite SAVEPOINT or
     RELEASE statements, including through another helper or the driver, cannot be reliably detected
     and are unsupported.
-
-    An already-open SQLite savepoint without a verifiable physical root is refused before SQL
-    writes. If transaction preflight cannot verify safety, the failed run is transient.
 
     If flushing the caller's own pending changes fails, the session is already unusable.
     Recording the failed run can then raise PendingRollbackError.
@@ -520,10 +498,7 @@ def import_quicken(
     except Exception as exc:
         denylist_error = exc
 
-    preflight_ok = False
     try:
-        _start_sqlite_transaction(session)
-        preflight_ok = True
         if denylist_error is not None:
             raise denylist_error
         with session.begin_nested():
@@ -554,7 +529,6 @@ def import_quicken(
             removed=0,
             summary=json.dumps({"error": type(error).__name__}),
         )
-        if preflight_ok:
-            session.add(run)
-            session.flush()
+        session.add(run)
+        session.flush()
     return run

@@ -761,8 +761,6 @@ def test_failure_rolls_back(session, tmp_path, monkeypatch):
 def test_failed_import_preserves_a_safe_materialized_caller_savepoint(
     session, engine, tmp_path, monkeypatch
 ):
-    session.connection().connection.driver_connection.autocommit = False
-
     def fail(_data):
         assert _by_ref(session, Account)
         raise ValueError("Synthetic private error")
@@ -817,31 +815,23 @@ def test_caller_can_roll_back_after_releasing_its_own_savepoint(session, engine,
 
 
 @pytest.mark.parametrize(
-    ("use_broken_denylist", "error"),
-    [(False, "UnsafeSQLiteSavepoint"), (True, "IsADirectoryError")],
+    ("use_broken_denylist", "expected_status"),
+    [(False, "ok"), (True, "failed")],
 )
-def test_import_refuses_a_materialized_legacy_sqlite_savepoint(
-    session, engine, tmp_path, use_broken_denylist, error
+def test_import_under_a_caller_savepoint_opened_after_a_select(
+    session, engine, tmp_path, use_broken_denylist, expected_status
 ):
-    def record_sql(_conn, _cursor, statement, _params, _context, _executemany):
-        statements.append(statement)
-
+    assert session.execute(text("SELECT 1")).scalar_one() == 1
     with session.begin_nested() as caller_savepoint:
-        assert session.execute(text("SELECT 1")).scalar_one() == 1
-        statements = []
-        event.listen(engine, "before_cursor_execute", record_sql)
-        try:
-            run = _import(session, tmp_path, denylist=tmp_path if use_broken_denylist else None)
-        finally:
-            event.remove(engine, "before_cursor_execute", record_sql)
+        session.connection()  # Materialize the caller's savepoint before the importer runs.
+        run = _import(session, tmp_path, denylist=tmp_path if use_broken_denylist else None)
         assert caller_savepoint.is_active and session.get_nested_transaction() is caller_savepoint
+        assert run.status == expected_status
+        assert inspect(run).persistent and run.id is not None
     session.rollback()
     with Session(engine) as fresh:
         counts = _table_counts(fresh)
         assert (counts["activity"], counts["import_run"]) == (0, 0)
-    assert (run.status, run.summary) == ("failed", json.dumps({"error": error}))
-    assert inspect(run).transient and run.id is None
-    assert statements == []
 
 
 @pytest.mark.parametrize("commit", [False, True])
