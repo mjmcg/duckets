@@ -4,7 +4,7 @@ import json
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal
 from itertools import batched
 from pathlib import Path
 
@@ -32,6 +32,10 @@ _SOURCE = "quicken"
 _NON_CASH_TYPES = {2, 13, 14, 15, 16, 17, 23}
 _ZERO = Decimal(0)
 _BATCH_SIZE = 400
+
+
+class UnsafeSQLiteSavepoint(Exception):
+    """The importer cannot verify a physical transaction under a caller's SQLite savepoint."""
 
 
 @dataclass
@@ -76,6 +80,18 @@ def _refresh(row: object, **values: object) -> bool:
             setattr(row, name, value)
             changed = True
     return changed
+
+
+def _add_exact(left: Decimal, right: Decimal) -> Decimal:
+    if not left:
+        return right
+    if not right:
+        return left
+    left_exp, right_exp = left.as_tuple().exponent, right.as_tuple().exponent
+    assert isinstance(left_exp, int) and isinstance(right_exp, int)
+    # Align both finite operands to the finer scale and leave one digit for a carry.
+    precision = max(left.adjusted(), right.adjusted()) - min(left_exp, right_exp) + 2
+    return Context(prec=precision, Emin=MIN_EMIN, Emax=MAX_EMAX).add(left, right)
 
 
 def _institutions(session: Session, data: QuickenData) -> dict[str, Institution]:
@@ -321,7 +337,7 @@ def _activity_links(
             if purchase is None:
                 dropped += 1
             else:
-                quantities[purchase.id] += units
+                quantities[purchase.id] = _add_exact(quantities[purchase.id], units)
         for purchase_id, units in quantities.items():
             assignment = existing.pop(purchase_id, None)
             if assignment is None:
@@ -373,7 +389,7 @@ def _lots(
         else:
             counts.changed += _refresh(row, **values)
         previous_units, previous_cost = holdings.get(key, (_ZERO, _ZERO))
-        holdings[key] = (previous_units + units, previous_cost + cost)
+        holdings[key] = (_add_exact(previous_units, units), _add_exact(previous_cost, cost))
     return holdings, list(existing.values())
 
 
@@ -409,7 +425,7 @@ def _snapshots(
     cash: dict[int, Decimal] = defaultdict(lambda: _ZERO)
     for txn in data.transactions:
         if txn.day is not None and txn.amount is not None and txn.ztype not in _NON_CASH_TYPES:
-            cash[txn.account_pk] += txn.amount
+            cash[txn.account_pk] = _add_exact(cash[txn.account_pk], txn.amount)
     rows = [
         HoldingSnapshot(
             account_id=account_id,
@@ -464,7 +480,11 @@ def _start_sqlite_transaction(session: Session) -> None:
     root = session.get_transaction()
     # Use the root connection so a pending caller savepoint is not opened before BEGIN.
     connection = root.connection(None) if root is not None else session.connection()
-    if not connection.connection.driver_connection.in_transaction:
+    driver = connection.connection.driver_connection
+    # Legacy SQLite reports in_transaction even for a SAVEPOINT without a physical root BEGIN.
+    if connection.in_nested_transaction() and driver.autocommit is not False:
+        raise UnsafeSQLiteSavepoint
+    if not driver.in_transaction:
         # Releasing SQLite's outermost savepoint commits it if no physical BEGIN preceded it.
         connection.exec_driver_sql("BEGIN")
 
@@ -477,7 +497,11 @@ def import_quicken(
     read_at: datetime,
     denylist: Path | None,
 ) -> ImportRun:
-    """Import within a savepoint, flush the run, and leave commit or rollback to the caller."""
+    """Import within a savepoint and leave commit or rollback to the caller.
+
+    An already-open SQLite savepoint without a verifiable physical root is refused before SQL
+    writes. Only this preflight failure returns a transient, rather than flushed, import run.
+    """
     started_at = utcnow()
     summary = _Summary()
     try:
@@ -508,8 +532,12 @@ def import_quicken(
             started_at=started_at,
             finished_at=utcnow(),
             status="failed",
+            added=0,
+            changed=0,
+            removed=0,
             summary=json.dumps({"error": type(exc).__name__}),
         )
-        session.add(run)
-        session.flush()
+        if not isinstance(exc, UnsafeSQLiteSavepoint):
+            session.add(run)
+            session.flush()
     return run

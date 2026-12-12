@@ -5,10 +5,11 @@ import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 
-from sqlalchemy import String, inspect, select
+import pytest
+from sqlalchemy import String, event, inspect, select, text
 from sqlalchemy.orm import Session
 
 from duckets.importers.quicken import importer
@@ -210,6 +211,17 @@ def test_reimport_after_edit_and_delete(session, tmp_path):
         assert len(keys) == len(set(keys))
 
 
+def test_reimport_updates_and_counts_an_existing_lot(session, tmp_path):
+    _summary(_import(session, tmp_path / "first"))
+    lot_id = _by_ref(session, Lot)["stock-lot"].id
+    edited = replace(_BUNDLE, lots=(replace(_STOCK_LOT, latest_cost=80), _FUND_LOT))
+    run = _import(session, tmp_path / "second", edited)
+    assert _summary(run)["lots"] == {"added": 0, "changed": 1, "removed": 0, "skipped": 0}
+    assert (run.added, run.changed, run.removed) == (0, 1, 0)
+    lot = _by_ref(session, Lot)["stock-lot"]
+    assert (lot.id, lot.cost_basis) == (lot_id, Decimal(80))
+
+
 def test_existing_mapping_is_kept(session, tmp_path):
     _summary(_import(session, tmp_path / "first"))
     account = _by_ref(session, Account)["acct"]
@@ -235,6 +247,36 @@ def test_existing_mapping_is_kept(session, tmp_path):
     )
     assert source.bucket_id == bucket.id
     assert account.institution_id == _by_ref(session, Institution)["name:Test Firm"].id
+
+
+def test_refresh_fills_missing_institution_and_updates_only_quicken_fields(session, tmp_path):
+    first = replace(_BUNDLE, accounts=(replace(_ACCOUNT, institution=None), _CLOSED))
+    _summary(_import(session, tmp_path / "first", first))
+    account = _by_ref(session, Account)["acct"]
+    assert account.institution_id is None
+    account.mapping_confirmed = True
+    account.notes = "Keep synthetic notes"
+    source = _by_ref(session, AccountSource)["acct"]
+    bucket_id = source.bucket_id
+    refreshed = replace(
+        _BUNDLE,
+        accounts=(replace(_ACCOUNT, type_name="RETIREMENTIRA", closed=True), _CLOSED),
+        positions=(replace(_POS, cost_basis=8), _FUND_POS),
+    )
+    run = _import(session, tmp_path / "second", refreshed)
+    assert _summary(run)["accounts"] == {"added": 0, "changed": 1}
+    assert (account.account_type, account.cost_basis_method, account.is_closed) == (
+        "RETIREMENTIRA",
+        "unsupported:8",
+        True,
+    )
+    assert account.institution_id == _by_ref(session, Institution)["name:Test Firm"].id
+    assert account.is_included and account.mapping_confirmed
+    assert (source.bucket_id, source.kind, account.notes) == (
+        bucket_id,
+        "whole",
+        "Keep synthetic notes",
+    )
 
 
 def test_transfer_pairs_link_both_legs(session, tmp_path):
@@ -384,6 +426,18 @@ def test_holding_snapshots(session, tmp_path):
     _summary(_import(session, tmp_path / "first", spec))
     original = {"abc": (Decimal(8), Decimal(80), None), None: (Decimal(-120), None, None)}
     assert _holdings(session, day) == original
+    account_id = _by_ref(session, Account)["acct"].id
+    security_id = _by_ref(session, Security)["stock"].id
+    for origin in ("snapshot", "engine"):
+        session.add(
+            HoldingSnapshot(
+                account_id=account_id,
+                security_id=security_id,
+                date=day,
+                quantity=Decimal(25),
+                origin=origin,
+            )
+        )
     spec = replace(spec, lots=(_STOCK_LOT, _FUND_LOT))
     summary = _summary(_import(session, tmp_path / "same-day", spec))
     expected = {
@@ -395,7 +449,39 @@ def test_holding_snapshots(session, tmp_path):
     assert summary["snapshots"] == 4
     _summary(_import(session, tmp_path / "next-day", read_at=_READ_AT + timedelta(days=1)))
     assert _holdings(session, day + timedelta(days=1)) == _holdings(session, day) == expected
-    assert _table_counts(session)["holding_snapshot"] == 8
+    assert {
+        (row.origin, row.quantity, row.date)
+        for row in session.scalars(
+            select(HoldingSnapshot).where(HoldingSnapshot.origin != "quicken")
+        )
+    } == {("snapshot", Decimal(25), day), ("engine", Decimal(25), day)}
+    assert _table_counts(session)["holding_snapshot"] == 10
+
+
+@pytest.mark.parametrize("ztype", (14, 15, 16, 17, 23))
+def test_cash_excludes_non_cash_activity_amounts(session, tmp_path, ztype):
+    spec = SynthQuicken(
+        accounts=(_ACCOUNT,),
+        securities=(_STOCK,),
+        positions=(_POS,),
+        transactions=(
+            STxn("cash", "acct", 1, _DAY, 100),
+            STxn(
+                "non-cash",
+                "acct",
+                ztype,
+                _DAY,
+                20,
+                1,
+                "pos",
+                cost_basis=20,
+                numerator=2,
+                denominator=1,
+            ),
+        ),
+    )
+    _summary(_import(session, tmp_path, spec))
+    assert _holdings(session, _READ_AT.date()) == {None: (Decimal(100), None, None)}
 
 
 def test_snapshot_groups_positions_for_the_same_account_and_security(session, tmp_path):
@@ -410,6 +496,45 @@ def test_snapshot_groups_positions_for_the_same_account_and_security(session, tm
     _summary(_import(session, tmp_path / "second", zero))
     assert set(_holdings(session, _READ_AT.date())) == {None}
     assert set(_by_ref(session, Lot)) == {"stock-lot", "second-stock-lot"}
+
+
+@pytest.mark.parametrize(("precision", "large"), [(3, 10_000), (28, 10**28)])
+def test_import_sums_are_exact_under_caller_precision(session, tmp_path, precision, large):
+    stored = float(large)  # The synthetic Quicken schema stores these inputs as SQLite REAL.
+    spec = SynthQuicken(
+        accounts=(_ACCOUNT,),
+        securities=(_STOCK, _FUND),
+        positions=(_POS, _FUND_POS),
+        transactions=(
+            replace(_BUY, amount=-stored),
+            replace(_SELL, amount=stored),
+            STxn("large-cash", "acct", 1, _DAY, stored),
+            STxn("small-cash", "acct", 1, _DAY, 1),
+        ),
+        lots=(
+            replace(_STOCK_LOT, latest_units=stored, latest_cost=stored),
+            replace(_STOCK_LOT, guid="small-stock-lot", latest_units=1, latest_cost=1),
+            replace(_FUND_LOT, latest_units=stored),
+            replace(_FUND_LOT, guid="small-fund-lot", latest_units=1),
+            replace(_FUND_LOT, guid="negative-fund-lot", latest_units=-stored),
+            replace(_FUND_LOT, guid="small-negative-fund-lot", latest_units=-1),
+        ),
+        lot_assignments=(
+            SLotAssignment("large-assignment", "buy", "sell", stored),
+            SLotAssignment("small-assignment", "buy", "sell", 1),
+        ),
+    )
+    expected = Decimal(large + 1)
+    with localcontext() as context:
+        context.prec = precision
+        _summary(_import(session, tmp_path, spec))
+        assert context.prec == precision
+    session.expire_all()
+    assert _assignment_units(session) == {_by_ref(session, Activity)["buy"].id: expected}
+    assert _holdings(session, _READ_AT.date()) == {
+        "abc": (expected, expected, None),
+        None: (expected, None, None),
+    }
 
 
 def test_prices_upserted(session, tmp_path):
@@ -470,6 +595,9 @@ def test_position_methods_replaced(session, tmp_path):
         Security, PositionMethod.security_id == Security.id
     )
     assert set(session.execute(rows)) == {("stock", "fifo"), ("fund", "unsupported:8")}
+    changed = replace(spec, positions=(_POS, replace(_FUND_POS, cost_basis=7), *positions[2:]))
+    _summary(_import(session, tmp_path / "changed", changed))
+    assert set(session.execute(rows)) == {("stock", "fifo"), ("fund", "unsupported:7")}
     updated = replace(spec, positions=(_POS, replace(_FUND_POS, cost_basis=9), *positions[2:]))
     _summary(_import(session, tmp_path / "second", updated))
     assert set(session.execute(rows)) == {("stock", "fifo")}
@@ -478,7 +606,13 @@ def test_position_methods_replaced(session, tmp_path):
 def test_lots_with_missing_fields_skipped(session, tmp_path):
     spec = replace(
         _BUNDLE,
-        lots=(_STOCK_LOT, replace(_STOCK_LOT, guid="no-acquired"), _FUND_LOT),
+        lots=(
+            _STOCK_LOT,
+            replace(_STOCK_LOT, guid="no-acquired"),
+            _FUND_LOT,
+            replace(_STOCK_LOT, guid="no-initial-units"),
+            replace(_STOCK_LOT, guid="no-latest-units"),
+        ),
     )
     run = _import(
         session,
@@ -487,9 +621,11 @@ def test_lots_with_missing_fields_skipped(session, tmp_path):
         edit_sql=(
             "UPDATE ZLOT SET ZACQUISITIONDATE = NULL WHERE ZGUID = 'no-acquired';"
             "UPDATE ZLOT SET ZLATESTCOSTBASIS = NULL WHERE ZGUID = 'fund-lot';"
+            "UPDATE ZLOT SET ZINITIALUNITS = NULL WHERE ZGUID = 'no-initial-units';"
+            "UPDATE ZLOT SET ZLATESTUNITS = NULL WHERE ZGUID = 'no-latest-units';"
         ),
     )
-    assert _summary(run)["lots"] == {"added": 1, "changed": 0, "removed": 0, "skipped": 2}
+    assert _summary(run)["lots"] == {"added": 1, "changed": 0, "removed": 0, "skipped": 4}
     assert set(_by_ref(session, Lot)) == {"stock-lot"}
 
 
@@ -532,6 +668,32 @@ def test_failure_rolls_back(session, tmp_path, monkeypatch):
     assert number in denylist.read_text()
 
 
+def test_failed_import_preserves_a_safe_materialized_caller_savepoint(
+    session, engine, tmp_path, monkeypatch
+):
+    session.connection().connection.driver_connection.autocommit = False
+
+    def fail(_data):
+        assert _by_ref(session, Account)
+        raise ValueError("Synthetic private error")
+
+    monkeypatch.setattr(importer.mapping, "map_transactions", fail)
+    with session.begin_nested() as caller_savepoint:
+        caller_row = Institution(source="manual", name="Test Caller Firm")
+        session.add(caller_row)
+        session.flush()
+        run = _import(session, tmp_path)
+        assert (run.status, run.summary) == ("failed", json.dumps({"error": "ValueError"}))
+        assert inspect(run).persistent
+        assert caller_savepoint.is_active and session.get_nested_transaction() is caller_savepoint
+        assert session.get(Institution, caller_row.id) is caller_row
+        assert not _by_ref(session, Account)
+    session.rollback()
+    with Session(engine) as fresh:
+        counts = _table_counts(fresh)
+        assert (counts["institution"], counts["account"], counts["import_run"]) == (0, 0, 0)
+
+
 def test_caller_can_roll_back_successful_import_from_a_fresh_transaction(session, engine, tmp_path):
     run = _import(session, tmp_path)
     _summary(run)
@@ -564,6 +726,31 @@ def test_caller_can_roll_back_after_releasing_its_own_savepoint(session, engine,
         assert (counts["activity"], counts["import_run"]) == (0, 0)
 
 
+def test_import_refuses_a_materialized_legacy_sqlite_savepoint(session, engine, tmp_path):
+    def record_sql(_conn, _cursor, statement, _params, _context, _executemany):
+        statements.append(statement)
+
+    with session.begin_nested() as caller_savepoint:
+        assert session.execute(text("SELECT 1")).scalar_one() == 1
+        statements = []
+        event.listen(engine, "before_cursor_execute", record_sql)
+        try:
+            run = _import(session, tmp_path)
+        finally:
+            event.remove(engine, "before_cursor_execute", record_sql)
+        assert (run.status, run.summary) == (
+            "failed",
+            json.dumps({"error": "UnsafeSQLiteSavepoint"}),
+        )
+        assert inspect(run).transient and run.id is None
+        assert statements == []
+        assert caller_savepoint.is_active and session.get_nested_transaction() is caller_savepoint
+    session.rollback()
+    with Session(engine) as fresh:
+        counts = _table_counts(fresh)
+        assert (counts["activity"], counts["import_run"]) == (0, 0)
+
+
 def test_account_numbers_reach_the_denylist_only(session, tmp_path):
     denylist = _denylist(tmp_path / "denylist.txt")
     number = "000000700002"
@@ -586,6 +773,24 @@ def test_account_numbers_reach_the_denylist_only(session, tmp_path):
                     is None
                 ), (table, column["name"])
     assert number not in run.summary
+
+
+def test_denylist_is_written_before_the_first_sql_statement(session, engine, tmp_path):
+    denylist = _denylist(tmp_path / "denylist.txt")
+    number = "000000700004"
+    spec = replace(_BUNDLE, accounts=(replace(_ACCOUNT, account_number=number), _CLOSED))
+    observed = []
+
+    def record_order(_conn, _cursor, _statement, _params, _context, _executemany):
+        if not observed:
+            observed.append(number in denylist.read_text().splitlines())
+
+    event.listen(engine, "before_cursor_execute", record_order)
+    try:
+        _summary(_import(session, tmp_path, spec, denylist=denylist))
+    finally:
+        event.remove(engine, "before_cursor_execute", record_order)
+    assert observed == [True]
 
 
 def test_no_denylist_given(session, tmp_path):
