@@ -608,6 +608,38 @@ def test_position_method_override(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("security", "expected_method"),
+    [
+        pytest.param(_SECURITY, "UNSUPPORTED:8", id="stock"),
+        pytest.param(SSecurity("fund", "Synthetic Fund", type_code=4), "UNSUPPORTED:11", id="fund"),
+    ],
+)
+@pytest.mark.parametrize("position_code", [None, 0], ids=["unset", "zero"])
+def test_position_method_falls_back_to_account_asset_class(
+    tmp_path: Path, security: SSecurity, expected_method: str, position_code: int | None
+) -> None:
+    data = _read(
+        tmp_path,
+        SynthQuicken(
+            accounts=(replace(_ACCOUNT, cost_basis={"STOCK": 8, "MUTUALFUND": 11, "OTHER": 9}),),
+            securities=(
+                security,
+                SSecurity("fifo-one", "Synthetic One", type_code=7),
+                SSecurity("fifo-two", "Synthetic Two", type_code=4),
+            ),
+            positions=(
+                SPosition("fallback-pos", "acct", security.guid, cost_basis=position_code),
+                SPosition("fifo-one-pos", "acct", "fifo-one", cost_basis=1),
+                SPosition("fifo-two-pos", "acct", "fifo-two", cost_basis=1),
+            ),
+        ),
+    )
+    result = _propose(data)
+    assert result.cost_basis_method == "FIFO"
+    assert result.position_methods == {security.guid: expected_method}
+
+
+@pytest.mark.parametrize(
     ("codes", "method", "overrides"),
     [
         ((0, 8, 8), "UNSUPPORTED:8", {"sec-0": "FIFO"}),
