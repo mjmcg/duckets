@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     data_dir: Path = Field(default_factory=lambda: Path(platformdirs.user_data_dir("duckets")))
     host: str = "127.0.0.1"
     port: int = 8423
+    prices_enabled: bool = True
+    finnhub_api_key: str | None = None
+    timezone: str = "America/New_York"
 
     @field_validator("data_dir")
     @classmethod
