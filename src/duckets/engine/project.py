@@ -63,6 +63,7 @@ from duckets.engine.state import ZERO, AccountState, Lot, Position
 from duckets.engine.transfers import (
     TransferEffects,
     TransferRules,
+    footprint,
     order_by_transfer_dependencies,
     promote_funded_same_instant_outgoing_transfer,
     promote_independent_same_instant,
@@ -119,7 +120,7 @@ class _Savepoint:
     def __init__(self, account: AccountState, legs: list[EconomicEvent]) -> None:
         self.cash = dict(account.cash)
         self.cost_basis = account.cost_basis
-        assets = {asset for leg in legs for asset in _footprint(leg)}
+        assets = {asset for leg in legs for asset in footprint(leg)}
         self.positions = {a: copy.deepcopy(account.positions.get(a)) for a in assets}
 
     def restore(self, account: AccountState) -> None:
@@ -130,11 +131,6 @@ class _Savepoint:
                 account.positions.pop(asset, None)
             else:
                 account.positions[asset] = position
-
-
-def _footprint(event: EconomicEvent) -> list[str]:
-    action = event.action
-    return [action.asset] if action is not None else []
 
 
 class Projector(TransferRules, AdjustmentRules):

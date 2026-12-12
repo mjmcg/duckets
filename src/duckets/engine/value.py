@@ -1,7 +1,8 @@
 # Ported from Wealthfolio (https://github.com/afadil/wealthfolio),
 # crates/portfolio-engine/src/value.rs at commit b756a98, AGPL-3.0. Copyright the Wealthfolio
 # contributors. Modified for Duckets: USD only (every rate and minor-unit factor is 1), no base
-# currency values, flows, performance eligibility or chunked windows.
+# currency values, flows, performance eligibility or chunked windows. Each keyframe is prepared
+# once, and quote lookups are cached across accounts within a run.
 """Stage 5: dense daily valuations from the projection's keyframes and the quote surface."""
 
 from __future__ import annotations
