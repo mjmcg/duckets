@@ -1,0 +1,515 @@
+from collections import Counter
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from sqlalchemy import select
+
+from duckets.models.household import Account, AccountSource, Bucket
+from duckets.models.portfolio import HoldingSnapshot, ImportRun, Lot, Price, Security
+
+FIXTURES = Path(__file__).parents[1] / "fixtures" / "synthetic"
+AS_OF = date(2026, 6, 30)
+
+
+@pytest.fixture
+def basic_text():
+    return (FIXTURES / "snapshot-basic.csv").read_text(encoding="utf-8")
+
+
+def test_template_parses_clean():
+    from duckets.importers.snapshot import parse_snapshot, template_csv
+
+    text = template_csv()
+    file, errors = parse_snapshot(text)
+    assert not errors
+    assert file.rows == ()
+    assert len(text.splitlines()) == 3
+    assert all(line.startswith("#") for line in text.splitlines()[1:])
+    assert text.endswith("\n")
+
+
+def test_parse_basic_fixture(basic_text):
+    from duckets.importers.snapshot import SnapshotLot, SnapshotRow, parse_snapshot
+
+    file, errors = parse_snapshot(basic_text)
+    assert not errors
+    assert file.rows == (
+        SnapshotRow(
+            3,
+            "Example Workplace Plan",
+            "abc",
+            Decimal("10"),
+            Decimal("100"),
+            Decimal("12.5"),
+            AS_OF,
+            (
+                SnapshotLot(date(2025, 1, 2), Decimal("4"), Decimal("40")),
+                SnapshotLot(date(2025, 4, 3), Decimal("6"), Decimal("60")),
+            ),
+        ),
+        SnapshotRow(8, "Example Workplace Plan", "CASH", Decimal("25"), None, None, AS_OF, ()),
+        SnapshotRow(
+            9, "Example Annuity", "Example Target 2045 Fund", Decimal("20"), None, None, AS_OF, ()
+        ),
+    )
+
+
+def test_each_error_reported_with_line():
+    from duckets.importers.snapshot import SnapshotError, SnapshotLot, SnapshotRow, parse_snapshot
+
+    text = (FIXTURES / "snapshot-errors.csv").read_text(encoding="utf-8")
+    file, errors = parse_snapshot(text)
+    assert errors == [
+        SnapshotError(3, "units is required"),
+        SnapshotError(4, "cost_basis is not a plain decimal"),
+        SnapshotError(5, "as_of is not an ISO date"),
+        SnapshotError(6, "lot has no holding above it"),
+        SnapshotError(7, "lot units don't add up to the holding's units"),
+        SnapshotError(10, "duplicate holding"),
+        SnapshotError(13, "lot_cost_basis is not a plain decimal"),
+    ]
+    assert file.rows == (
+        SnapshotRow(9, "Example Plan", "CASH", Decimal("25"), None, None, AS_OF, ()),
+        SnapshotRow(
+            11,
+            "Example Plan",
+            "def",
+            Decimal("10"),
+            None,
+            None,
+            AS_OF,
+            (SnapshotLot(date(2025, 1, 2), Decimal("4"), Decimal("40")),),
+        ),
+    )
+
+
+def test_header_mismatch_stops_parsing(basic_text):
+    from duckets.importers.snapshot import SnapshotError, parse_snapshot
+
+    file, errors = parse_snapshot(basic_text.replace("account,security,", "name,security,", 1))
+    assert errors == [SnapshotError(2, "header doesn't match the template")]
+    assert file.rows == ()
+
+
+def test_parse_reports_each_invalid_field_and_rejects_non_plain_numbers():
+    from duckets.importers.snapshot import TEMPLATE_HEADER, SnapshotError, parse_snapshot
+
+    text = (
+        f"  {TEMPLATE_HEADER}  \n"
+        ",,1e2,NaN,Infinity,20260630,,,\n"
+        'Example Plan,"Example, Fund",.5,,0,2026-06-30,,,\n'
+    )
+    file, errors = parse_snapshot(text)
+    assert Counter(errors) == Counter(
+        [
+            SnapshotError(2, "account is required"),
+            SnapshotError(2, "security is required"),
+            SnapshotError(2, "units is not a plain decimal"),
+            SnapshotError(2, "cost_basis is not a plain decimal"),
+            SnapshotError(2, "price is not a plain decimal"),
+            SnapshotError(2, "as_of is not an ISO date"),
+        ]
+    )
+    assert [(row.security, row.units, row.price) for row in file.rows] == [
+        ("Example, Fund", Decimal("0.5"), Decimal("0")),
+    ]
+
+
+def test_parse_lot_units_tolerance_is_inclusive():
+    from duckets.importers.snapshot import TEMPLATE_HEADER, SnapshotError, parse_snapshot
+
+    file, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\n"
+        "Example Plan,abc,1,,,2026-06-30,,,\n"
+        "Example Plan,abc,,,,2026-06-30,2025-01-02,0.99999999,10\n"
+        "Example Plan,def,1,,,2026-06-30,,,\n"
+        "Example Plan,def,,,,2026-06-30,2025-01-02,0.99999998,10\n"
+    )
+    assert errors == [SnapshotError(4, "lot units don't add up to the holding's units")]
+    assert [row.security for row in file.rows] == ["abc"]
+
+
+def test_ticker_case_folds_duplicate_holdings_and_attaches_lots():
+    from duckets.importers.snapshot import (
+        TEMPLATE_HEADER,
+        SnapshotError,
+        SnapshotLot,
+        parse_snapshot,
+    )
+
+    file, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\n"
+        "Example Plan,abc,1,,,2026-06-30,,,\n"
+        "Example Plan,ABC,2,,,2026-06-30,,,\n"
+        "Example Plan,ABC,,,,2026-06-30,2025-01-02,1,10\n"
+    )
+    assert errors == [SnapshotError(3, "duplicate holding")]
+    (row,) = file.rows
+    assert (row.line, row.security, row.units) == (2, "abc", Decimal("1"))
+    assert row.lots == (SnapshotLot(date(2025, 1, 2), Decimal("1"), Decimal("10")),)
+
+
+def test_parse_rejects_price_and_lots_for_cash():
+    from duckets.importers.snapshot import TEMPLATE_HEADER, SnapshotError, parse_snapshot
+
+    file, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\n"
+        "Example Plan,CASH,1,,1,2026-06-30,,,\n"
+        "Example Plan,CASH,1,,,2026-06-30,,,\n"
+        "Example Plan,CASH,,,,2026-06-30,2025-01-02,1,1\n"
+    )
+    assert errors == [
+        SnapshotError(2, "cash cannot have a price"),
+        SnapshotError(4, "cash cannot have lots"),
+    ]
+    assert [(row.line, row.security, row.lots) for row in file.rows] == [(3, "CASH", ())]
+
+
+def test_preview_writes_nothing(session, basic_text):
+    from duckets.importers.snapshot import SnapshotPreview, parse_snapshot, preview_snapshot
+
+    file, _ = parse_snapshot(basic_text)
+    expected = SnapshotPreview(
+        [("Example Workplace Plan", "new"), ("Example Annuity", "new")], 3, 0
+    )
+    assert preview_snapshot(session, file) == expected
+    assert not session.new
+    assert not session.dirty
+    for model in (Account, AccountSource, Security, HoldingSnapshot, Lot, Price, ImportRun):
+        assert session.scalars(select(model)).first() is None
+
+    pending = Account(
+        name="Pending Plan", source="manual", tracking_mode="holdings", account_type="BROKERAGE"
+    )
+    session.add(pending)
+    assert preview_snapshot(session, file) == expected
+    assert list(session.new) == [pending]
+    assert pending.id is None
+
+
+def test_commit_creates_holdings_account_and_security(session, basic_text):
+    from duckets.importers.snapshot import commit_snapshot, parse_snapshot
+
+    file, _ = parse_snapshot(basic_text)
+    run = commit_snapshot(session, file, file_label="snapshot-basic.csv")
+    assert run.id is not None
+    assert (run.source, run.file_label, run.status) == ("snapshot", "snapshot-basic.csv", "ok")
+    assert (run.added, run.changed, run.removed) == (3, 0, 0)
+    assert run.started_at <= run.finished_at
+
+    account = session.scalars(select(Account).where(Account.name == "Example Workplace Plan")).one()
+    assert account.account_type == "BROKERAGE"
+    assert account.tracking_mode == "holdings"
+    assert not account.mapping_confirmed
+    assert (account.source, account.source_ref) == ("snapshot", "name:Example Workplace Plan")
+    (source,) = account.sources
+    assert isinstance(source.bucket, Bucket)
+    assert source.bucket.key == "taxable"
+    assert (source.kind, source.source, source.source_ref) == (
+        "whole",
+        "snapshot",
+        "name:Example Workplace Plan",
+    )
+    security = session.scalars(select(Security).where(Security.symbol == "ABC")).one()
+    assert (security.source, security.source_ref, security.security_type, security.currency) == (
+        "snapshot",
+        "ticker:ABC",
+        "other",
+        "USD",
+    )
+
+    holdings = session.scalars(
+        select(HoldingSnapshot).where(HoldingSnapshot.account_id == account.id)
+    ).all()
+    assert {
+        row.security_id: (row.quantity, row.cost_basis, row.market_value, row.date, row.origin)
+        for row in holdings
+    } == {
+        security.id: (Decimal("10"), Decimal("100"), None, AS_OF, "snapshot"),
+        None: (Decimal("25"), None, None, AS_OF, "snapshot"),
+    }
+
+    lots = session.scalars(select(Lot).order_by(Lot.source_ref)).all()
+    assert [
+        (lot.source_ref, lot.acquired, lot.quantity, lot.open_quantity, lot.cost_basis)
+        for lot in lots
+    ] == [
+        (
+            "Example Workplace Plan|abc|2026-06-30|1",
+            date(2025, 1, 2),
+            Decimal("4"),
+            Decimal("4"),
+            Decimal("40"),
+        ),
+        (
+            "Example Workplace Plan|abc|2026-06-30|2",
+            date(2025, 4, 3),
+            Decimal("6"),
+            Decimal("6"),
+            Decimal("60"),
+        ),
+    ]
+    assert {(lot.account_id, lot.security_id, lot.origin, lot.source) for lot in lots} == {
+        (account.id, security.id, "snapshot", "snapshot")
+    }
+    price = session.scalars(select(Price)).one()
+    assert (price.security_id, price.date, price.provider, price.close) == (
+        security.id,
+        AS_OF,
+        "snapshot",
+        Decimal("12.5"),
+    )
+    session.rollback()
+    assert session.scalars(select(ImportRun)).first() is None
+    assert session.scalars(select(HoldingSnapshot)).first() is None
+
+
+def test_commit_is_idempotent(session, basic_text):
+    from duckets.importers.snapshot import (
+        SnapshotPreview,
+        commit_snapshot,
+        parse_snapshot,
+        preview_snapshot,
+    )
+
+    file, _ = parse_snapshot(basic_text)
+    commit_snapshot(session, file, file_label="first.csv")
+    models = (Account, AccountSource, Security, HoldingSnapshot, Lot, Price)
+    before = {model: set(session.scalars(select(model.id))) for model in models}
+    assert preview_snapshot(session, file) == SnapshotPreview(
+        [("Example Workplace Plan", "existing"), ("Example Annuity", "existing")], 0, 0
+    )
+    run = commit_snapshot(session, file, file_label="second.csv")
+    assert (run.added, run.changed) == (0, 0)
+    assert {model: set(session.scalars(select(model.id))) for model in models} == before
+
+
+def test_preview_and_commit_agree_on_changed_holdings(session, basic_text):
+    from duckets.importers.snapshot import (
+        SnapshotPreview,
+        commit_snapshot,
+        parse_snapshot,
+        preview_snapshot,
+    )
+
+    file, _ = parse_snapshot(basic_text)
+    commit_snapshot(session, file, file_label="first.csv")
+    revised, errors = parse_snapshot(
+        basic_text.replace("10,100,12.5", "10,110,13")
+        .replace("01-02,4,40", "01-02,4,50")
+        .replace("Example Annuity,Example Target 2045 Fund,20,,,2026-06-30,,,\n", "")
+    )
+    assert not errors
+    assert preview_snapshot(session, revised) == SnapshotPreview(
+        [("Example Workplace Plan", "existing")], 0, 1
+    )
+    run = commit_snapshot(session, revised, file_label="second.csv")
+    assert (run.added, run.changed, run.removed) == (0, 1, 0)
+    assert len(session.scalars(select(HoldingSnapshot.id)).all()) == 3
+    security = session.scalars(select(Security).where(Security.symbol == "ABC")).one()
+    holding = session.scalars(
+        select(HoldingSnapshot).where(HoldingSnapshot.security_id == security.id)
+    ).one()
+    assert holding.cost_basis == Decimal("110")
+    assert session.scalars(select(Price)).one().close == Decimal("13")
+    lot = session.scalars(
+        select(Lot).where(Lot.source_ref == "Example Workplace Plan|abc|2026-06-30|1")
+    ).one()
+    assert lot.cost_basis == Decimal("50")
+
+
+@pytest.mark.parametrize("operation", ["preview", "commit"])
+def test_quicken_account_refused(session, basic_text, operation):
+    from duckets.importers.snapshot import (
+        SnapshotRefused,
+        commit_snapshot,
+        parse_snapshot,
+        preview_snapshot,
+    )
+
+    account = Account(
+        name="Example Annuity",
+        account_type="BROKERAGE",
+        tracking_mode="transactions",
+        source="quicken",
+    )
+    session.add(account)
+    session.flush()
+    account.notes = "Pending edit"
+    pending = Account(
+        name="Pending Plan", source="manual", tracking_mode="holdings", account_type="BROKERAGE"
+    )
+    session.add(pending)
+    file, _ = parse_snapshot(basic_text)
+    with pytest.raises(SnapshotRefused) as refused:
+        if operation == "preview":
+            preview_snapshot(session, file)
+        else:
+            commit_snapshot(session, file, file_label="refused.csv")
+    assert str(refused.value) == (
+        "Example Annuity is fed by Quicken; snapshots are for accounts Quicken doesn't hold"
+    )
+    assert list(session.new) == [pending]
+    assert list(session.dirty) == [account]
+    with session.no_autoflush:
+        assert session.scalars(select(Account)).all() == [account]
+        assert session.scalars(select(Account.notes)).one() is None
+        for model in (AccountSource, Security, HoldingSnapshot, Lot, Price, ImportRun):
+            assert session.scalars(select(model)).first() is None
+
+
+def test_unlisted_fund_is_collective_fund(session, basic_text):
+    from duckets.importers.snapshot import commit_snapshot, parse_snapshot
+
+    file, _ = parse_snapshot(basic_text)
+    commit_snapshot(session, file, file_label="snapshot-basic.csv")
+    fund = session.scalars(
+        select(Security).where(Security.name == "Example Target 2045 Fund")
+    ).one()
+    assert fund.symbol is None
+    assert (fund.security_type, fund.currency, fund.source, fund.source_ref) == (
+        "collective_fund",
+        "USD",
+        "snapshot",
+        "name:Example Target 2045 Fund",
+    )
+    holding = session.scalars(
+        select(HoldingSnapshot).where(HoldingSnapshot.security_id == fund.id)
+    ).one()
+    assert holding.quantity == Decimal("20")
+
+
+def test_matches_existing_security_by_symbol_case_insensitive(session, basic_text):
+    from duckets.importers.snapshot import commit_snapshot, parse_snapshot
+
+    security = Security(symbol="AbC", name="Example Stock", security_type="stock", source="manual")
+    name_match = Security(name="abc", security_type="collective_fund", source="manual")
+    session.add_all([name_match, security])
+    session.flush()
+    file, _ = parse_snapshot(basic_text)
+    commit_snapshot(session, file, file_label="snapshot-basic.csv")
+    assert session.scalars(select(Security).where(Security.source_ref == "ticker:ABC")).first() is (
+        None
+    )
+    holding = session.scalars(
+        select(HoldingSnapshot).where(HoldingSnapshot.security_id == security.id)
+    ).one()
+    assert holding.quantity == Decimal("10")
+
+
+def test_padded_account_and_security_match_existing_records(session):
+    from duckets.importers.snapshot import (
+        TEMPLATE_HEADER,
+        SnapshotPreview,
+        commit_snapshot,
+        parse_snapshot,
+        preview_snapshot,
+    )
+
+    account = Account(
+        name="Example Plan", account_type="BROKERAGE", tracking_mode="holdings", source="manual"
+    )
+    security = Security(symbol="VTI", name="Example Fund", security_type="etf", source="manual")
+    session.add_all((account, security))
+    session.flush()
+
+    file, errors = parse_snapshot(f"{TEMPLATE_HEADER}\n Example Plan ,  VTI ,1,,,2026-06-30,,,\n")
+    assert not errors
+    assert preview_snapshot(session, file) == SnapshotPreview([("Example Plan", "existing")], 1, 0)
+    commit_snapshot(session, file, file_label="padded.csv")
+    holding = session.scalars(select(HoldingSnapshot)).one()
+    assert (holding.account_id, holding.security_id) == (account.id, security.id)
+    assert session.scalars(select(Account.id)).all() == [account.id]
+    assert session.scalars(select(Security.id)).all() == [security.id]
+
+
+def test_refuses_a_ticker_creation_that_would_shadow_a_name_match(session):
+    from duckets.importers.snapshot import (
+        TEMPLATE_HEADER,
+        SnapshotRefused,
+        commit_snapshot,
+        parse_snapshot,
+    )
+
+    session.add(Security(symbol="DEF", name="abc", security_type="stock", source="manual"))
+    session.flush()
+    file, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\n"
+        "Example Plan,abc,1,,,2026-06-30,,,\n"
+        "Example Annuity,ABC,2,,,2026-06-30,,,\n"
+    )
+    assert not errors
+    with pytest.raises(SnapshotRefused) as refused:
+        commit_snapshot(session, file, file_label="ambiguous.csv")
+    assert str(refused.value) == "line 2: ambiguous ticker matches an existing name"
+    assert session.scalars(select(Account)).first() is None
+
+
+def test_refuses_quicken_account_renamed_in_the_session(session, basic_text):
+    from duckets.importers.snapshot import SnapshotRefused, commit_snapshot, parse_snapshot
+
+    account = Account(
+        name="Old Example Annuity",
+        account_type="BROKERAGE",
+        tracking_mode="transactions",
+        source="quicken",
+    )
+    session.add(account)
+    session.flush()
+    account.name = "Example Annuity"
+    file, _ = parse_snapshot(basic_text)
+    with pytest.raises(SnapshotRefused, match="Example Annuity is fed by Quicken"):
+        commit_snapshot(session, file, file_label="refused.csv")
+    assert not session.new
+    assert list(session.dirty) == [account]
+    with session.no_autoflush:
+        assert session.scalars(select(Account.name)).one() == "Old Example Annuity"
+
+
+@pytest.mark.parametrize("operation", ["preview", "commit"])
+@pytest.mark.parametrize("separate_imports", [False, True])
+def test_refuses_colliding_lot_references(session, separate_imports, operation):
+    from duckets.importers.snapshot import (
+        TEMPLATE_HEADER,
+        SnapshotRefused,
+        commit_snapshot,
+        parse_snapshot,
+        preview_snapshot,
+    )
+
+    first = (
+        "Example Plan|Fund,Class A,1,,,2026-06-30,,,\n"
+        "Example Plan|Fund,Class A,,,,2026-06-30,2025-01-02,1,10\n"
+    )
+    second = (
+        "Example Plan,Fund|Class A,1,,,2026-06-30,,,\n"
+        "Example Plan,Fund|Class A,,,,2026-06-30,2025-01-02,1,20\n"
+    )
+    if separate_imports:
+        original, errors = parse_snapshot(f"{TEMPLATE_HEADER}\n{first}")
+        assert not errors
+        commit_snapshot(session, original, file_label="first.csv")
+        text = second
+    else:
+        text = first + second
+
+    file, errors = parse_snapshot(f"{TEMPLATE_HEADER}\n{text}")
+    assert not errors
+    models = (Account, AccountSource, Security, HoldingSnapshot, Lot, Price, ImportRun)
+    before = {model: set(session.scalars(select(model.id))) for model in models}
+    with pytest.raises(SnapshotRefused, match="lot reference collides"):
+        if operation == "preview":
+            preview_snapshot(session, file)
+        else:
+            commit_snapshot(session, file, file_label="collision.csv")
+    assert not session.new
+    assert not session.dirty
+    assert {model: set(session.scalars(select(model.id))) for model in models} == before
+    assert session.scalars(select(Account.name)).all() == (
+        ["Example Plan|Fund"] if separate_imports else []
+    )
+    assert [lot.cost_basis for lot in session.scalars(select(Lot))] == (
+        [Decimal("10")] if separate_imports else []
+    )
