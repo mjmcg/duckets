@@ -177,6 +177,7 @@ def test_reimport_is_idempotent(session, tmp_path):
     _summary(_import(session, tmp_path / "first"))
     counts = _table_counts(session)
     first_ids = {row.source_ref: row.id for row in session.scalars(select(Activity))}
+    session.expire_all()
     run = _import(session, tmp_path / "second")
     _summary(run)
     assert (run.added, run.changed, run.removed) == (0, 0, 0)
@@ -289,6 +290,27 @@ def test_transfer_pairs_link_both_legs(session, tmp_path):
     pair = _by_ref(session, Activity)
     assert "in" not in pair
     assert pair["out"].transfer_pair_id is None
+
+
+def test_transfer_pair_clears_when_both_legs_remain(session, tmp_path):
+    _summary(_import(session, tmp_path / "first"))
+    pair = _by_ref(session, Activity)
+    outgoing, incoming = pair["out"].id, pair["in"].id
+    assert (pair["out"].transfer_pair_id, pair["in"].transfer_pair_id) == (incoming, outgoing)
+    unlinked = replace(
+        _BUNDLE,
+        transactions=(
+            *_BUNDLE.transactions[:-2],
+            replace(_OUT, transfer=None),
+            replace(_IN, transfer=None),
+        ),
+    )
+    run = _import(session, tmp_path / "second", unlinked)
+    _summary(run)
+    assert (run.added, run.removed) == (0, 0)
+    pair = _by_ref(session, Activity)
+    assert (pair["out"].id, pair["in"].id) == (outgoing, incoming)
+    assert (pair["out"].transfer_pair_id, pair["in"].transfer_pair_id) == (None, None)
 
 
 def _with_two_purchases() -> SynthQuicken:
@@ -484,6 +506,24 @@ def test_cash_excludes_non_cash_activity_amounts(session, tmp_path, ztype):
     assert _holdings(session, _READ_AT.date()) == {None: (Decimal(100), None, None)}
 
 
+def test_cash_excludes_undated_transaction_amounts(session, tmp_path):
+    spec = SynthQuicken(
+        accounts=(_ACCOUNT,),
+        transactions=(
+            STxn("dated", "acct", 1, _DAY, 100),
+            STxn("undated", "acct", 1, _DAY, 20),
+        ),
+    )
+    run = _import(
+        session,
+        tmp_path,
+        spec,
+        edit_sql="UPDATE ZTRANSACTION SET ZENTEREDDATE = NULL WHERE ZGUID = 'undated'",
+    )
+    assert _summary(run)["warnings"] == ["transactions without a date skipped (1)"]
+    assert _holdings(session, _READ_AT.date()) == {None: (Decimal(100), None, None)}
+
+
 def test_snapshot_groups_positions_for_the_same_account_and_security(session, tmp_path):
     spec = replace(
         _BUNDLE,
@@ -535,6 +575,56 @@ def test_import_sums_are_exact_under_caller_precision(session, tmp_path, precisi
         "abc": (expected, expected, None),
         None: (expected, None, None),
     }
+
+
+def test_held_security_refreshes_in_place(session, tmp_path):
+    _summary(_import(session, tmp_path / "first"))
+    security_id = _by_ref(session, Security)["stock"].id
+    updated = replace(
+        _STOCK, ticker="cf", name="Test Renamed Fund", type_code=4, ids=(("CUSIP", "TESTCUSIP"),)
+    )
+    spec = replace(_BUNDLE, securities=(updated, _FUND, _INDEX))
+    run = _import(session, tmp_path / "second", spec)
+    assert _summary(run)["securities"] == {"added": 0, "changed": 1}
+    row = _by_ref(session, Security)["stock"]
+    assert (row.id, row.symbol, row.name, row.cusip, row.security_type) == (
+        security_id,
+        "cf",
+        "Test Renamed Fund",
+        "TESTCUSIP",
+        "mutual_fund",
+    )
+
+
+def test_quicken_price_is_added_beside_another_providers_price(session, tmp_path):
+    first = replace(_BUNDLE, quotes=())
+    _summary(_import(session, tmp_path / "first", first))
+    security_id = _by_ref(session, Security)["stock"].id
+    fetched_at = _READ_AT - timedelta(days=1)
+    yahoo = Price(
+        security_id=security_id,
+        date=_DAY,
+        provider="yahoo",
+        close=Decimal(25),
+        fetched_at=fetched_at,
+    )
+    session.add(yahoo)
+    session.flush()
+    yahoo_id = yahoo.id
+    second = replace(first, quotes=(SQuote("stock", _DAY, 10),))
+    run = _import(session, tmp_path / "second", second)
+    assert _summary(run)["prices"] == {"added": 1, "changed": 0}
+    prices = {
+        row.provider: row
+        for row in session.scalars(select(Price).filter_by(security_id=security_id, date=_DAY))
+    }
+    assert set(prices) == {"quicken", "yahoo"}
+    assert (prices["yahoo"].id, prices["yahoo"].close, prices["yahoo"].fetched_at) == (
+        yahoo_id,
+        Decimal(25),
+        fetched_at,
+    )
+    assert (prices["quicken"].close, prices["quicken"].fetched_at) == (Decimal(10), _READ_AT)
 
 
 def test_prices_upserted(session, tmp_path):

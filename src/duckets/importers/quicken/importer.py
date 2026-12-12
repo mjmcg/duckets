@@ -505,6 +505,9 @@ def import_quicken(
 
     An already-open SQLite savepoint without a verifiable physical root is refused before SQL
     writes. If transaction preflight cannot verify safety, the failed run is transient.
+
+    If flushing the caller's own pending changes fails, the session is already unusable.
+    Recording the failed run can then raise PendingRollbackError.
     """
     started_at = utcnow()
     summary = _Summary()
