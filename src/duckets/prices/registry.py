@@ -1,14 +1,14 @@
 # Ported from Wealthfolio (https://github.com/afadil/wealthfolio),
 # crates/market-data/src/registry/provider_registry.rs and registry/circuit_breaker.rs at
 # commit b756a98, AGPL-3.0. Copyright the Wealthfolio contributors.
-# Modified for Duckets: synchronous priority fallback and a fixed per-provider cooldown.
+# Modified for Duckets: synchronous priority fallback and a fixed cooldown for provider failures.
 """Priority-ordered price providers with per-provider failure tracking."""
 
 import time
 from collections.abc import Callable
 from datetime import date
 
-from duckets.prices.provider import PriceProvider, ProviderError, Quote
+from duckets.prices.provider import NoData, NotSupported, PriceProvider, ProviderError, Quote
 
 _FAILURE_LIMIT = 3
 _COOLDOWN_SECONDS = 600
@@ -44,6 +44,8 @@ class ProviderRegistry:
                 continue
             try:
                 result = request(provider)
+            except (NoData, NotSupported):
+                continue
             except ProviderError:
                 self._failures[provider_id] += 1
                 if self._failures[provider_id] >= _FAILURE_LIMIT:
