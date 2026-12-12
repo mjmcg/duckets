@@ -18,10 +18,16 @@ def main(argv: list[str]) -> int:
     if len(argv) != 1:
         print("Usage: check_quicken.py <bundle>", file=sys.stderr)
         return 2
+    try:
+        return _check(Path(argv[0]))
+    except Exception as error:
+        print(f"Unexpected error: {type(error).__name__}", file=sys.stderr)
+        return 1
+
+
+def _check(bundle: Path) -> int:
     with tempfile.TemporaryDirectory() as data_dir:
-        settings = Settings(
-            data_dir=Path(data_dir), quicken_path=Path(argv[0]), prices_enabled=False
-        )
+        settings = Settings(data_dir=Path(data_dir), quicken_path=bundle, prices_enabled=False)
         engine = make_engine(settings)
         try:
             migrate(engine)
@@ -29,9 +35,6 @@ def main(argv: list[str]) -> int:
             result = read_quicken_now(settings, factory)
             for line in summary_lines(factory, result):
                 print(line)
-        except Exception as error:
-            print(f"Unexpected error: {type(error).__name__}", file=sys.stderr)
-            return 1
         finally:
             engine.dispose()
     return 0 if result.ok else 1

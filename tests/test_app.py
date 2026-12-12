@@ -103,7 +103,7 @@ def test_lifespan_logs_error_class_only(settings, tmp_path, monkeypatch, caplog)
         with TestClient(create_app(configured)):
             assert recorder.prices.wait(5)
 
-    assert "RuntimeError" in caplog.text
+    assert "Unexpected error: RuntimeError" in caplog.text
     assert "Zanzibar" not in caplog.text
     assert recorder.calls[:2] == ["read", "prices"]
 
@@ -111,7 +111,20 @@ def test_lifespan_logs_error_class_only(settings, tmp_path, monkeypatch, caplog)
 def test_settings_ignore_the_shell():
     assert Settings().quicken_path is None
     assert Settings().denylist == Path.home() / ".config/duckets/denylist.txt"
-    assert not [name for name in os.environ if name.startswith("DUCKETS_")]
+    assert not [name for name in os.environ if name.upper().startswith("DUCKETS_")]
+
+
+def test_scrub_removes_duckets_variables_of_any_case(monkeypatch):
+    from tests.conftest import scrub_duckets_environment
+
+    with monkeypatch.context() as hostile:
+        hostile.setenv("DUCKETS_QUICKEN_PATH", "/nonexistent/upper")
+        hostile.setenv("duckets_quicken_path", "/nonexistent/lower")
+        hostile.setenv("Duckets_Denylist", "/nonexistent/mixed")
+        scrub_duckets_environment(hostile)
+        assert not [name for name in os.environ if name.upper().startswith("DUCKETS_")]
+        assert Settings().quicken_path is None
+        assert Settings().denylist == Path.home() / ".config/duckets/denylist.txt"
 
 
 def test_health(settings):

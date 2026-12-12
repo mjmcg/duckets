@@ -26,7 +26,7 @@ def _read_quicken(args, settings, factory) -> int:
     from duckets.importers import pipeline
 
     if args.file is not None:
-        settings = settings.model_copy(update={"quicken_path": Path(args.file)})
+        settings = settings.model_copy(update={"quicken_path": Path(args.file).expanduser()})
     if settings.quicken_path is None:
         print("No Quicken file is set. Use --file or DUCKETS_QUICKEN_PATH.", file=sys.stderr)
         return 2
@@ -146,8 +146,45 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+def _usage_error(parser: argparse.ArgumentParser, message: str) -> None:
+    parser.print_usage(sys.stderr)
+    parser.exit(2, f"{parser.prog}: error: {message}\n")
+
+
+class _Parser(argparse.ArgumentParser):
+    """argparse echoes the offending argument; a path or name in it must not reach the terminal."""
+
+    def error(self, message: str):
+        if message.startswith("the following arguments are required:") or message.endswith(
+            ("expected one argument", "expected 2 arguments")
+        ):
+            safe = message
+        elif message.startswith("unrecognized arguments"):
+            safe = "unrecognized arguments"
+        elif message.startswith("argument ") and ": " in message:
+            safe = message.split(": ", 1)[0] + ": invalid value"
+        else:
+            safe = "invalid arguments"
+        _usage_error(self, safe)
+
+
+class _OpeningMode(argparse.Action):
+    """`--opening-mode ID MODE`: two unlike values, so argparse's own choices can't check both."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        account_id, mode = values
+        if mode not in OPENING_MODES:
+            _usage_error(
+                parser,
+                f"argument --opening-mode: invalid MODE (choose from {', '.join(OPENING_MODES)})",
+            )
+        if not (account_id.isascii() and account_id.isdecimal() and len(account_id) <= 18):
+            _usage_error(parser, "argument --opening-mode: ID must be a whole number")
+        setattr(namespace, self.dest, (int(account_id), mode))
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="duckets")
+    parser = _Parser(prog="duckets")
     sub = parser.add_subparsers(dest="command", required=True)
     serve = sub.add_parser("serve", help="run the Duckets web app")
     serve.add_argument("--host")
@@ -160,16 +197,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("refresh-prices", help="fetch current prices")
     accounts = sub.add_parser("accounts", help="review accounts that need confirming")
     accounts.add_argument("--confirm-all", action="store_true")
-    accounts.add_argument("--opening-mode", nargs=2, metavar=("ID", "MODE"))
+    accounts.add_argument("--opening-mode", nargs=2, metavar=("ID", "MODE"), action=_OpeningMode)
     args = parser.parse_args(argv)
-
-    if args.command == "accounts" and args.opening_mode is not None:
-        account_id, mode = args.opening_mode
-        if mode not in OPENING_MODES:
-            parser.error(f"argument --opening-mode: invalid MODE (choose from {OPENING_MODES})")
-        if not account_id.isdecimal():
-            parser.error("argument --opening-mode: ID must be a whole number")
-        args.opening_mode = (int(account_id), mode)
 
     if args.command != "serve":
         try:

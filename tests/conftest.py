@@ -5,11 +5,16 @@ import pytest
 from duckets.settings import Settings
 
 
+def scrub_duckets_environment(monkeypatch) -> None:
+    """Settings reads DUCKETS_* in any letter case, so the scrub must match any case."""
+    for name in [name for name in os.environ if name.upper().startswith("DUCKETS_")]:
+        monkeypatch.delenv(name)
+
+
 @pytest.fixture(autouse=True)
 def _no_duckets_environment(monkeypatch):
     """A shell's DUCKETS_* variables must never reach a test (the real file, the denylist)."""
-    for name in [name for name in os.environ if name.startswith("DUCKETS_")]:
-        monkeypatch.delenv(name)
+    scrub_duckets_environment(monkeypatch)
 
 
 @pytest.fixture

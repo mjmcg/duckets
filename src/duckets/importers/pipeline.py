@@ -86,6 +86,8 @@ def read_quicken_now(
         counts = f"{run.added} added, {run.changed} changed, {run.removed} removed"
         engine_run = run_engine(session, today, settings.timezone, run)
         if engine_run.status != "ok":
+            # The runner stores str(error), which can carry private values; keep a fixed code.
+            engine_run.summary = json.dumps({"error": "EngineError"})
             session.commit()
             return ReadResult(
                 run.id, engine_run.id, 0, f"Read Quicken: {counts}; the engine run failed.", False

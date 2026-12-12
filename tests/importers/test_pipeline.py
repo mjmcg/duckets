@@ -219,6 +219,26 @@ def test_failed_engine_run_keeps_the_import(configured, factory, monkeypatch):
         assert session.scalar(select(func.count()).select_from(ReconciliationRow)) == 0
 
 
+def test_failed_engine_run_stores_no_error_text(configured, factory, monkeypatch):
+    def boom(facts):
+        raise EngineError("Zanzibar 000000987654 /Users/marmoset/Family.quicken")
+
+    monkeypatch.setattr(runner.engine, "run", boom)
+
+    result = read_quicken_now(configured, factory, today=TODAY)
+
+    assert result.ok is False
+    with factory() as session:
+        summaries = session.scalars(select(EngineRun.summary)).all()
+        assert summaries == ['{"error": "EngineError"}']
+        assert session.scalars(select(EngineRun.status)).all() == ["failed"]
+        assert session.scalars(select(ImportRun.status)).all() == ["ok"]
+        assert session.scalar(select(func.count()).select_from(ReconciliationRow)) == 0
+    shown = result.message + "".join(summary_lines(factory, result))
+    for secret in ("Zanzibar", "987654", "marmoset"):
+        assert secret not in shown
+
+
 def test_unexpected_error_commits_nothing(configured, factory, monkeypatch):
     def boom(session, engine_run):
         raise RuntimeError

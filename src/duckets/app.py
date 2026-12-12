@@ -27,7 +27,7 @@ async def _step(func, *args, **kwargs):
     try:
         return await asyncio.to_thread(func, *args, **kwargs)
     except Exception as error:
-        logger.error("Background step failed: %s", type(error).__name__)
+        logger.error("Unexpected error: %s", type(error).__name__)
         return None
 
 

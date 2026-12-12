@@ -89,6 +89,66 @@ def test_cli_read_quicken_without_a_path(cli_env, capsys):
     assert "No Quicken file is set. Use --file or DUCKETS_QUICKEN_PATH." in capsys.readouterr().err
 
 
+def test_cli_read_quicken_expands_home_in_file(cli_env, tmp_path, monkeypatch, capsys):
+    bundle = _distinctive_bundle(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    assert main(["read-quicken", "--file", "~/" + str(bundle.relative_to(tmp_path))]) == 0
+    assert capsys.readouterr().out.splitlines()[0].startswith("Read Quicken:")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["read-quicken", "{bundle}"],
+        ["read-quicken", "--file", "{bundle}", "{bundle}"],
+        ["read-quicken", "--bundle={bundle}"],
+        ["import-snapshot", "{bundle}", "{bundle}"],
+        ["refresh-prices", "{bundle}"],
+        ["accounts", "{bundle}"],
+        ["accounts", "--opening-mode", "1", "{bundle}"],
+        ["accounts", "--opening-mode", "{bundle}", "quicken_lots"],
+        ["accounts", "--opening-mode", "1", "Zanzibar"],
+        ["accounts", "--opening-mode", "9" * 40, "quicken_lots"],
+        ["accounts", "--opening-mode", "9223372036854775808", "quicken_lots"],
+        ["accounts", "--opening-mode", "-1", "quicken_lots"],
+        ["Zanzibar", "{bundle}"],
+    ],
+)
+def test_cli_usage_errors_never_echo_arguments(cli_env, tmp_path, capsys, argv):
+    bundle = _distinctive_bundle(tmp_path)
+    argv = [part.format(bundle=bundle) for part in argv]
+
+    with pytest.raises(SystemExit) as stop:
+        main(argv)
+
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert "usage:" in err
+    assert "Traceback" not in err
+    for private in (str(bundle), bundle.name, "Marmoset", "Zanzibar", "9" * 20):
+        assert private not in err
+
+
+def test_cli_opening_mode_validates_with_a_safe_message(cli_env, capsys):
+    with pytest.raises(SystemExit) as stop:
+        main(["accounts", "--opening-mode", "1", "nonsense"])
+
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert "invalid MODE" in err
+    assert "quicken_lots" in err
+    assert "nonsense" not in err
+
+
+def test_cli_serve_usage_errors_still_exit_2(capsys):
+    with pytest.raises(SystemExit) as stop:
+        main(["serve", "--port", "not-a-port"])
+
+    assert stop.value.code == 2
+    assert "usage:" in capsys.readouterr().err
+
+
 def test_cli_unexpected_error_prints_class_only(cli_env, tmp_path, capsys, monkeypatch):
     bundle = _distinctive_bundle(tmp_path)
 
