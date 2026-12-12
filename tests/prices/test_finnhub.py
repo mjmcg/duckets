@@ -52,7 +52,7 @@ def test_finnhub_token_in_header_not_url() -> None:
     for url, headers in fetcher.calls:
         assert TOKEN not in url
         assert urlsplit(url).netloc == "finnhub.io"
-        assert headers["X-Finnhub-Token"] == TOKEN
+        assert headers == {"X-Finnhub-Token": TOKEN, "User-Agent": "duckets"}
     assert [parse_qs(urlsplit(url).query) for url, _ in fetcher.calls] == [
         {"symbol": ["ABCX"]},
         {"symbol": ["ABCX"], "resolution": ["D"], "from": ["1767571200"], "to": ["1767830400"]},
@@ -86,6 +86,16 @@ def test_finnhub_no_data_is_no_data(fixture: str) -> None:
     with pytest.raises(ProviderError) as failure:
         FinnhubProvider(TOKEN, fetcher).history("ABCX", outside_candle_dates, outside_candle_dates)
     assert type(failure.value).__name__ == "NoData"
+
+
+def test_finnhub_candles_with_no_closes_are_no_data() -> None:
+    from duckets.prices.finnhub import FinnhubProvider
+    from duckets.prices.provider import NoData
+
+    fetcher = RecordingFetcher()
+    fetcher.responses[CANDLES] = (200, {}, b'{"s":"ok","t":[1767796200],"c":[null]}')
+    with pytest.raises(NoData):
+        FinnhubProvider(TOKEN, fetcher).history("ABCX", START, END)
 
 
 @pytest.mark.parametrize("body", [b'{"t":1767796200}', b'{"c":0,"o":101.25,"t":1767796200}'])

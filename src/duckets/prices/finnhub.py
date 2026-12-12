@@ -1,7 +1,7 @@
 # Ported from Wealthfolio (https://github.com/afadil/wealthfolio),
 # crates/market-data/src/provider/finnhub/mod.rs at commit b756a98, AGPL-3.0. Copyright the
 # Wealthfolio contributors. Modified for Duckets: US tickers and daily closes, with distinct
-# errors for missing prices and unavailable candles.
+# errors for missing prices and unavailable candles, skipping missing candle closes.
 """Finnhub quotes and daily candles."""
 
 import re
@@ -90,6 +90,8 @@ class FinnhubProvider:
             raise ProviderError("Finnhub returned mismatched candle arrays")
         quotes: list[Quote] = []
         for timestamp, close in zip(timestamps, closes, strict=True):
+            if close is None:
+                continue
             quote = self._quote(symbol, timestamp, close)
             if start <= quote.day <= end:
                 quotes.append(quote)

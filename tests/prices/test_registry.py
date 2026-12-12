@@ -129,6 +129,13 @@ def test_registry_not_supported_is_not_a_failure() -> None:
     assert registry.failures() == {"finnhub": 0}
     assert sum(urlsplit(url).path == CANDLES for url, _ in fetcher.calls) == 5
 
+    fetcher.serve(CANDLES, "finnhub-forbidden.json", 500)
+    assert registry.history("ABCX", DAY, DAY) == []
+    assert registry.failures() == {"finnhub": 1}
+    fetcher.serve(CANDLES, "finnhub-forbidden.json", 403)
+    assert registry.history("ABCX", DAY, DAY) == []
+    assert registry.failures() == {"finnhub": 1}
+
 
 def test_registry_falls_through_on_no_data() -> None:
     from duckets.prices.finnhub import FinnhubProvider
