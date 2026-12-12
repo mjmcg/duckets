@@ -1,10 +1,117 @@
+import asyncio
+import logging
+import os
+import threading
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from duckets import app as app_module
 from duckets.app import create_app
+from duckets.importers.pipeline import ReadResult
+from duckets.prices.service import PriceRefresh
 from duckets.settings import Settings
+
+
+class Recorder:
+    """Fakes for the lifespan's steps; `prices` is set once the price step has run `want` times."""
+
+    def __init__(self, *, read_error: Exception | None = None, want: int = 1):
+        self.calls: list[str] = []
+        self.read_error = read_error
+        self.want = want
+        self.prices = threading.Event()
+        self.on_event_loop: list[bool] = []
+
+    def _note(self, step: str) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self.on_event_loop.append(False)
+        else:
+            self.on_event_loop.append(True)
+        self.calls.append(step)
+
+    def read(self, settings, factory, **kwargs):
+        self._note("read")
+        if self.read_error is not None:
+            raise self.read_error
+        return ReadResult(
+            None, None, 0, "Read Quicken: 0 added, 0 changed, 0 removed; 0 differences.", True
+        )
+
+    def refresh(self, settings, factory, **kwargs):
+        self._note("prices")
+        if self.calls.count("prices") >= self.want:
+            self.prices.set()
+        return PriceRefresh(0, [], False)
+
+
+def _install(monkeypatch, recorder, *, open_market=False, interval=0.01):
+    monkeypatch.setattr(app_module, "read_quicken_now", recorder.read)
+    monkeypatch.setattr(app_module, "refresh_prices_now", recorder.refresh)
+    monkeypatch.setattr(app_module, "market_open", lambda now: open_market)
+    monkeypatch.setattr(app_module, "PRICE_INTERVAL_SECONDS", interval)
+
+
+def test_lifespan_reads_when_configured(settings, tmp_path, monkeypatch):
+    recorder = Recorder()
+    _install(monkeypatch, recorder)
+    configured = settings.model_copy(update={"quicken_path": tmp_path / "Absent.quicken"})
+
+    with TestClient(create_app(configured)):
+        assert recorder.prices.wait(5)
+
+    assert recorder.calls[:2] == ["read", "prices"]
+    assert recorder.calls.count("read") == 1
+    assert recorder.on_event_loop == [False] * len(recorder.calls)
+
+
+def test_lifespan_skips_read_when_not_configured(settings, monkeypatch):
+    recorder = Recorder()
+    _install(monkeypatch, recorder)
+
+    with TestClient(create_app(settings)):
+        assert recorder.prices.wait(5)
+
+    assert "read" not in recorder.calls
+    assert recorder.calls.count("prices") == 1
+
+
+def test_lifespan_refreshes_prices_only_while_open(settings, monkeypatch):
+    closed = Recorder()
+    _install(monkeypatch, closed, open_market=False)
+    with TestClient(create_app(settings)):
+        assert closed.prices.wait(5)
+        threading.Event().wait(0.2)
+    assert closed.calls.count("prices") == 1
+
+    opened = Recorder(want=3)
+    _install(monkeypatch, opened, open_market=True)
+    with TestClient(create_app(settings)):
+        assert opened.prices.wait(5)
+    assert opened.calls.count("prices") >= 3
+
+
+def test_lifespan_logs_error_class_only(settings, tmp_path, monkeypatch, caplog):
+    recorder = Recorder(read_error=RuntimeError("Zanzibar"))
+    _install(monkeypatch, recorder)
+    configured = settings.model_copy(update={"quicken_path": tmp_path / "Absent.quicken"})
+
+    with caplog.at_level(logging.INFO, logger="duckets"):
+        with TestClient(create_app(configured)):
+            assert recorder.prices.wait(5)
+
+    assert "RuntimeError" in caplog.text
+    assert "Zanzibar" not in caplog.text
+    assert recorder.calls[:2] == ["read", "prices"]
+
+
+def test_settings_ignore_the_shell():
+    assert Settings().quicken_path is None
+    assert Settings().denylist == Path.home() / ".config/duckets/denylist.txt"
+    assert not [name for name in os.environ if name.startswith("DUCKETS_")]
 
 
 def test_health(settings):
