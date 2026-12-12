@@ -142,6 +142,8 @@ def test_reconcile_preserves_exact_decimal_boundaries(
     vti = securities[0]
     _holding(session, account, vti, "quicken", quicken_units, "100")
     _holding(session, account, vti, "engine", engine_units, engine_cost)
+    session.flush()
+    session.expire_all()
 
     assert [row.status for row in reconcile(session, engine_run)] == [status]
 
@@ -234,6 +236,24 @@ def test_older_quicken_dates_ignored(session, account, securities, engine_run):
     assert [(row.account_id, row.security_id, row.quicken_units, row.status) for row in rows] == [
         (account.id, vti.id, Decimal("10"), "match"),
         (earlier.id, vti.id, Decimal("20"), "match"),
+    ]
+
+
+def test_reconcile_uses_only_engine_rows_on_as_of(session, account, securities, engine_run):
+    from duckets.portfolio.numbers import reconcile
+
+    later = date(2026, 1, 3)
+    vti, abc, fund, _ = securities
+    _holding(session, account, vti, "quicken", "10")
+    _holding(session, account, vti, "engine", "10")
+    _holding(session, account, vti, "engine", "20", day=OLDER)
+    _holding(session, account, vti, "engine", "30", day=later)
+    _holding(session, account, abc, "engine", "20", day=OLDER)
+    _holding(session, account, fund, "engine", "30", day=later)
+
+    rows = reconcile(session, engine_run)
+    assert [(row.security_id, row.engine_units, row.status) for row in rows] == [
+        (vti.id, Decimal("10"), "match"),
     ]
 
 
@@ -365,6 +385,46 @@ def test_shown_cost_sums_quicken_lots_exactly(session, account, securities, engi
                 cost_basis=Decimal(cost),
             )
         )
+    session.flush()
+    session.expire_all()
 
     (holding,) = shown_holdings(session, account.id, engine_run)
     assert holding.cost_basis == Decimal("100.0000000000000000000000000001")
+
+
+@pytest.mark.parametrize("source", ["quicken", "snapshot", "engine"])
+def test_shown_cost_ignores_other_accounts(session, securities, engine_run, source):
+    from duckets.portfolio.numbers import shown_holdings
+
+    account = _account(session, "Test first holdings", "holdings")
+    other = _account(session, "Test second holdings", "holdings")
+    vti = securities[0]
+    _holding(
+        session, account, vti, "snapshot", "10", "200" if source == "snapshot" else None, day=OLDER
+    )
+    _holding(session, other, vti, "snapshot", "20", "400")
+    _holding(session, other, vti, "engine", "20", "500")
+    lots = [(other, "300")]
+    if source == "quicken":
+        lots.append((account, "100"))
+    for owner, cost in lots:
+        session.add(
+            Lot(
+                account_id=owner.id,
+                security_id=vti.id,
+                origin="quicken",
+                source="quicken",
+                acquired=OLDER,
+                quantity=Decimal("10"),
+                open_quantity=Decimal("10"),
+                cost_basis=Decimal(cost),
+            )
+        )
+
+    (holding,) = shown_holdings(session, account.id, engine_run)
+    expected = {
+        "quicken": (Decimal("100"), "quicken"),
+        "snapshot": (Decimal("200"), "snapshot"),
+        "engine": (None, None),
+    }
+    assert (holding.cost_basis, holding.cost_source) == expected[source]
