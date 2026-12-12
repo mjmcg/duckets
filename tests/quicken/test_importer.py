@@ -726,7 +726,13 @@ def test_caller_can_roll_back_after_releasing_its_own_savepoint(session, engine,
         assert (counts["activity"], counts["import_run"]) == (0, 0)
 
 
-def test_import_refuses_a_materialized_legacy_sqlite_savepoint(session, engine, tmp_path):
+@pytest.mark.parametrize(
+    ("use_broken_denylist", "error"),
+    [(False, "UnsafeSQLiteSavepoint"), (True, "IsADirectoryError")],
+)
+def test_import_refuses_a_materialized_legacy_sqlite_savepoint(
+    session, engine, tmp_path, use_broken_denylist, error
+):
     def record_sql(_conn, _cursor, statement, _params, _context, _executemany):
         statements.append(statement)
 
@@ -735,20 +741,34 @@ def test_import_refuses_a_materialized_legacy_sqlite_savepoint(session, engine, 
         statements = []
         event.listen(engine, "before_cursor_execute", record_sql)
         try:
-            run = _import(session, tmp_path)
+            run = _import(session, tmp_path, denylist=tmp_path if use_broken_denylist else None)
         finally:
             event.remove(engine, "before_cursor_execute", record_sql)
-        assert (run.status, run.summary) == (
-            "failed",
-            json.dumps({"error": "UnsafeSQLiteSavepoint"}),
-        )
-        assert inspect(run).transient and run.id is None
-        assert statements == []
         assert caller_savepoint.is_active and session.get_nested_transaction() is caller_savepoint
     session.rollback()
     with Session(engine) as fresh:
         counts = _table_counts(fresh)
         assert (counts["activity"], counts["import_run"]) == (0, 0)
+    assert (run.status, run.summary) == ("failed", json.dumps({"error": error}))
+    assert inspect(run).transient and run.id is None
+    assert statements == []
+
+
+@pytest.mark.parametrize("commit", [False, True])
+def test_denylist_read_error_in_safe_transaction_is_flushed(session, engine, tmp_path, commit):
+    run = _import(session, tmp_path, denylist=tmp_path)
+    assert (run.status, run.summary) == ("failed", json.dumps({"error": "IsADirectoryError"}))
+    assert inspect(run).persistent and run.id is not None
+    assert not _by_ref(session, Account)
+    with Session(engine) as fresh:
+        assert _table_counts(fresh)["import_run"] == 0
+    if commit:
+        session.commit()
+    else:
+        session.rollback()
+    with Session(engine) as fresh:
+        counts = _table_counts(fresh)
+        assert (counts["account"], counts["activity"], counts["import_run"]) == (0, 0, int(commit))
 
 
 def test_account_numbers_reach_the_denylist_only(session, tmp_path):

@@ -499,17 +499,30 @@ def import_quicken(
 ) -> ImportRun:
     """Import within a savepoint and leave commit or rollback to the caller.
 
+    Callers must use SQLAlchemy-managed transaction and savepoint APIs. Raw SQLite SAVEPOINT or
+    RELEASE statements, including through another helper or the driver, cannot be reliably detected
+    and are unsupported.
+
     An already-open SQLite savepoint without a verifiable physical root is refused before SQL
-    writes. Only this preflight failure returns a transient, rather than flushed, import run.
+    writes. If transaction preflight cannot verify safety, the failed run is transient.
     """
     started_at = utcnow()
     summary = _Summary()
+    denylist_error: Exception | None = None
     try:
         if denylist is not None:
             summary.denylist_added = add_account_numbers(
                 denylist, [account.account_number for account in data.accounts]
             )
+    except Exception as exc:
+        denylist_error = exc
+
+    preflight_ok = False
+    try:
         _start_sqlite_transaction(session)
+        preflight_ok = True
+        if denylist_error is not None:
+            raise denylist_error
         with session.begin_nested():
             _store(session, data, read_at, summary)
             run = ImportRun(
@@ -526,6 +539,7 @@ def import_quicken(
             session.add(run)
             session.flush()
     except Exception as exc:
+        error = denylist_error if denylist_error is not None else exc
         run = ImportRun(
             source=_SOURCE,
             file_label=file_label,
@@ -535,9 +549,9 @@ def import_quicken(
             added=0,
             changed=0,
             removed=0,
-            summary=json.dumps({"error": type(exc).__name__}),
+            summary=json.dumps({"error": type(error).__name__}),
         )
-        if not isinstance(exc, UnsafeSQLiteSavepoint):
+        if preflight_ok:
             session.add(run)
             session.flush()
     return run
