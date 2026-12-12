@@ -121,6 +121,7 @@ def parse_snapshot(text: str) -> tuple[SnapshotFile, list[SnapshotError]]:
 
     errors: list[SnapshotError] = []
     holdings: dict[tuple[str, str, date], tuple[SnapshotRow, list[SnapshotLot]]] = {}
+    holdings_with_lot_errors: set[int] = set()
     for line, raw in lines:
         try:
             fields = next(csv.reader([raw], strict=True))
@@ -132,13 +133,12 @@ def parse_snapshot(text: str) -> tuple[SnapshotFile, list[SnapshotError]]:
             continue
 
         before = len(errors)
-        account, security = fields[:2]
-        units, basis, price, as_of, acquired, lot_units, lot_basis = (
-            field.strip() for field in fields[2:]
+        account, security, units, basis, price, as_of, acquired, lot_units, lot_basis = (
+            field.strip() for field in fields
         )
-        if not account.strip():
+        if not account:
             errors.append(SnapshotError(line, "account is required"))
-        if not security.strip():
+        if not security:
             errors.append(SnapshotError(line, "security is required"))
         if security.upper() == "CASH":
             security = "CASH"
@@ -156,11 +156,16 @@ def parse_snapshot(text: str) -> tuple[SnapshotFile, list[SnapshotError]]:
             if security == "CASH":
                 errors.append(SnapshotError(line, "cash cannot have lots"))
             holding = holdings.get(key) if key is not None else None
-            if holding is None and key is not None and account.strip() and security.strip():
+            if holding is None and key is not None and account and security:
                 errors.append(SnapshotError(line, "lot has no holding above it"))
-            if len(errors) == before and holding is not None:
-                assert lot_date is not None and lot_quantity is not None and lot_cost is not None
-                holding[1].append(SnapshotLot(lot_date, lot_quantity, lot_cost))
+            if holding is not None:
+                row, lots = holding
+                if len(errors) != before:
+                    holdings_with_lot_errors.add(row.line)
+                else:
+                    assert lot_date is not None and lot_quantity is not None
+                    assert lot_cost is not None
+                    lots.append(SnapshotLot(lot_date, lot_quantity, lot_cost))
         else:
             quantity = _number(units, "units", line, errors)
             cost = _number(basis, "cost_basis", line, errors, required=False)
@@ -176,7 +181,7 @@ def parse_snapshot(text: str) -> tuple[SnapshotFile, list[SnapshotError]]:
 
     rows: list[SnapshotRow] = []
     for row, lots in holdings.values():
-        if lots and not _lots_match(row.units, lots):
+        if lots and row.line not in holdings_with_lot_errors and not _lots_match(row.units, lots):
             errors.append(SnapshotError(row.line, "lot units don't add up to the holding's units"))
         else:
             rows.append(replace(row, lots=tuple(lots)))
@@ -229,9 +234,7 @@ def _resolve_security(
     return new_securities[ref]
 
 
-def _resolve_accounts(
-    session: Session, file: SnapshotFile, *, refuse_quicken: bool
-) -> dict[str, Account]:
+def _resolve_accounts(session: Session, file: SnapshotFile) -> dict[str, Account]:
     matches: dict[str, list[Account]] = {row.account: [] for row in file.rows}
     existing = session.scalars(
         select(Account).where(Account.name.in_(tuple(matches))).order_by(Account.id)
@@ -247,7 +250,7 @@ def _resolve_accounts(
 
     accounts: dict[str, Account] = {}
     for name, candidates in matches.items():
-        if refuse_quicken and any(a.tracking_mode == "transactions" for a in candidates):
+        if any(a.tracking_mode == "transactions" for a in candidates):
             raise SnapshotRefused(
                 f"{name} is fed by Quicken; snapshots are for accounts Quicken doesn't hold"
             )
@@ -267,9 +270,9 @@ def _resolve_accounts(
 
 
 def _prepare(
-    session: Session, file: SnapshotFile, *, refuse_quicken: bool = False
-) -> list[_HoldingChange]:
-    accounts = _resolve_accounts(session, file, refuse_quicken=refuse_quicken)
+    session: Session, file: SnapshotFile
+) -> tuple[list[_HoldingChange], list[tuple[Account, Security, SnapshotLot, Lot]]]:
+    accounts = _resolve_accounts(session, file)
     changes: list[_HoldingChange] = []
     securities: dict[str, Security] = {}
     new_securities: dict[str, Security] = {}
@@ -300,13 +303,14 @@ def _prepare(
                 )
             ).one_or_none()
         changes.append(_HoldingChange(row, account, security, existing))
-    for value, security in securities.items():
-        if _TICKER.fullmatch(value):
-            new_ticker = new_securities.get(f"ticker:{value.upper()}")
-            if new_ticker is not None and new_ticker is not security:
+    for change in changes:
+        row = change.row
+        if _TICKER.fullmatch(row.security):
+            new_ticker = new_securities.get(f"ticker:{row.security.upper()}")
+            if new_ticker is not None and new_ticker is not change.security:
                 # Creating this symbol would override today's name match on the next import.
-                raise SnapshotRefused(f"ambiguous ticker {value!r} matches an existing name")
-    return changes
+                raise SnapshotRefused(f"line {row.line}: ambiguous ticker matches an existing name")
+    return changes, _prepare_lots(session, changes)
 
 
 def _preview(changes: list[_HoldingChange]) -> SnapshotPreview:
@@ -324,7 +328,8 @@ def _preview(changes: list[_HoldingChange]) -> SnapshotPreview:
 def preview_snapshot(session: Session, file: SnapshotFile) -> SnapshotPreview:
     """Compare snapshot holdings without flushing or staging any writes."""
     with session.no_autoflush:
-        return _preview(_prepare(session, file))
+        changes, _ = _prepare(session, file)
+        return _preview(changes)
 
 
 def _prepare_lots(
@@ -360,8 +365,7 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
     """Apply a snapshot and flush its import run; the caller owns the transaction."""
     started_at = utcnow()
     with session.no_autoflush:
-        changes = _prepare(session, file, refuse_quicken=True)
-        lots = _prepare_lots(session, changes)
+        changes, lots = _prepare(session, file)
         preview = _preview(changes)
         new_accounts = dict.fromkeys(
             change.account for change in changes if inspect(change.account).transient

@@ -8,3 +8,6 @@ Example Plan,abc,10,,,2026-06-30,,,
 Example Plan,abc,,,,2026-06-30,2025-01-02,8,80
 Example Plan,CASH,25,,,2026-06-30,,,
 Example Plan,cash,30,,,2026-06-30,,,
+Example Plan,def,10,,,2026-06-30,,,
+Example Plan,def,,,,2026-06-30,2025-01-02,4,40
+Example Plan,def,,,,2026-06-30,2025-04-03,6,xx
