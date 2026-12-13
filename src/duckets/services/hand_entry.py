@@ -185,7 +185,7 @@ class SourceInput:
 
 
 def _sqlite_integer(value: int) -> bool:
-    return -(2**63) <= value < 2**63
+    return type(value) is int and -(2**63) <= value < 2**63
 
 
 def _find[T: Base](session: Session, model: type[T], row_id: int) -> T | None:

@@ -83,6 +83,16 @@ def test_tranche_date_and_id_order_includes_inactive_statuses(session: Session, 
     assert result.notes == ()
 
 
+def test_tranches_sorted_by_vest_date_not_id(session: Session, demo: DemoIds):
+    rsu = session.get_one(EquityAward, demo.rsu)
+    released, vested, unvested = sorted(rsu.tranches, key=lambda row: row.id)
+    released.vest_date = date(2028, 1, 1)
+
+    result = value_award(session, rsu, DEMO_TODAY)
+
+    assert [row.tranche_id for row in result.tranches] == [vested.id, unvested.id, released.id]
+
+
 def test_demo_sar_intrinsic(session: Session, demo: DemoIds):
     sar = session.get_one(EquityAward, demo.sar)
     result = value_award(session, sar, DEMO_TODAY)
@@ -206,6 +216,15 @@ def test_unscheduled_units_shown_unvested(session: Session, demo: DemoIds):
     assert result.counted_value == Decimal("8000")
     assert result.unvested_value == Decimal("20000")
     assert result.notes == (Note("UNSCHEDULED_UNITS", "50 units not in any vesting tranche"),)
+
+
+def test_whole_number_unscheduled_units(session: Session, demo: DemoIds):
+    rsu = session.get_one(EquityAward, demo.rsu)
+    rsu.units = Decimal("450")
+
+    assert value_award(session, rsu, DEMO_TODAY).notes == (
+        Note("UNSCHEDULED_UNITS", "50 units not in any vesting tranche"),
+    )
 
 
 def test_tranche_value_exact(session: Session, demo: DemoIds):
