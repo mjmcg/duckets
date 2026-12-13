@@ -1,0 +1,212 @@
+"""Read and update the household's account mapping without committing."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import TypeGuard
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
+
+from duckets.models.employer import Employer
+from duckets.models.household import (
+    OPENING_MODES,
+    Account,
+    AccountOwner,
+    AccountSource,
+    Bucket,
+    Household,
+    Institution,
+    Person,
+    validate_owner_shares,
+)
+from duckets.text import mask_numbers
+
+
+@dataclass(frozen=True)
+class OwnerShare:
+    person_id: int
+    share: Decimal
+
+
+@dataclass(frozen=True)
+class SourceRow:
+    id: int
+    kind: str
+    bucket_key: str
+    balance: Decimal | None
+
+
+@dataclass(frozen=True)
+class AccountRow:
+    id: int
+    name: str
+    account_type: str
+    institution: str | None
+    tracking_mode: str
+    opening_mode: str
+    is_included: bool
+    is_closed: bool
+    mapping_confirmed: bool
+    employer_id: int | None
+    owners: tuple[OwnerShare, ...]
+    sources: tuple[SourceRow, ...]
+    access_rule: str | None
+
+
+def _account_row(account: Account, institution: str | None) -> AccountRow:
+    return AccountRow(
+        id=account.id,
+        name=mask_numbers(account.name),
+        account_type=account.account_type,
+        institution=mask_numbers(institution) if institution is not None else None,
+        tracking_mode=account.tracking_mode,
+        opening_mode=account.opening_mode,
+        is_included=account.is_included,
+        is_closed=account.is_closed,
+        mapping_confirmed=account.mapping_confirmed,
+        employer_id=account.employer_id,
+        owners=tuple(
+            OwnerShare(owner.person_id, owner.share)
+            for owner in sorted(account.owners, key=lambda owner: owner.person_id)
+        ),
+        sources=tuple(
+            SourceRow(source.id, source.kind, source.bucket.key, source.balance)
+            for source in sorted(account.sources, key=lambda source: source.id)
+        ),
+        access_rule=account.access_rule,
+    )
+
+
+def list_accounts(session: Session) -> list[AccountRow]:
+    query = (
+        select(Account, Institution.name)
+        .outerjoin(Institution, Account.institution_id == Institution.id)
+        .options(
+            selectinload(Account.owners),
+            selectinload(Account.sources).joinedload(AccountSource.bucket),
+        )
+        .order_by(Account.id)
+    )
+    return [_account_row(account, institution) for account, institution in session.execute(query)]
+
+
+def _sqlite_id(value: object) -> TypeGuard[int]:
+    return type(value) is int and -(2**63) <= value < 2**63
+
+
+def _replace_owners(session: Session, account: Account, value: object) -> None:
+    if not isinstance(value, list):
+        raise ValueError("Owners must be a list.")
+    previous = {owner.person_id: owner for owner in account.owners}
+    owners: dict[int, AccountOwner] = {}
+    for pair in value:
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise ValueError("Each owner needs a person and a share.")
+        person_id, share = pair
+        if not _sqlite_id(person_id) or session.get(Person, person_id) is None:
+            raise ValueError("An owner was not found.")
+        if person_id in owners:
+            raise ValueError("Each person can be listed only once.")
+        if not isinstance(share, Decimal) or not share.is_finite() or not 0 < share <= 1:
+            raise ValueError("An owner share must be greater than zero and at most one.")
+        owner = previous.pop(person_id, None)
+        if owner is None:
+            owner = AccountOwner(person_id=person_id)
+        owner.share = share
+        owners[person_id] = owner
+    for owner in previous.values():
+        # The before-flush ownership check reattaches orphans unless marked deleted.
+        session.delete(owner)
+    account.owners = list(owners.values())
+    validate_owner_shares(account)
+
+
+def update_account(session: Session, account_id: int, changes: Mapping[str, object]) -> AccountRow:
+    account = session.get(Account, account_id) if _sqlite_id(account_id) else None
+    if account is None:
+        raise LookupError("Account not found.")
+
+    with session.begin_nested(), session.no_autoflush:
+        for field, value in changes.items():
+            match field:
+                case "owners":
+                    _replace_owners(session, account, value)
+                case "is_included":
+                    if not isinstance(value, bool):
+                        raise ValueError("Inclusion must be true or false.")
+                    account.is_included = value
+                case "employer_id":
+                    if value is not None and (
+                        not _sqlite_id(value) or session.get(Employer, value) is None
+                    ):
+                        raise ValueError("Employer not found.")
+                    account.employer_id = value
+                case "opening_mode":
+                    if not isinstance(value, str) or value not in OPENING_MODES:
+                        raise ValueError("Unknown opening mode.")
+                    if account.tracking_mode == "holdings" and value == "quicken_lots":
+                        raise ValueError(
+                            "An account tracked by holdings can't open from Quicken's lots."
+                        )
+                    account.opening_mode = value
+                case "access_rule":
+                    if value is not None and not isinstance(value, str):
+                        raise ValueError("The access rule must be text or null.")
+                    account.access_rule = value if value and value.strip() else None
+                case "notes":
+                    if value is not None and not isinstance(value, str):
+                        raise ValueError("Notes must be text or null.")
+                    account.notes = value
+                case "bucket_key":
+                    if len(account.sources) != 1:
+                        raise ValueError(
+                            "Only an account with one source can change bucket. "
+                            "Edit its sources instead."
+                        )
+                    if not isinstance(value, str):
+                        raise ValueError("Unknown bucket.")
+                    bucket = session.scalar(select(Bucket).where(Bucket.key == value))
+                    if bucket is None:
+                        raise ValueError("Unknown bucket.")
+                    account.sources[0].bucket = bucket
+                case _:
+                    raise ValueError("Unknown account field.")
+        session.flush()
+
+    institution = (
+        session.get(Institution, account.institution_id)
+        if account.institution_id is not None
+        else None
+    )
+    return _account_row(account, institution.name if institution else None)
+
+
+def confirm_accounts(session: Session, account_ids: list[int]) -> int:
+    accounts: list[Account] = []
+    for account_id in dict.fromkeys(account_ids):
+        account = session.get(Account, account_id) if _sqlite_id(account_id) else None
+        if account is None:
+            raise ValueError("An account to confirm was not found.")
+        accounts.append(account)
+    for account in accounts:
+        account.mapping_confirmed = True
+    session.flush()
+    return len(accounts)
+
+
+def bucket_order(session: Session) -> list[str]:
+    return list(session.scalars(select(Bucket.key).order_by(Bucket.sort_order, Bucket.id)))
+
+
+def concentration_threshold(session: Session) -> Decimal:
+    return session.scalars(select(Household)).one().concentration_threshold
+
+
+def set_concentration_threshold(session: Session, value: Decimal) -> Decimal:
+    if not value.is_finite() or not 0 < value <= 1:
+        raise ValueError("The concentration threshold must be greater than zero and at most one.")
+    household = session.scalars(select(Household)).one()
+    household.concentration_threshold = value
+    session.flush()
+    return value

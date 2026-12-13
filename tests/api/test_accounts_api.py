@@ -1,0 +1,321 @@
+from decimal import Decimal
+
+import pytest
+from fastapi.testclient import TestClient
+
+from duckets.models.household import Account, Household, Institution
+
+BUCKETS = ["taxable", "tax_deferred", "tax_free", "employer", "real_estate"]
+HOUSEHOLD_URL = "/api/settings/household"
+
+
+def _owner_pairs(account):
+    return sorted((owner.person_id, owner.share) for owner in account.owners)
+
+
+def test_accounts_list_masks_numbers(api_client, api_db, demo_ids):
+    account = api_db.get(Account, demo_ids.checking)
+    account.name = "Checking 123456789"
+    bank = Institution(name="Bank 987654321", source="manual")
+    api_db.add(bank)
+    api_db.flush()
+    account.institution_id = bank.id
+    api_db.commit()
+
+    response = api_client.get("/api/accounts")
+    assert response.status_code == 200
+    row = next(row for row in response.json()["accounts"] if row["id"] == account.id)
+    assert row["name"] == "Checking …6789"
+    assert row["institution"] == "Bank …4321"
+    assert "123456789" not in response.text
+    assert "987654321" not in response.text
+
+
+def test_accounts_list_shape(api_client, api_db, demo_ids):
+    response = api_client.get("/api/accounts")
+    assert response.status_code == 200
+    rows = response.json()["accounts"]
+    ids = [row["id"] for row in rows]
+    assert ids == sorted(ids)
+    row = next(row for row in rows if row["id"] == demo_ids.joint_brokerage)
+    account = api_db.get(Account, demo_ids.joint_brokerage)
+    assert row == {
+        "id": account.id,
+        "name": "Joint brokerage",
+        "account_type": "BROKERAGENORMAL",
+        "institution": None,
+        "tracking_mode": "holdings",
+        "opening_mode": "full_history",
+        "is_included": True,
+        "is_closed": False,
+        "mapping_confirmed": True,
+        "employer_id": None,
+        "owners": [
+            {"person_id": demo_ids.alex, "share": "0.5"},
+            {"person_id": demo_ids.sam, "share": "0.5"},
+        ],
+        "sources": [
+            {
+                "id": account.sources[0].id,
+                "kind": "whole",
+                "bucket_key": "taxable",
+                "balance": None,
+            }
+        ],
+        "access_rule": None,
+    }
+
+
+def test_patch_owners_must_total_one(api_client, api_db, demo_ids):
+    response = api_client.patch(
+        f"/api/accounts/{demo_ids.joint_brokerage}",
+        json={
+            "is_included": False,
+            "owners": [
+                {"person_id": demo_ids.alex, "share": "0.5"},
+                {"person_id": demo_ids.sam, "share": "0.4"},
+            ],
+        },
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid"
+    account = api_db.get(Account, demo_ids.joint_brokerage)
+    assert account.is_included is True
+    assert _owner_pairs(account) == [
+        (demo_ids.alex, Decimal("0.5")),
+        (demo_ids.sam, Decimal("0.5")),
+    ]
+
+
+def test_patch_owners_replaced(api_client, api_db, demo_ids):
+    response = api_client.patch(
+        f"/api/accounts/{demo_ids.joint_brokerage}",
+        json={"owners": [{"person_id": demo_ids.alex, "share": "1"}]},
+    )
+    assert response.status_code == 200
+    assert response.json()["owners"] == [{"person_id": demo_ids.alex, "share": "1"}]
+    api_db.expire_all()
+    assert _owner_pairs(api_db.get(Account, demo_ids.joint_brokerage)) == [
+        (demo_ids.alex, Decimal(1))
+    ]
+
+
+def test_patch_share_as_number_refused(api_client, api_db, demo_ids):
+    response = api_client.patch(
+        f"/api/accounts/{demo_ids.joint_brokerage}",
+        json={
+            "owners": [
+                {"person_id": demo_ids.alex, "share": 0.5},
+                {"person_id": demo_ids.sam, "share": "0.5"},
+            ]
+        },
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid"
+    assert _owner_pairs(api_db.get(Account, demo_ids.joint_brokerage)) == [
+        (demo_ids.alex, Decimal("0.5")),
+        (demo_ids.sam, Decimal("0.5")),
+    ]
+
+
+@pytest.mark.parametrize("shares", [("1.5", "-0.5"), ("1", "0")])
+def test_patch_refuses_non_ownership_shares(api_client, api_db, demo_ids, shares):
+    response = api_client.patch(
+        f"/api/accounts/{demo_ids.joint_brokerage}",
+        json={
+            "owners": [
+                {"person_id": demo_ids.alex, "share": shares[0]},
+                {"person_id": demo_ids.sam, "share": shares[1]},
+            ]
+        },
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid"
+    assert _owner_pairs(api_db.get(Account, demo_ids.joint_brokerage)) == [
+        (demo_ids.alex, Decimal("0.5")),
+        (demo_ids.sam, Decimal("0.5")),
+    ]
+
+
+def test_patch_bucket_single_source_only(api_client, api_db, demo_ids):
+    checking_url = f"/api/accounts/{demo_ids.checking}"
+    response = api_client.patch(checking_url, json={"bucket_key": "tax_free"})
+    assert response.status_code == 200
+    assert response.json()["sources"][0]["bucket_key"] == "tax_free"
+
+    response = api_client.patch(
+        f"/api/accounts/{demo_ids.alex_401k}", json={"bucket_key": "tax_free"}
+    )
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {
+            "code": "invalid",
+            "message": "Only an account with one source can change bucket. "
+            "Edit its sources instead.",
+        }
+    }
+    response = api_client.patch(checking_url, json={"bucket_key": "unknown"})
+    assert response.status_code == 422
+    api_db.expire_all()
+    assert api_db.get(Account, demo_ids.checking).sources[0].bucket.key == "tax_free"
+    assert {s.bucket.key for s in api_db.get(Account, demo_ids.alex_401k).sources} == {
+        "tax_deferred",
+        "tax_free",
+    }
+
+
+def test_holdings_account_refuses_quicken_lots(api_client, api_db, demo_ids):
+    response = api_client.patch(
+        f"/api/accounts/{demo_ids.checking}", json={"opening_mode": "quicken_lots"}
+    )
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {
+            "code": "invalid",
+            "message": "An account tracked by holdings can't open from Quicken's lots.",
+        }
+    }
+    assert api_db.get(Account, demo_ids.checking).opening_mode == "full_history"
+
+
+def test_transactions_account_persists_quicken_lots(api_client, api_db, demo_ids):
+    account = api_db.get(Account, demo_ids.checking)
+    assert account.opening_mode == "full_history"
+    account.tracking_mode = "transactions"
+    api_db.commit()
+
+    response = api_client.patch(
+        f"/api/accounts/{demo_ids.checking}", json={"opening_mode": "quicken_lots"}
+    )
+    assert response.status_code == 200
+    api_db.expire_all()
+    assert account.opening_mode == "quicken_lots"
+    assert response.json()["opening_mode"] == "quicken_lots"
+
+
+def test_patch_unknown_account_404(api_client):
+    response = api_client.patch("/api/accounts/404", json={"is_included": False})
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"name": "Another account"},
+        {"is_included": None},
+        {"is_included": "false"},
+        {"owners": None},
+        {"opening_mode": None},
+        {"opening_mode": "unknown"},
+        {"bucket_key": None},
+        {"employer_id": 404},
+        {"owners": [{"person_id": 404, "share": "1"}]},
+        {"owners": [{"person_id": "1", "share": "1"}]},
+        {"owners": [{"person_id": 1, "share": "1", "name": "Alex"}]},
+        {"owners": [{"person_id": 1, "share": "0.5"}, {"person_id": 1, "share": "0.5"}]},
+    ],
+)
+def test_patch_unknown_field_refused(api_client, api_db, demo_ids, fields):
+    response = api_client.patch(
+        f"/api/accounts/{demo_ids.checking}", json={"notes": "Not saved", **fields}
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid"
+    assert api_db.get(Account, demo_ids.checking).notes is None
+
+
+def test_patch_mapping_fields(api_client, api_db, demo_ids):
+    url = f"/api/accounts/{demo_ids.checking}"
+    rule = "Available at retirement"
+    response = api_client.patch(
+        url,
+        json={
+            "is_included": False,
+            "employer_id": demo_ids.acme,
+            "notes": "Imported from demo",
+            "access_rule": rule,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["is_included"] is False
+    assert response.json()["employer_id"] == demo_ids.acme
+    assert "notes" not in response.json()
+    api_db.expire_all()
+    account = api_db.get(Account, demo_ids.checking)
+    assert account.access_rule == rule
+    assert response.json()["access_rule"] == rule
+    assert account.notes == "Imported from demo"
+    api_db.rollback()
+
+    response = api_client.patch(url, json={"employer_id": None, "notes": None, "access_rule": "  "})
+    assert response.status_code == 200
+    assert response.json()["employer_id"] is None
+    assert response.json()["is_included"] is False
+    api_db.expire_all()
+    assert account.access_rule is None
+    assert response.json()["access_rule"] is None
+    assert account.notes is None
+
+
+def test_confirm_sets_flag(api_client, api_db, demo_ids):
+    accounts = [api_db.get(Account, id_) for id_ in (demo_ids.checking, demo_ids.joint_brokerage)]
+    for account in accounts:
+        account.mapping_confirmed = False
+    ids = [account.id for account in accounts]
+    api_db.commit()
+
+    refused = api_client.post("/api/accounts/confirm", json={"account_ids": [*ids, 404]})
+    assert refused.status_code == 422
+    assert refused.json()["error"]["code"] == "invalid"
+    api_db.expire_all()
+    assert all(not account.mapping_confirmed for account in accounts)
+    api_db.rollback()
+
+    response = api_client.post("/api/accounts/confirm", json={"account_ids": ids})
+    assert response.status_code == 200
+    assert response.json() == {"confirmed": 2}
+    api_db.expire_all()
+    assert all(account.mapping_confirmed for account in accounts)
+
+
+def test_bucket_order(api_client):
+    ordered = list(reversed(BUCKETS))
+    response = api_client.put("/api/buckets/order", json={"keys": ordered})
+    assert response.status_code == 200
+    assert response.json() == {"keys": [*ordered, "liabilities"]}
+    assert api_client.put("/api/buckets/order", json={"keys": BUCKETS[:-1]}).status_code == 422
+
+
+def test_threshold_bounds(api_client, api_db):
+    assert api_client.get(HOUSEHOLD_URL).json() == {"concentration_threshold": "0.15"}
+    for value in ("0.2", "1"):
+        response = api_client.put(HOUSEHOLD_URL, json={"concentration_threshold": value})
+        assert response.status_code == 200
+        assert response.json() == {"concentration_threshold": value}
+    for value in ("0", "1.01", "-0.1", "NaN", "Infinity", "abc", 0.2):
+        response = api_client.put(HOUSEHOLD_URL, json={"concentration_threshold": value})
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "invalid"
+    assert api_db.get(Household, 1).concentration_threshold == Decimal(1)
+
+
+def test_mutations_need_header(api_app, api_db, demo_ids):
+    client = TestClient(api_app, base_url="http://127.0.0.1:8423")
+    try:
+        response = client.patch(f"/api/accounts/{demo_ids.checking}", json={"is_included": False})
+    finally:
+        client.close()
+    assert response.status_code == 403
+    assert api_db.get(Account, demo_ids.checking).is_included is True
+
+
+def test_account_service_leaves_commit_to_caller(api_db, demo_ids):
+    from duckets.services.accounts import set_concentration_threshold, update_account
+
+    result = update_account(api_db, demo_ids.checking, {"is_included": False})
+    assert result.is_included is False
+    assert set_concentration_threshold(api_db, Decimal("0.2")) == Decimal("0.2")
+    api_db.rollback()
+    assert api_db.get(Account, demo_ids.checking).is_included is True
+    assert api_db.get(Household, 1).concentration_threshold == Decimal("0.15")

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ from duckets.settings import Settings
 
 FILE_LABEL = "Quicken file"
 MISSING_FILE = "Quicken file not found. Check DUCKETS_QUICKEN_PATH or --file."
+READ_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -62,10 +64,22 @@ def _read_bundle(bundle: Path):
 def read_quicken_now(
     settings: Settings, session_factory: sessionmaker[Session], *, today: date | None = None
 ) -> ReadResult:
-    if settings.quicken_path is None:
+    bundle = settings.quicken_path
+    if bundle is None:
         raise ValueError("quicken_path is not set")
+    if not READ_LOCK.acquire(blocking=False):
+        return ReadResult(None, None, 0, "A Quicken read is already running.", False)
     try:
-        data = _read_bundle(settings.quicken_path)
+        return _read_quicken_locked(bundle, settings, session_factory, today=today)
+    finally:
+        READ_LOCK.release()
+
+
+def _read_quicken_locked(
+    bundle: Path, settings: Settings, session_factory: sessionmaker[Session], *, today: date | None
+) -> ReadResult:
+    try:
+        data = _read_bundle(bundle)
     except QuickenNotFound:
         return ReadResult(None, None, 0, MISSING_FILE, False)
     except QuickenError as error:
