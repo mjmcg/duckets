@@ -50,6 +50,12 @@ def test_access_rule_401k_pre_tax(account_type, source_kind):
     )
 
 
+def test_access_rule_workplace_whole_uses_general_text():
+    assert access_rule(PLAN_401K, "tax_deferred", "whole", BIRTH) == (
+        "Penalty-free from 59½ (Sep 2029) · RMDs from 75 (Mar 2045)"
+    )
+
+
 def test_access_rule_taxable():
     assert access_rule("BROKERAGE", "taxable", "whole", BIRTH) == "Available any time."
 

@@ -149,6 +149,27 @@ def test_only_unvested_tranches_give_vest_dates(session, records):
     ]
 
 
+def test_units_written_without_trailing_zeros(session, records):
+    alex, _, rsu, *_ = records
+    units = Decimal("12.50")
+    vest_date = date(2027, 6, 1)
+    award = EquityAward(
+        person_id=alex.id,
+        employer_id=rsu.employer_id,
+        award_type="psu",
+        grant_date=date(2026, 3, 1),
+        units=units,
+        source="manual",
+        tranches=[AwardTranche(vest_date=vest_date, units=units, status="unvested")],
+    )
+    session.add(award)
+    session.flush()
+
+    assert KeyDateItem(
+        vest_date, "Acme Corp PSU vest: 12.5 units", alex.id, "derived", f"/awards/{award.id}"
+    ) in key_dates(session, TODAY)
+
+
 def test_award_expiry(session, records):
     alex, _, _, sar, _ = records
     assert KeyDateItem(

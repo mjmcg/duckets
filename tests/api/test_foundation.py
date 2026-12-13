@@ -103,6 +103,13 @@ def test_unknown_encoding_type_raises():
         respond({"v": [b"bytes"]})
 
 
+def test_float_refused():
+    from duckets.api.encode import respond
+
+    with pytest.raises(TypeError):
+        respond({"v": 1.23})
+
+
 @pytest.mark.parametrize("fail", [False, True])
 def test_request_dependencies_use_settings_and_close_session(settings, web_dist, monkeypatch, fail):
     from duckets.api import deps
@@ -220,6 +227,13 @@ def test_host_refusal_precedes_header_refusal(client, mutation_calls):
 def test_get_needs_no_header(app, client, method):
     app.add_api_route("/api/test/read", lambda: {"ok": True}, methods=[method])
     assert client.request(method, "/api/test/read").status_code == 200
+
+
+def test_built_root_serves_index(built_client):
+    response = built_client.get("/")
+    assert response.status_code == 200
+    assert response.text == "<p>app</p>"
+    assert response.headers["content-type"].startswith("text/html")
 
 
 def test_spa_fallback_serves_index(built_client):
