@@ -27,6 +27,9 @@ class Household(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
+    concentration_threshold: Mapped[Decimal] = mapped_column(
+        Quantity, default=Decimal("0.15"), server_default=text("'0.15'")
+    )
 
 
 class Person(Base):
@@ -36,6 +39,7 @@ class Person(Base):
     household_id: Mapped[int] = mapped_column(ForeignKey("household.id"))
     name: Mapped[str] = mapped_column(String(200))
     birth_date: Mapped[date]
+    planned_retirement: Mapped[date | None]
 
 
 class Institution(Provenance, Base):
@@ -77,6 +81,7 @@ class Account(Provenance, Timestamps, Base):
         String(16), default="full_history", server_default=text("'full_history'")
     )
     notes: Mapped[str | None]
+    access_rule: Mapped[str | None]
 
     owners: Mapped[list[AccountOwner]] = relationship(
         back_populates="account", cascade="all, delete-orphan"
