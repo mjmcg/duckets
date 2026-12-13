@@ -178,6 +178,21 @@ def test_holdings_account_refuses_quicken_lots(api_client, api_db, demo_ids):
     assert api_db.get(Account, demo_ids.checking).opening_mode == "full_history"
 
 
+def test_transactions_account_persists_quicken_lots(api_client, api_db, demo_ids):
+    account = api_db.get(Account, demo_ids.checking)
+    assert account.opening_mode == "full_history"
+    account.tracking_mode = "transactions"
+    api_db.commit()
+
+    response = api_client.patch(
+        f"/api/accounts/{demo_ids.checking}", json={"opening_mode": "quicken_lots"}
+    )
+    assert response.status_code == 200
+    api_db.expire_all()
+    assert account.opening_mode == "quicken_lots"
+    assert response.json()["opening_mode"] == "quicken_lots"
+
+
 def test_patch_unknown_account_404(api_client):
     response = api_client.patch("/api/accounts/404", json={"is_included": False})
     assert response.status_code == 404
@@ -212,30 +227,35 @@ def test_patch_unknown_field_refused(api_client, api_db, demo_ids, fields):
 
 def test_patch_mapping_fields(api_client, api_db, demo_ids):
     url = f"/api/accounts/{demo_ids.checking}"
+    rule = "Available at retirement"
     response = api_client.patch(
         url,
         json={
             "is_included": False,
             "employer_id": demo_ids.acme,
             "notes": "Imported from demo",
-            "access_rule": "  ",
+            "access_rule": rule,
         },
     )
     assert response.status_code == 200
     assert response.json()["is_included"] is False
     assert response.json()["employer_id"] == demo_ids.acme
-    assert response.json()["access_rule"] is None
     assert "notes" not in response.json()
     api_db.expire_all()
-    assert api_db.get(Account, demo_ids.checking).notes == "Imported from demo"
+    account = api_db.get(Account, demo_ids.checking)
+    assert account.access_rule == rule
+    assert response.json()["access_rule"] == rule
+    assert account.notes == "Imported from demo"
     api_db.rollback()
 
-    response = api_client.patch(url, json={"employer_id": None, "notes": None})
+    response = api_client.patch(url, json={"employer_id": None, "notes": None, "access_rule": "  "})
     assert response.status_code == 200
     assert response.json()["employer_id"] is None
     assert response.json()["is_included"] is False
     api_db.expire_all()
-    assert api_db.get(Account, demo_ids.checking).notes is None
+    assert account.access_rule is None
+    assert response.json()["access_rule"] is None
+    assert account.notes is None
 
 
 def test_confirm_sets_flag(api_client, api_db, demo_ids):
