@@ -555,7 +555,7 @@ def _write_deferred_comp(
         years = set()
         replacement = []
         for payout in payouts:
-            if not _sqlite_integer(payout.year):
+            if not date.min.year <= payout.year <= date.max.year:
                 raise ValueError("Payout year is out of range.")
             if payout.year in years:
                 raise ValueError("Each payout year can be listed only once.")

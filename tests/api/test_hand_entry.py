@@ -394,6 +394,17 @@ def test_deferred_comp_balance_xor_account(api_client, demo_ids, both):
     _json(api_client.post("/api/deferred-comp", json=body), 422)
 
 
+@pytest.mark.parametrize("year", [0, 10000])
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_deferred_comp_payout_year_must_be_calendar_year(api_client, demo_ids, year, method):
+    collection = "/api/deferred-comp"
+    url = collection if method == "POST" else f"{collection}/{demo_ids.deferred_comp}"
+    before = _json(api_client.get(collection), 200)
+    body = _deferred_comp(demo_ids) | {"payouts": [{"year": year, "amount": "500"}]}
+    _json(api_client.request(method, url, json=body), 422)
+    assert _json(api_client.get(collection), 200) == before
+
+
 @pytest.mark.parametrize("both", [False, True])
 def test_income_start_date_xor_age(api_client, demo_ids, both):
     body = _income(demo_ids)
