@@ -4,6 +4,7 @@ from fastapi import APIRouter
 
 from duckets.api import (
     accounts,
+    details,
     hand_entry,
     imports,
     standing,
@@ -13,6 +14,7 @@ from duckets.api import (
 def build_router() -> APIRouter:
     router = APIRouter(prefix="/api")
     router.include_router(accounts.router)
+    router.include_router(details.router)
     router.include_router(hand_entry.router)
     router.include_router(imports.router)
     router.include_router(standing.router)
