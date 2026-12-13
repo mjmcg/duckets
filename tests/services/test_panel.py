@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import select
 
 from duckets.dev.demo import DEMO_TODAY
-from duckets.models import Employer, IncomeStream, KeyDate, Person
+from duckets.models import Employer, EquityAward, IncomeStream, KeyDate, Person
 from duckets.services.accounts import set_concentration_threshold
 from duckets.services.panel import IncomeItem, where_you_stand_panel
 
@@ -122,6 +122,17 @@ def test_panel_names_masked(session, demo):
     panel = where_you_stand_panel(session, DEMO_TODAY)
     assert panel.coming_up[0].label == "Acme …3456 SAR vest: 500 units"
     assert any(item.label == "Sam …3456 · Pension" for item in panel.income_to_come)
+
+
+@pytest.mark.parametrize("units", ["10000", "12.34567"])
+def test_coming_up_masks_employer_but_preserves_vest_units(session, demo, units):
+    session.get_one(Employer, demo.acme).name = "Acme 123456"
+    award = session.get_one(EquityAward, demo.sar)
+    award.units = D("500") + D(units)
+    next(tranche for tranche in award.tranches if tranche.status == "unvested").units = D(units)
+
+    panel = where_you_stand_panel(session, DEMO_TODAY)
+    assert panel.coming_up[0].label == f"Acme …3456 SAR vest: {units} units"
 
 
 @pytest.mark.parametrize("person_id", [999, 2**63, True])

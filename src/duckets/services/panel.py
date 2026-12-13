@@ -133,6 +133,14 @@ def _income_order(item: IncomeItem) -> tuple[date, str]:
     return date(item.year, 1, 1), item.label
 
 
+def _mask_date_label(item: KeyDateItem) -> KeyDateItem:
+    if item.kind == "derived" and item.link is not None and item.link.startswith("/awards/"):
+        prefix, separator, units = item.label.rpartition(" vest: ")
+        if separator:
+            return replace(item, label=f"{mask_numbers(prefix)}{separator}{units}")
+    return replace(item, label=mask_numbers(item.label))
+
+
 def where_you_stand_panel(session: Session, today: date, person_id: int | None = None) -> Panel:
     if person_id is not None and (
         type(person_id) is not int
@@ -145,7 +153,7 @@ def where_you_stand_panel(session: Session, today: date, person_id: int | None =
     if person_id is not None:
         dates = [item for item in dates if item.person_id in (None, person_id)]
     return Panel(
-        coming_up=tuple(replace(item, label=mask_numbers(item.label)) for item in dates[:8]),
+        coming_up=tuple(_mask_date_label(item) for item in dates[:8]),
         income_to_come=tuple(sorted(_income_items(session, today, person_id), key=_income_order)),
         watch=tuple(insights(session, today, where_you_stand(session, today))),
     )
