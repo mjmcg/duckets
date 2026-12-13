@@ -472,6 +472,21 @@ def test_income_start_age_respects_selected_birth_dates_last_calendar_month(
     assert (result["person_id"], result["start_age"]) == (person["id"], "75.08")
 
 
+@pytest.mark.parametrize("age", ["1E+30", "10000000000"])
+def test_huge_start_age_refused(api_client, demo_ids, monkeypatch, age):
+    from duckets.services import hand_entry
+
+    def unexpected_age_date(*_args):
+        pytest.fail("Impossible start age reached calendar arithmetic")
+
+    monkeypatch.setattr(hand_entry, "age_date", unexpected_age_date)
+    body = _income(demo_ids) | {"start_date": None, "start_age": age}
+    assert _json(api_client.post("/api/income-streams", json=body), 422)["error"] == {
+        "code": "invalid",
+        "message": "Start age and birth date must form a valid calendar date.",
+    }
+
+
 def test_delete_person_in_use_conflict(api_client, api_db, demo_ids):
     body = _json(api_client.delete(f"/api/people/{demo_ids.alex}"), 409)
     assert body == {"error": {"code": "in_use", "message": "This person is used by other records."}}
@@ -479,6 +494,15 @@ def test_delete_person_in_use_conflict(api_client, api_db, demo_ids):
     api_db.rollback()
     person = _json(api_client.post("/api/people", json=PERSON), 201)
     assert _json(api_client.delete(f"/api/people/{person['id']}"), 200) == {"deleted": person["id"]}
+
+
+def test_delete_person_used_only_by_key_date(api_client, api_db):
+    person_id = _json(api_client.post("/api/people", json=PERSON), 201)["id"]
+    _json(api_client.post("/api/key-dates", json=KEY_DATE | {"person_id": person_id}), 201)
+
+    body = _json(api_client.delete(f"/api/people/{person_id}"), 409)
+    assert body["error"]["code"] == "in_use"
+    assert _record(api_db, Person, person_id) is not None
 
 
 def test_delete_employer_in_use_conflict(api_client, api_db, demo_ids):
@@ -492,6 +516,19 @@ def test_delete_employer_in_use_conflict(api_client, api_db, demo_ids):
     assert _json(api_client.delete(f"/api/employers/{employer_id}"), 200) == {
         "deleted": employer_id
     }
+
+
+def test_delete_employer_used_only_by_account(api_client, api_db, demo_ids):
+    employer_id = _second_employer(api_client)
+    account = _json(
+        api_client.patch(f"/api/accounts/{demo_ids.checking}", json={"employer_id": employer_id}),
+        200,
+    )
+    assert account["employer_id"] == employer_id
+
+    body = _json(api_client.delete(f"/api/employers/{employer_id}"), 409)
+    assert body["error"]["code"] == "in_use"
+    assert _record(api_db, Employer, employer_id) is not None
 
 
 def test_employer_symbol_reuses_security(api_client, api_db, demo_ids):
@@ -629,6 +666,16 @@ def test_unknown_id_404(api_client):
     }
 
 
+def test_ids_refuse_bool(api_db, demo_ids):
+    from duckets.services.hand_entry import get_employer, get_person
+
+    assert demo_ids.alex == demo_ids.acme == 1
+    with pytest.raises(LookupError, match=r"^Person not found\.$"):
+        get_person(api_db, True)
+    with pytest.raises(LookupError, match=r"^Employer not found\.$"):
+        get_employer(api_db, True)
+
+
 def test_derived_key_dates_hidden(api_client, api_db):
     row = KeyDate(date=date(2027, 5, 1), kind="derived", label="Example age milestone")
     api_db.add(row)
@@ -691,3 +738,32 @@ def test_refused_deferred_comp_update_preserves_payouts(api_db, demo_ids):
         None,
     )
     assert [(p.id, p.year, p.amount) for p in saved.payouts] == original
+
+
+def test_refused_award_update_same_session(api_db, demo_ids):
+    from duckets.services.hand_entry import AwardInput, ProvenanceInput, TrancheInput, update_award
+
+    award = api_db.get(EquityAward, demo_ids.rsu)
+    original = [(t.id, t.vest_date, t.units, t.status) for t in award.tranches]
+    with pytest.raises(ValueError, match="tranches total .* more than the award"):
+        update_award(
+            api_db,
+            award.id,
+            AwardInput(
+                demo_ids.alex,
+                demo_ids.acme,
+                "rsu",
+                date(2024, 3, 1),
+                Decimal("5"),
+                None,
+                None,
+                None,
+            ),
+            [TrancheInput(date(2027, 1, 1), Decimal("10"), "unvested")],
+            ProvenanceInput("Example", date(2026, 1, 2), None),
+            date(2026, 6, 15),
+        )
+    api_db.commit()
+    saved = _record(api_db, EquityAward, demo_ids.rsu)
+    assert saved.units == Decimal("400")
+    assert [(t.id, t.vest_date, t.units, t.status) for t in saved.tranches] == original
