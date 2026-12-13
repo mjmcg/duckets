@@ -44,13 +44,15 @@ Data steward (below).
 
 ## Git (every role)
 
-- Never commit or push to `main`, never force-push, and never merge a pull request. The owner
-  merges.
+- Never commit or push to this repo's `main`, never force-push, and never merge a pull request.
+  The owner merges.
 - Commit messages follow the existing style (`fix(engine): ...`, `test(engine): ...`,
   `docs(engine): ...`): a short subject, then a body saying why. End each message with a trailer
   naming the agent and model, for example `Agent: Hermes (GPT-6.2 Sol)`.
-- Several agents may be working at once. Before pushing the Notebook, run
-  `git pull --rebase`.
+- **The Notebook is different:** every role commits its own Notebook changes (briefs, statuses,
+  reviews, handoffs) to the Notebook's `main` and pushes them. That's how work moves between
+  roles. Several agents may be working at once, sometimes in the same Notebook checkout, so run
+  `git pull --rebase` first and commit only the files you changed.
 
 ## Roles
 
