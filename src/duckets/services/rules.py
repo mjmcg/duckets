@@ -4,6 +4,8 @@ from calendar import monthrange
 from datetime import date
 from decimal import Decimal
 
+from duckets.models import Account
+
 
 def rmd_age(birth: date) -> Decimal:
     if birth < date(1949, 7, 1):
@@ -63,3 +65,11 @@ def access_rule(account_type: str, bucket_key: str, source_kind: str, birth: dat
         return f"Medical expenses any time; anything from {at_age('65', 65)}, taxed if not medical"
 
     return ""
+
+
+def account_access_rule(account: Account, bucket_key: str, source_kind: str) -> str:
+    override = account.access_rule
+    if override is not None and override.strip():
+        return override
+    birth = account.owners[0].person.birth_date if len(account.owners) == 1 else None
+    return access_rule(account.account_type, bucket_key, source_kind, birth)
