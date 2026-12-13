@@ -1,0 +1,693 @@
+# DUCKETS-SYNTHETIC-DATA (made-up facts)
+from datetime import date
+from decimal import Decimal
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from duckets.models import (
+    Account,
+    AccountSource,
+    AwardTranche,
+    DeferredCompPayout,
+    DeferredCompPlan,
+    Employer,
+    EquityAward,
+    IncomeStream,
+    KeyDate,
+    Person,
+    RealEstate,
+    RealEstateImprovement,
+    Security,
+)
+
+PROVENANCE = {
+    "source_note": "  Household estimate  ",
+    "as_of": "2026-01-02",
+    "last_checked": "2026-02-01",
+}
+EDITED_PROVENANCE = {
+    "source_note": "Updated estimate",
+    "as_of": "2026-03-01",
+    "last_checked": "2026-04-01",
+}
+MANUAL = {"source": "manual", "source_ref": None}
+PERSON = {"name": "  Robin  ", "birth_date": "1980-01-02", "planned_retirement": None}
+EMPLOYER = {"name": "Example Studio", "symbol": None}
+KEY_DATE = {"person_id": None, "date": "2026-05-01", "label": "Check the plan"}
+
+
+def _award(ids):
+    return {
+        "person_id": ids.alex,
+        "employer_id": ids.acme,
+        "award_type": "rsu",
+        "grant_date": "2025-01-01",
+        "units": "10",
+        "strike": None,
+        "expires": None,
+        "notes": None,
+        "tranches": [{"vest_date": "2027-01-01", "units": "10", "status": "unvested"}],
+        **PROVENANCE,
+    }
+
+
+def _deferred_comp(ids):
+    return {
+        "person_id": ids.alex,
+        "employer_id": ids.acme,
+        "name": "Example plan",
+        "balance": "1000",
+        "account_id": None,
+        "payout_trigger": None,
+        "payouts": [{"year": 2031, "amount": "500"}, {"year": 2032, "amount": "500"}],
+        **PROVENANCE,
+    }
+
+
+def _income(ids):
+    return {
+        "person_id": ids.alex,
+        "kind": "pension",
+        "monthly_amount": "1000",
+        "start_date": "2036-01-01",
+        "start_age": None,
+        "cola": False,
+        "survivor_fraction": "0.5",
+        "dollars": "nominal",
+        **PROVENANCE,
+    }
+
+
+def _real_estate(ids):
+    return {
+        "name": "Example home",
+        "account_id": None,
+        "value": "200000",
+        "cost_basis": "100000",
+        "mortgage_account_id": ids.mortgage,
+        "improvements": [{"date": "2025-01-01", "description": "Roof", "amount": "5000"}],
+        **PROVENANCE,
+    }
+
+
+def _sources():
+    return PROVENANCE | {
+        "sources": [
+            {"kind": "pre_tax", "bucket_key": "tax_deferred", "balance": "40000"},
+            {"kind": "roth", "bucket_key": "tax_free", "balance": "10000"},
+        ]
+    }
+
+
+def _json(response, status):
+    assert response.status_code == status, response.text
+    return response.json()
+
+
+def _record(db, model, record_id):
+    db.expire_all()
+    return db.get(model, record_id)
+
+
+def _round_trip(client, db, path, key, model, initial, edit, *, extra=None, children=None):
+    def expected(payload, returned):
+        result = payload | (MANUAL if "source_note" in payload else {}) | {"id": returned["id"]}
+        result.update(extra or {})
+        if children and children != "payouts":
+            result[children] = [
+                child | {"id": row["id"]}
+                for child, row in zip(payload[children], returned[children], strict=True)
+            ]
+        return result
+
+    url = f"/api/{path}"
+    posted = _json(client.post(url, json=initial), 201)
+    record_id = posted["id"]
+    resource = f"{url}/{record_id}"
+    assert posted == expected(initial, posted)
+    assert _json(client.get(resource), 200) == posted
+    listed = _json(client.get(url), 200)[key]
+    assert [row["id"] for row in listed] == sorted(row["id"] for row in listed)
+    assert posted in listed
+    edited = _json(client.put(resource, json=edit), 200)
+    assert edited == expected(edit, edited) | {"id": record_id}
+    assert _json(client.get(resource), 200) == edited
+    row = _record(db, model, record_id)
+    assert row is not None
+    for field, value in edited.items():
+        if field == "symbol":
+            continue
+        if field == children:
+            assert [
+                {name: _stored(getattr(child, name)) for name in item}
+                for child, item in zip(getattr(row, field), value, strict=True)
+            ] == value
+        else:
+            assert _stored(getattr(row, field)) == value
+    db.rollback()
+    assert _json(client.delete(resource), 200) == {"deleted": record_id}
+    assert _json(client.get(resource), 404)["error"]["code"] == "not_found"
+    assert _record(db, model, record_id) is None
+    return posted, edited
+
+
+def _stored(value):
+    return str(value) if isinstance(value, (date, Decimal)) else value
+
+
+def test_people_round_trip(api_client, api_db, demo_ids):
+    _round_trip(
+        api_client,
+        api_db,
+        "people",
+        "people",
+        Person,
+        PERSON,
+        {"name": "Robin Doe", "birth_date": "1981-01-01", "planned_retirement": "2045-01-01"},
+        extra={"household_id": 1},
+    )
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_person_birth_date_leaves_room_for_milestones(api_client, method):
+    collection = "/api/people"
+    url = collection
+    if method == "PUT":
+        person = _json(api_client.post(collection, json=PERSON), 201)
+        url = f"{collection}/{person['id']}"
+    before = _json(api_client.get(collection), 200)
+
+    invalid = PERSON | {"birth_date": "9925-01-01", "name": "Refused name"}
+    assert _json(api_client.request(method, url, json=invalid), 422)["error"]["code"] == "invalid"
+    assert _json(api_client.get(collection), 200) == before
+
+    boundary = PERSON | {"birth_date": "9924-12-31"}
+    status = 201 if method == "POST" else 200
+    assert _json(api_client.request(method, url, json=boundary), status)["birth_date"] == (
+        "9924-12-31"
+    )
+
+
+def test_birth_date_edit_preserves_existing_age_based_income_dates(api_client, demo_ids):
+    original = PERSON | {"birth_date": "9923-12-31"}
+    person = _json(api_client.post("/api/people", json=original), 201)
+    collection = "/api/income-streams"
+    body = _income(demo_ids) | {"person_id": person["id"], "start_date": None}
+    for age in ("65", "76"):
+        _json(api_client.post(collection, json=body | {"start_age": age}), 201)
+    streams = _json(api_client.get(collection), 200)
+    url = f"/api/people/{person['id']}"
+
+    update = original | {"birth_date": "9924-12-31", "name": "Refused name"}
+    _json(api_client.put(url, json=update), 422)
+    assert _json(api_client.get(url), 200) == person
+    assert _json(api_client.get(collection), 200) == streams
+
+
+def test_employers_round_trip(api_client, api_db, demo_ids):
+    security_id = api_db.get(Employer, demo_ids.acme).security_id
+    api_db.rollback()
+    response = _json(api_client.post("/api/employers", json=EMPLOYER), 201)
+    employer_id = response["id"]
+    assert response == EMPLOYER | {"id": employer_id, "security_id": None}
+    url = f"/api/employers/{employer_id}"
+    assert _json(api_client.get(url), 200) == response
+    assert _json(api_client.get("/api/employers"), 200)["employers"][-1] == response
+    edit = {"name": "Other Studio", "symbol": "ACME"}
+    assert _json(api_client.put(url, json=edit), 200) == edit | {
+        "id": employer_id,
+        "security_id": security_id,
+    }
+    saved = _record(api_db, Employer, employer_id)
+    assert (saved.name, saved.security_id) == ("Other Studio", security_id)
+    api_db.rollback()
+    assert _json(api_client.delete(url), 200) == {"deleted": employer_id}
+    _json(api_client.get(url), 404)
+    assert _record(api_db, Employer, employer_id) is None
+    assert api_db.get(Security, security_id).symbol == "ACME"
+
+
+def _second_employer(client):
+    return _json(client.post("/api/employers", json=EMPLOYER), 201)["id"]
+
+
+def test_awards_round_trip(api_client, api_db, demo_ids):
+    edit = {
+        **_award(demo_ids),
+        **EDITED_PROVENANCE,
+        "person_id": demo_ids.sam,
+        "employer_id": _second_employer(api_client),
+        "award_type": "sar",
+        "grant_date": "2026-01-01",
+        "units": "20",
+        "strike": "5.00",
+        "expires": "2031-01-01",
+        "notes": "Grant notes",
+        "tranches": [{"vest_date": "2028-01-01", "units": "20", "status": "vested"}],
+    }
+    old, new = _round_trip(
+        api_client,
+        api_db,
+        "awards",
+        "awards",
+        EquityAward,
+        _award(demo_ids),
+        edit,
+        children="tranches",
+    )
+    for row in (old, new):
+        assert api_db.get(AwardTranche, row["tranches"][0]["id"]) is None
+
+
+def test_deferred_comp_round_trip(api_client, api_db, demo_ids):
+    edit = {
+        **EDITED_PROVENANCE,
+        "person_id": demo_ids.sam,
+        "employer_id": _second_employer(api_client),
+        "name": "New plan",
+        "balance": None,
+        "account_id": demo_ids.checking,
+        "payout_trigger": "separation",
+        "payouts": [{"year": 2031, "amount": "600"}],
+    }
+    _, new = _round_trip(
+        api_client,
+        api_db,
+        "deferred-comp",
+        "deferred_comp",
+        DeferredCompPlan,
+        _deferred_comp(demo_ids),
+        edit,
+        children="payouts",
+    )
+    assert (
+        api_db.scalars(
+            select(DeferredCompPayout.id).where(DeferredCompPayout.plan_id == new["id"])
+        ).all()
+        == []
+    )
+
+
+def test_income_streams_round_trip(api_client, api_db, demo_ids):
+    edit = {
+        **EDITED_PROVENANCE,
+        "person_id": demo_ids.sam,
+        "kind": "social_security",
+        "monthly_amount": "1200.00",
+        "start_date": None,
+        "start_age": "67",
+        "cola": True,
+        "survivor_fraction": "1",
+        "dollars": "today",
+    }
+    _round_trip(
+        api_client,
+        api_db,
+        "income-streams",
+        "income_streams",
+        IncomeStream,
+        _income(demo_ids),
+        edit,
+    )
+
+
+def test_real_estate_round_trip(api_client, api_db, demo_ids):
+    edit = {
+        **EDITED_PROVENANCE,
+        "name": "Other home",
+        "account_id": demo_ids.checking,
+        "value": "250000",
+        "cost_basis": "150000",
+        "mortgage_account_id": None,
+        "improvements": [{"date": "2026-01-01", "description": "Windows", "amount": "10000"}],
+    }
+    old, new = _round_trip(
+        api_client,
+        api_db,
+        "real-estate",
+        "real_estate",
+        RealEstate,
+        _real_estate(demo_ids),
+        edit,
+        children="improvements",
+    )
+    for row in (old, new):
+        assert api_db.get(RealEstateImprovement, row["improvements"][0]["id"]) is None
+
+
+def test_key_dates_round_trip(api_client, api_db, demo_ids):
+    _round_trip(
+        api_client,
+        api_db,
+        "key-dates",
+        "key_dates",
+        KeyDate,
+        KEY_DATE,
+        {"person_id": demo_ids.alex, "date": "2027-05-01", "label": "Review the plan"},
+        extra={"kind": "entered"},
+    )
+
+
+@pytest.mark.parametrize("note", [None, "", "  "])
+def test_source_note_required(api_client, demo_ids, note):
+    body = _income(demo_ids)
+    if note is None:
+        del body["source_note"]
+    else:
+        body["source_note"] = note
+    assert (
+        _json(api_client.post("/api/income-streams", json=body), 422)["error"]["code"] == "invalid"
+    )
+
+
+def test_as_of_required(api_client, demo_ids):
+    body = _income(demo_ids)
+    del body["as_of"]
+    _json(api_client.post("/api/income-streams", json=body), 422)
+
+
+def test_last_checked_defaults_to_today(api_client, demo_ids, monkeypatch):
+    monkeypatch.setattr("duckets.api.hand_entry.today", lambda settings: date(2026, 6, 15))
+    body = _income(demo_ids)
+    del body["last_checked"]
+    created = _json(api_client.post("/api/income-streams", json=body), 201)
+    assert created["last_checked"] == "2026-06-15"
+
+
+def test_hand_entry_is_manual(api_client, api_db, demo_ids):
+    body = _award(demo_ids)
+    created = _json(api_client.post("/api/awards", json=body), 201)
+    award = _record(api_db, EquityAward, created["id"])
+    assert (award.source, award.source_ref) == ("manual", None)
+    award.source = "example_import"
+    award.source_ref = "example-award"
+    api_db.commit()
+    edited = _json(api_client.put(f"/api/awards/{created['id']}", json=body), 200)
+    assert (edited["source"], edited["source_ref"]) == ("example_import", "example-award")
+
+
+@pytest.mark.parametrize(("award_type", "strike"), [("sar", None), ("rsu", "5")])
+def test_strike_rules_enforced(api_client, demo_ids, award_type, strike):
+    _json(
+        api_client.post(
+            "/api/awards",
+            json=_award(demo_ids)
+            | {
+                "award_type": award_type,
+                "strike": strike,
+            },
+        ),
+        422,
+    )
+
+
+def test_tranches_over_units_refused(api_client, api_db, demo_ids):
+    original = list(api_db.scalars(select(EquityAward.id)))
+    children = list(api_db.scalars(select(AwardTranche.id)))
+    api_db.rollback()
+    _json(api_client.post("/api/awards", json=_award(demo_ids) | {"units": "5"}), 422)
+    assert list(api_db.scalars(select(EquityAward.id))) == original
+    assert list(api_db.scalars(select(AwardTranche.id))) == children
+
+
+def test_refused_update_changes_nothing(api_client, api_db, demo_ids):
+    url = f"/api/awards/{demo_ids.rsu}"
+    before = _json(api_client.get(url), 200)
+    assert len(before["tranches"]) == 3
+    _json(api_client.put(url, json=_award(demo_ids) | {"units": "5"}), 422)
+    assert _json(api_client.get(url), 200) == before
+    award = _record(api_db, EquityAward, demo_ids.rsu)
+    assert award.units == Decimal("400")
+    assert [t.id for t in award.tranches] == [t["id"] for t in before["tranches"]]
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_deferred_comp_balance_xor_account(api_client, demo_ids, both):
+    body = _deferred_comp(demo_ids)
+    body.update(balance="10" if both else None, account_id=demo_ids.checking if both else None)
+    _json(api_client.post("/api/deferred-comp", json=body), 422)
+
+
+@pytest.mark.parametrize("year", [0, 10000])
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_deferred_comp_payout_year_must_be_calendar_year(api_client, demo_ids, year, method):
+    collection = "/api/deferred-comp"
+    url = collection if method == "POST" else f"{collection}/{demo_ids.deferred_comp}"
+    before = _json(api_client.get(collection), 200)
+    body = _deferred_comp(demo_ids) | {"payouts": [{"year": year, "amount": "500"}]}
+    _json(api_client.request(method, url, json=body), 422)
+    assert _json(api_client.get(collection), 200) == before
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_income_start_date_xor_age(api_client, demo_ids, both):
+    body = _income(demo_ids)
+    body.update(start_date="2036-01-01" if both else None, start_age="67" if both else None)
+    _json(api_client.post("/api/income-streams", json=body), 422)
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_income_start_age_respects_selected_birth_dates_last_calendar_month(
+    api_client, demo_ids, method
+):
+    person = _json(api_client.post("/api/people", json=PERSON | {"birth_date": "9924-12-31"}), 201)
+    collection = "/api/income-streams"
+    url = collection
+    body = _income(demo_ids) | {"start_date": None, "start_age": "75.09"}
+    if method == "PUT":
+        stream = _json(api_client.post(collection, json=body), 201)
+        url = f"{collection}/{stream['id']}"
+    before = _json(api_client.get(collection), 200)
+
+    # For this birth month, one additional whole month crosses the calendar limit.
+    invalid = body | {"person_id": person["id"]}
+    assert _json(api_client.request(method, url, json=invalid), 422)["error"]["code"] == "invalid"
+    assert _json(api_client.get(collection), 200) == before
+
+    boundary = invalid | {"start_age": "75.08"}
+    status = 201 if method == "POST" else 200
+    result = _json(api_client.request(method, url, json=boundary), status)
+    assert (result["person_id"], result["start_age"]) == (person["id"], "75.08")
+
+
+def test_delete_person_in_use_conflict(api_client, api_db, demo_ids):
+    body = _json(api_client.delete(f"/api/people/{demo_ids.alex}"), 409)
+    assert body == {"error": {"code": "in_use", "message": "This person is used by other records."}}
+    assert _record(api_db, Person, demo_ids.alex).name == "Alex"
+    api_db.rollback()
+    person = _json(api_client.post("/api/people", json=PERSON), 201)
+    assert _json(api_client.delete(f"/api/people/{person['id']}"), 200) == {"deleted": person["id"]}
+
+
+def test_delete_employer_in_use_conflict(api_client, api_db, demo_ids):
+    body = _json(api_client.delete(f"/api/employers/{demo_ids.acme}"), 409)
+    assert body == {
+        "error": {"code": "in_use", "message": "This employer is used by other records."}
+    }
+    assert _record(api_db, Employer, demo_ids.acme).name == "Acme Corp"
+    api_db.rollback()
+    employer_id = _second_employer(api_client)
+    assert _json(api_client.delete(f"/api/employers/{employer_id}"), 200) == {
+        "deleted": employer_id
+    }
+
+
+def test_employer_symbol_reuses_security(api_client, api_db, demo_ids):
+    existing = api_db.get(Employer, demo_ids.acme).security_id
+    api_db.add(
+        Security(
+            symbol="ACME",
+            name="Another Acme",
+            source="manual",
+            security_type="stock",
+            currency="USD",
+        )
+    )
+    api_db.commit()
+    employer = _json(api_client.post("/api/employers", json=EMPLOYER | {"symbol": " acme "}), 201)
+    assert (employer["symbol"], employer["security_id"]) == ("ACME", existing)
+
+
+def test_employer_new_symbol_creates_security(api_client, api_db, monkeypatch):
+    monkeypatch.setattr("duckets.api.hand_entry.today", lambda settings: date(2026, 6, 15))
+    employer = _json(api_client.post("/api/employers", json=EMPLOYER | {"symbol": "xyz"}), 201)
+    security = _record(api_db, Security, employer["security_id"])
+    assert (security.symbol, security.name, security.security_type, security.currency) == (
+        "XYZ",
+        EMPLOYER["name"],
+        "stock",
+        "USD",
+    )
+    assert (security.source, security.source_ref, security.source_note, security.as_of) == (
+        "manual",
+        None,
+        "entered with an employer",
+        date(2026, 6, 15),
+    )
+
+
+def test_sources_replaced(api_client, api_db, demo_ids):
+    account_id = demo_ids.alex_401k
+    old_ids = {row.id for row in api_db.get(Account, account_id).sources}
+    api_db.rollback()
+    body = _sources()
+    rows = _json(api_client.put(f"/api/accounts/{account_id}/sources", json=body), 200)["sources"]
+    assert rows == [
+        row | {"id": result["id"]} for row, result in zip(body["sources"], rows, strict=True)
+    ]
+    assert rows[0]["id"] < rows[1]["id"]
+    api_db.expire_all()
+    assert all(api_db.get(AccountSource, source_id) is None for source_id in old_ids)
+    saved = api_db.get(Account, account_id).sources
+    assert {row.id for row in saved} == {row["id"] for row in rows}
+    assert {row.kind: row.balance for row in saved} == {
+        "pre_tax": Decimal("40000"),
+        "roth": Decimal("10000"),
+    }
+    for row in saved:
+        assert (row.source, row.source_ref, row.as_of, row.source_note, row.last_checked) == (
+            "manual",
+            None,
+            date(2026, 1, 2),
+            PROVENANCE["source_note"],
+            date(2026, 2, 1),
+        )
+
+
+def _refuse_sources(api_client, api_db, account_id, body):
+    account = api_db.get(Account, account_id)
+    before = [(row.id, row.kind, row.balance, row.as_of) for row in account.sources]
+    api_db.rollback()
+    error = _json(api_client.put(f"/api/accounts/{account_id}/sources", json=body), 422)["error"]
+    account = _record(api_db, Account, account_id)
+    assert [(row.id, row.kind, row.balance, row.as_of) for row in account.sources] == before
+    return error
+
+
+def test_duplicate_source_kind_refused(api_client, api_db, demo_ids):
+    body = _sources()
+    body["sources"][1]["kind"] = "pre_tax"
+    assert _refuse_sources(api_client, api_db, demo_ids.alex_401k, body) == {
+        "code": "invalid",
+        "message": "Each source kind can be listed only once.",
+    }
+
+
+def test_negative_source_balance_refused(api_client, api_db, demo_ids):
+    body = _sources()
+    body["sources"][1]["balance"] = "-1"
+    _refuse_sources(api_client, api_db, demo_ids.alex_401k, body)
+
+
+def test_money_as_string_kept_exact(api_client, api_db, demo_ids):
+    body = _income(demo_ids) | {"monthly_amount": "1234.10"}
+    response = _json(api_client.post("/api/income-streams", json=body), 201)
+    assert response["monthly_amount"] == "1234.10"
+    saved = _record(api_db, IncomeStream, response["id"])
+    assert saved.monthly_amount.as_tuple() == Decimal("1234.10").as_tuple()
+
+
+@pytest.mark.parametrize("amount", [1234.1, "NaN", "Infinity"])
+def test_money_as_number_refused(api_client, demo_ids, amount):
+    _json(
+        api_client.post(
+            "/api/income-streams",
+            json=_income(demo_ids)
+            | {
+                "monthly_amount": amount,
+            },
+        ),
+        422,
+    )
+
+
+@pytest.mark.parametrize("invalid", ["20260102", 1767312000, "2026-02-30"])
+def test_date_must_be_iso_text(api_client, demo_ids, invalid):
+    _json(api_client.post("/api/people", json=PERSON | {"birth_date": invalid}), 422)
+
+
+def test_unknown_field_refused(api_client, demo_ids):
+    _json(api_client.post("/api/people", json=PERSON | {"household_id": 1}), 422)
+    body = _award(demo_ids)
+    body["tranches"][0]["id"] = 1
+    _json(api_client.post("/api/awards", json=body), 422)
+
+
+def test_unknown_id_404(api_client):
+    for response in (
+        api_client.get("/api/people/900"),
+        api_client.put("/api/people/900", json=PERSON),
+        api_client.delete("/api/people/900"),
+    ):
+        assert _json(response, 404) == {
+            "error": {"code": "not_found", "message": "Person not found."}
+        }
+    assert _json(api_client.put("/api/accounts/900/sources", json=_sources()), 404) == {
+        "error": {"code": "not_found", "message": "Account not found."},
+    }
+
+
+def test_derived_key_dates_hidden(api_client, api_db):
+    row = KeyDate(date=date(2027, 5, 1), kind="derived", label="Example age milestone")
+    api_db.add(row)
+    api_db.commit()
+    key_id = row.id
+    api_db.rollback()
+    url = f"/api/key-dates/{key_id}"
+    assert _json(api_client.get("/api/key-dates"), 200) == {"key_dates": []}
+    for response in (
+        api_client.get(url),
+        api_client.put(url, json=KEY_DATE),
+        api_client.delete(url),
+    ):
+        _json(response, 404)
+    assert _record(api_db, KeyDate, key_id).label == "Example age milestone"
+
+
+def test_mutations_need_header(api_app, api_db):
+    before = list(api_db.scalars(select(Person.id)))
+    with TestClient(api_app, base_url="http://127.0.0.1:8423") as client:
+        _json(client.post("/api/people", json=PERSON), 403)
+    assert list(api_db.scalars(select(Person.id))) == before
+
+
+def test_service_writes_stay_uncommitted(api_db):
+    from duckets.services.hand_entry import create_person
+
+    person = create_person(api_db, PERSON["name"], date(1980, 1, 2), None)
+    assert api_db.get(Person, person.id).name == PERSON["name"]
+    api_db.rollback()
+    assert api_db.get(Person, person.id) is None
+
+
+def test_refused_deferred_comp_update_preserves_payouts(api_db, demo_ids):
+    from duckets.services.hand_entry import (
+        DeferredCompInput,
+        PayoutInput,
+        ProvenanceInput,
+        update_deferred_comp,
+    )
+
+    plan = api_db.get(DeferredCompPlan, demo_ids.deferred_comp)
+    original = [(p.id, p.year, p.amount) for p in plan.payouts]
+    with pytest.raises(ValueError, match="either a balance or an account"):
+        update_deferred_comp(
+            api_db,
+            plan.id,
+            DeferredCompInput(
+                demo_ids.alex, demo_ids.acme, "Refused plan", Decimal("10"), demo_ids.checking, None
+            ),
+            [PayoutInput(2031, Decimal("10"))],
+            ProvenanceInput("Example", date(2026, 1, 2), None),
+            date(2026, 6, 15),
+        )
+    api_db.commit()
+    saved = _record(api_db, DeferredCompPlan, demo_ids.deferred_comp)
+    assert (saved.name, saved.balance, saved.account_id) == (
+        "Acme deferred comp",
+        Decimal("100000"),
+        None,
+    )
+    assert [(p.id, p.year, p.amount) for p in saved.payouts] == original
