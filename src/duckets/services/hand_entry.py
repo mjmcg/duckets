@@ -32,6 +32,7 @@ from duckets.models.employer import AWARD_TYPES, TRANCHE_STATUSES
 from duckets.models.household import SOURCE_KINDS
 from duckets.models.household_extras import DOLLAR_BASES, INCOME_KINDS
 from duckets.services.accounts import SourceRow
+from duckets.services.rules import _rmd_milestone, age_date
 
 
 class InUse(Exception):
@@ -198,9 +199,11 @@ def _get[T: Base](session: Session, model: type[T], row_id: int, thing: str) -> 
     return row
 
 
-def _require[T: Base](session: Session, model: type[T], row_id: int, thing: str) -> None:
-    if _find(session, model, row_id) is None:
+def _require[T: Base](session: Session, model: type[T], row_id: int, thing: str) -> T:
+    row = _find(session, model, row_id)
+    if row is None:
         raise ValueError(f"{thing} not found.")
+    return row
 
 
 def _not_blank(value: str, label: str) -> None:
@@ -216,6 +219,20 @@ def _nonnegative(value: Decimal | None, label: str) -> None:
 def _positive(value: Decimal, label: str) -> None:
     if not value.is_finite() or value <= 0:
         raise ValueError(f"{label} must be positive.")
+
+
+def _validate_start_age(birth: date, age: Decimal) -> None:
+    _positive(age, "Start age")
+    message = "Start age and birth date must form a valid calendar date."
+    if age >= date.max.year - birth.year + 1:
+        raise ValueError(message)
+    years = int(age)
+    # Match the calendar's whole-month truncation, including rollover into the next year.
+    months = int((age - years) * 12)
+    try:
+        age_date(birth, years, months)
+    except ValueError as error:
+        raise ValueError(message) from error
 
 
 def _set_provenance(row: Provenance, data: ProvenanceInput, today: date, *, creating: bool) -> None:
@@ -280,8 +297,17 @@ def _write_person(
         _not_blank(name, "Name")
         if planned_retirement is not None and planned_retirement <= birth_date:
             raise ValueError("Planned retirement must be after the birth date.")
+        try:
+            _rmd_milestone(birth_date)  # The latest of the required age milestones.
+        except ValueError as error:
+            raise ValueError("Birth date leaves no room for required age milestones.") from error
         if creating:
             person.household_id = session.scalars(select(Household.id)).one()
+        else:
+            streams = select(IncomeStream).where(IncomeStream.person_id == person.id)
+            for stream in session.scalars(streams):
+                if stream.start_age is not None:
+                    _validate_start_age(birth_date, stream.start_age)
         person.name = name
         person.birth_date = birth_date
         person.planned_retirement = planned_retirement
@@ -645,14 +671,14 @@ def _write_income_stream(
     creating: bool,
 ) -> IncomeStreamRow:
     def apply(stream: IncomeStream) -> None:
-        _require(session, Person, data.person_id, "Person")
+        person = _require(session, Person, data.person_id, "Person")
         if data.kind not in INCOME_KINDS:
             raise ValueError("Unknown income kind.")
         if data.dollars not in DOLLAR_BASES:
             raise ValueError("Unknown dollar basis.")
         _nonnegative(data.monthly_amount, "Monthly amount")
         if data.start_age is not None:
-            _positive(data.start_age, "Start age")
+            _validate_start_age(person.birth_date, data.start_age)
         if not data.survivor_fraction.is_finite() or not 0 <= data.survivor_fraction <= 1:
             raise ValueError("Survivor fraction must be between zero and one.")
         _set_provenance(stream, provenance, today, creating=creating)

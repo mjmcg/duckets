@@ -170,6 +170,42 @@ def test_people_round_trip(api_client, api_db, demo_ids):
     )
 
 
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_person_birth_date_leaves_room_for_milestones(api_client, method):
+    collection = "/api/people"
+    url = collection
+    if method == "PUT":
+        person = _json(api_client.post(collection, json=PERSON), 201)
+        url = f"{collection}/{person['id']}"
+    before = _json(api_client.get(collection), 200)
+
+    invalid = PERSON | {"birth_date": "9925-01-01", "name": "Refused name"}
+    assert _json(api_client.request(method, url, json=invalid), 422)["error"]["code"] == "invalid"
+    assert _json(api_client.get(collection), 200) == before
+
+    boundary = PERSON | {"birth_date": "9924-12-31"}
+    status = 201 if method == "POST" else 200
+    assert _json(api_client.request(method, url, json=boundary), status)["birth_date"] == (
+        "9924-12-31"
+    )
+
+
+def test_birth_date_edit_preserves_existing_age_based_income_dates(api_client, demo_ids):
+    original = PERSON | {"birth_date": "9923-12-31"}
+    person = _json(api_client.post("/api/people", json=original), 201)
+    collection = "/api/income-streams"
+    body = _income(demo_ids) | {"person_id": person["id"], "start_date": None}
+    for age in ("65", "76"):
+        _json(api_client.post(collection, json=body | {"start_age": age}), 201)
+    streams = _json(api_client.get(collection), 200)
+    url = f"/api/people/{person['id']}"
+
+    update = original | {"birth_date": "9924-12-31", "name": "Refused name"}
+    _json(api_client.put(url, json=update), 422)
+    assert _json(api_client.get(url), 200) == person
+    assert _json(api_client.get(collection), 200) == streams
+
+
 def test_employers_round_trip(api_client, api_db, demo_ids):
     security_id = api_db.get(Employer, demo_ids.acme).security_id
     api_db.rollback()
@@ -410,6 +446,30 @@ def test_income_start_date_xor_age(api_client, demo_ids, both):
     body = _income(demo_ids)
     body.update(start_date="2036-01-01" if both else None, start_age="67" if both else None)
     _json(api_client.post("/api/income-streams", json=body), 422)
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_income_start_age_respects_selected_birth_dates_last_calendar_month(
+    api_client, demo_ids, method
+):
+    person = _json(api_client.post("/api/people", json=PERSON | {"birth_date": "9924-12-31"}), 201)
+    collection = "/api/income-streams"
+    url = collection
+    body = _income(demo_ids) | {"start_date": None, "start_age": "75.09"}
+    if method == "PUT":
+        stream = _json(api_client.post(collection, json=body), 201)
+        url = f"{collection}/{stream['id']}"
+    before = _json(api_client.get(collection), 200)
+
+    # For this birth month, one additional whole month crosses the calendar limit.
+    invalid = body | {"person_id": person["id"]}
+    assert _json(api_client.request(method, url, json=invalid), 422)["error"]["code"] == "invalid"
+    assert _json(api_client.get(collection), 200) == before
+
+    boundary = invalid | {"start_age": "75.08"}
+    status = 201 if method == "POST" else 200
+    result = _json(api_client.request(method, url, json=boundary), status)
+    assert (result["person_id"], result["start_age"]) == (person["id"], "75.08")
 
 
 def test_delete_person_in_use_conflict(api_client, api_db, demo_ids):
