@@ -2,8 +2,10 @@ from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
-from duckets.models.household import Account, Household, Institution
+from duckets.models.household import Account, Bucket, Household, Institution
+from duckets.services import accounts
 
 BUCKETS = ["taxable", "tax_deferred", "tax_free", "employer", "real_estate"]
 HOUSEHOLD_URL = "/api/settings/household"
@@ -80,6 +82,22 @@ def test_patch_owners_must_total_one(api_client, api_db, demo_ids):
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "invalid"
     account = api_db.get(Account, demo_ids.joint_brokerage)
+    assert account.is_included is True
+    assert _owner_pairs(account) == [
+        (demo_ids.alex, Decimal("0.5")),
+        (demo_ids.sam, Decimal("0.5")),
+    ]
+
+
+def test_refused_patch_leaves_session_clean(api_db, demo_ids):
+    changes = {"is_included": False, "owners": [(demo_ids.alex, Decimal("0.5"))]}
+
+    with pytest.raises(ValueError, match=r"total 0\.5, not 1"):
+        accounts.update_account(api_db, demo_ids.joint_brokerage, changes)
+
+    api_db.commit()
+    api_db.expire_all()
+    account = api_db.get_one(Account, demo_ids.joint_brokerage)
     assert account.is_included is True
     assert _owner_pairs(account) == [
         (demo_ids.alex, Decimal("0.5")),
@@ -279,11 +297,17 @@ def test_confirm_sets_flag(api_client, api_db, demo_ids):
     assert all(account.mapping_confirmed for account in accounts)
 
 
-def test_bucket_order(api_client):
+def test_bucket_order(api_client, api_db):
     ordered = list(reversed(BUCKETS))
     response = api_client.put("/api/buckets/order", json={"keys": ordered})
     assert response.status_code == 200
     assert response.json() == {"keys": [*ordered, "liabilities"]}
+    api_db.expire_all()
+    assert list(api_db.scalars(select(Bucket.key).order_by(Bucket.sort_order))) == [
+        *ordered,
+        "liabilities",
+    ]
+    api_db.rollback()
     assert api_client.put("/api/buckets/order", json={"keys": BUCKETS[:-1]}).status_code == 422
 
 
