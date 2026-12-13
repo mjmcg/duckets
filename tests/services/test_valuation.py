@@ -120,6 +120,72 @@ def test_no_price_no_cost_is_zero_with_note(session: Session):
     assert holding.notes == (Note("MISSING_QUOTE", "not valued: no price or cost"),)
 
 
+def test_account_notes_keep_first_of_each_code(session: Session):
+    account = Account(
+        name="Test holdings",
+        tracking_mode="holdings",
+        account_type="BROKERAGENORMAL",
+        is_included=False,
+        source="manual",
+    )
+    cf = Security(symbol="cf", name="Test fund", security_type="stock", source="manual")
+    abc = Security(symbol="abc", name="Test stock", security_type="stock", source="manual")
+    session.add_all((account, cf, abc))
+    session.flush()
+    for security_id, price_day in ((cf.id, date(2026, 6, 5)), (abc.id, date(2026, 6, 4))):
+        session.add_all(
+            (
+                HoldingSnapshot(
+                    account_id=account.id,
+                    security_id=security_id,
+                    date=DEMO_TODAY,
+                    origin="snapshot",
+                    quantity=Decimal("10"),
+                ),
+                Price(
+                    security_id=security_id,
+                    date=price_day,
+                    provider="manual",
+                    close=Decimal("20"),
+                ),
+            )
+        )
+    assert run_engine(session, DEMO_TODAY, "America/New_York").status == "ok"
+    run = latest_engine_run(session)
+    assert run is not None
+
+    value = value_account(session, account.id, run, DEMO_TODAY)
+
+    first_note = Note("STALE_PRICE", "last price from 2026-06-05")
+    assert [(holding.security_id, holding.notes) for holding in value.holdings] == [
+        (cf.id, (first_note,)),
+        (abc.id, (Note("STALE_PRICE", "last price from 2026-06-04"),)),
+    ]
+    assert value.notes == (first_note,)
+
+
+def test_account_with_no_rows(session: Session):
+    account = Account(
+        name="Empty holdings",
+        tracking_mode="holdings",
+        account_type="BROKERAGENORMAL",
+        is_included=True,
+        source="manual",
+    )
+    session.add(account)
+    assert run_engine(session, DEMO_TODAY, "America/New_York").status == "ok"
+    run = latest_engine_run(session)
+    assert run is not None
+
+    value = value_account(session, account.id, run, DEMO_TODAY)
+
+    assert value.cash == Decimal("0")
+    assert value.holdings == ()
+    assert value.total == Decimal("0")
+    assert value.units_origin == "none"
+    assert value.notes == ()
+
+
 @pytest.mark.parametrize(
     ("today", "price_day", "notes"),
     [
