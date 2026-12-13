@@ -118,6 +118,25 @@ def test_patch_share_as_number_refused(api_client, api_db, demo_ids):
     ]
 
 
+@pytest.mark.parametrize("shares", [("1.5", "-0.5"), ("1", "0")])
+def test_patch_refuses_non_ownership_shares(api_client, api_db, demo_ids, shares):
+    response = api_client.patch(
+        f"/api/accounts/{demo_ids.joint_brokerage}",
+        json={
+            "owners": [
+                {"person_id": demo_ids.alex, "share": shares[0]},
+                {"person_id": demo_ids.sam, "share": shares[1]},
+            ]
+        },
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid"
+    assert _owner_pairs(api_db.get(Account, demo_ids.joint_brokerage)) == [
+        (demo_ids.alex, Decimal("0.5")),
+        (demo_ids.sam, Decimal("0.5")),
+    ]
+
+
 def test_patch_bucket_single_source_only(api_client, api_db, demo_ids):
     checking_url = f"/api/accounts/{demo_ids.checking}"
     response = api_client.patch(checking_url, json={"bucket_key": "tax_free"})

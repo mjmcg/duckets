@@ -31,4 +31,5 @@ def api_db(api_app):
 def demo_ids(api_db):
     ids = seed_demo(api_db)
     api_db.commit()
+    api_db.expire_all()
     return ids

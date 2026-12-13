@@ -108,8 +108,8 @@ def _replace_owners(session: Session, account: Account, value: object) -> None:
             raise ValueError("An owner was not found.")
         if person_id in owners:
             raise ValueError("Each person can be listed only once.")
-        if not isinstance(share, Decimal) or not share.is_finite():
-            raise ValueError("A share must be a finite decimal.")
+        if not isinstance(share, Decimal) or not share.is_finite() or not 0 < share <= 1:
+            raise ValueError("An owner share must be greater than zero and at most one.")
         owner = previous.pop(person_id, None)
         if owner is None:
             owner = AccountOwner(person_id=person_id)
