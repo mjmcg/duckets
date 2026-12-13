@@ -128,7 +128,7 @@ def test_scrub_removes_duckets_variables_of_any_case(monkeypatch):
 
 
 def test_health(settings):
-    r = TestClient(create_app(settings)).get("/api/health")
+    r = TestClient(create_app(settings), base_url="http://127.0.0.1:8423").get("/api/health")
     assert r.json() == {"status": "ok", "version": "0.1.0"}
 
 

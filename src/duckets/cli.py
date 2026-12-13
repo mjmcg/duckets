@@ -12,20 +12,16 @@ from sqlalchemy import select
 
 from duckets.models.household import OPENING_MODES
 from duckets.settings import Settings
+from duckets.text import _LONG_NUMBER as _LONG_NUMBER
+from duckets.text import mask_numbers
 
 NETWORK_REFUSED = "Serving on the network needs a password, which isn't available yet."
-_LONG_NUMBER = re.compile(r"\d(?:[ -]?\d){4,}")
 _MAX_ACCOUNT_ID = 2**63 - 1
 _ARGUMENT_HEAD = re.compile(r"argument (?:-{1,2})?[A-Za-z][\w-]*(?=: )")
 _KNOWN_USAGE_MESSAGE = re.compile(
     r"argument (?:-{1,2})?[A-Za-z][\w-]*: expected (?:one argument|2 arguments)"
     r"|the following arguments are required: [A-Za-z][\w-]*(?:, [A-Za-z-][\w-]*)*"
 )
-
-
-def mask_numbers(name: str) -> str:
-    """Show only the last four digits of any run of five or more digits."""
-    return _LONG_NUMBER.sub(lambda m: "…" + re.sub(r"\D", "", m.group())[-4:], name)
 
 
 def _read_quicken(args, settings, factory) -> int:
