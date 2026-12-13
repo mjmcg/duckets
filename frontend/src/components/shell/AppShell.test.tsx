@@ -4,7 +4,7 @@ import { useState } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, expect, test } from "vitest";
 import { AppShell } from "./AppShell";
-import { usePanel } from "./PanelContext";
+import { usePanel, type PanelSection } from "./PanelContext";
 
 function Page() {
   const [detail, setDetail] = useState("Page detail");
@@ -12,12 +12,12 @@ function Page() {
   return <button onClick={() => setDetail("Updated detail")}>Update page</button>;
 }
 
-function renderShell() {
+function renderShell(page = <Page />) {
   render(
     <MemoryRouter>
       <Routes>
         <Route element={<AppShell />}>
-          <Route index element={<Page />} />
+          <Route index element={page} />
           <Route path="accounts" element={<h1>Accounts &amp; Imports</h1>} />
         </Route>
       </Routes>
@@ -54,4 +54,31 @@ test("shows, updates, and clears the active page's panel sections", async () => 
   await user.click(screen.getByRole("link", { name: "Accounts & Imports" }));
   expect(screen.getByRole("heading", { name: "Accounts & Imports" })).not.toBeNull();
   expect(panel.queryByRole("heading", { name: "Page notes" })).toBeNull();
+});
+
+test("unmounting an older panel publisher does not clear newer sections", async () => {
+  const previous = [{ title: "Previous detail", content: "Previous content" }];
+  const active = [{ title: "Active detail", content: "Active content" }];
+
+  function Publish({ sections }: { sections: PanelSection[] }) {
+    usePanel(sections);
+    return null;
+  }
+
+  function OverlappingPublishers() {
+    const [showPrevious, setShowPrevious] = useState(true);
+    return (
+      <>
+        {showPrevious && <Publish sections={previous} />}
+        <Publish sections={active} />
+        <button onClick={() => setShowPrevious(false)}>Dismiss previous publisher</button>
+      </>
+    );
+  }
+
+  renderShell(<OverlappingPublishers />);
+  const panel = within(screen.getByRole("complementary", { name: "Details" }));
+  expect(panel.getByRole("heading", { name: "Active detail" })).not.toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Dismiss previous publisher" }));
+  expect(panel.getByRole("heading", { name: "Active detail" })).not.toBeNull();
 });

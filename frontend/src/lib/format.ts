@@ -20,10 +20,13 @@ export function formatUnits(value: string): string {
 }
 
 export function formatPercent(fraction: string): string {
-  const [whole, decimals = ""] = fraction.split(".");
+  // Decimal's wire form can include an exponent; shift only its significand.
+  const [significand, exponent] = fraction.trim().split(/[eE]/);
+  const [whole, decimals = ""] = significand.split(".");
   const digits = decimals.padEnd(2, "0");
   const shifted = `${whole}${digits.slice(0, 2)}.${digits.slice(2)}`;
-  return `${percent.format(shifted as never)}%`;
+  const scaled = exponent === undefined ? shifted : `${shifted}e${exponent}`;
+  return `${percent.format(scaled as never)}%`;
 }
 
 export function formatDate(iso: string): string {

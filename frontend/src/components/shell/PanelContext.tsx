@@ -1,10 +1,13 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import {
+  createContext, useContext, useEffect, useState,
+  type Dispatch, type ReactNode, type SetStateAction,
+} from "react";
 
 export type PanelSection = { title: string; content: ReactNode };
 
 const emptySections: PanelSection[] = [];
 const SectionsContext = createContext<PanelSection[]>(emptySections);
-const SetSectionsContext = createContext<((sections: PanelSection[]) => void) | null>(null);
+const SetSectionsContext = createContext<Dispatch<SetStateAction<PanelSection[]>> | null>(null);
 
 export function PanelProvider({ children }: { children: ReactNode }) {
   const [sections, setSections] = useState(emptySections);
@@ -27,6 +30,6 @@ export function usePanel(sections: PanelSection[]): void {
 
   useEffect(() => {
     setSections(sections);
-    return () => setSections(emptySections);
+    return () => setSections((current) => (current === sections ? emptySections : current));
   }, [sections, setSections]);
 }

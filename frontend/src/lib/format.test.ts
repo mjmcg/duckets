@@ -20,6 +20,8 @@ test.each([
   ["0.2984", "29.8%"],
   ["-1.2", "-120.0%"],
   ["1", "100.0%"],
+  ["1.5E-2", "1.5%"],
+  ["0E-8", "0.0%"],
 ])("formats the decimal fraction %s as a percentage", (value, expected) => {
   expect(formatPercent(value)).toBe(expected);
 });
