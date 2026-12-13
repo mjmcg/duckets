@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+@theme {
+  --color-surface: #fff;
+  --color-canvas: #f8fafc;
+  --color-ink: #172033;
+  --color-muted: #526179;
+  --color-border: #dde4ee;
+  --color-subtle: #edf2f8;
+}
+
+@layer base {
+  body {
+    @apply bg-canvas text-ink antialiased;
+  }
+}

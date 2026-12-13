@@ -7,6 +7,7 @@ original copyright notice and names its source file and commit.
 |---|---|---|---|
 | [Wealthfolio](https://github.com/afadil/wealthfolio) at `b756a98` | AGPL-3.0 | Portfolio engine (`crates/portfolio-engine`), ported to Python; its engine scenarios and goldens | see below |
 | [Wealthfolio](https://github.com/afadil/wealthfolio) at `b756a98` | AGPL-3.0 | Market data (`crates/market-data`): price providers and registry, ported to Python | see below |
+| [Wealthfolio](https://github.com/afadil/wealthfolio) at `b756a98` | AGPL-3.0 | UI separator (`packages/ui/src/components/ui/separator.tsx`), adapted to a native divider | `frontend/src/components/ui/separator.tsx` |
 | [hardkoded/quicken-skills](https://github.com/hardkoded/quicken-skills) at `2d14295` | MIT | Empty Quicken for Mac 9.x schema, for test fixtures | `tests/quicken/quicken-schema.sql` |
 
 ### Wealthfolio portfolio engine
