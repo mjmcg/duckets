@@ -28,7 +28,7 @@ class Household(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
     concentration_threshold: Mapped[Decimal] = mapped_column(
-        Quantity, default=Decimal("0.15"), server_default=text("'0.15'")
+        Quantity, default=Decimal("0.10"), server_default=text("'0.10'")
     )
 
 

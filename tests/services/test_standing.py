@@ -165,6 +165,24 @@ def test_group_notes_demo(session, demo):
     ]
 
 
+def test_taxable_note_skips_split_account(session, demo):
+    account = session.get_one(Account, demo.joint_brokerage)
+    tax_deferred_id = session.scalars(select(Bucket.id).where(Bucket.key == "tax_deferred")).one()
+    account.sources[0].balance = Decimal("20000")
+    account.sources.append(
+        AccountSource(
+            kind="after_tax", bucket_id=tax_deferred_id, balance=Decimal("10000"), source="manual"
+        )
+    )
+    session.flush()
+
+    result = where_you_stand(session, DEMO_TODAY)
+
+    assert _item(result, "Joint brokerage · Whole").linked_account_id == demo.joint_brokerage
+    assert _group(result, "taxable").note == "Unrealized gain $3,000.00"
+    assert result.net_worth == 439000
+
+
 def test_employer_shown_not_counted_demo(session, demo):
     group = _group(where_you_stand(session, DEMO_TODAY), "employer")
 
@@ -430,6 +448,19 @@ def test_access_rules(session, demo):
     assert _item(result, "Credit card").access_rule == ""
 
 
+def test_joint_account_access_rule_has_no_birth_date(session, demo):
+    account = session.get_one(Account, demo.sam_roth)
+    account.owners[0].share = Decimal("0.5")
+    account.owners.append(AccountOwner(person_id=demo.alex, share=Decimal("0.5")))
+    session.flush()
+
+    result = where_you_stand(session, DEMO_TODAY)
+
+    assert _item(result, "Sam Roth IRA").access_rule == (
+        "Contributions any time; earnings from 59½ once the account is 5 years old · no RMDs"
+    )
+
+
 def test_access_rule_override_wins(session, demo):
     account = session.get_one(Account, demo.alex_401k)
     labels = ("Alex 401(k) · Pre-tax", "Alex 401(k) · Roth")
@@ -542,6 +573,24 @@ def test_change_since_uses_engine_valuations(session, demo):
         "",
         previous,
         (),
+    )
+
+
+def test_change_since_one_account_missing(session, demo):
+    since = date(2026, 1, 2)
+    _history(session, demo.joint_brokerage, since, "0", "20000")
+    _history(session, demo.checking, since, "0", "10000")
+    _history(session, demo.alex_401k, since, "0", "50000")
+    _history(session, demo.sam_roth, since, "0", "20000")
+    _history(session, demo.alex_brokerage, since, "0", "8000")
+
+    result = where_you_stand(session, DEMO_TODAY, since=since)
+
+    assert result.change == 10000
+    assert result.notes == (
+        Note(
+            "CHANGE_PARTIAL", "1 account has no value on 2026-01-02 and is left out of the change."
+        ),
     )
 
 

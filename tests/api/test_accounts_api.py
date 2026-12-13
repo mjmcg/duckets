@@ -312,7 +312,7 @@ def test_bucket_order(api_client, api_db):
 
 
 def test_threshold_bounds(api_client, api_db):
-    assert api_client.get(HOUSEHOLD_URL).json() == {"concentration_threshold": "0.15"}
+    assert api_client.get(HOUSEHOLD_URL).json() == {"concentration_threshold": "0.10"}
     for value in ("0.2", "1"):
         response = api_client.put(HOUSEHOLD_URL, json={"concentration_threshold": value})
         assert response.status_code == 200
@@ -342,4 +342,4 @@ def test_account_service_leaves_commit_to_caller(api_db, demo_ids):
     assert set_concentration_threshold(api_db, Decimal("0.2")) == Decimal("0.2")
     api_db.rollback()
     assert api_db.get(Account, demo_ids.checking).is_included is True
-    assert api_db.get(Household, 1).concentration_threshold == Decimal("0.15")
+    assert api_db.get(Household, 1).concentration_threshold == Decimal("0.10")

@@ -33,9 +33,13 @@ class _Exact(TypeDecorator):
 class Money(_Exact):
     """An amount of money, exact."""
 
+    cache_ok = True
+
 
 class Quantity(_Exact):
     """A number of units or a share fraction, exact."""
+
+    cache_ok = True
 
 
 class UtcDateTime(TypeDecorator):

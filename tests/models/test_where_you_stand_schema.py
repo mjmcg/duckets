@@ -39,10 +39,41 @@ def test_migration_0005_round_trip(engine, session):
         assert conn.exec_driver_sql("SELECT name FROM account").scalar_one() == "Example checking"
 
 
-def test_threshold_defaults_to_0_15(session):
+def test_migration_0006_threshold_default(engine, session):
+    cfg = alembic_config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+
+        def stored():
+            return conn.exec_driver_sql(
+                "SELECT concentration_threshold FROM household"
+            ).scalar_one()
+
+        def server_default():
+            return next(
+                column["default"]
+                for column in inspect(conn).get_columns("household")
+                if column["name"] == "concentration_threshold"
+            )
+
+        assert (stored(), server_default()) == ("0.10", "'0.10'")
+        command.downgrade(cfg, "0005")
+        assert (stored(), server_default()) == ("0.15", "'0.15'")
+
+        conn.exec_driver_sql("UPDATE household SET concentration_threshold = '0.2'")
+        command.upgrade(cfg, "head")
+        assert (stored(), server_default()) == ("0.2", "'0.10'")
+
+
+def test_threshold_defaults_to_0_10(session):
     threshold = session.get(Household, 1).concentration_threshold
     assert isinstance(threshold, Decimal)
-    assert threshold == Decimal("0.15")
+    assert threshold == Decimal("0.10")
+
+    household = Household(name="Second household")
+    session.add(household)
+    session.flush()
+    assert household.concentration_threshold == Decimal("0.10")
 
 
 def test_access_rule_and_retirement_nullable(session):
