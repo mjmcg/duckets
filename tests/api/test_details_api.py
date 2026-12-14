@@ -69,3 +69,50 @@ def test_detail_unknown_ids_404(api_client, demo_ids, bad_id):
         response = api_client.get(path)
         assert response.status_code == 404
         assert response.json() == {"error": {"code": "not_found", "message": message}}
+
+
+def test_new_detail_routes_shape(api_client, demo_ids):
+    for path, row_id, id_key, value_key, amount, message in (
+        ("awards", demo_ids.sar, "award_id", "strike", 50, "Award"),
+        (
+            "deferred-comp",
+            demo_ids.deferred_comp,
+            "plan_id",
+            "value",
+            100000,
+            "Deferred comp plan",
+        ),
+        ("real-estate", demo_ids.home, "real_estate_id", "mortgage_balance", -300000, "Property"),
+    ):
+        response = api_client.get(f"/api/{path}/{row_id}/detail")
+        assert response.status_code == 200
+        body = response.json()
+        assert body[id_key] == row_id
+        value = body[value_key] if value_key != "value" else body[value_key]["value"]
+        assert isinstance(value, str) and Decimal(value) == amount
+        assert isinstance(body["item"]["value"], str)
+        for bad_id in (999, 9223372036854775808):
+            unknown = api_client.get(f"/api/{path}/{bad_id}/detail")
+            assert unknown.status_code == 404
+            assert unknown.json() == {
+                "error": {"code": "not_found", "message": f"{message} not found."}
+            }
+
+
+def test_history_summary_shape(api_client, demo_ids):
+    response = api_client.get("/api/history")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {"note", "points", "net_worth", "covered", "change", "left_out"}
+    for key, amount in (("net_worth", 439000), ("covered", 116000), ("change", 0)):
+        assert isinstance(body[key], str) and Decimal(body[key]) == amount
+    assert all(isinstance(row["value"], str) for row in body["left_out"])
+    assert [(row["key"], Decimal(row["value"])) for row in body["left_out"]] == [
+        ("employer", 123000),
+        ("real_estate", 200000),
+    ]
+    assert body["note"] == ACCOUNTS_ONLY_NOTE
+    (point,) = body["points"]
+    assert point["day"] == "2026-06-15"
+    assert isinstance(point["total"], str) and Decimal(point["total"]) == 116000

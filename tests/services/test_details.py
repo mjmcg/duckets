@@ -4,6 +4,7 @@ from decimal import ROUND_UP, Decimal, localcontext
 import pytest
 from sqlalchemy import delete, select
 
+import duckets.services.details as details
 from duckets.dev.demo import DEMO_TODAY
 from duckets.models import (
     Account,
@@ -13,15 +14,19 @@ from duckets.models import (
     Activity,
     Bucket,
     DeferredCompPlan,
+    Employer,
+    EquityAward,
     HoldingSnapshot,
     ImportRun,
     Lot,
     Price,
     RealEstate,
+    RealEstateImprovement,
     ReconciliationRow,
     Security,
 )
 from duckets.portfolio.runner import run_engine
+from duckets.services.accounts import set_concentration_threshold
 from duckets.services.common import Note, Origin
 from duckets.services.details import (
     BucketHolding,
@@ -32,7 +37,9 @@ from duckets.services.details import (
     net_worth_history,
     security_detail,
 )
+from duckets.services.insights import insights
 from duckets.services.rules import account_access_rule
+from duckets.services.standing import award_label, where_you_stand
 from duckets.services.valuation import latest_engine_run
 
 D = Decimal
@@ -646,3 +653,351 @@ def test_history_empty_without_engine_run(session, demo):
     for person_id in (999, 2**63, True):
         with pytest.raises(LookupError, match=r"^Person not found\.$"):
             net_worth_history(session, DEMO_TODAY, person_id)
+
+
+@pytest.mark.parametrize(
+    ("account", "totals"),
+    [
+        ("joint_brokerage", (25000, 20000, 5000)),
+        ("checking", (0, 0, 0)),
+        ("alex_401k", (50000, 40000, 10000)),
+    ],
+)
+def test_account_totals_demo(session, demo, account, totals):
+    detail = account_detail(session, getattr(demo, account), DEMO_TODAY)
+
+    assert (detail.holdings_value, detail.cost_basis, detail.unrealized_gain) == totals
+
+
+def test_account_totals_missing_cost(session, demo):
+    session.get_one(Account, demo.alex_401k).is_included = False
+    _snapshot(session, demo.alex_401k, _security(session, "FUND").id).cost_basis = None
+    assert run_engine(session, DEMO_TODAY, "America/New_York").status == "ok"
+
+    detail = account_detail(session, demo.alex_401k, DEMO_TODAY)
+
+    (holding,) = detail.holdings
+    assert holding.market_value == 50000
+    assert (detail.holdings_value, detail.cost_basis, detail.unrealized_gain) == (
+        holding.market_value,
+        None,
+        None,
+    )
+    assert Note("NO_GAIN", "Total gain not shown: 1 holding has no price or cost.") in detail.notes
+
+    while (run := latest_engine_run(session)) is not None:
+        run.status = "failed"
+    detail = account_detail(session, demo.alex_401k, DEMO_TODAY)
+    assert (detail.holdings_value, detail.cost_basis, detail.unrealized_gain) == (None, None, None)
+    assert detail.notes == (NO_RUN,)
+
+
+def test_account_totals_missing_price(session, demo):
+    fund = _security(session, "FUND")
+    session.execute(delete(Price).where(Price.security_id == fund.id))
+
+    detail = account_detail(session, demo.alex_401k, DEMO_TODAY)
+
+    (holding,) = detail.holdings
+    assert holding.price is None
+    assert detail.holdings_value == holding.market_value == 40000
+    assert detail.cost_basis == holding.cost_basis == 40000
+    assert detail.unrealized_gain is None
+    assert Note("NO_GAIN", "Total gain not shown: 1 holding has no price or cost.") in detail.notes
+
+
+def test_account_totals_missing_prices_are_not_gains(session, demo):
+    acme = _security(session, "ACME")
+    abc = _security(session, "ABC")
+    session.add(
+        HoldingSnapshot(
+            account_id=demo.alex_brokerage,
+            security_id=abc.id,
+            date=DEMO_TODAY,
+            origin="snapshot",
+            quantity=D("10"),
+            cost_basis=D("1000"),
+        )
+    )
+    session.execute(delete(Price).where(Price.security_id.in_((acme.id, abc.id))))
+
+    detail = account_detail(session, demo.alex_brokerage, DEMO_TODAY)
+    bucket = bucket_detail(session, "taxable", DEMO_TODAY)
+
+    assert (detail.holdings_value, detail.cost_basis, detail.unrealized_gain) == (6000, 6000, None)
+    assert (
+        Note("NO_GAIN", "Total gain not shown: 2 holdings have no price or cost.") in detail.notes
+    )
+    assert (bucket.holdings_value, bucket.cost_basis, bucket.unrealized_gain) == (
+        31000,
+        26000,
+        None,
+    )
+
+
+def test_bucket_totals(session, demo):
+    household = bucket_detail(session, "taxable", DEMO_TODAY)
+    alex = bucket_detail(session, "taxable", DEMO_TODAY, demo.alex)
+
+    assert (household.holdings_value, household.cost_basis) == (33000, 25000)
+    assert (alex.holdings_value, alex.cost_basis) == (20500, 15000)
+
+    session.add(
+        HoldingSnapshot(
+            account_id=demo.alex_brokerage,
+            security_id=_security(session, "FUND").id,
+            date=DEMO_TODAY,
+            origin="snapshot",
+            quantity=D("10"),
+        )
+    )
+    household = bucket_detail(session, "taxable", DEMO_TODAY)
+    assert (household.holdings_value, household.cost_basis, household.unrealized_gain) == (
+        33500,
+        None,
+        None,
+    )
+
+
+def test_security_totals(session, demo):
+    vti = _security(session, "VTI")
+    detail = security_detail(session, vti.id, DEMO_TODAY)
+
+    assert (detail.cost_basis, detail.unrealized_gain, detail.employer) == (20000, 5000, None)
+
+    session.execute(delete(Price).where(Price.security_id == vti.id))
+    detail = security_detail(session, vti.id, DEMO_TODAY)
+    assert (detail.cost_basis, detail.unrealized_gain) == (20000, None)
+
+    session.add(
+        HoldingSnapshot(
+            account_id=demo.alex_brokerage,
+            security_id=vti.id,
+            date=DEMO_TODAY,
+            origin="snapshot",
+            quantity=D("10"),
+        )
+    )
+    detail = security_detail(session, vti.id, DEMO_TODAY)
+    assert (detail.cost_basis, detail.unrealized_gain) == (None, None)
+
+    run = latest_engine_run(session)
+    assert run is not None
+    run.status = "failed"
+    detail = security_detail(session, vti.id, DEMO_TODAY)
+    assert (detail.cost_basis, detail.unrealized_gain) == (None, None)
+
+
+def _acme_concentration(session, demo):
+    set_concentration_threshold(session, D("0.05"))
+    standing = where_you_stand(session, DEMO_TODAY)
+    return next(
+        item.amount
+        for item in insights(session, DEMO_TODAY, standing)
+        if item.key == f"concentration:employer:{demo.acme}"
+    )
+
+
+def test_security_employer_exposure_acme(session, demo):
+    acme = _security(session, "ACME")
+    rival = Employer(name="Acme Subsidiary", security_id=acme.id)
+    session.add(rival)
+    session.flush()
+    session.add(
+        DeferredCompPlan(
+            person_id=demo.alex,
+            employer_id=rival.id,
+            name="Other plan",
+            balance=D("50000"),
+            source="manual",
+        )
+    )
+
+    exposure = security_detail(session, acme.id, DEMO_TODAY).employer
+
+    assert exposure is not None
+    assert (exposure.employer_id, exposure.name, exposure.shares, exposure.total) == (
+        demo.acme,
+        "Acme Corp",
+        8000,
+        131000,
+    )
+    assert [(row.kind, row.ref_id, row.value, row.counted) for row in exposure.items] == [
+        ("award", demo.rsu, 8000, True),
+        ("award", demo.sar, 15000, True),
+        ("deferred_comp", demo.deferred_comp, 100000, True),
+    ]
+    assert exposure.total == _acme_concentration(session, demo)
+
+
+def test_security_employer_folded_once(session, demo):
+    plan = session.get_one(DeferredCompPlan, demo.deferred_comp)
+    plan.account_id = demo.alex_brokerage
+    plan.balance = None
+
+    exposure = security_detail(session, _security(session, "ACME").id, DEMO_TODAY).employer
+
+    assert exposure is not None
+    assert (exposure.shares, exposure.total) == (0, 31000)
+    assert exposure.total == _acme_concentration(session, demo)
+
+
+def test_award_detail_sar(session, demo):
+    sar = session.get_one(EquityAward, demo.sar)
+    detail = details.award_detail(session, sar.id, DEMO_TODAY)
+
+    assert (detail.label, detail.strike, detail.expires) == (
+        award_label("Acme Corp", sar),
+        50,
+        date(2033, 1, 15),
+    )
+    assert detail.value.counted_value == 15000
+    assert detail.item is not None and detail.item.value == 15000 and detail.item.counted
+    assert detail.unvested_item is not None
+    assert (detail.unvested_item.value, detail.unvested_item.counted) == (15000, False)
+
+    for tranche in sar.tranches:
+        tranche.status = "released"
+    detail = details.award_detail(session, sar.id, DEMO_TODAY)
+    assert (detail.item, detail.unvested_item) == (None, None)
+
+
+def test_deferred_comp_detail_demo(session, demo):
+    detail = details.deferred_comp_detail(session, demo.deferred_comp, DEMO_TODAY)
+
+    assert detail.value.value == 100000
+    assert detail.value.payouts == ((2031, D("50000")), (2032, D("50000")))
+    assert detail.item is not None and detail.item.value == 100000
+
+
+def test_real_estate_detail_home(session, demo):
+    detail = details.real_estate_detail(session, demo.home, DEMO_TODAY)
+
+    assert (detail.value, detail.cost_basis, detail.account_value) == (500000, 300000, None)
+    assert (detail.mortgage_name, detail.mortgage_balance) == ("Mortgage", -300000)
+    assert (detail.improvements, detail.improvements_total) == ((), 0)
+    assert detail.item is not None and detail.item.value == 200000
+
+    later = RealEstateImprovement(date=date(2026, 1, 2), description="Roof", amount=D("10000"))
+    early = RealEstateImprovement(
+        date=date(2025, 5, 1), description="Porch 123456789", amount=D("2500.50")
+    )
+    home = session.get_one(RealEstate, demo.home)
+    home.improvements.extend((later, early))
+    home.account_id = demo.joint_brokerage
+
+    with localcontext(prec=4):
+        detail = details.real_estate_detail(session, demo.home, DEMO_TODAY)
+
+    assert [(row.improvement_id, row.day, row.description) for row in detail.improvements] == [
+        (early.id, early.date, "Porch …6789"),
+        (later.id, later.date, "Roof"),
+    ]
+    assert detail.account_value == 30000
+    assert detail.improvements_total == D("12500.50")
+
+    run = latest_engine_run(session)
+    assert run is not None
+    run.status = "failed"
+    detail = details.real_estate_detail(session, demo.home, DEMO_TODAY)
+    assert (detail.account_value, detail.mortgage_balance) == (None, None)
+    assert detail.mortgage_name == "Mortgage"
+
+
+def test_real_estate_detail_shared_mortgage(session, demo):
+    home = session.get_one(RealEstate, demo.home)
+    home.account_id = demo.joint_brokerage
+    session.add(
+        RealEstate(
+            name="Annex",
+            account_id=demo.joint_brokerage,
+            mortgage_account_id=demo.mortgage,
+            source="manual",
+        )
+    )
+
+    detail = details.real_estate_detail(session, demo.home, DEMO_TODAY)
+
+    assert (detail.account_value, detail.mortgage_balance) == (None, None)
+    assert detail.item is not None
+    assert [row.code for row in detail.item.notes] == ["SHARED_LINK", "SHARED_LINK"]
+
+
+def test_new_details_mask_names(session, demo):
+    session.get_one(Employer, demo.acme).name = "Acme Corp 123456789"
+    session.get_one(DeferredCompPlan, demo.deferred_comp).name = "Deferred comp 123456789"
+    session.get_one(RealEstate, demo.home).name = "Home 123456789"
+    session.get_one(Account, demo.mortgage).name = "Mortgage 123456789"
+
+    award = details.award_detail(session, demo.sar, DEMO_TODAY)
+    plan = details.deferred_comp_detail(session, demo.deferred_comp, DEMO_TODAY)
+    home = details.real_estate_detail(session, demo.home, DEMO_TODAY)
+    exposure = security_detail(session, _security(session, "ACME").id, DEMO_TODAY).employer
+
+    assert exposure is not None and exposure.name == "Acme Corp …6789"
+    assert award.employer_name == plan.employer_name == "Acme Corp …6789"
+    assert "123456789" not in award.label
+    assert plan.name == "Deferred comp …6789"
+    assert (home.name, home.mortgage_name) == ("Home …6789", "Mortgage …6789")
+
+
+@pytest.mark.parametrize("bad_id", [999, 2**63, True])
+@pytest.mark.parametrize(
+    ("function", "message"),
+    [
+        ("award_detail", "Award"),
+        ("deferred_comp_detail", "Deferred comp plan"),
+        ("real_estate_detail", "Property"),
+    ],
+)
+def test_new_details_unknown_ids(session, demo, bad_id, function, message):
+    with pytest.raises(LookupError, match=rf"^{message} not found\.$"):
+        getattr(details, function)(session, bad_id, DEMO_TODAY)
+
+
+def test_history_summary_demo(session, demo):
+    summary = details.history_summary(session, DEMO_TODAY)
+    labels = dict(session.execute(select(Bucket.key, Bucket.label)).all())
+
+    assert (summary.net_worth, summary.covered, summary.change) == (439000, 116000, 0)
+    assert summary.left_out == (
+        details.LeftOut("employer", labels["employer"], D("123000")),
+        details.LeftOut("real_estate", labels["real_estate"], D("200000")),
+    )
+    assert summary.covered + sum(row.value for row in summary.left_out) == summary.net_worth
+
+
+def test_history_summary_two_points_and_person(session, demo):
+    _early_valuations(session, demo)
+
+    assert details.history_summary(session, DEMO_TODAY).change == 46000
+
+    _valuation(session, demo.checking, EARLY, "0.001", "0")
+    session.get_one(DeferredCompPlan, demo.deferred_comp).balance = D("100000.001")
+
+    with localcontext(prec=4):
+        summary = details.history_summary(session, DEMO_TODAY)
+        alex = details.history_summary(session, DEMO_TODAY, demo.alex)
+
+    assert summary.change == D("45999.999")
+    assert (
+        alex.covered + sum(row.value for row in alex.left_out)
+        == where_you_stand(session, DEMO_TODAY, demo.alex).net_worth
+    )
+    assert (alex.net_worth, alex.covered) == (D("200000.001"), 77000)
+
+
+def test_history_summary_no_run(session, demo):
+    run = latest_engine_run(session)
+    assert run is not None
+    run.status = "failed"
+
+    summary = details.history_summary(session, DEMO_TODAY)
+    standing = where_you_stand(session, DEMO_TODAY)
+
+    assert (summary.points, summary.covered, summary.change) == ([], 0, None)
+    assert [(row.key, row.label, row.value) for row in summary.left_out] == [
+        (group.key, group.label, group.total) for group in standing.groups if group.total != 0
+    ]
+    with pytest.raises(LookupError, match=r"^Person not found\.$"):
+        details.history_summary(session, DEMO_TODAY, 2**63)

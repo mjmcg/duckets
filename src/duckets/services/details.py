@@ -1,6 +1,7 @@
 """Read-only detail views and account-backed net worth history."""
 
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, localcontext
@@ -16,11 +17,15 @@ from duckets.models import (
     AccountValuation,
     Activity,
     Bucket,
+    DeferredCompPlan,
+    Employer,
+    EquityAward,
     HoldingSnapshot,
     ImportRun,
     Lot,
     Person,
     Price,
+    RealEstate,
     ReconciliationRow,
     Security,
 )
@@ -28,7 +33,8 @@ from duckets.models.portfolio import LOT_ORIGINS
 from duckets.portfolio.numbers import UNITS_TOLERANCE
 from duckets.prices.service import PROVIDER_PRECEDENCE, PricePoint, current_price
 from duckets.services.accounts import _sqlite_id
-from duckets.services.common import NO_ENGINE_RUN, UNCONFIRMED, Note, Origin
+from duckets.services.common import NO_ENGINE_RUN, NO_GAIN, UNCONFIRMED, Note, Origin
+from duckets.services.equity import AwardValue, DeferredCompValue, value_award, value_deferred_comp
 from duckets.services.rules import account_access_rule, age_date
 from duckets.services.standing import (
     StandingItem,
@@ -36,6 +42,7 @@ from duckets.services.standing import (
     _share,
     _sum_exact,
     account_links,
+    award_label,
     where_you_stand,
 )
 from duckets.services.valuation import (
@@ -160,6 +167,9 @@ class AccountDetail:
     reconciliation: tuple[ReconciliationLine, ...]
     import_runs: tuple[ImportRunRow, ...]
     notes: tuple[Note, ...]
+    holdings_value: Decimal | None = None
+    cost_basis: Decimal | None = None
+    unrealized_gain: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -186,6 +196,8 @@ class BucketDetail:
     holdings: tuple[BucketHolding, ...]
     cash: Decimal
     unrealized_gain: Decimal | None
+    holdings_value: Decimal | None = None
+    cost_basis: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -206,6 +218,15 @@ class Close:
 
 
 @dataclass(frozen=True)
+class EmployerExposure:
+    employer_id: int
+    name: str
+    shares: Decimal
+    items: tuple[StandingItem, ...]
+    total: Decimal
+
+
+@dataclass(frozen=True)
 class SecurityDetail:
     security_id: int
     symbol: str | None
@@ -217,6 +238,63 @@ class SecurityDetail:
     market_value: Decimal
     closes: tuple[Close, ...]
     notes: tuple[Note, ...]
+    cost_basis: Decimal | None = None
+    unrealized_gain: Decimal | None = None
+    employer: EmployerExposure | None = None
+
+
+@dataclass(frozen=True)
+class AwardDetail:
+    award_id: int
+    label: str
+    person_id: int
+    employer_id: int
+    employer_name: str
+    award_type: str
+    grant_date: date
+    units: Decimal
+    strike: Decimal | None
+    expires: date | None
+    value: AwardValue
+    item: StandingItem | None
+    unvested_item: StandingItem | None
+
+
+@dataclass(frozen=True)
+class DeferredCompDetail:
+    plan_id: int
+    name: str
+    person_id: int
+    employer_id: int
+    employer_name: str
+    payout_trigger: str | None
+    account_id: int | None
+    value: DeferredCompValue
+    item: StandingItem | None
+
+
+@dataclass(frozen=True)
+class Improvement:
+    improvement_id: int
+    day: date
+    description: str
+    amount: Decimal
+
+
+@dataclass(frozen=True)
+class RealEstateDetail:
+    real_estate_id: int
+    name: str
+    value: Decimal | None
+    cost_basis: Decimal | None
+    account_id: int | None
+    account_value: Decimal | None
+    mortgage_account_id: int | None
+    mortgage_name: str | None
+    mortgage_balance: Decimal | None
+    improvements: tuple[Improvement, ...]
+    improvements_total: Decimal
+    item: StandingItem | None
 
 
 @dataclass(frozen=True)
@@ -224,6 +302,31 @@ class HistoryPoint:
     day: date
     total: Decimal
     by_bucket: dict[str, Decimal]
+
+
+@dataclass(frozen=True)
+class LeftOut:
+    key: str
+    label: str
+    value: Decimal
+
+
+@dataclass(frozen=True)
+class HistorySummary:
+    points: list[HistoryPoint]
+    net_worth: Decimal
+    covered: Decimal
+    change: Decimal | None
+    left_out: tuple[LeftOut, ...]
+
+
+def _total_cost(costs: Iterable[Decimal | None]) -> Decimal | None:
+    amounts = []
+    for cost in costs:
+        if cost is None:
+            return None
+        amounts.append(cost)
+    return _sum_exact(amounts)
 
 
 def _gain(market_value: Decimal, cost_basis: Decimal | None, priced: bool) -> Decimal | None:
@@ -403,6 +506,16 @@ def account_detail(session: Session, account_id: int, today: date) -> AccountDet
     notes = value.notes if value is not None else (_NO_RUN,)
     if not account.mapping_confirmed:
         notes += (Note(UNCONFIRMED, "Account mapping isn't confirmed yet."),)
+    holdings = _account_holdings(session, value) if value is not None else ()
+    holdings_value = cost_basis = unrealized_gain = None
+    if value is not None:
+        holdings_value = _sum_exact(row.market_value for row in holdings)
+        cost_basis = _total_cost(row.cost_basis for row in holdings)
+        missing = sum(row.price is None or row.cost_basis is None for row in holdings)
+        unrealized_gain = _gain(holdings_value, cost_basis, missing == 0)
+        if missing:
+            subject = "1 holding has" if missing == 1 else f"{missing} holdings have"
+            notes += (Note(NO_GAIN, f"Total gain not shown: {subject} no price or cost."),)
 
     return AccountDetail(
         account_id=account.id,
@@ -421,7 +534,7 @@ def account_detail(session: Session, account_id: int, today: date) -> AccountDet
         value_origin=Origin(value.units_origin, run.as_of)
         if value is not None and run is not None
         else None,
-        holdings=_account_holdings(session, value) if value is not None else (),
+        holdings=holdings,
         sources=_account_sources(account, value, today),
         lots=_account_lots(session, account_id),
         activities=_account_activities(session, account_id),
@@ -433,6 +546,9 @@ def account_detail(session: Session, account_id: int, today: date) -> AccountDet
         else (),
         import_runs=_account_imports(session, account),
         notes=notes,
+        holdings_value=holdings_value,
+        cost_basis=cost_basis,
+        unrealized_gain=unrealized_gain,
     )
 
 
@@ -450,10 +566,10 @@ def _bucket_holding(
 ) -> BucketHolding:
     units = _sum_exact(_scale(row.units, factor, 6) for row, factor, _ in parts)
     value = _sum_exact(_scale(row.market_value, factor) for row, factor, _ in parts)
-    costs = [
-        _scale(row.cost_basis, factor) for row, factor, _ in parts if row.cost_basis is not None
-    ]
-    cost = _sum_exact(costs) if len(costs) == len(parts) else None
+    cost = _total_cost(
+        _scale(row.cost_basis, factor) if row.cost_basis is not None else None
+        for row, factor, _ in parts
+    )
     return BucketHolding(
         security.id,
         security.symbol,
@@ -497,7 +613,8 @@ def bucket_detail(
         (_bucket_holding(session.get_one(Security, key), rows) for key, rows in parts.items()),
         key=lambda row: (row.market_value.copy_negate(), row.security_id),
     )
-    gains = [row.unrealized_gain for row in holdings if row.unrealized_gain is not None]
+    holdings_value = _sum_exact(row.market_value for row in holdings)
+    cost_basis = _total_cost(row.cost_basis for row in holdings)
     return BucketDetail(
         group.key,
         group.label,
@@ -508,7 +625,13 @@ def bucket_detail(
         group.items,
         tuple(holdings),
         _sum_exact(cash),
-        _sum_exact(gains) if gains else None,
+        _gain(
+            holdings_value,
+            cost_basis,
+            bool(holdings) and all(row.unrealized_gain is not None for row in holdings),
+        ),
+        holdings_value,
+        cost_basis,
     )
 
 
@@ -528,6 +651,46 @@ def _closes(session: Session, security_id: int, today: date) -> tuple[Close, ...
         if row.date not in closes:
             closes[row.date] = Close(row.date, row.close, row.provider)
     return tuple(closes.values())
+
+
+def _household_items(session: Session, today: date) -> Iterable[StandingItem]:
+    for group in where_you_stand(session, today).groups:
+        yield from group.items
+
+
+def _employer_exposure(
+    session: Session, security_id: int, holdings: list[SecurityHolding], today: date
+) -> EmployerExposure | None:
+    employer = session.scalar(
+        select(Employer).where(Employer.security_id == security_id).order_by(Employer.id).limit(1)
+    )
+    if employer is None:
+        return None
+
+    links = account_links(session)
+    shares = _sum_exact(row.market_value for row in holdings if row.account_id not in links.folded)
+    refs = {
+        "award": set(
+            session.scalars(select(EquityAward.id).where(EquityAward.employer_id == employer.id))
+        ),
+        "deferred_comp": set(
+            session.scalars(
+                select(DeferredCompPlan.id).where(DeferredCompPlan.employer_id == employer.id)
+            )
+        ),
+    }
+    items = tuple(
+        item
+        for item in _household_items(session, today)
+        if item.counted and item.kind in refs and item.ref_id in refs[item.kind]
+    )
+    return EmployerExposure(
+        employer.id,
+        mask_numbers(employer.name),
+        shares,
+        items,
+        _sum_exact((shares, *(item.value for item in items))),
+    )
 
 
 def security_detail(session: Session, security_id: int, today: date) -> SecurityDetail:
@@ -554,17 +717,116 @@ def security_detail(session: Session, security_id: int, today: date) -> Security
                     )
                 )
 
+    price = current_price(session, security_id, today)
+    market_value = _sum_exact(row.market_value for row in holdings)
+    cost_basis = _total_cost(row.cost_basis for row in holdings) if holdings else None
     return SecurityDetail(
         security.id,
         security.symbol,
         mask_numbers(security.name),
         security.security_type,
-        current_price(session, security_id, today),
+        price,
         tuple(holdings),
         _sum_exact(row.units for row in holdings),
-        _sum_exact(row.market_value for row in holdings),
+        market_value,
         _closes(session, security_id, today),
         (_NO_RUN,) if run is None else (),
+        cost_basis,
+        _gain(market_value, cost_basis, price is not None),
+        _employer_exposure(session, security_id, holdings, today),
+    )
+
+
+def award_detail(session: Session, award_id: int, today: date) -> AwardDetail:
+    award = session.get(EquityAward, award_id) if _sqlite_id(award_id) else None
+    if award is None:
+        raise LookupError("Award not found.")
+
+    employer = session.get_one(Employer, award.employer_id)
+    items = {
+        item.counted: item
+        for item in _household_items(session, today)
+        if item.kind == "award" and item.ref_id == award.id
+    }
+    return AwardDetail(
+        award.id,
+        award_label(employer.name, award),
+        award.person_id,
+        award.employer_id,
+        mask_numbers(employer.name),
+        award.award_type,
+        award.grant_date,
+        award.units,
+        award.strike,
+        award.expires,
+        value_award(session, award, today),
+        items.get(True),
+        items.get(False),
+    )
+
+
+def _counted_item(session: Session, today: date, kind: str, ref_id: int) -> StandingItem | None:
+    return next(
+        (
+            item
+            for item in _household_items(session, today)
+            if item.kind == kind and item.ref_id == ref_id and item.counted
+        ),
+        None,
+    )
+
+
+def deferred_comp_detail(session: Session, plan_id: int, today: date) -> DeferredCompDetail:
+    plan = session.get(DeferredCompPlan, plan_id) if _sqlite_id(plan_id) else None
+    if plan is None:
+        raise LookupError("Deferred comp plan not found.")
+
+    employer = session.get_one(Employer, plan.employer_id)
+    return DeferredCompDetail(
+        plan.id,
+        mask_numbers(plan.name),
+        plan.person_id,
+        plan.employer_id,
+        mask_numbers(employer.name),
+        plan.payout_trigger,
+        plan.account_id,
+        value_deferred_comp(session, plan, latest_engine_run(session), today),
+        _counted_item(session, today, "deferred_comp", plan.id),
+    )
+
+
+def real_estate_detail(session: Session, real_estate_id: int, today: date) -> RealEstateDetail:
+    row = session.get(RealEstate, real_estate_id) if _sqlite_id(real_estate_id) else None
+    if row is None:
+        raise LookupError("Property not found.")
+
+    run = latest_engine_run(session)
+    shared = account_links(session).shared
+
+    def linked_value(account_id: int | None) -> Decimal | None:
+        if run is None or account_id is None or account_id in shared:
+            return None
+        return value_account(session, account_id, run, today).total
+
+    mortgage_id = row.mortgage_account_id
+    mortgage = session.get_one(Account, mortgage_id) if mortgage_id is not None else None
+    improvements = tuple(
+        Improvement(item.id, item.date, mask_numbers(item.description), item.amount)
+        for item in sorted(row.improvements, key=lambda item: (item.date, item.id))
+    )
+    return RealEstateDetail(
+        row.id,
+        mask_numbers(row.name),
+        row.value,
+        row.cost_basis,
+        row.account_id,
+        linked_value(row.account_id),
+        mortgage_id,
+        mask_numbers(mortgage.name) if mortgage is not None else None,
+        linked_value(mortgage_id),
+        improvements,
+        _sum_exact(item.amount for item in improvements),
+        _counted_item(session, today, "real_estate", row.id),
     )
 
 
@@ -624,3 +886,18 @@ def net_worth_history(
         by_bucket = {key: _sum_exact(parts) for key, parts in amounts.items()}
         points.append(HistoryPoint(day, _sum_exact(by_bucket.values()), by_bucket))
     return points
+
+
+def history_summary(session: Session, today: date, person_id: int | None = None) -> HistorySummary:
+    points = net_worth_history(session, today, person_id)
+    standing = where_you_stand(session, today, person_id)
+    last = points[-1] if points else None
+    covered = last.total if last is not None else _ZERO
+    change = _sum_exact((covered, points[0].total.copy_negate())) if points else None
+    left_out = []
+    for group in standing.groups:
+        history_value = last.by_bucket[group.key] if last is not None else _ZERO
+        remainder = _sum_exact((group.total, history_value.copy_negate()))
+        if remainder != _ZERO:
+            left_out.append(LeftOut(group.key, group.label, remainder))
+    return HistorySummary(points, standing.net_worth, covered, change, tuple(left_out))
