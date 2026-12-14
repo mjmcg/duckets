@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, date, datetime
 from decimal import ROUND_UP, Decimal, localcontext
 
@@ -5,13 +6,16 @@ import pytest
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from duckets.api.encode import respond
 from duckets.dev.demo import DEMO_TODAY, DemoIds
 from duckets.models import (
     Account,
     AccountOwner,
     AccountSource,
     AccountValuation,
+    AwardTranche,
     Bucket,
+    DeferredCompPayout,
     DeferredCompPlan,
     Employer,
     EquityAward,
@@ -19,6 +23,7 @@ from duckets.models import (
     ImportRun,
     Price,
     RealEstate,
+    Security,
 )
 from duckets.portfolio.runner import run_engine
 from duckets.services.common import Note
@@ -156,10 +161,10 @@ def test_group_notes_demo(session, demo):
     result = where_you_stand(session, DEMO_TODAY)
 
     assert [g.note for g in result.groups] == [
-        "Unrealized gain $8,000.00",
+        "Unrealized gain $8,000",
         "Penalty-free after 59½ · RMDs from 75",
         "No RMDs on Roth accounts",
-        "$31,000.00 unvested shown, not counted",
+        "$31,000 unvested shown, not counted",
         "Net of mortgages",
         "Subtracted from net worth",
     ]
@@ -179,7 +184,7 @@ def test_taxable_note_skips_split_account(session, demo):
     result = where_you_stand(session, DEMO_TODAY)
 
     assert _item(result, "Joint brokerage · Whole").linked_account_id == demo.joint_brokerage
-    assert _group(result, "taxable").note == "Unrealized gain $3,000.00"
+    assert _group(result, "taxable").note == "Unrealized gain $3,000"
     assert result.net_worth == 439000
 
 
@@ -361,8 +366,8 @@ def test_person_view_groups_demo(session, demo):
     assert _totals(sam) == dict(
         taxable=20000, tax_deferred=0, tax_free=20000, employer=0, real_estate=0, liabilities=-1000
     )
-    assert _group(alex, "taxable").note == "Unrealized gain $5,500.00"
-    assert _group(sam, "taxable").note == "Unrealized gain $2,500.00"
+    assert _group(alex, "taxable").note == "Unrealized gain $5,500"
+    assert _group(sam, "taxable").note == "Unrealized gain $2,500"
     assert _group(sam, "tax_deferred").note == "Penalty-free after 59½ · RMDs by birth year"
 
 
@@ -504,7 +509,7 @@ def test_missing_quote_note_preserved(session, demo):
 
     assert _item(result, "Joint brokerage").value == 25000
     assert _item(result, "Joint brokerage").notes == (Note("MISSING_QUOTE", "valued at its cost"),)
-    assert _group(result, "taxable").note == "Unrealized gain $3,000.00"
+    assert _group(result, "taxable").note == "Unrealized gain $3,000"
 
 
 def test_account_without_sources_noted(session, demo):
@@ -683,3 +688,128 @@ def test_money_text(value, expected):
 
     with localcontext(prec=3, rounding=ROUND_UP):
         assert money_text(Decimal(value)) == expected
+
+
+def test_item_details_demo(session, demo):
+    result = where_you_stand(session, DEMO_TODAY)
+
+    assert _item(result, "Acme Corp SAR · granted Jan 2023").detail == (
+        "Strike $50.00 · expire Jan 15, 2033"
+    )
+    assert _item(result, "Acme Corp SAR · granted Jan 2023 · unvested").detail == (
+        "Vest Jan 15, 2027"
+    )
+    assert _item(result, "Acme Corp RSU · granted Mar 2024").detail == ""
+    assert _item(result, "Acme Corp RSU · granted Mar 2024 · unvested").detail == "Vest Mar 1, 2027"
+    assert _item(result, "Acme deferred comp").detail == "Paid out 2031 and 2032"
+    brokerage = _item(result, "Joint brokerage")
+    assert brokerage.detail == brokerage.access_rule
+    assert _item(result, "Home").detail == ""
+
+
+def test_split_hand_entered(session, demo):
+    account = session.get_one(Account, demo.alex_401k)
+    pretax = next(source for source in account.sources if source.kind == "pre_tax")
+    roth = next(source for source in account.sources if source.kind == "roth")
+    session.get_one(Account, demo.joint_brokerage).sources[0].balance = Decimal("10000")
+
+    result = where_you_stand(session, DEMO_TODAY)
+    assert _item(result, "Alex 401(k) · Pre-tax").split_hand_entered is True
+    assert _item(result, "Alex 401(k) · Roth").split_hand_entered is True
+    assert _item(result, "Joint brokerage").split_hand_entered is False
+
+    pretax.source = "quicken"
+    roth.balance = Decimal("0")
+    result = where_you_stand(session, DEMO_TODAY)
+    assert _item(result, "Alex 401(k) · Pre-tax").split_hand_entered is False
+    assert _item(result, "Alex 401(k) · Roth").split_hand_entered is True
+
+    roth.balance = None
+    result = where_you_stand(session, DEMO_TODAY)
+    assert _item(result, "Alex 401(k) · Roth").split_hand_entered is False
+
+
+def test_deferred_comp_detail_years(session, demo):
+    plan = session.get_one(DeferredCompPlan, demo.deferred_comp)
+    plan.payouts[:] = [payout for payout in plan.payouts if payout.year == 2031]
+    result = where_you_stand(session, DEMO_TODAY)
+    assert _item(result, "Acme deferred comp").detail == "Paid out 2031"
+
+    plan.payouts.extend(
+        [
+            DeferredCompPayout(year=2034, amount=Decimal("10000")),
+            DeferredCompPayout(year=2032, amount=Decimal("10000")),
+        ]
+    )
+    result = where_you_stand(session, DEMO_TODAY)
+    assert _item(result, "Acme deferred comp").detail == "Paid out 2031, 2032 and 2034"
+
+    plan.payouts.clear()
+    result = where_you_stand(session, DEMO_TODAY)
+    assert _item(result, "Acme deferred comp").detail == ""
+
+
+@pytest.mark.parametrize(
+    ("vest_date", "expected"),
+    [
+        (date(2027, 1, 15), "Vest Jan 15, 2027"),
+        (date(2028, 1, 15), "Vest from Jan 15, 2027"),
+    ],
+)
+def test_award_detail_several_vest_dates(session, demo, vest_date, expected):
+    award = session.get_one(EquityAward, demo.sar)
+    award.units += Decimal("100")
+    award.tranches.append(
+        AwardTranche(vest_date=vest_date, units=Decimal("100"), status="unvested")
+    )
+
+    result = where_you_stand(session, DEMO_TODAY)
+    assert _item(result, "Acme Corp SAR · granted Jan 2023 · unvested").detail == expected
+
+
+def test_taxable_gain_and_loss(session, demo):
+    result = where_you_stand(session, DEMO_TODAY)
+    taxable = _group(result, "taxable")
+    assert taxable.unrealized_gain == Decimal("8000")
+    assert taxable.note == "Unrealized gain $8,000"
+    assert all(group.unrealized_gain is None for group in result.groups if group.key != "taxable")
+
+    vti = session.scalars(
+        select(Price)
+        .join(Security, Security.id == Price.security_id)
+        .where(Security.symbol == "VTI", Price.date == DEMO_TODAY)
+    ).one()
+    vti.close = Decimal("159.995")
+    result = where_you_stand(session, DEMO_TODAY)
+    taxable = _group(result, "taxable")
+    assert taxable.unrealized_gain == Decimal("-1000.50")
+    assert taxable.note == "Unrealized loss $1,001"
+
+    payload = json.loads(respond(result).body)
+    taxable_payload = next(group for group in payload["groups"] if group["key"] == "taxable")
+    assert Decimal(taxable_payload["unrealized_gain"]) == Decimal("-1000.50")
+    assert isinstance(taxable_payload["unrealized_gain"], str)
+
+    session.execute(delete(Price))
+    result = where_you_stand(session, DEMO_TODAY)
+    assert _group(result, "taxable").unrealized_gain is None
+    assert _group(result, "taxable").note == ""
+
+
+def test_shared_note_excluded_account(session, demo):
+    session.get_one(Account, demo.mortgage).is_included = False
+    session.add(
+        RealEstate(
+            name="Annex",
+            value=Decimal("100000"),
+            mortgage_account_id=demo.mortgage,
+            source="manual",
+        )
+    )
+
+    result = where_you_stand(session, DEMO_TODAY)
+    houses = _group(result, "real_estate").items
+    expected = Note(
+        "SHARED_LINK", "Mortgage is linked to more than one item and is left out of the totals."
+    )
+    assert [item.notes for item in houses] == [(expected,)] * 2

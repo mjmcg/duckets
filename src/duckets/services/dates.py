@@ -7,9 +7,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from duckets.models.employer import DeferredCompPayout, DeferredCompPlan, Employer, EquityAward
-from duckets.models.household import Person
+from duckets.models.household import Account, AccountOwner, AccountSource, Person
 from duckets.models.household_extras import IncomeStream, KeyDate
 from duckets.services.rules import _rmd_milestone, age_date
+from duckets.text import mask_numbers
 
 _INCOME_LABELS = {
     "social_security": "Social Security starts",
@@ -25,6 +26,31 @@ class KeyDateItem:
     person_id: int | None
     kind: str
     link: str | None
+    detail: str = ""
+
+
+def _penalty_free_detail(session: Session, person_id: int) -> str:
+    accounts = (
+        select(Account)
+        .join(Account.owners)
+        .where(
+            AccountOwner.person_id == person_id,
+            Account.is_included.is_(True),
+            Account.is_closed.is_(False),
+        )
+        .options(selectinload(Account.sources).joinedload(AccountSource.bucket))
+        .order_by(Account.id)
+    )
+    parts = []
+    for account in session.scalars(accounts):
+        name = mask_numbers(account.name)
+        if any(source.bucket.key == "tax_deferred" for source in account.sources):
+            parts.append(name)
+        elif any(
+            source.bucket.key == "tax_free" and source.kind == "roth" for source in account.sources
+        ):
+            parts.append(f"{name} earnings")
+    return f"Penalty-free: {', '.join(parts)}" if parts else ""
 
 
 def key_dates(session: Session, today: date) -> list[KeyDateItem]:
@@ -36,7 +62,14 @@ def key_dates(session: Session, today: date) -> list[KeyDateItem]:
         items.extend(
             [
                 KeyDateItem(age_date(birth, 55), "Turns 55", person.id, "derived", None),
-                KeyDateItem(age_date(birth, 59, 6), "Turns 59½", person.id, "derived", None),
+                KeyDateItem(
+                    age_date(birth, 59, 6),
+                    "Turns 59½",
+                    person.id,
+                    "derived",
+                    None,
+                    detail=_penalty_free_detail(session, person.id),
+                ),
                 KeyDateItem(age_date(birth, 65), "Turns 65", person.id, "derived", None),
                 KeyDateItem(rmd_day, f"RMDs begin (age {rmd})", person.id, "derived", None),
             ]

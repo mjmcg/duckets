@@ -38,8 +38,14 @@ def test_get_standing_shape(api_client, demo_ids):
         "link",
         "linked_account_id",
         "notes",
+        "detail",
+        "split_hand_entered",
     }
     for group in body["groups"]:
+        if group["key"] == "taxable":
+            assert isinstance(group["unrealized_gain"], str)
+        else:
+            assert group["unrealized_gain"] is None
         for item in group["items"]:
             assert item.keys() == fields
     assert body["freshness"].keys() == {"quicken_read_at", "snapshot_on", "prices_fetched_at"}

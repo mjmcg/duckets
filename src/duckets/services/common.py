@@ -40,3 +40,12 @@ def money_text(amount: Decimal) -> str:
     if text == "-0.00":
         return "$0.00"
     return f"-${text[1:]}" if text.startswith("-") else f"${text}"
+
+
+def whole_money_text(amount: Decimal) -> str:
+    from decimal import ROUND_HALF_UP
+
+    amount = Decimal(amount)
+    with localcontext(rounding=ROUND_HALF_UP):
+        text = format(amount.copy_abs(), ",.0f")
+    return f"-${text}" if amount.is_signed() and text != "0" else f"${text}"
