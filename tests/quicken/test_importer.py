@@ -1017,3 +1017,182 @@ def test_reimport_follows_quicken_when_not_chosen(session, tmp_path):
         False,
     )
     assert summary["accounts"] == summary["securities"] == {"added": 0, "changed": 1}
+
+
+def _purchase_lines(session, activity_id):
+    from duckets.models.portfolio import ActivityLine
+
+    return session.scalars(
+        select(ActivityLine).filter_by(activity_id=activity_id).order_by(ActivityLine.sequence)
+    ).all()
+
+
+def _purchase_tags(session, activity_id):
+    from duckets.models.portfolio import ActivityTag, Tag
+
+    return set(
+        session.execute(
+            select(Tag.name, ActivityTag.origin)
+            .join(ActivityTag)
+            .where(ActivityTag.activity_id == activity_id)
+        )
+    )
+
+
+def test_import_stores_payee_lines_tags(session, tmp_path, caplog):
+    from duckets.models.portfolio import Category
+    from tests.quicken.synth import split_purchase
+
+    run = _import(session, tmp_path, split_purchase())
+    _summary(run)
+    activity = _by_ref(session, Activity)["purchase"]
+    categories = _by_ref(session, Category)
+    food, groceries = categories["food"], categories["groceries"]
+    assert (food.name, groceries.name, groceries.parent_id) == ("Food", "Groceries", food.id)
+    assert activity.payee == "Corner Market"
+    assert [
+        (line.sequence, line.amount, line.category_id, line.is_transfer)
+        for line in _purchase_lines(session, activity.id)
+    ] == [
+        (0, Decimal("-60.00"), groceries.id, False),
+        (1, Decimal("-40.00"), food.id, False),
+    ]
+    assert _purchase_tags(session, activity.id) == {
+        ("Vacation", "quicken"),
+        ("Reimbursable", "quicken"),
+    }
+    for private_name in ("Corner Market", "Food", "Groceries", "Vacation", "Reimbursable"):
+        assert private_name not in run.summary + caplog.text
+
+
+def test_reimport_keeps_duckets_tags(session, tmp_path):
+    from duckets.models.portfolio import ActivityTag, Tag
+    from tests.quicken.synth import split_purchase
+
+    spec = split_purchase()
+    _summary(_import(session, tmp_path / "first", spec))
+    activity = _by_ref(session, Activity)["purchase"]
+    vacation = session.scalar(select(Tag).filter_by(name="Vacation"))
+    tax = Tag(name="Tax")
+    session.add(tax)
+    session.flush()
+    for tag in (tax, vacation):
+        session.add(ActivityTag(activity_id=activity.id, tag_id=tag.id, origin="duckets"))
+    session.flush()
+
+    same = _import(session, tmp_path / "same", spec)
+    _summary(same)
+    assert same.changed == 0
+    assert _purchase_tags(session, activity.id) == {
+        ("Vacation", "quicken"),
+        ("Reimbursable", "quicken"),
+        ("Vacation", "duckets"),
+        ("Tax", "duckets"),
+    }
+
+    (txn,) = spec.transactions
+    first, second = txn.lines
+    txn = replace(txn, lines=(first, replace(second, tags=())))
+    changed = _import(session, tmp_path / "changed", replace(spec, transactions=(txn,)))
+    _summary(changed)
+    assert changed.changed == 1
+    assert _purchase_tags(session, activity.id) == {
+        ("Vacation", "quicken"),
+        ("Vacation", "duckets"),
+        ("Tax", "duckets"),
+    }
+
+
+def test_reimport_updates_lines_and_payee_once(session, tmp_path):
+    from tests.quicken.synth import split_purchase
+
+    spec = split_purchase()
+    _summary(_import(session, tmp_path / "first", spec))
+    activity = _by_ref(session, Activity)["purchase"]
+    (txn,) = spec.transactions
+    first, second = txn.lines
+    txn = replace(
+        txn,
+        payee="Example Market",
+        lines=(replace(first, amount=Decimal("-50.00")), replace(second, transfer=True)),
+    )
+    updated = replace(spec, transactions=(txn,))
+    changed = _import(session, tmp_path / "changed", updated)
+    _summary(changed)
+    assert changed.changed == 1
+    assert activity.payee == "Example Market"
+    assert [(line.amount, line.is_transfer) for line in _purchase_lines(session, activity.id)] == [
+        (Decimal("-50.00"), False),
+        (Decimal("-40.00"), True),
+    ]
+    blank = replace(updated, transactions=(replace(txn, payee=" \t "),))
+    changed = _import(session, tmp_path / "blank", blank)
+    _summary(changed)
+    assert changed.changed == 1
+    assert activity.payee is None
+
+
+def test_category_rename_and_reparent(session, tmp_path):
+    from duckets.models.portfolio import Category
+    from tests.quicken.synth import SCategory, split_purchase
+
+    spec = split_purchase()
+    _summary(_import(session, tmp_path / "first", spec))
+    old = _by_ref(session, Category)["groceries"]
+    food, groceries = spec.categories
+    renamed = replace(
+        spec,
+        categories=(
+            food,
+            replace(groceries, name="Pantry", parent="home"),
+            SCategory("home", "Home"),
+        ),
+    )
+    _summary(_import(session, tmp_path / "changed", renamed))
+    current = _by_ref(session, Category)
+    assert current.keys() == {"food", "groceries", "home"}
+    assert session.scalars(select(Category)).all() == list(current.values())
+    assert (current["groceries"].id, old.name, old.parent_id) == (
+        old.id,
+        "Pantry",
+        current["home"].id,
+    )
+
+
+def test_removed_activity_takes_lines_and_tags(session, tmp_path):
+    from duckets.models.portfolio import ActivityTag, Category, Tag
+    from tests.quicken.synth import split_purchase
+
+    spec = split_purchase()
+    _summary(_import(session, tmp_path / "first", spec))
+    activity = _by_ref(session, Activity)["purchase"]
+    study = Tag(name="Study")
+    session.add(study)
+    session.flush()
+    session.add(ActivityTag(activity_id=activity.id, tag_id=study.id, origin="duckets"))
+    session.flush()
+
+    run = _import(session, tmp_path / "removed", replace(spec, transactions=()))
+    _summary(run)
+    assert run.removed == 1
+    assert _by_ref(session, Activity) == {}
+    assert _purchase_lines(session, activity.id) == []
+    assert _purchase_tags(session, activity.id) == set()
+    assert set(session.scalars(select(Tag.name))) == {"Vacation", "Reimbursable", "Study"}
+    assert set(session.scalars(select(Category.name))) == {"Food", "Groceries"}
+
+
+def test_tag_shared_with_duckets_spelling(session, tmp_path):
+    from duckets.models.portfolio import Tag
+    from tests.quicken.synth import split_purchase
+
+    vacation = Tag(name="vacation")
+    session.add(vacation)
+    session.flush()
+    _summary(_import(session, tmp_path, split_purchase()))
+    activity = _by_ref(session, Activity)["purchase"]
+    assert _purchase_tags(session, activity.id) == {
+        ("vacation", "quicken"),
+        ("Reimbursable", "quicken"),
+    }
+    assert session.scalars(select(Tag).filter_by(name="Vacation")).all() == [vacation]

@@ -32,6 +32,9 @@ from duckets.models.household_extras import (
 )
 from duckets.models.portfolio import (
     Activity,
+    ActivityLine,
+    ActivityTag,
+    Category,
     HoldingSnapshot,
     ImportRun,
     Lot,
@@ -39,6 +42,7 @@ from duckets.models.portfolio import (
     PositionMethod,
     Price,
     Security,
+    Tag,
 )
 from duckets.models.results import AccountValuation, EngineDiagnostic, EngineRun, ReconciliationRow
 
@@ -56,6 +60,9 @@ __all__ = [
     "validate_deferred_comp",
     "validate_income_stream",
     "Activity",
+    "ActivityLine",
+    "ActivityTag",
+    "Category",
     "HoldingSnapshot",
     "ImportRun",
     "Lot",
@@ -63,6 +70,7 @@ __all__ = [
     "PositionMethod",
     "Price",
     "Security",
+    "Tag",
     "AccountValuation",
     "EngineDiagnostic",
     "EngineRun",

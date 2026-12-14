@@ -158,6 +158,19 @@ def test_transfer_names_counterpart_line_quickenid(tmp_path: Path) -> None:
     assert rows == [(1, 0, 1), (1, 0, 1)]
 
 
+def test_tag_join_table_uses_synthetic_entity_numbers(tmp_path: Path) -> None:
+    bundle = build_quicken(tmp_path, SynthQuicken())
+    entities = dict(_rows(bundle, "SELECT Z_NAME, Z_ENT FROM Z_PRIMARYKEY"))
+    assert {"CashFlowTransactionEntry", "UserTag", "UserPayee"} <= entities.keys()
+    entry, tag = entities["CashFlowTransactionEntry"], entities["UserTag"]
+    assert entry != 15
+    columns = _rows(bundle, f'PRAGMA table_info("Z_{entry}USERTAGS")')
+    assert {column[1] for column in columns} == {
+        f"Z_{entry}CASHFLOWTRANSACTIONENTRIES",
+        f"Z_{tag}USERTAGS",
+    }
+
+
 def test_unknown_transfer_raises_value_error(tmp_path: Path) -> None:
     spec = SynthQuicken(
         accounts=(SAccount("a1", "One"),),

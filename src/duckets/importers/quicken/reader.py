@@ -1,11 +1,14 @@
 """Read a copied Quicken for Mac Core Data store without modifying it."""
 
+import re
 import shutil
 import sqlite3
+from collections import Counter, defaultdict
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
+from itertools import batched
 from os.path import lexists
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,6 +18,7 @@ _EPOCH = date(2001, 1, 1)
 _SQLITE_HEADER = b"SQLite format 3\x00"
 _SNAPSHOT_FILES = ("data", "data-wal", "data-shm")
 _COPY_CHANGED = "Quicken's file changed while it was being copied. Read again."
+_METADATA_BATCH_SIZE = 500
 _COST_BASIS_SUFFIXES = (
     "STOCK",
     "MUTUALFUND",
@@ -108,6 +112,31 @@ class QTransaction:
     target_account_pk: int | None
     send_account_pk: int | None
     transfer_partner_pk: int | None
+    payee: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class QCategory:
+    pk: int
+    guid: str = field(repr=False)
+    name: str = field(repr=False)
+    parent_pk: int | None
+
+
+@dataclass(frozen=True)
+class QTag:
+    pk: int
+    name: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class QEntry:
+    txn_pk: int
+    sequence: int | None
+    amount: Decimal | None = field(repr=False)
+    category_pk: int | None
+    is_transfer: bool
+    tag_pks: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -140,6 +169,10 @@ class QuickenData:
     transactions: tuple[QTransaction, ...]
     lots: tuple[QLot, ...]
     lot_assignments: tuple[QLotAssignment, ...]
+    categories: tuple[QCategory, ...] = ()
+    tags: tuple[QTag, ...] = ()
+    entries: tuple[QEntry, ...] = ()
+    metadata_warnings: tuple[tuple[str, int], ...] = ()
 
 
 def _rounded(value: Decimal, quantum: Decimal) -> Decimal:
@@ -359,10 +392,12 @@ def _transactions(
         SELECT t.Z_PK, t.ZGUID, t.Z_ENT, t.ZACCOUNT, t.ZPOSITION, t.ZTYPE, t.ZENTEREDDATE,
                t.ZAMOUNT, t.ZUNITS, t.ZCOSTBASIS, t.ZCOMMISSION, t.ZACQUISITIONDATE,
                t.ZNUMERATOR, t.ZDENOMINATOR, t.ZNOTE, t.ZTARGETACCOUNT, t.ZSENDACCOUNT,
-               partner.parent
+               partner.parent, payee.ZNAME
         FROM ZTRANSACTION AS t
         LEFT JOIN ordered_transfers AS line ON line.ZPARENT = t.Z_PK AND line.ordinal = 1
         LEFT JOIN counterparts AS partner ON partner.quicken_id = line.ZTRANSFER
+        LEFT JOIN ZUSERPAYEE AS payee ON payee.Z_PK = t.ZUSERPAYEE
+            AND COALESCE(payee.ZDELETIONCOUNT, 0) = 0
         WHERE t.Z_ENT IN (?, ?) AND COALESCE(t.ZDELETIONCOUNT, 0) = 0 AND t.ZACCOUNT IS NOT NULL
         ORDER BY t.Z_PK
         """,
@@ -388,6 +423,7 @@ def _transactions(
             target,
             send,
             partner if partner in txn_pks else None,
+            payee,
         )
         for (
             pk,
@@ -408,8 +444,112 @@ def _transactions(
             target,
             send,
             partner,
+            payee,
         ) in rows
         if pk in txn_pks
+    )
+
+
+def _quote_identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _tag_join(cursor: sqlite3.Cursor, entry_entity: int) -> tuple[str, str, str] | None:
+    table = cursor.execute(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ? COLLATE NOCASE",
+        (f"Z_{entry_entity}USERTAGS",),
+    ).fetchone()
+    if table is None:
+        return None
+    quoted_table = _quote_identifier(table[0])
+    entry_column = f"Z_{entry_entity}CASHFLOWTRANSACTIONENTRIES".casefold()
+    columns = [row[1] for row in cursor.execute(f"PRAGMA table_info({quoted_table})")]
+    entry = next((name for name in columns if name.casefold() == entry_column), None)
+    tags = [name for name in columns if re.fullmatch(r"Z_[0-9]+USERTAGS", name, re.IGNORECASE)]
+    if len(columns) != 2 or entry is None or len(tags) != 1:
+        return None
+    return quoted_table, _quote_identifier(entry), _quote_identifier(tags[0])
+
+
+def _entry_categories(cursor: sqlite3.Cursor, category_pks: set[int]) -> tuple[QCategory, ...]:
+    categories: dict[int, QCategory] = {}
+    for batch in batched(sorted(category_pks), _METADATA_BATCH_SIZE):
+        marks = ", ".join("?" for _ in batch)
+        rows = cursor.execute(
+            f"""
+            WITH RECURSIVE ancestors(pk, guid, name, parent_pk) AS (
+                SELECT Z_PK, ZGUID, ZNAME, ZPARENTCATEGORY FROM ZTAG
+                WHERE Z_PK IN ({marks}) AND COALESCE(ZDELETIONCOUNT, 0) = 0
+                UNION
+                SELECT t.Z_PK, t.ZGUID, t.ZNAME, t.ZPARENTCATEGORY FROM ZTAG AS t
+                JOIN ancestors AS a ON t.Z_PK = a.parent_pk
+                WHERE COALESCE(t.ZDELETIONCOUNT, 0) = 0
+            )
+            SELECT pk, guid, name, parent_pk FROM ancestors
+            """,
+            batch,
+        )
+        categories.update((row[0], QCategory(*row)) for row in rows)
+    return tuple(categories[pk] for pk in sorted(categories))
+
+
+def _cashflow_metadata(
+    cursor: sqlite3.Cursor,
+    entry_entity: int,
+    txn_pks: set[int],
+    warnings: Counter[str],
+) -> tuple[tuple[QEntry, ...], tuple[QCategory, ...], tuple[QTag, ...]]:
+    join = _tag_join(cursor, entry_entity)
+    if join is None:
+        warnings["tags not found in this file"] += 1
+        tag_columns, tag_joins = "NULL, NULL", ""
+    else:
+        table, entry_col, tag_col = join
+        tag_columns = "tag.Z_PK, tag.ZNAME"
+        tag_joins = f"""
+            LEFT JOIN {table} AS link ON link.{entry_col} = e.Z_PK
+            LEFT JOIN ZTAG AS tag ON tag.Z_PK = link.{tag_col}
+                AND COALESCE(tag.ZDELETIONCOUNT, 0) = 0
+        """
+
+    entries: dict[int, QEntry] = {}
+    tags: dict[int, QTag] = {}
+    entry_tags: dict[int, set[int]] = defaultdict(set)
+    category_pks: set[int] = set()
+    for batch in batched(sorted(txn_pks), _METADATA_BATCH_SIZE):
+        marks = ", ".join("?" for _ in batch)
+        rows = cursor.execute(
+            f"""
+            SELECT e.Z_PK, e.ZPARENT, e.ZSEQUENCENUMBER, e.ZAMOUNT, e.ZCATEGORYTAG,
+                   category.Z_PK, e.ZTRANSFER IS NOT NULL, {tag_columns}
+            FROM ZCASHFLOWTRANSACTIONENTRY AS e
+            LEFT JOIN ZTAG AS category ON category.Z_PK = e.ZCATEGORYTAG
+                AND COALESCE(category.ZDELETIONCOUNT, 0) = 0
+            {tag_joins}
+            WHERE e.Z_ENT = ? AND COALESCE(e.ZDELETIONCOUNT, 0) = 0
+                AND e.ZPARENT IN ({marks})
+            ORDER BY e.ZPARENT, e.ZSEQUENCENUMBER, e.Z_PK
+            """,
+            (entry_entity, *batch),
+        )
+        for pk, txn, sequence, amount, original_category, category, transfer, tag, name in rows:
+            if pk not in entries:
+                entries[pk] = QEntry(txn, sequence, qdec(amount), category, bool(transfer), ())
+                if category is not None:
+                    category_pks.add(category)
+                elif original_category is not None:
+                    warnings["lines with a deleted category left uncategorized"] += 1
+            if tag is not None:
+                tags[tag] = QTag(tag, name)
+                entry_tags[pk].add(tag)
+
+    return (
+        tuple(
+            replace(entry, tag_pks=tuple(sorted(entry_tags.get(pk, ()))))
+            for pk, entry in entries.items()
+        ),
+        _entry_categories(cursor, category_pks),
+        tuple(tags[pk] for pk in sorted(tags)),
     )
 
 
@@ -510,6 +650,21 @@ def _read_records(cursor: sqlite3.Cursor, entities: dict[str, int]) -> QuickenDa
         )
         if source in txn_pks and dest in txn_pks
     )
+    warnings: Counter[str] = Counter()
+    entries, categories, tags = _cashflow_metadata(
+        cursor, entities["CashFlowTransactionEntry"], txn_pks, warnings
+    )
     return QuickenData(
-        accounts, securities, quotes, splits, positions, transactions, lots, lot_assignments
+        accounts,
+        securities,
+        quotes,
+        splits,
+        positions,
+        transactions,
+        lots,
+        lot_assignments,
+        categories,
+        tags,
+        entries,
+        tuple(warnings.items()),
     )

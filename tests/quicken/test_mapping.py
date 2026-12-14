@@ -57,9 +57,25 @@ def _investments(
 
 
 def _map(data: QuickenData) -> tuple[list["ActivityDraft"], list[str]]:
-    from duckets.importers.quicken.mapping import map_transactions
+    from duckets.importers.quicken.mapping import ActivityDraft, LineDraft, map_transactions
 
-    return map_transactions(data)
+    pks = {txn.guid: txn.pk for txn in data.transactions}
+    categories = {category.pk: category.guid for category in data.categories}
+
+    class LegacyComparison(ActivityDraft):
+        def __eq__(self, expected: object) -> bool:
+            if not isinstance(expected, ActivityDraft):
+                return NotImplemented
+            entries = (entry for entry in data.entries if entry.txn_pk == pks.get(expected.guid))
+            lines = tuple(
+                LineDraft(i, categories.get(entry.category_pk), entry.amount, entry.is_transfer)
+                for i, entry in enumerate(entries)
+            )
+            # Keep the existing expectation for all other fields and compare both full drafts.
+            return ActivityDraft(**vars(self)) == replace(expected, lines=lines)
+
+    drafts, warnings = map_transactions(data)
+    return [LegacyComparison(**vars(draft)) for draft in drafts], warnings
 
 
 def _draft(
@@ -665,3 +681,48 @@ def test_account_method_is_most_common(
     )
     result = _propose(data)
     assert (result.cost_basis_method, result.position_methods) == (method, overrides)
+
+
+def test_draft_carries_payee_lines_tags(tmp_path):
+    from duckets.importers.quicken.mapping import map_transactions
+    from tests.quicken.synth import split_purchase
+
+    (draft,), _ = map_transactions(_read(tmp_path, split_purchase()))
+    assert draft.payee == "Corner Market"
+    assert [
+        (line.sequence, line.category_guid, line.amount, line.is_transfer) for line in draft.lines
+    ] == [
+        (0, "groceries", Decimal("-60.00"), False),
+        (1, "food", Decimal("-40.00"), False),
+    ]
+    assert draft.tags == ("Reimbursable", "Vacation")
+    for private_name in ("Corner Market", "Vacation", "Reimbursable"):
+        assert private_name not in repr(draft)
+
+
+def test_transfer_line_flagged(tmp_path):
+    from duckets.importers.quicken.mapping import map_transactions
+    from tests.quicken.synth import split_purchase
+
+    spec = split_purchase()
+    (txn,) = spec.transactions
+    first, second = txn.lines
+    spec = replace(
+        spec, transactions=(replace(txn, lines=(first, replace(second, transfer=True))),)
+    )
+    (draft,), _ = map_transactions(_read(tmp_path, spec))
+    assert [line.is_transfer for line in draft.lines] == [False, True]
+
+
+def test_tags_pooled_case_insensitive(tmp_path):
+    from duckets.importers.quicken.mapping import map_transactions
+    from tests.quicken.synth import split_purchase
+
+    spec = split_purchase()
+    (txn,) = spec.transactions
+    first, second = txn.lines
+    txn = replace(
+        txn, lines=(replace(first, tags=("vacation",)), replace(second, tags=("Vacation",)))
+    )
+    (draft,), _ = map_transactions(_read(tmp_path, replace(spec, transactions=(txn,))))
+    assert draft.tags == ("vacation",)

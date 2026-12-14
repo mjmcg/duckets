@@ -8,6 +8,7 @@ write one from a small spec so no test ever needs a real file. The entity number
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 SCHEMA_SQL = Path(__file__).with_name("quicken-schema.sql")
@@ -29,6 +30,8 @@ _ENTITIES: tuple[tuple[str, str, str | None], ...] = (
     ("CashFlowTransactionEntry", "ZCASHFLOWTRANSACTIONENTRY", None),
     ("Lot", "ZLOT", None),
     ("LotAssignment", "ZLOTASSIGNMENT", None),
+    ("UserTag", "ZTAG", None),
+    ("UserPayee", "ZUSERPAYEE", None),
 )
 _ENT = {name: 101 + i for i, (name, _, _) in enumerate(_ENTITIES)}
 
@@ -85,6 +88,22 @@ class SPosition:
 
 
 @dataclass(frozen=True)
+class SCategory:
+    guid: str
+    name: str
+    parent: str | None = None
+    deleted: bool = False
+
+
+@dataclass(frozen=True)
+class SLine:
+    amount: Decimal
+    category: str | None = None
+    tags: tuple[str, ...] = ()
+    transfer: bool = False
+
+
+@dataclass(frozen=True)
 class STxn:
     guid: str
     account: str
@@ -104,6 +123,8 @@ class STxn:
     transfer: str | None = None
     deleted: bool = False
     scheduled: bool = False
+    payee: str | None = None
+    lines: tuple[SLine, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -135,6 +156,7 @@ class SynthQuicken:
     transactions: tuple[STxn, ...] = ()
     lots: tuple[SLot, ...] = ()
     lot_assignments: tuple[SLotAssignment, ...] = ()
+    categories: tuple[SCategory, ...] = ()
 
 
 # Entry lines get ZQUICKENIDs in their own range, apart from the transactions' ids.
@@ -176,6 +198,60 @@ def build_quicken(dest: Path, spec: SynthQuicken, name: str = "Test") -> Path:
     finally:
         con.close()
     return bundle
+
+
+def _fill_cashflow_metadata(
+    con: sqlite3.Connection, spec: SynthQuicken, txn_pk: dict[str, int]
+) -> dict[str, int]:
+    payee_pk: dict[str, int] = {}
+    for txn in spec.transactions:
+        if txn.payee is not None and txn.payee not in payee_pk:
+            payee_pk[txn.payee] = len(payee_pk) + 1
+            _insert(con, "ZUSERPAYEE", "UserPayee", payee_pk[txn.payee], ZNAME=txn.payee)
+
+    category_pk = {category.guid: i for i, category in enumerate(spec.categories, 1)}
+    for category in spec.categories:
+        _insert(
+            con, "ZTAG", "UserTag", category_pk[category.guid],
+            ZGUID=category.guid, ZNAME=category.name, ZDELETIONCOUNT=int(category.deleted),
+            ZPARENTCATEGORY=category_pk[category.parent] if category.parent is not None else None,
+        )  # fmt: skip
+
+    entry_ent, tag_ent = _ENT["CashFlowTransactionEntry"], _ENT["UserTag"]
+    join_table = f'"Z_{entry_ent}USERTAGS"'
+    con.execute(
+        f'CREATE TABLE {join_table} ("Z_{entry_ent}CASHFLOWTRANSACTIONENTRIES" INTEGER, '
+        f'"Z_{tag_ent}USERTAGS" INTEGER)'
+    )
+    tag_pk: dict[str, int] = {}
+    extra_entry_pk = len(txn_pk)
+    for txn in spec.transactions:
+        pk = txn_pk[txn.guid]
+        transfer = _transfer_text(txn, txn_pk)
+        if not txn.lines:
+            _insert(
+                con, "ZCASHFLOWTRANSACTIONENTRY", "CashFlowTransactionEntry", pk,
+                ZGUID=f"{txn.guid}-entry", ZQUICKENID=_ENTRY_ID_BASE + pk, ZPARENT=pk,
+                ZAMOUNT=txn.amount, ZSEQUENCENUMBER=0, ZTRANSFER=transfer,
+            )  # fmt: skip
+        for sequence, line in enumerate(txn.lines):
+            entry_pk = pk
+            if sequence:
+                extra_entry_pk += 1
+                entry_pk = extra_entry_pk
+            _insert(
+                con, "ZCASHFLOWTRANSACTIONENTRY", "CashFlowTransactionEntry", entry_pk,
+                ZGUID=f"{txn.guid}-entry-{sequence}", ZQUICKENID=_ENTRY_ID_BASE + entry_pk,
+                ZPARENT=pk, ZAMOUNT=float(line.amount), ZSEQUENCENUMBER=sequence,
+                ZCATEGORYTAG=category_pk[line.category] if line.category is not None else None,
+                ZTRANSFER=(transfer or "unlinked-transfer") if line.transfer else None,
+            )  # fmt: skip
+            for name in line.tags:
+                if name not in tag_pk:
+                    tag_pk[name] = len(category_pk) + len(tag_pk) + 1
+                    _insert(con, "ZTAG", "UserTag", tag_pk[name], ZNAME=name)
+                con.execute(f"INSERT INTO {join_table} VALUES (?, ?)", (entry_pk, tag_pk[name]))
+    return payee_pk
 
 
 def _fill(con: sqlite3.Connection, spec: SynthQuicken) -> None:
@@ -236,6 +312,7 @@ def _fill(con: sqlite3.Connection, spec: SynthQuicken) -> None:
         )  # fmt: skip
 
     txn_pk = {t.guid: i for i, t in enumerate(spec.transactions, 1)}
+    payee_pk = _fill_cashflow_metadata(con, spec, txn_pk)
     for t in spec.transactions:
         pk = txn_pk[t.guid]
         if t.scheduled:
@@ -254,13 +331,7 @@ def _fill(con: sqlite3.Connection, spec: SynthQuicken) -> None:
             ZNUMERATOR=t.numerator, ZDENOMINATOR=t.denominator,
             ZTARGETACCOUNT=acct_pk[t.target_account] if t.target_account else None,
             ZSENDACCOUNT=acct_pk[t.send_account] if t.send_account else None,
-        )  # fmt: skip
-    for t in spec.transactions:
-        pk = txn_pk[t.guid]
-        _insert(
-            con, "ZCASHFLOWTRANSACTIONENTRY", "CashFlowTransactionEntry", pk,
-            ZGUID=f"{t.guid}-entry", ZQUICKENID=_ENTRY_ID_BASE + pk, ZPARENT=pk,
-            ZAMOUNT=t.amount, ZSEQUENCENUMBER=0, ZTRANSFER=_transfer_text(t, txn_pk),
+            ZUSERPAYEE=payee_pk[t.payee] if t.payee is not None else None,
         )  # fmt: skip
 
     for i, lot in enumerate(spec.lots, 1):
@@ -289,3 +360,27 @@ def _fill(con: sqlite3.Connection, spec: SynthQuicken) -> None:
 def write_encrypted_stub(bundle: Path) -> None:
     """Replace the bundle's data file with bytes that are not SQLite, like an encrypted file."""
     (bundle / "data").write_bytes(bytes(range(256)) * 96)
+
+
+def split_purchase() -> SynthQuicken:
+    return SynthQuicken(
+        accounts=(SAccount("checking", "Synthetic Checking", type_name="CHECKING"),),
+        categories=(
+            SCategory("food", "Food"),
+            SCategory("groceries", "Groceries", parent="food"),
+        ),
+        transactions=(
+            STxn(
+                "purchase",
+                "checking",
+                1,
+                date(2025, 1, 2),
+                amount=-100,
+                payee="Corner Market",
+                lines=(
+                    SLine(Decimal("-60.00"), "groceries", ("Vacation",)),
+                    SLine(Decimal("-40.00"), "food", ("Vacation", "Reimbursable")),
+                ),
+            ),
+        ),
+    )
