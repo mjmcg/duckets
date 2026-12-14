@@ -7,6 +7,7 @@ from duckets.api import (
     details,
     hand_entry,
     imports,
+    panel,
     standing,
 )
 
@@ -17,5 +18,6 @@ def build_router() -> APIRouter:
     router.include_router(details.router)
     router.include_router(hand_entry.router)
     router.include_router(imports.router)
+    router.include_router(panel.router)
     router.include_router(standing.router)
     return router

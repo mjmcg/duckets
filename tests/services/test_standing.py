@@ -508,7 +508,8 @@ def test_missing_quote_note_preserved(session, demo):
 
 
 def test_account_without_sources_noted(session, demo):
-    session.get_one(Account, demo.checking).sources.clear()
+    checking = session.get_one(Account, demo.checking)
+    checking.sources.clear()
     result = where_you_stand(session, DEMO_TODAY)
 
     assert result.net_worth == 429000
@@ -516,7 +517,8 @@ def test_account_without_sources_noted(session, demo):
         Note("NO_BUCKET", "1 account has no bucket yet; map it in Accounts & Imports."),
     )
 
-    session.get_one(Account, demo.sam_roth).sources.clear()
+    sam_roth = session.get_one(Account, demo.sam_roth)
+    sam_roth.sources.clear()
     assert where_you_stand(session, DEMO_TODAY).notes == (
         Note("NO_BUCKET", "2 accounts have no bucket yet; map them in Accounts & Imports."),
     )

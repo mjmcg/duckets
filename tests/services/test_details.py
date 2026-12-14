@@ -623,7 +623,8 @@ def test_history_carries_forward_and_keeps_the_exact_remainder(session, demo):
 def test_history_missing_balances_fall_back_to_first_source(session, demo):
     account = session.get_one(Account, demo.alex_401k)
     next(source for source in account.sources if source.kind == "roth").balance = None
-    session.get_one(Account, demo.checking).sources.clear()
+    checking = session.get_one(Account, demo.checking)
+    checking.sources.clear()
     _valuation(session, demo.alex_401k, EARLY, "0", "100")
     _valuation(session, demo.checking, EARLY, "200", "0")
 
