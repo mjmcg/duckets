@@ -813,3 +813,30 @@ def test_shared_note_excluded_account(session, demo):
         "SHARED_LINK", "Mortgage is linked to more than one item and is left out of the totals."
     )
     assert [item.notes for item in houses] == [(expected,)] * 2
+
+
+def _set_demo_vti_price(session, close):
+    vti = session.scalars(
+        select(Price)
+        .join(Security, Security.id == Price.security_id)
+        .where(Security.symbol == "VTI", Price.date == DEMO_TODAY)
+    ).one()
+    vti.close = close
+
+
+def test_taxable_zero_gain(session, demo):
+    _set_demo_vti_price(session, Decimal("170"))
+
+    taxable = _group(where_you_stand(session, DEMO_TODAY), "taxable")
+
+    assert taxable.unrealized_gain == Decimal("0")
+    assert taxable.note == "Unrealized gain $0"
+
+
+def test_taxable_loss_under_fifty_cents(session, demo):
+    _set_demo_vti_price(session, Decimal("169.996"))
+
+    taxable = _group(where_you_stand(session, DEMO_TODAY), "taxable")
+
+    assert taxable.unrealized_gain == Decimal("-0.40")
+    assert taxable.note == "Unrealized loss $0"

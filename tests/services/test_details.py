@@ -1001,3 +1001,23 @@ def test_history_summary_no_run(session, demo):
     ]
     with pytest.raises(LookupError, match=r"^Person not found\.$"):
         details.history_summary(session, DEMO_TODAY, 2**63)
+
+
+def test_real_estate_improvements_same_day_by_id(session, demo):
+    home = session.get_one(RealEstate, demo.home)
+    day = date(2026, 1, 2)
+    fence = RealEstateImprovement(date=day, description="Fence", amount=D("100"))
+    home.improvements.append(fence)
+    session.flush()
+    gate = RealEstateImprovement(date=day, description="Gate", amount=D("200"))
+    home.improvements.insert(0, gate)
+    session.flush()
+    assert fence.id < gate.id
+    assert [item.id for item in home.improvements] == [gate.id, fence.id]
+
+    detail = details.real_estate_detail(session, demo.home, DEMO_TODAY)
+
+    assert [(item.improvement_id, item.description) for item in detail.improvements] == [
+        (fence.id, "Fence"),
+        (gate.id, "Gate"),
+    ]
