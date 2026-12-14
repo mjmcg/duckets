@@ -458,14 +458,14 @@ def test_refuses_quicken_account_renamed_in_the_session(session, basic_text):
     )
     session.add(account)
     session.flush()
-    account.name = "Example Annuity"
+    account.imported_name = "Example Annuity"
     file, _ = parse_snapshot(basic_text)
     with pytest.raises(SnapshotRefused, match="Example Annuity is fed by Quicken"):
         commit_snapshot(session, file, file_label="refused.csv")
     assert not session.new
     assert list(session.dirty) == [account]
     with session.no_autoflush:
-        assert session.scalars(select(Account.name)).one() == "Old Example Annuity"
+        assert session.scalars(select(Account.imported_name)).one() == "Old Example Annuity"
 
 
 @pytest.mark.parametrize("operation", ["preview", "commit"])
@@ -513,3 +513,88 @@ def test_refuses_colliding_lot_references(session, separate_imports, operation):
     assert [lot.cost_basis for lot in session.scalars(select(Lot))] == (
         [Decimal("10")] if separate_imports else []
     )
+
+
+def _commit_named_holding(session, account, security, quantity):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, commit_snapshot, parse_snapshot
+
+    text = f"{TEMPLATE_HEADER}\n{account},{security},{quantity},,,2026-06-30,,,\n"
+    file, errors = parse_snapshot(text)
+    assert not errors
+    commit_snapshot(session, file, file_label="names.csv")
+
+
+def test_snapshot_matches_imported_name(session):
+    _commit_named_holding(session, "Old Name", "CASH", 1)
+    account = session.scalars(select(Account)).one()
+    account.name = "Brokerage"
+    account.name_set_by_user = True
+    session.flush()
+
+    _commit_named_holding(session, "Old Name", "CASH", 2)
+    holding = session.scalars(select(HoldingSnapshot)).one()
+    assert session.scalars(select(Account)).all() == [account]
+    assert (holding.account_id, holding.quantity) == (account.id, Decimal("2"))
+
+
+def test_snapshot_ignores_chosen_name(session):
+    _commit_named_holding(session, "Old Name", "CASH", 1)
+    account = session.scalars(select(Account)).one()
+    account.name = "Brokerage"
+    account.name_set_by_user = True
+    session.flush()
+
+    _commit_named_holding(session, "Brokerage", "CASH", 2)
+    other = session.scalars(select(Account).where(Account.id != account.id)).one()
+    assert other.imported_name == "Brokerage"
+    holdings = session.execute(select(HoldingSnapshot.account_id, HoldingSnapshot.quantity)).all()
+    assert dict(holdings) == {account.id: Decimal("1"), other.id: Decimal("2")}
+
+
+def test_snapshot_security_matches_imported_name(session):
+    _commit_named_holding(session, "Example Plan", "Old Fund", 1)
+    security = session.scalars(select(Security)).one()
+    assert security.symbol is None
+    security.name = "Short Fund"
+    security.name_set_by_user = True
+    session.flush()
+
+    _commit_named_holding(session, "Example Plan", "Old Fund", 2)
+    holding = session.scalars(select(HoldingSnapshot)).one()
+    assert session.scalars(select(Security)).all() == [security]
+    assert (holding.security_id, holding.quantity) == (security.id, Decimal("2"))
+
+    _commit_named_holding(session, "Example Plan", "Short Fund", 3)
+    other = session.scalars(select(Security).where(Security.id != security.id)).one()
+    holdings = session.execute(select(HoldingSnapshot.security_id, HoldingSnapshot.quantity)).all()
+    assert dict(holdings) == {security.id: Decimal("2"), other.id: Decimal("3")}
+
+
+@pytest.mark.parametrize("with_imported_name", [False, True])
+def test_snapshot_matches_pending_names_without_flushing(session, with_imported_name):
+    account = Account(
+        name="Example Plan", account_type="BROKERAGE", tracking_mode="holdings", source="manual"
+    )
+    security = Security(name="Example Fund", security_type="collective_fund", source="manual")
+    if with_imported_name:
+        account.imported_name, account.name = "Example Plan", "Short Plan"
+        security.imported_name, security.name = "Example Fund", "Short Fund"
+        account.name_set_by_user = security.name_set_by_user = True
+    session.add_all((account, security))
+
+    _commit_named_holding(session, "Example Plan", "Example Fund", 1)
+    holding = session.scalars(select(HoldingSnapshot)).one()
+    assert (holding.account_id, holding.security_id) == (account.id, security.id)
+    assert session.scalars(select(Account)).all() == [account]
+    assert session.scalars(select(Security)).all() == [security]
+
+
+def test_snapshot_uses_dirty_security_imported_name(session):
+    security = Security(name="Old Fund", security_type="collective_fund", source="manual")
+    session.add(security)
+    session.flush()
+    security.imported_name = "New Fund"
+
+    _commit_named_holding(session, "Example Plan", "New Fund", 1)
+    assert session.scalars(select(HoldingSnapshot.security_id)).one() == security.id
+    assert session.scalars(select(Security)).all() == [security]

@@ -71,6 +71,10 @@ class Account(Provenance, Timestamps, Base):
     institution_id: Mapped[int | None] = mapped_column(ForeignKey("institution.id"))
     employer_id: Mapped[int | None] = mapped_column(ForeignKey("employer.id"))
     name: Mapped[str] = mapped_column(String(200))
+    imported_name: Mapped[str] = mapped_column(
+        String(200), default=lambda context: context.get_current_parameters()["name"]
+    )
+    name_set_by_user: Mapped[bool] = mapped_column(default=False, server_default=false())
     account_type: Mapped[str] = mapped_column(String(32))
     cost_basis_method: Mapped[str | None] = mapped_column(String(32))
     is_closed: Mapped[bool] = mapped_column(default=False)

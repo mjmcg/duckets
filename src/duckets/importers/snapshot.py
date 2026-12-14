@@ -215,11 +215,20 @@ def _resolve_security(
         ).first()
         if existing is not None:
             return existing
-    existing = session.scalars(
-        select(Security).where(Security.name == value).order_by(Security.id)
-    ).first()
-    if existing is not None:
-        return existing
+    existing_names = session.scalars(select(Security).where(Security.imported_name == value))
+    name_match = min(
+        (
+            candidate
+            for candidate in (*existing_names, *session.dirty, *session.new)
+            if isinstance(candidate, Security)
+            and (candidate.imported_name or candidate.name) == value
+            and candidate not in session.deleted
+        ),
+        key=lambda candidate: (candidate.id is None, candidate.id or 0),
+        default=None,
+    )
+    if name_match is not None:
+        return name_match
 
     ref = f"ticker:{symbol}" if ticker else f"name:{value}"
     if ref not in new_securities:
@@ -237,16 +246,14 @@ def _resolve_security(
 def _resolve_accounts(session: Session, file: SnapshotFile) -> dict[str, Account]:
     matches: dict[str, list[Account]] = {row.account: [] for row in file.rows}
     existing = session.scalars(
-        select(Account).where(Account.name.in_(tuple(matches))).order_by(Account.id)
+        select(Account).where(Account.imported_name.in_(tuple(matches))).order_by(Account.id)
     )
     # Include account changes the caller has staged but not flushed.
     for candidate in dict.fromkeys((*existing, *session.dirty, *session.new)):
-        if (
-            isinstance(candidate, Account)
-            and candidate.name in matches
-            and candidate not in session.deleted
-        ):
-            matches[candidate.name].append(candidate)
+        if isinstance(candidate, Account) and candidate not in session.deleted:
+            imported_name = candidate.imported_name or candidate.name
+            if imported_name in matches:
+                matches[imported_name].append(candidate)
 
     accounts: dict[str, Account] = {}
     for name, candidates in matches.items():

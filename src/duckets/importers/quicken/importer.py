@@ -125,11 +125,13 @@ def _accounts(
         institution_id = institution.id if institution is not None else None
         account = existing.get(record.guid)
         values = {
-            "name": proposal.name,
+            "imported_name": proposal.name,
             "account_type": proposal.account_type,
             "cost_basis_method": proposal.cost_basis_method.lower(),
             "is_closed": record.closed,
         }
+        if account is None or not account.name_set_by_user:
+            values["name"] = proposal.name
         if account is None:
             account = Account(
                 source=_SOURCE,
@@ -177,15 +179,17 @@ def _securities(
     for record in data.securities:
         if record.pk not in eligible:
             continue
+        row = existing.get(record.guid)
         values = {
             "symbol": record.ticker,
             "quote_symbol": record.quote_symbol or record.ticker,
             "cusip": record.cusip,
-            "name": record.name,
+            "imported_name": record.name,
             "security_type": mapping.SECURITY_TYPES.get(record.type_code, "other"),
             "currency": "USD",
         }
-        row = existing.get(record.guid)
+        if row is None or not row.name_set_by_user:
+            values["name"] = record.name
         if row is None:
             row = Security(source=_SOURCE, source_ref=record.guid, **values)
             session.add(row)

@@ -1,4 +1,4 @@
-"""Read and update the household's account mapping without committing."""
+"""Read and update the household's account mappings and security names without committing."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -20,6 +20,7 @@ from duckets.models.household import (
     Person,
     validate_owner_shares,
 )
+from duckets.models.portfolio import Security
 from duckets.text import mask_numbers
 
 
@@ -52,6 +53,18 @@ class AccountRow:
     owners: tuple[OwnerShare, ...]
     sources: tuple[SourceRow, ...]
     access_rule: str | None
+    imported_name: str
+    name_set_by_user: bool
+
+
+@dataclass(frozen=True)
+class SecurityRow:
+    id: int
+    symbol: str | None
+    name: str
+    imported_name: str
+    name_set_by_user: bool
+    security_type: str
 
 
 def _account_row(account: Account, institution: str | None) -> AccountRow:
@@ -75,6 +88,8 @@ def _account_row(account: Account, institution: str | None) -> AccountRow:
             for source in sorted(account.sources, key=lambda source: source.id)
         ),
         access_rule=account.access_rule,
+        imported_name=mask_numbers(account.imported_name),
+        name_set_by_user=account.name_set_by_user,
     )
 
 
@@ -93,6 +108,48 @@ def list_accounts(session: Session) -> list[AccountRow]:
 
 def _sqlite_id(value: object) -> TypeGuard[int]:
     return type(value) is int and -(2**63) <= value < 2**63
+
+
+def _choose_name(value: object, imported_name: str) -> tuple[str, bool]:
+    if value is None:
+        return imported_name, False
+    if not isinstance(value, str) or not 1 <= len(name := value.strip()) <= 25:
+        raise ValueError("Names are 1 to 25 characters.")
+    return name, True
+
+
+def _security_row(security: Security) -> SecurityRow:
+    return SecurityRow(
+        security.id,
+        security.symbol,
+        mask_numbers(security.name),
+        mask_numbers(security.imported_name),
+        security.name_set_by_user,
+        security.security_type,
+    )
+
+
+def list_securities(session: Session) -> list[SecurityRow]:
+    securities = sorted(
+        session.scalars(select(Security)), key=lambda row: (row.name.casefold(), row.id)
+    )
+    return [_security_row(security) for security in securities]
+
+
+def update_security(
+    session: Session, security_id: int, changes: Mapping[str, object]
+) -> SecurityRow:
+    security = session.get(Security, security_id) if _sqlite_id(security_id) else None
+    if security is None:
+        raise LookupError("Security not found.")
+    if changes.keys() - {"name"}:
+        raise ValueError("Unknown security field.")
+    if "name" in changes:
+        security.name, security.name_set_by_user = _choose_name(
+            changes["name"], security.imported_name
+        )
+        session.flush()
+    return _security_row(security)
 
 
 def _replace_owners(session: Session, account: Account, value: object) -> None:
@@ -130,6 +187,10 @@ def update_account(session: Session, account_id: int, changes: Mapping[str, obje
     with session.begin_nested(), session.no_autoflush:
         for field, value in changes.items():
             match field:
+                case "name":
+                    account.name, account.name_set_by_user = _choose_name(
+                        value, account.imported_name
+                    )
                 case "owners":
                     _replace_owners(session, account, value)
                 case "is_included":

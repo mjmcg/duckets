@@ -135,3 +135,70 @@ def test_migration_0004_upgrades_and_downgrades(engine):
             "'withdrawal', 'transfer_in', 'transfer_out', 'split', 'fee', 'tax', 'add_shares', "
             "'remove_shares', 'other')"
         )
+
+
+def test_0007_copies_names(settings):
+    from alembic import command
+
+    from duckets.db import make_engine
+    from duckets.db.engine import alembic_config
+
+    engine = make_engine(settings)
+    cfg = alembic_config()
+    names = {
+        "account": ["Example Brokerage", "Example Long Brokerage Account"],
+        "security": ["Example Stock", "Example Long Collective Investment Fund"],
+    }
+    try:
+        with engine.connect() as conn:
+            cfg.attributes["connection"] = conn
+            driver = conn.connection.driver_connection
+            driver.execute("PRAGMA foreign_keys=OFF")
+            try:
+                with conn.begin():
+                    command.upgrade(cfg, "0006")
+                    conn.exec_driver_sql(
+                        "INSERT INTO account (name, account_type, is_closed, is_included, "
+                        "tracking_mode, source, created_at, updated_at) "
+                        "VALUES (?, 'BROKERAGE', 0, 1, 'holdings', 'manual', "
+                        "'2026-01-01', '2026-01-01')",
+                        [(name,) for name in names["account"]],
+                    )
+                    conn.exec_driver_sql(
+                        "INSERT INTO security (name, security_type, currency, source) "
+                        "VALUES (?, 'collective_fund', 'USD', 'manual')",
+                        [(name,) for name in names["security"]],
+                    )
+                    conn.exec_driver_sql(
+                        "INSERT INTO account_source (account_id, bucket_id, kind, source) "
+                        "VALUES (1, 1, 'whole', 'manual')"
+                    )
+                    command.upgrade(cfg, "0007")
+                    for table, expected in names.items():
+                        rows = conn.exec_driver_sql(
+                            f"SELECT name, imported_name, name_set_by_user FROM {table} ORDER BY id"
+                        ).all()
+                        assert rows == [(name, name, 0) for name in expected]
+                        columns = {
+                            column["name"]: column for column in inspect(conn).get_columns(table)
+                        }
+                        assert not columns["imported_name"]["nullable"]
+                        assert not columns["name_set_by_user"]["nullable"]
+                    command.downgrade(cfg, "0006")
+                    for table, expected in names.items():
+                        columns = {column["name"] for column in inspect(conn).get_columns(table)}
+                        assert {"imported_name", "name_set_by_user"}.isdisjoint(columns)
+                        assert (
+                            conn.exec_driver_sql(f"SELECT name FROM {table} ORDER BY id")
+                            .scalars()
+                            .all()
+                            == expected
+                        )
+                    assert not conn.exec_driver_sql("PRAGMA foreign_key_check").all()
+                    assert (
+                        conn.exec_driver_sql("SELECT account_id FROM account_source").scalar() == 1
+                    )
+            finally:
+                driver.execute("PRAGMA foreign_keys=ON")
+    finally:
+        engine.dispose()
