@@ -167,3 +167,33 @@ def refresh_prices(
 
     session.flush()
     return PriceRefresh(fetched, sorted(failed), False)
+
+
+from datetime import datetime  # noqa: E402 - Keep the price status addition append-only.
+
+
+@dataclass(frozen=True)
+class PriceStatus:
+    enabled: bool
+    last_refreshed: datetime | None
+    securities: int
+    current: int
+    not_current: tuple[str, ...]
+
+
+def price_status(session: Session, today: date, *, enabled: bool) -> PriceStatus:
+    """Summarize stored prices without refreshing or flushing pending changes."""
+    with session.no_autoflush:
+        symbols = _held_symbols(session)
+        last_refreshed = session.scalar(
+            select(func.max(Price.fetched_at)).where(Price.provider.in_(("yahoo", "finnhub")))
+        )
+        current = 0
+        not_current: set[str] = set()
+        for security_id, symbol in symbols.items():
+            point = current_price(session, security_id, today)
+            if point is not None and not point.stale:
+                current += 1
+            else:
+                not_current.add(symbol)
+    return PriceStatus(enabled, last_refreshed, len(symbols), current, tuple(sorted(not_current)))

@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from duckets.api.deps import get_session, get_settings
+from duckets.api.deps import get_session, get_settings, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.importers.pipeline import read_quicken_now, refresh_prices_now
@@ -20,6 +20,7 @@ from duckets.importers.snapshot import (
     template_csv,
 )
 from duckets.models.portfolio import ImportRun
+from duckets.prices.service import price_status
 from duckets.settings import Settings
 from duckets.text import mask_numbers
 
@@ -54,6 +55,11 @@ def refresh_prices(request: Request, settings: AppSettings) -> JSONResponse:
             "skipped_disabled": result.skipped_disabled,
         }
     )
+
+
+@router.get("/prices/status")
+def get_price_status(session: DbSession, settings: AppSettings) -> JSONResponse:
+    return respond(price_status(session, today(settings), enabled=settings.prices_enabled))
 
 
 def _snapshot_response(session: Session, body: bytearray, commit: bool) -> JSONResponse:

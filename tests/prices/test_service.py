@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, Price, Security
+from duckets.prices import service
 from duckets.prices.provider import Quote
 from duckets.prices.service import PricePoint, PriceRefresh, current_price, refresh_prices
 from duckets.settings import Settings
@@ -282,3 +283,55 @@ def test_settings_defaults_and_env(monkeypatch, tmp_path):
 
     monkeypatch.setenv("DUCKETS_PRICES_ENABLED", "false")
     assert Settings(data_dir=tmp_path).prices_enabled is False
+
+
+def test_price_status_current_and_stale(session, held_security):
+    account = _account(session)
+    missing = _security(session, "fund", quote_symbol="abc")
+    current = _security(session, "cf")
+    _hold(session, account, missing)
+    _hold(session, account, current)
+    _price(session, held_security, FRIDAY, "quicken")
+    _price(session, current, MONDAY, "manual")
+    session.commit()
+
+    assert service.price_status(session, MONDAY, enabled=True) == service.PriceStatus(
+        True, None, 3, 1, ("abc", "vti")
+    )
+
+
+def test_price_status_missing_price(session, held_security):
+    _hold(session, _account(session), _security(session, "vti"))
+    session.commit()
+
+    assert service.price_status(session, MONDAY, enabled=True) == service.PriceStatus(
+        True, None, 2, 0, ("vti",)
+    )
+
+
+@pytest.mark.parametrize(("earlier", "later"), [("yahoo", "finnhub"), ("finnhub", "yahoo")])
+def test_price_status_last_refreshed(session, held_security, earlier, later):
+    latest = datetime(2026, 6, 8, 16, tzinfo=UTC)
+    _price(session, held_security, MONDAY, earlier).fetched_at = latest.replace(hour=12)
+    _price(session, held_security, FRIDAY, later).fetched_at = latest
+    for provider in ("manual", "quicken", "snapshot"):
+        _price(session, held_security, MONDAY, provider).fetched_at = latest.replace(hour=18)
+    session.commit()
+
+    assert service.price_status(session, MONDAY, enabled=True) == service.PriceStatus(
+        True, latest, 1, 1, ()
+    )
+
+
+def test_price_status_disabled_still_counts(session, held_security):
+    missing = _security(session, "abc")
+    _hold(session, _account(session), missing)
+    refreshed = datetime(2026, 6, 8, 16, tzinfo=UTC)
+    _price(session, held_security, MONDAY, "yahoo").fetched_at = refreshed
+    session.commit()
+    pending = _price(session, missing, MONDAY, "manual")
+
+    assert service.price_status(session, MONDAY, enabled=False) == service.PriceStatus(
+        False, refreshed, 2, 1, ("abc",)
+    )
+    assert pending in session.new

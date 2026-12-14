@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from typing import TypeGuard
 
@@ -20,7 +21,9 @@ from duckets.models.household import (
     Person,
     validate_owner_shares,
 )
-from duckets.models.portfolio import Security
+from duckets.models.portfolio import HoldingSnapshot, Security
+from duckets.models.results import EngineRun
+from duckets.services.valuation import latest_engine_run, value_account
 from duckets.text import mask_numbers
 
 
@@ -55,6 +58,8 @@ class AccountRow:
     access_rule: str | None
     imported_name: str
     name_set_by_user: bool
+    value: Decimal | None
+    source_label: str
 
 
 @dataclass(frozen=True)
@@ -67,7 +72,35 @@ class SecurityRow:
     security_type: str
 
 
-def _account_row(account: Account, institution: str | None) -> AccountRow:
+def _holding_origins(session: Session, account_id: int | None = None) -> set[tuple[int, str]]:
+    query = (
+        select(HoldingSnapshot.account_id, HoldingSnapshot.origin)
+        .where(HoldingSnapshot.origin.in_(("quicken", "snapshot")))
+        .distinct()
+    )
+    if account_id is not None:
+        query = query.where(HoldingSnapshot.account_id == account_id)
+    return {(id_, origin) for id_, origin in session.execute(query)}
+
+
+def _source_label(account: Account, origins: set[tuple[int, str]]) -> str:
+    if (account.id, "quicken") in origins:
+        return "Quicken"
+    if account.tracking_mode == "holdings" and (account.id, "snapshot") in origins:
+        return "Snapshot"
+    if account.tracking_mode == "transactions" or account.source == "quicken":
+        return "Quicken"
+    return "Hand-entered"
+
+
+def _account_row(
+    session: Session,
+    account: Account,
+    institution: str | None,
+    run: EngineRun | None,
+    today: date,
+    origins: set[tuple[int, str]],
+) -> AccountRow:
     return AccountRow(
         id=account.id,
         name=mask_numbers(account.name),
@@ -90,10 +123,12 @@ def _account_row(account: Account, institution: str | None) -> AccountRow:
         access_rule=account.access_rule,
         imported_name=mask_numbers(account.imported_name),
         name_set_by_user=account.name_set_by_user,
+        value=value_account(session, account.id, run, today).total if run is not None else None,
+        source_label=_source_label(account, origins),
     )
 
 
-def list_accounts(session: Session) -> list[AccountRow]:
+def list_accounts(session: Session, today: date) -> list[AccountRow]:
     query = (
         select(Account, Institution.name)
         .outerjoin(Institution, Account.institution_id == Institution.id)
@@ -103,7 +138,12 @@ def list_accounts(session: Session) -> list[AccountRow]:
         )
         .order_by(Account.id)
     )
-    return [_account_row(account, institution) for account, institution in session.execute(query)]
+    run = latest_engine_run(session)
+    origins = _holding_origins(session)
+    return [
+        _account_row(session, account, institution, run, today, origins)
+        for account, institution in session.execute(query)
+    ]
 
 
 def _sqlite_id(value: object) -> TypeGuard[int]:
@@ -179,7 +219,9 @@ def _replace_owners(session: Session, account: Account, value: object) -> None:
     validate_owner_shares(account)
 
 
-def update_account(session: Session, account_id: int, changes: Mapping[str, object]) -> AccountRow:
+def update_account(
+    session: Session, account_id: int, changes: Mapping[str, object], today: date
+) -> AccountRow:
     account = session.get(Account, account_id) if _sqlite_id(account_id) else None
     if account is None:
         raise LookupError("Account not found.")
@@ -240,7 +282,14 @@ def update_account(session: Session, account_id: int, changes: Mapping[str, obje
         if account.institution_id is not None
         else None
     )
-    return _account_row(account, institution.name if institution else None)
+    return _account_row(
+        session,
+        account,
+        institution.name if institution else None,
+        latest_engine_run(session),
+        today,
+        _holding_origins(session, account.id),
+    )
 
 
 def confirm_accounts(session: Session, account_ids: list[int]) -> int:
