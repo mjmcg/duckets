@@ -246,3 +246,35 @@ def test_turns_65(session, records):
     assert KeyDateItem(date(2035, 3, 15), "Turns 65", alex.id, "derived", None) in key_dates(
         session, TODAY
     )
+
+
+def test_fifty_nine_and_a_half_detail(session, demo):
+    from duckets.models import Account, Bucket
+
+    def details():
+        return {(item.person_id, item.label): item.detail for item in key_dates(session, TODAY)}
+
+    alex_key = (demo.alex, "Turns 59½")
+    sam_key = (demo.sam, "Turns 59½")
+    detail = details()
+    assert detail[alex_key] == "Penalty-free: Alex 401(k)"
+    assert detail[sam_key] == "Penalty-free: Sam Roth IRA earnings"
+    assert all(text == "" for key, text in detail.items() if key not in (alex_key, sam_key))
+
+    retirement = session.get_one(Account, demo.alex_401k)
+    retirement.is_closed = True
+    assert details()[alex_key] == ""
+    retirement.is_closed = False
+    retirement.is_included = False
+    assert details()[alex_key] == ""
+
+    retirement.is_included = True
+    brokerage = session.get_one(Account, demo.alex_brokerage)
+    brokerage.name = "IRA 123456"
+    brokerage.sources[0].bucket = session.scalars(
+        select(Bucket).where(Bucket.key == "tax_free")
+    ).one()
+    assert details()[alex_key] == "Penalty-free: Alex 401(k)"
+
+    brokerage.sources[0].kind = "roth"
+    assert details()[alex_key] == "Penalty-free: Alex 401(k), IRA …3456 earnings"

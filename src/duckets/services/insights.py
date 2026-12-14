@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date
-from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, localcontext
+from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from fractions import Fraction
 from functools import cached_property
 
@@ -26,7 +26,7 @@ from duckets.models import (
 )
 from duckets.portfolio.numbers import differences
 from duckets.services.accounts import concentration_threshold
-from duckets.services.common import STALE_PRICE
+from duckets.services.common import STALE_PRICE, whole_money_text
 from duckets.services.standing import Standing, _sum_exact, award_label
 from duckets.services.valuation import HoldingValue, latest_engine_run, value_account
 from duckets.text import mask_numbers
@@ -87,13 +87,6 @@ def percent_text(fraction: Decimal) -> str:
     with localcontext(rounding=ROUND_HALF_EVEN):
         text = format(fraction, ".1%")
     return text.removesuffix(".0%") + "%" if text.endswith(".0%") else text
-
-
-def whole_money_text(amount: Decimal) -> str:
-    amount = Decimal(amount)
-    with localcontext(rounding=ROUND_HALF_UP):
-        text = format(amount.copy_abs(), ",.0f")
-    return f"-${text}" if amount.is_signed() and text != "0" else f"${text}"
 
 
 def _concentration(context: InsightContext) -> list[Insight]:

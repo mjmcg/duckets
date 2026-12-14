@@ -35,6 +35,7 @@ from duckets.services.common import (
     UNCONFIRMED,
     Note,
     money_text,
+    whole_money_text,
 )
 from duckets.services.equity import value_award, value_deferred_comp
 from duckets.services.rules import account_access_rule, rmd_age
@@ -63,6 +64,8 @@ class StandingItem:
     link: str
     linked_account_id: int | None
     notes: tuple[Note, ...]
+    detail: str = ""
+    split_hand_entered: bool = False
 
 
 @dataclass(frozen=True)
@@ -74,6 +77,7 @@ class BucketGroup:
     note: str
     shown_not_counted: Decimal
     items: tuple[StandingItem, ...]
+    unrealized_gain: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -163,6 +167,7 @@ def _account_items(
     account: Account, value: AccountValue, today: date, share: Decimal
 ) -> Iterable[tuple[str, StandingItem]]:
     split = len(account.sources) > 1
+    sources = {source.id: source for source in account.sources}
     name = mask_numbers(account.name)
     mapping_notes = (
         ()
@@ -170,6 +175,8 @@ def _account_items(
         else (Note(UNCONFIRMED, "Account mapping isn't confirmed yet."),)
     )
     for source in source_values(account, value, today):
+        row = sources[source.source_id]
+        access_rule = account_access_rule(account, source.bucket_key, source.kind)
         yield (
             source.bucket_key,
             StandingItem(
@@ -181,12 +188,27 @@ def _account_items(
                 counted=True,
                 share=share,
                 joint=len(account.owners) > 1,
-                access_rule=account_access_rule(account, source.bucket_key, source.kind),
+                access_rule=access_rule,
                 link=f"/accounts/{account.id}",
                 linked_account_id=account.id if split else None,
                 notes=_unique_notes((*value.notes, *source.notes, *mapping_notes)),
+                detail=access_rule,
+                split_hand_entered=split and row.source == "manual" and row.balance is not None,
             ),
         )
+
+
+def _date_text(day: date) -> str:
+    return f"{day:%b} {day.day}, {day.year}"
+
+
+def _payout_detail(plan: DeferredCompPlan) -> str:
+    years = [str(year) for year in sorted({payout.year for payout in plan.payouts})]
+    if not years:
+        return ""
+    if len(years) == 1:
+        return f"Paid out {years[0]}"
+    return f"Paid out {', '.join(years[:-1])} and {years[-1]}"
 
 
 def _employer_items(
@@ -207,6 +229,11 @@ def _employer_items(
         value = value_award(session, award, today)
         if not any(tranche.status in ("vested", "unvested") for tranche in value.tranches):
             continue
+        terms = []
+        if award.strike is not None:
+            terms.append(f"Strike {money_text(award.strike)}")
+        if award.expires is not None:
+            terms.append(f"expire {_date_text(award.expires)}")
         item = StandingItem(
             "award",
             award.id,
@@ -220,15 +247,26 @@ def _employer_items(
             f"/awards/{award.id}",
             None,
             value.notes,
+            detail=" · ".join(terms),
         )
         yield item
         if value.unvested_value != _ZERO:
+            vest_dates = [
+                tranche.vest_date
+                for tranche in value.tranches
+                if tranche.status == "unvested" and tranche.vest_date is not None
+            ]
+            vest_prefix = "Vest from" if len(vest_dates) > 1 else "Vest"
             yield replace(
-                item, label=f"{item.label} · unvested", value=value.unvested_value, counted=False
+                item,
+                label=f"{item.label} · unvested",
+                value=value.unvested_value,
+                counted=False,
+                detail=f"{vest_prefix} {_date_text(vest_dates[0])}" if vest_dates else "",
             )
     for plan in session.scalars(plans):
         if plan.account_id is not None and plan.account_id in links.shared:
-            amount, notes = _ZERO, (_shared_note(session, plan.account_id),)
+            amount, notes = _ZERO, (_shared_note(session.get_one(Account, plan.account_id)),)
         else:
             plan_value = value_deferred_comp(session, plan, run, today)
             amount = plan_value.value if plan_value.value is not None else _ZERO
@@ -246,15 +284,18 @@ def _employer_items(
             f"/deferred-comp/{plan.id}",
             None,
             notes,
+            detail=_payout_detail(plan),
         )
 
 
-def _shared_note(session: Session, account_id: int) -> Note:
-    name = mask_numbers(session.get_one(Account, account_id).name)
-    return Note(
-        SHARED_LINK,
-        f"{name} is linked to more than one item and is listed once as its own account.",
+def _shared_note(account: Account) -> Note:
+    name = mask_numbers(account.name)
+    ending = (
+        "is listed once as its own account."
+        if account.is_included
+        else "is left out of the totals."
     )
+    return Note(SHARED_LINK, f"{name} is linked to more than one item and {ending}")
 
 
 def _property_item(
@@ -278,7 +319,7 @@ def _property_item(
             continue
         if linked_id in links.shared:
             if linked_id not in shared_notes:
-                shared_notes[linked_id] = _shared_note(session, linked_id)
+                shared_notes[linked_id] = _shared_note(session.get_one(Account, linked_id))
         elif run is None:
             notes.append(Note(NO_ENGINE_RUN, "no engine run yet"))
         else:
@@ -301,7 +342,9 @@ def _property_item(
     )
 
 
-def _taxable_note(items: tuple[StandingItem, ...], values: dict[int, AccountValue]) -> str:
+def _taxable_gain(
+    items: tuple[StandingItem, ...], values: dict[int, AccountValue]
+) -> Decimal | None:
     gains: list[Decimal] = []
     for item in items:
         if item.account_id is None or item.linked_account_id is not None:
@@ -310,7 +353,7 @@ def _taxable_note(items: tuple[StandingItem, ...], values: dict[int, AccountValu
             if holding.price is not None and holding.cost_basis is not None:
                 gain = _sum_exact([holding.market_value, holding.cost_basis.copy_negate()])
                 gains.append(_multiply(gain, item.share))
-    return f"Unrealized gain {money_text(_sum_exact(gains))}" if gains else ""
+    return _sum_exact(gains) if gains else None
 
 
 def _group_note(
@@ -319,10 +362,14 @@ def _group_note(
     shown_not_counted: Decimal,
     person_id: int | None,
     accounts: dict[int, Account],
-    values: dict[int, AccountValue],
+    unrealized_gain: Decimal | None,
 ) -> str:
     if key == "taxable":
-        return _taxable_note(items, values)
+        if unrealized_gain is None:
+            return ""
+        if unrealized_gain < _ZERO:
+            return f"Unrealized loss {whole_money_text(unrealized_gain.copy_abs())}"
+        return f"Unrealized gain {whole_money_text(unrealized_gain)}"
     if key == "tax_deferred":
         ages = {
             rmd_age(owner.person.birth_date)
@@ -337,7 +384,7 @@ def _group_note(
             return f"Penalty-free after 59½ · RMDs from {retirement_age}"
         return "Penalty-free after 59½ · RMDs by birth year"
     if key == "employer" and shown_not_counted != _ZERO:
-        return f"{money_text(shown_not_counted)} unvested shown, not counted"
+        return f"{whole_money_text(shown_not_counted)} unvested shown, not counted"
     return {
         "tax_free": "No RMDs on Roth accounts",
         "real_estate": "Net of mortgages",
@@ -506,15 +553,17 @@ def where_you_stand(
         total = totals[key]
         fraction = _fraction(total, assets) if not bucket.is_liability and total > _ZERO else None
         not_counted = _sum_exact(item.value for item in items if not item.counted)
+        unrealized_gain = _taxable_gain(items, values) if key == "taxable" else None
         groups.append(
             BucketGroup(
                 key,
                 bucket.label,
                 total,
                 fraction,
-                _group_note(key, items, not_counted, person_id, accounts, values),
+                _group_note(key, items, not_counted, person_id, accounts, unrealized_gain),
                 not_counted,
                 items,
+                unrealized_gain,
             )
         )
 
