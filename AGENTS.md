@@ -47,7 +47,7 @@ rather a task wait than run without them.
 | Planner | superpowers: `brainstorming`, `writing-plans` |
 | Builder | superpowers: `executing-plans` (or `subagent-driven-development`), `test-driven-development`, `verification-before-completion`, `systematic-debugging` |
 | Reviewer | superpowers: `requesting-code-review`, `verification-before-completion` |
-| Integrator | superpowers: `verification-before-completion`, `finishing-a-development-branch` |
+| Integrator | superpowers: `verification-before-completion` |
 | Data steward | superpowers: `verification-before-completion`, `systematic-debugging` |
 
 superpowers is <https://github.com/obra/superpowers>. Design and frontend work adds the design
@@ -84,6 +84,19 @@ Data steward (below).
   roles. Several agents may be working at once, sometimes in the same Notebook checkout, so run
   `git pull --rebase` first and commit only the files you changed.
 
+## Worktrees (every role)
+
+- **In an app that gives each session its own worktree** (today the Copilot app), do all the
+  work in that worktree. To review or check several branches, check each out there in turn
+  (`git checkout --detach origin/<branch>`). Don't create worktrees anywhere else; the owner
+  clears the app's worktrees by archiving finished sessions.
+- **Any other session** creates its worktrees under `~/Code/Artifacts/Duckets/wt/` and removes
+  each one before it finishes, with `git worktree remove <path>`. Never `--force`, never
+  `git worktree prune`. If git refuses, leave the worktree and say so in your result.
+- Never remove a worktree another session created, or an app's own, unless the owner asks for
+  it in the session itself (then only with `git worktree remove`, after checking it's clean and
+  its commit is merged).
+
 ## Roles
 
 ### Planner
@@ -101,9 +114,10 @@ Data steward (below).
   `README.md`).
 
 ### Reviewer
-- **May:** check out branches in separate worktrees; run the suite, ruff and the data guard
-  (with the denylist, which only the guard reads); make temporary edits for mutation checks and
-  restore them; write reviews and findings in the Notebook; dispatch reviewer subagents.
+- **May:** check out the branches under review (see "Worktrees"); run the suite, ruff and the
+  data guard (with the denylist, which only the guard reads); make temporary edits for mutation
+  checks and restore them; write reviews and findings in the Notebook; dispatch reviewer
+  subagents.
 - **May not:** fix the code it reviews (findings go back to the Builder), or push to the
   branch under review.
 
