@@ -1,6 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
@@ -9,6 +9,7 @@ from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
 from duckets.app import create_app
+from duckets.dev.demo import DEMO_TODAY
 from duckets.importers import pipeline
 from duckets.importers.pipeline import ReadResult
 from duckets.importers.snapshot import TEMPLATE_HEADER, SnapshotError, SnapshotFile, template_csv
@@ -266,3 +267,25 @@ def test_snapshot_template(api_client):
     assert response.status_code == 200
     assert response.text == template_csv()
     assert response.headers["content-type"].startswith("text/csv")
+
+
+def test_price_status_route(api_client, demo_ids, monkeypatch):
+    days = iter((DEMO_TODAY, date(2026, 6, 22)))
+    monkeypatch.setattr("duckets.api.imports.today", lambda settings: next(days), raising=False)
+    expected = {
+        "enabled": False,
+        "last_refreshed": None,
+        "securities": 4,
+        "current": 4,
+        "not_current": [],
+    }
+    current = api_client.get("/api/prices/status")
+    assert current.status_code == 200
+    assert current.json() == expected
+
+    stale = api_client.get("/api/prices/status")
+    assert stale.status_code == 200
+    assert stale.json() == expected | {
+        "current": 0,
+        "not_current": ["ABC", "ACME", "FUND", "VTI"],
+    }

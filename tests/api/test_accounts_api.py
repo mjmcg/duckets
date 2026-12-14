@@ -4,7 +4,10 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from duckets.dev.demo import DEMO_TODAY
 from duckets.models.household import Account, Bucket, Household, Institution
+from duckets.models.portfolio import HoldingSnapshot
+from duckets.models.results import EngineRun
 from duckets.services import accounts
 
 BUCKETS = ["taxable", "tax_deferred", "tax_free", "employer", "real_estate"]
@@ -41,6 +44,7 @@ def test_accounts_list_shape(api_client, api_db, demo_ids):
     assert ids == sorted(ids)
     row = next(row for row in rows if row["id"] == demo_ids.joint_brokerage)
     account = api_db.get(Account, demo_ids.joint_brokerage)
+    assert Decimal(row.pop("value")) == Decimal("30000")
     assert row == {
         "id": account.id,
         "name": "Joint brokerage",
@@ -67,6 +71,7 @@ def test_accounts_list_shape(api_client, api_db, demo_ids):
         "access_rule": None,
         "imported_name": "Joint brokerage",
         "name_set_by_user": False,
+        "source_label": "Snapshot",
     }
 
 
@@ -95,7 +100,7 @@ def test_refused_patch_leaves_session_clean(api_db, demo_ids):
     changes = {"is_included": False, "owners": [(demo_ids.alex, Decimal("0.5"))]}
 
     with pytest.raises(ValueError, match=r"total 0\.5, not 1"):
-        accounts.update_account(api_db, demo_ids.joint_brokerage, changes)
+        accounts.update_account(api_db, demo_ids.joint_brokerage, changes, DEMO_TODAY)
 
     api_db.commit()
     api_db.expire_all()
@@ -339,7 +344,7 @@ def test_mutations_need_header(api_app, api_db, demo_ids):
 def test_account_service_leaves_commit_to_caller(api_db, demo_ids):
     from duckets.services.accounts import set_concentration_threshold, update_account
 
-    result = update_account(api_db, demo_ids.checking, {"is_included": False})
+    result = update_account(api_db, demo_ids.checking, {"is_included": False}, DEMO_TODAY)
     assert result.is_included is False
     assert set_concentration_threshold(api_db, Decimal("0.2")) == Decimal("0.2")
     api_db.rollback()
@@ -452,3 +457,97 @@ def test_securities_sort_by_casefolded_name_then_id(api_client, api_db):
     result = api_client.get("/api/securities")
     assert result.status_code == 200
     assert [row["id"] for row in result.json()["securities"]] == [rows[i].id for i in (1, 2, 0)]
+
+
+def test_accounts_list_values(api_client, api_db, demo_ids, monkeypatch):
+    monkeypatch.setattr("duckets.api.accounts.today", lambda settings: DEMO_TODAY, raising=False)
+    api_db.get_one(Account, demo_ids.checking).is_closed = True
+    api_db.get_one(Account, demo_ids.alex_brokerage).is_included = False
+    api_db.commit()
+
+    response = api_client.get("/api/accounts")
+    assert response.status_code == 200
+    rows = response.json()["accounts"]
+    assert all(isinstance(row["value"], str) for row in rows)
+    assert {row["id"]: Decimal(row["value"]) for row in rows} == {
+        demo_ids.joint_brokerage: Decimal("30000"),
+        demo_ids.checking: Decimal("10000"),
+        demo_ids.alex_401k: Decimal("50000"),
+        demo_ids.sam_roth: Decimal("20000"),
+        demo_ids.alex_brokerage: Decimal("8000"),
+        demo_ids.credit_card: Decimal("-2000"),
+        demo_ids.mortgage: Decimal("-300000"),
+    }
+    assert {row["source_label"] for row in rows} == {"Snapshot"}
+
+
+def test_accounts_list_value_is_not_rounded(api_client, api_db, demo_ids):
+    cash = api_db.scalars(
+        select(HoldingSnapshot).where(
+            HoldingSnapshot.account_id == demo_ids.checking,
+            HoldingSnapshot.origin == "snapshot",
+        )
+    ).one()
+    cash.quantity = Decimal("10000.123456")
+    api_db.commit()
+
+    response = api_client.get("/api/accounts")
+    assert response.status_code == 200
+    row = next(row for row in response.json()["accounts"] if row["id"] == demo_ids.checking)
+    assert row["value"] == "10000.123456"
+
+
+def test_accounts_list_without_engine_run(api_client, api_db, demo_ids):
+    for run in api_db.scalars(select(EngineRun)):
+        run.status = "failed"
+    api_db.commit()
+
+    response = api_client.get("/api/accounts")
+    assert response.status_code == 200
+    rows = response.json()["accounts"]
+    assert len(rows) == 7
+    assert all(row["value"] is None for row in rows)
+    assert {row["source_label"] for row in rows} == {"Snapshot"}
+
+
+def test_account_source_labels(api_db):
+    cases = (
+        ("quicken", "holdings", ("quicken", "snapshot"), "Quicken"),
+        ("quicken", "holdings", ("snapshot",), "Snapshot"),
+        ("quicken", "transactions", (), "Quicken"),
+        ("manual", "holdings", (), "Hand-entered"),
+        ("manual", "transactions", ("snapshot",), "Quicken"),
+        ("quicken", "holdings", (), "Quicken"),
+    )
+    expected = {}
+    for index, (source, mode, origins, label) in enumerate(cases):
+        account = Account(
+            name=f"Synthetic account {index}",
+            account_type="brokerage",
+            source=source,
+            tracking_mode=mode,
+        )
+        api_db.add(account)
+        api_db.flush()
+        expected[account.id] = label
+        api_db.add_all(
+            HoldingSnapshot(
+                account_id=account.id, date=DEMO_TODAY, origin=origin, quantity=Decimal("10")
+            )
+            for origin in origins
+        )
+    api_db.commit()
+
+    assert {row.id: row.source_label for row in accounts.list_accounts(api_db, DEMO_TODAY)} == (
+        expected
+    )
+
+
+def test_patch_returns_value_and_source(api_client, demo_ids, monkeypatch):
+    monkeypatch.setattr("duckets.api.accounts.today", lambda settings: DEMO_TODAY, raising=False)
+    response = api_client.patch(f"/api/accounts/{demo_ids.joint_brokerage}", json={"notes": "x"})
+    assert response.status_code == 200
+    body = response.json()
+    assert isinstance(body["value"], str)
+    assert Decimal(body["value"]) == Decimal("30000")
+    assert body["source_label"] == "Snapshot"
