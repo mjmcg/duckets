@@ -178,11 +178,11 @@ def test_snapshot_line_messages_mask_numbers(api_client, monkeypatch):
 @pytest.mark.parametrize("commit", ["true", "false"])
 def test_snapshot_refused_is_409_masked(api_client, api_db, demo_ids, commit):
     account = api_db.get(Account, demo_ids.checking)
-    account.name = "Checking 123456789"
+    account.imported_name = "Checking 123456789"
     account.tracking_mode = "transactions"
     api_db.commit()
     response = api_client.post(
-        SNAPSHOT, params={"commit": commit}, content=_snapshot(account=account.name)
+        SNAPSHOT, params={"commit": commit}, content=_snapshot(account=account.imported_name)
     )
     assert response.status_code == 409
     assert response.json() == {

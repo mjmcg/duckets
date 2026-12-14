@@ -971,3 +971,49 @@ def test_summary_carries_no_household_data(session, tmp_path):
     ):  # fmt: skip
         assert marker not in run.summary
         assert marker not in repr(run)
+
+
+def _renamed_bundle():
+    return replace(
+        _BUNDLE,
+        accounts=(replace(_ACCOUNT, name="Test Long Brokerage Source Name"), _CLOSED),
+        securities=(replace(_STOCK, name="Test Long Investment Source Name"), _FUND, _INDEX),
+    )
+
+
+def test_reimport_keeps_chosen_name(session, tmp_path):
+    _summary(_import(session, tmp_path / "first"))
+    account = _by_ref(session, Account)["acct"]
+    security = _by_ref(session, Security)["stock"]
+    for row in (account, security):
+        row.name = "Short"
+        row.name_set_by_user = True
+    session.flush()
+
+    summary = _summary(_import(session, tmp_path / "second", _renamed_bundle()))
+    assert (account.name, security.name) == ("Short", "Short")
+    assert (account.imported_name, security.imported_name) == (
+        "Test Long Brokerage Source Name",
+        "Test Long Investment Source Name",
+    )
+    assert account.name_set_by_user and security.name_set_by_user
+    assert summary["accounts"] == summary["securities"] == {"added": 0, "changed": 1}
+
+
+def test_reimport_follows_quicken_when_not_chosen(session, tmp_path):
+    _summary(_import(session, tmp_path / "first"))
+    account = _by_ref(session, Account)["acct"]
+    security = _by_ref(session, Security)["stock"]
+    summary = _summary(_import(session, tmp_path / "second", _renamed_bundle()))
+
+    assert (account.name, account.imported_name, account.name_set_by_user) == (
+        "Test Long Brokerage Source Name",
+        "Test Long Brokerage Source Name",
+        False,
+    )
+    assert (security.name, security.imported_name, security.name_set_by_user) == (
+        "Test Long Investment Source Name",
+        "Test Long Investment Source Name",
+        False,
+    )
+    assert summary["accounts"] == summary["securities"] == {"added": 0, "changed": 1}

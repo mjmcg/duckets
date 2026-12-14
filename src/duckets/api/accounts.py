@@ -27,6 +27,7 @@ class _Owner(_Input):
 
 
 class _AccountPatch(_Input):
+    name: str | None = None
     owners: list[_Owner] | None = None
     is_included: bool | None = None
     employer_id: int | None = None
@@ -34,6 +35,10 @@ class _AccountPatch(_Input):
     access_rule: str | None = None
     notes: str | None = None
     bucket_key: str | None = None
+
+
+class _SecurityPatch(_Input):
+    name: str | None
 
 
 class _Confirm(_Input):
@@ -55,7 +60,9 @@ def list_accounts(session: DbSession) -> JSONResponse:
 
 @router.patch("/accounts/{account_id}")
 def update_account(account_id: int, patch: _AccountPatch, session: DbSession) -> JSONResponse:
-    changes = patch.model_dump(exclude_unset=True, exclude={"owners"})
+    changes = patch.model_dump(exclude_unset=True, exclude={"name", "owners"})
+    if "name" in patch.model_fields_set:
+        changes["name"] = patch.name
     if "owners" in patch.model_fields_set:
         changes["owners"] = (
             [(owner.person_id, owner.share) for owner in patch.owners]
@@ -66,6 +73,21 @@ def update_account(account_id: int, patch: _AccountPatch, session: DbSession) ->
         row = accounts.update_account(session, account_id, changes)
     except LookupError as error:
         raise HTTPException(404, "Account not found.") from error
+    session.commit()
+    return respond(row)
+
+
+@router.get("/securities")
+def list_securities(session: DbSession) -> JSONResponse:
+    return respond({"securities": accounts.list_securities(session)})
+
+
+@router.patch("/securities/{security_id}")
+def update_security(security_id: int, patch: _SecurityPatch, session: DbSession) -> JSONResponse:
+    try:
+        row = accounts.update_security(session, security_id, {"name": patch.name})
+    except LookupError as error:
+        raise HTTPException(404, "Security not found.") from error
     session.commit()
     return respond(row)
 

@@ -65,6 +65,8 @@ def test_accounts_list_shape(api_client, api_db, demo_ids):
             }
         ],
         "access_rule": None,
+        "imported_name": "Joint brokerage",
+        "name_set_by_user": False,
     }
 
 
@@ -220,7 +222,7 @@ def test_patch_unknown_account_404(api_client):
 @pytest.mark.parametrize(
     "fields",
     [
-        {"name": "Another account"},
+        {"nickname": "Another account"},
         {"is_included": None},
         {"is_included": "false"},
         {"owners": None},
@@ -343,3 +345,110 @@ def test_account_service_leaves_commit_to_caller(api_db, demo_ids):
     api_db.rollback()
     assert api_db.get(Account, demo_ids.checking).is_included is True
     assert api_db.get(Household, 1).concentration_threshold == Decimal("0.10")
+
+
+def test_rename_and_revert_account(api_client, api_db, demo_ids):
+    account = api_db.get(Account, demo_ids.joint_brokerage)
+    imported = "Example Joint Brokerage Account"
+    account.name = imported
+    account.imported_name = imported
+    api_db.commit()
+    url = f"/api/accounts/{account.id}"
+
+    response = api_client.patch(url, json={"name": "  Joint  "})
+    assert response.status_code == 200
+    row = response.json()
+    assert (row["name"], row["imported_name"], row["name_set_by_user"]) == ("Joint", imported, True)
+    assert api_client.patch(url, json={"notes": "Synthetic note"}).json()["name"] == "Joint"
+    assert api_client.patch(url, json={"name": None}).status_code == 200
+    api_db.refresh(account)
+    assert (account.name, account.imported_name, account.name_set_by_user) == (
+        imported,
+        imported,
+        False,
+    )
+
+
+@pytest.mark.parametrize("resource", ["accounts", "securities"])
+def test_rename_limits(api_client, api_db, demo_ids, resource):
+    from duckets.models import Security
+
+    security = Security(name="Example Stock", security_type="stock", source="manual")
+    api_db.add(security)
+    api_db.commit()
+    record_id = demo_ids.checking if resource == "accounts" else security.id
+    url = f"/api/{resource}/{record_id}"
+    for name in ("", "   ", "a" * 26):
+        response = api_client.patch(url, json={"name": name})
+        assert response.status_code == 422
+        assert response.json()["error"]["message"] == "Names are 1 to 25 characters."
+    assert api_client.patch(url, json={"name": 24}).status_code == 422
+    response = api_client.patch(url, json={"name": f" {'a' * 25} "})
+    assert response.status_code == 200
+    assert response.json()["name"] == "a" * 25
+
+
+def test_rename_and_revert_security(api_client, api_db):
+    from duckets.models import Security
+
+    security = Security(
+        symbol="abc",
+        name="Example Long Collective Fund 123456789",
+        security_type="collective_fund",
+        source="manual",
+    )
+    api_db.add(security)
+    api_db.commit()
+    url = f"/api/securities/{security.id}"
+    response = api_client.patch(url, json={"name": "  Fund 987654321  "})
+    assert response.status_code == 200
+    expected = {
+        "id": security.id,
+        "symbol": "abc",
+        "name": "Fund …4321",
+        "imported_name": "Example Long Collective Fund …6789",
+        "name_set_by_user": True,
+        "security_type": "collective_fund",
+    }
+    assert response.json() == expected
+    assert api_client.get("/api/securities").json() == {"securities": [expected]}
+    api_db.refresh(security)
+    assert security.name == "Fund 987654321"
+    api_db.rollback()
+    reverted = api_client.patch(url, json={"name": None})
+    assert reverted.status_code == 200
+    assert reverted.json() == expected | {
+        "name": expected["imported_name"],
+        "name_set_by_user": False,
+    }
+    missing = api_client.patch("/api/securities/404", json={"name": "Unknown"})
+    assert missing.status_code == 404
+    assert missing.json()["error"]["message"] == "Security not found."
+    assert api_client.patch(url, json={"symbol": "X"}).status_code == 422
+
+
+def test_account_names_masked_after_rename(api_client, api_db, demo_ids):
+    account = api_db.get(Account, demo_ids.checking)
+    account.imported_name = "Example Checking 123456789"
+    api_db.commit()
+    response = api_client.patch(f"/api/accounts/{account.id}", json={"name": "Cash 987654321"})
+    assert response.status_code == 200
+    for payload in (response, api_client.get("/api/accounts")):
+        assert "Cash …4321" in payload.text
+        assert "Example Checking …6789" in payload.text
+        assert "987654321" not in payload.text
+        assert "123456789" not in payload.text
+
+
+def test_securities_sort_by_casefolded_name_then_id(api_client, api_db):
+    from duckets.models import Security
+
+    rows = [
+        Security(name=name, security_type="stock", source="manual")
+        for name in ("Zulu", "alpha", "ALPHA")
+    ]
+    api_db.add_all(rows)
+    api_db.commit()
+    result = api_client.get("/api/securities")
+    assert result.status_code == 200
+    assert [row["id"] for row in result.json()["securities"]] == [rows[i].id for i in (1, 2, 0)]

@@ -43,6 +43,10 @@ class Security(Provenance, Base):
     quote_symbol: Mapped[str | None] = mapped_column(String(32))
     cusip: Mapped[str | None] = mapped_column(String(12))
     name: Mapped[str] = mapped_column(String(200))
+    imported_name: Mapped[str] = mapped_column(
+        String(200), default=lambda context: context.get_current_parameters()["name"]
+    )
+    name_set_by_user: Mapped[bool] = mapped_column(default=False, server_default=false())
     security_type: Mapped[str] = mapped_column(String(16))
     currency: Mapped[str] = mapped_column(String(3), default="USD")
 

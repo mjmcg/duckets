@@ -295,6 +295,8 @@ def _write_person(
 ) -> PersonRow:
     def apply(person: Person) -> None:
         _not_blank(name, "Name")
+        if len(name.strip()) > 25:
+            raise ValueError("Names are 1 to 25 characters.")
         if planned_retirement is not None and planned_retirement <= birth_date:
             raise ValueError("Planned retirement must be after the birth date.")
         try:

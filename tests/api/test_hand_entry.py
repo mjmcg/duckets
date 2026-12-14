@@ -767,3 +767,21 @@ def test_refused_award_update_same_session(api_db, demo_ids):
     saved = _record(api_db, EquityAward, demo_ids.rsu)
     assert saved.units == Decimal("400")
     assert [(t.id, t.vest_date, t.units, t.status) for t in saved.tranches] == original
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT"])
+def test_person_name_limit(api_client, method):
+    url = "/api/people"
+    if method == "PUT":
+        person = _json(api_client.post(url, json=PERSON), 201)
+        url += f"/{person['id']}"
+    for name, message in (
+        ("a" * 26, "Names are 1 to 25 characters."),
+        ("   ", "Name cannot be blank."),
+    ):
+        response = api_client.request(method, url, json=PERSON | {"name": name})
+        assert _json(response, 422)["error"]["message"] == message
+    boundary = f" {'a' * 25} "
+    response = api_client.request(method, url, json=PERSON | {"name": boundary})
+    status = 201 if method == "POST" else 200
+    assert _json(response, status)["name"] == boundary
