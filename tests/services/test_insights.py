@@ -384,3 +384,82 @@ def test_percent_text(fraction, expected):
 )
 def test_whole_money_text(amount, expected):
     assert whole_money_text(amount) == expected
+
+
+def test_recheck_stale_deferred_comp(session, demo):
+    plan = session.get_one(DeferredCompPlan, demo.deferred_comp)
+    plan.last_checked = date(2025, 6, 14)
+
+    key = f"recheck:deferred_comp:{plan.id}"
+    item = _watch(session)[key]
+    assert item.title == "Re-check Acme deferred comp"
+    assert item.detail == "Last checked 2025-06-14, more than 365 days ago."
+    assert item.link == f"/deferred-comp/{plan.id}"
+
+    plan.last_checked = date(2025, 6, 15)
+    assert key not in _watch(session)
+
+    plan.balance = None
+    plan.account_id = demo.alex_brokerage
+    plan.last_checked = date(2025, 6, 14)
+    assert key not in _watch(session)
+
+
+def test_recheck_stale_income_stream(session, demo):
+    from duckets.models import IncomeStream
+
+    pension = session.scalars(
+        select(IncomeStream).where(
+            IncomeStream.person_id == demo.sam, IncomeStream.kind == "pension"
+        )
+    ).one()
+    pension.last_checked = date(2025, 6, 14)
+
+    key = f"recheck:income_stream:{pension.id}"
+    item = _watch(session)[key]
+    assert item.title == "Re-check Sam's pension"
+    assert item.link == "/income"
+
+    pension.last_checked = date(2025, 6, 15)
+    assert key not in _watch(session)
+
+
+def test_recheck_stale_real_estate(session, demo):
+    home = session.get_one(RealEstate, demo.home)
+    home.last_checked = date(2025, 6, 14)
+
+    key = f"recheck:real_estate:{home.id}"
+    assert _watch(session)[key].title == "Re-check Home"
+
+    home.last_checked = date(2025, 6, 15)
+    assert key not in _watch(session)
+
+    home.value = None
+    home.last_checked = date(2025, 6, 14)
+    assert key not in _watch(session)
+
+
+def test_recheck_never_checked(session, demo):
+    home = session.get_one(RealEstate, demo.home)
+    home.last_checked = home.as_of = None
+
+    assert _watch(session)[f"recheck:real_estate:{home.id}"].detail == "Never checked."
+
+
+def test_snapshot_never_imported(session, demo):
+    account = Account(
+        name="Empty brokerage",
+        account_type="BROKERAGENORMAL",
+        tracking_mode="holdings",
+        is_included=True,
+        is_closed=False,
+        source="manual",
+    )
+    session.add(account)
+    session.flush()
+
+    key = f"stale:snapshot:{account.id}"
+    assert _watch(session)[key].detail == "No snapshot yet."
+
+    account.is_closed = True
+    assert key not in _watch(session)
