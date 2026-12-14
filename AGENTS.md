@@ -45,6 +45,7 @@ rather a task wait than run without them.
 | Role | Required skills |
 |---|---|
 | Planner | superpowers: `brainstorming`, `writing-plans` |
+| Designer | superpowers: `brainstorming`, `verification-before-completion`; plus the skills `~/Code/Notebook/Duckets/WORKFLOW.md` requires for each kind of assignment the owner gives |
 | Builder | superpowers: `executing-plans` (or `subagent-driven-development`), `test-driven-development`, `verification-before-completion`, `systematic-debugging` |
 | Reviewer | superpowers: `requesting-code-review`, `verification-before-completion` |
 | Integrator | superpowers: `verification-before-completion` |
@@ -103,6 +104,23 @@ Data steward (below).
 - **May:** write specs, plans, task briefs, rulings and handoffs in the Notebook.
 - **May not:** change code in this repo, or change any rules file (`AGENTS.md`, `CLAUDE.md`, the
   owner's standards) unless the owner asks for that change in the session itself.
+
+### Designer
+- **May:** develop the brand, artwork and user experience, and own the design record in the
+  Notebook's `Duckets/design/` folder: decisions, mockups, tokens, specifications and approved
+  assets. Write standalone prototypes (HTML, CSS, JavaScript, SVG) outside this repo, with large
+  working files under `~/Code/Artifacts/Duckets/design/`. Work outside a wave without a brief.
+  Check out this repo read-only (see "Worktrees") and run the app with the demo household to
+  compare built screens with approved designs; report discrepancies (formal review stays with
+  the Reviewer).
+- **May not:** change code or assets in this repo, change product behavior or financial logic,
+  waive accessibility, or set a design's status to Preferred, Approved or Rejected: only the
+  owner does. Use an outside AI service (image generation, ui-ux-pro-max's `design`
+  sub-skill) unless the owner authorizes that service in the session itself.
+- **Flag for the owner:** artwork that could identify the household (a surname, initials, a
+  crest, a place) and any asset or reference that could be under someone else's copyright. The
+  flag doesn't block the work; the owner's approval decides and is recorded. Real financial
+  data never goes into design work.
 
 ### Builder (the default)
 - **May:** work on the one `task/...` branch the brief names, created from the base the brief
