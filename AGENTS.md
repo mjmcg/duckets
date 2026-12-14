@@ -1,7 +1,9 @@
 # Duckets: rules for every agent
 
-These rules apply to every agent working in this repo (Claude Code, Hermes, GitHub Copilot or
-any other), whatever model it runs. They sit on top of the owner's personal standards. If a task
+These rules apply to every agent working in this repo (Claude Code, Hermes, GitHub Copilot,
+Codex or any other), whatever tool or model it runs. Nothing here depends on one tool: where a
+tool adds its own safeguard (Claude Code's hook that refuses `--no-verify`), the rule binds every
+agent whether or not its tool enforces it. They sit on top of the owner's personal standards. If a task
 brief and these rules disagree, these rules win: stop and say so.
 
 Duckets is a self-hosted app for one household's investments, retirement and tax planning.
@@ -23,6 +25,34 @@ your role's section adds what you may do and what you may not.
   roles you hold.
 - If the work needs something your role doesn't allow, stop and ask the owner. Don't work
   around it.
+
+## Required skills (every role)
+
+Some work needs a skill: a packaged set of instructions your tool loads by name. A role, a plan
+or a brief lists its **Required skills** with the repository each comes from. The owner would
+rather a task wait than run without them.
+
+- **Before you start (or claim a task),** check that your tool can load every required skill by
+  name. If it can't, or you can't tell, don't start: set the task's status to
+  `blocked: skill <name> not available (<repository>)`, push the Notebook, and tell the owner.
+- **No stand-ins.** Don't work from memory of a skill, paste its text into the session, or
+  follow a similar skill of another name. Installing the named skill in your tool, from its
+  repository, is fine; then start.
+- A required skill that turns out not to fit the task is a finding: report it in the Result;
+  don't skip it silently.
+- Skills a plan or brief lists add to the role's list below.
+
+| Role | Required skills |
+|---|---|
+| Planner | superpowers: `brainstorming`, `writing-plans` |
+| Builder | superpowers: `executing-plans` (or `subagent-driven-development`), `test-driven-development`, `verification-before-completion`, `systematic-debugging` |
+| Reviewer | superpowers: `requesting-code-review`, `verification-before-completion` |
+| Integrator | superpowers: `verification-before-completion`, `finishing-a-development-branch` |
+| Data steward | superpowers: `verification-before-completion`, `systematic-debugging` |
+
+superpowers is <https://github.com/obra/superpowers>. Design and frontend work adds the design
+skills its brief names; `~/Code/Notebook/Duckets/WORKFLOW.md` lists them with their
+repositories.
 
 ## Privacy: the hard rules (every role)
 
@@ -86,8 +116,9 @@ Data steward (below).
   seen.
 
 ### Data steward
-- **Held only by a Claude Code session the owner is driving and present in.** No other agent
-  holds it.
+- **Held only by a session the owner is driving and present in, on an agent the owner names
+  for it in that session** (today Claude Code). It's never started, delegated or fanned out by
+  another agent, and a session the owner isn't present in never holds it.
 - **May:** read a copy of the owner's real Quicken file, and run Duckets against it, with the
   owner present; add imported account numbers to the denylist through Duckets' own code.
 - **May not:** write household data (names, account numbers, amounts, file paths that contain
