@@ -749,17 +749,22 @@ def test_deferred_comp_detail_years(session, demo):
     assert _item(result, "Acme deferred comp").detail == ""
 
 
-def test_award_detail_several_vest_dates(session, demo):
+@pytest.mark.parametrize(
+    ("vest_date", "expected"),
+    [
+        (date(2027, 1, 15), "Vest Jan 15, 2027"),
+        (date(2028, 1, 15), "Vest from Jan 15, 2027"),
+    ],
+)
+def test_award_detail_several_vest_dates(session, demo, vest_date, expected):
     award = session.get_one(EquityAward, demo.sar)
     award.units += Decimal("100")
     award.tranches.append(
-        AwardTranche(vest_date=date(2028, 1, 15), units=Decimal("100"), status="unvested")
+        AwardTranche(vest_date=vest_date, units=Decimal("100"), status="unvested")
     )
 
     result = where_you_stand(session, DEMO_TODAY)
-    assert _item(result, "Acme Corp SAR · granted Jan 2023 · unvested").detail == (
-        "Vest from Jan 15, 2027"
-    )
+    assert _item(result, "Acme Corp SAR · granted Jan 2023 · unvested").detail == expected
 
 
 def test_taxable_gain_and_loss(session, demo):

@@ -251,11 +251,13 @@ def _employer_items(
         )
         yield item
         if value.unvested_value != _ZERO:
-            vest_dates = [
-                tranche.vest_date
-                for tranche in value.tranches
-                if tranche.status == "unvested" and tranche.vest_date is not None
-            ]
+            vest_dates = sorted(
+                {
+                    tranche.vest_date
+                    for tranche in value.tranches
+                    if tranche.status == "unvested" and tranche.vest_date is not None
+                }
+            )
             vest_prefix = "Vest from" if len(vest_dates) > 1 else "Vest"
             yield replace(
                 item,
