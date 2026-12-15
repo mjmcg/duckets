@@ -43,6 +43,7 @@ from duckets.models.portfolio import (
     PositionMethod,
     Price,
     Security,
+    SourceTransaction,
     Tag,
 )
 from duckets.models.results import AccountValuation, EngineDiagnostic, EngineRun, ReconciliationRow
@@ -72,6 +73,7 @@ __all__ = [
     "PositionMethod",
     "Price",
     "Security",
+    "SourceTransaction",
     "Tag",
     "AccountValuation",
     "EngineDiagnostic",

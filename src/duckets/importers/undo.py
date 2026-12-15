@@ -28,7 +28,7 @@ from sqlalchemy.sql.elements import ColumnClause
 
 from duckets.db.base import Base
 from duckets.db.types import Money, Quantity, UtcDateTime
-from duckets.models.portfolio import ImportChange, ImportRun
+from duckets.models.portfolio import Activity, ActivityLine, ImportChange, ImportRun
 
 from .commit import _LOGGED_TABLES
 
@@ -76,11 +76,15 @@ def _later_overlapping_run(session: Session, import_run_id: int) -> int | None:
     )
 
 
-def _derived_filters(entries: list[ImportChange]):
+def _added_ids(entries: Iterable[ImportChange]) -> dict[str, list[int]]:
     removed_ids: dict[str, list[int]] = defaultdict(list)
     for entry in entries:
-        if entry.action == "add" and entry.table in {"account", "security"}:
+        if entry.action == "add" and entry.table in {"account", "security", "activity"}:
             removed_ids[entry.table].append(json.loads(entry.row_key)["id"])
+    return removed_ids
+
+
+def _derived_filters(removed_ids: dict[str, list[int]]):
     tables = Base.metadata.tables
     filters = {
         tables["account_valuation"]: None,
@@ -88,17 +92,21 @@ def _derived_filters(entries: list[ImportChange]):
         tables["lot"]: tables["lot"].c.origin == "engine",
         tables["holding_snapshot"]: tables["holding_snapshot"].c.origin == "engine",
     }
-    if removed_ids:
+    if removed_ids.get("account") or removed_ids.get("security"):
         table = tables["reconciliation_row"]
         filters[table] = or_(
             table.c.account_id.in_(removed_ids["account"]),
             table.c.security_id.in_(removed_ids["security"]),
         )
-    if removed_ids["security"]:
+    if removed_ids.get("security"):
         table = tables["price"]
         filters[table] = and_(
             table.c.security_id.in_(removed_ids["security"]), table.c.provider != "quicken"
         )
+    if removed_ids.get("activity"):
+        for name in ("activity_line", "activity_tag"):
+            table = tables[name]
+            filters[table] = table.c.activity_id.in_(removed_ids["activity"])
     return filters
 
 
@@ -310,25 +318,62 @@ def _newest_related_run(session: Session, run_id: int, keys: set[tuple[str, str]
     return newest
 
 
+def _entries(session: Session, run: ImportRun):
+    return session.scalars(
+        select(ImportChange)
+        .where(ImportChange.import_run_id == run.id)
+        .order_by(ImportChange.id.desc())
+    ).all()
+
+
 def _undo_steps(session: Session, run: ImportRun):
     if run.status != "ok" or not run.undoable:
         raise NotUndoable()
-    entries = list(
-        session.scalars(
-            select(ImportChange)
-            .where(ImportChange.import_run_id == run.id)
-            .order_by(ImportChange.id.desc())
-        )
+    entries = _entries(session, run)
+    removed_ids = _added_ids(entries)
+    derived = _derived_filters(removed_ids)
+    activity_table = Activity.__table__
+    edited = {
+        row["id"]: row
+        for row in session.execute(
+            select(activity_table).where(activity_table.c.edited_fields != "[]")
+        ).mappings()
+    }
+    flags = {id_: set(json.loads(row["edited_fields"])) for id_, row in edited.items()}
+    line_ids = (
+        {
+            id_: activity_id
+            for id_, activity_id in session.execute(
+                select(ActivityLine.id, ActivityLine.activity_id)
+                .join(Activity)
+                .where(Activity.edited_fields != "[]")
+            )
+        }
+        if any("lines" in fields for fields in flags.values())
+        else {}
     )
-    derived = _derived_filters(entries)
+    deleted_activities = set(removed_ids.get("activity", ()))
     projected: dict[Table, dict[tuple, dict | None]] = defaultdict(dict)
     steps: list[_Step] = []
     for entry in entries:
         if entry.table not in _LOGGED_TABLES:
             raise RuntimeError("Unexpected import change table")
         table = Base.metadata.tables[entry.table]
-        key = _values(json.loads(entry.row_key), table.primary_key.columns.keys())
+        key_values = json.loads(entry.row_key)
+        key = _values(key_values, table.primary_key.columns.keys())
         before = None if entry.before is None else _restored_values(table, entry.before)
+        if entry.table == "activity" and entry.action == "change" and key[0] in edited:
+            current = edited[key[0]]
+            for name in flags[key[0]].intersection(table.c.keys()) | {"edited_fields"}:
+                before[name] = current[name]
+        elif entry.table in {"activity_line", "activity_tag"}:
+            if entry.table == "activity_tag":
+                edited_field, activity_id = "tags", key_values["activity_id"]
+            else:
+                edited_field = "lines"
+                activity_id = before["activity_id"] if before is not None else line_ids.get(key[0])
+            if activity_id not in deleted_activities and edited_field in flags.get(activity_id, ()):
+                continue
         steps.append((entry.action, table, key, before))
         projected[table][key] = before
     broken = _broken_references(session, projected, derived)
@@ -349,6 +394,19 @@ def can_undo(session: Session, run: ImportRun) -> bool:
     except (NotUndoable, UndoBlocked, UndoConflicts):
         return False
     return True
+
+
+def edited_lost(session: Session, run: ImportRun) -> int:
+    ids = _added_ids(_entries(session, run)).get("activity", ())
+    return sum(
+        session.scalar(
+            select(func.count())
+            .select_from(Activity)
+            .where(Activity.id.in_(batch), Activity.edited_fields != "[]")
+        )
+        or 0
+        for batch in batched(ids, 400)
+    )
 
 
 def undo_import(session: Session, import_run_id: int) -> ImportRun:

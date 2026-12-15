@@ -88,6 +88,25 @@ class Activity(Provenance, Timestamps, Base):
     payee: Mapped[str | None] = mapped_column(Text)
     is_placeholder: Mapped[bool] = mapped_column(default=False, server_default=false())
     acquired: Mapped[date | None]
+    edited_fields: Mapped[str] = mapped_column(Text, server_default="[]")
+
+
+class SourceTransaction(Base):
+    """The source's latest transaction values, independent of register edits."""
+
+    __tablename__ = "source_transaction"
+    __table_args__ = (
+        UniqueConstraint("source", "source_ref"),
+        CheckConstraint(_in("state", ("linked", "deleted", "ignored", "held")), name="state"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source: Mapped[str] = mapped_column(String(32))
+    source_ref: Mapped[str] = mapped_column(String(128))
+    account_ref: Mapped[str] = mapped_column(String(128))
+    values: Mapped[str] = mapped_column(Text)
+    activity_id: Mapped[int | None] = mapped_column(ForeignKey("activity.id"), index=True)
+    state: Mapped[str] = mapped_column(String(16))
 
 
 class Category(Provenance, Base):

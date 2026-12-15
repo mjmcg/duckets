@@ -2,9 +2,10 @@
 
 import json
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from itertools import batched
 from pathlib import Path
@@ -28,25 +29,27 @@ from duckets.models.portfolio import (
     PositionMethod,
     Price,
     Security,
+    SourceTransaction,
     Tag,
 )
 
 from .quicken.statement import _add_exact
 from .resolve import (
+    Choices,
     ImportPlan,
     _account_values,
     _security_values,
     _source_rows,
     _transaction_values,
 )
-from .statement import Statement, StatementTransaction
+from .statement import Statement, StatementLine, StatementTransaction
 
 _ZERO = Decimal(0)
 _BATCH_SIZE = 400
 _LOGGED_TABLES = frozenset({
     "institution", "account", "account_source", "security", "position_method", "price",
     "category", "tag", "activity", "activity_line", "activity_tag", "lot_assignment", "lot",
-    "holding_snapshot",
+    "holding_snapshot", "source_transaction",
 })  # fmt: skip
 
 
@@ -67,11 +70,20 @@ class _Lots(_Removals):
 
 
 @dataclass
+class _Records:
+    kept_edited: int = 0
+    held: int = 0
+    ignored: int = 0
+    imported_again: int = 0
+
+
+@dataclass
 class _Summary:
     accounts: _Upserts = field(default_factory=_Upserts)
     securities: _Upserts = field(default_factory=_Upserts)
     prices: _Upserts = field(default_factory=_Upserts)
     activities: _Removals = field(default_factory=_Removals)
+    records: _Records = field(default_factory=_Records)
     lots: _Lots = field(default_factory=_Lots)
     lot_assignments_dropped: int = 0
     snapshots: int = 0
@@ -81,6 +93,72 @@ class _Summary:
 
 def _row_dict(row: dict) -> str:
     return json.dumps(row, sort_keys=True, default=str)
+
+
+def source_values(draft: StatementTransaction) -> dict:
+    """Serialize a statement transaction without losing decimal scale or source references."""
+    values = asdict(draft)
+    del values["ref"], values["account_ref"]
+    values["lines"] = sorted(values["lines"], key=lambda line: line["sequence"])
+    return json.loads(_row_dict(values))
+
+
+_DECIMAL_FIELDS = ("amount", "fee", "quantity", "unit_price")
+
+
+def _decimal(value: str | None) -> Decimal | None:
+    return None if value is None else Decimal(value)
+
+
+def _source_draft(record: SourceTransaction) -> StatementTransaction:
+    values = json.loads(record.values)
+    for key in _DECIMAL_FIELDS:
+        values[key] = _decimal(values[key])
+    for key in ("date", "acquired"):
+        if values[key] is not None:
+            values[key] = date.fromisoformat(values[key])
+    values["lot_assignments"] = tuple(
+        (ref, Decimal(units)) for ref, units in values["lot_assignments"]
+    )
+    values["lines"] = tuple(
+        StatementLine(**(line | {"amount": _decimal(line["amount"])})) for line in values["lines"]
+    )
+    values["tags"] = tuple(values["tags"])
+    return StatementTransaction(ref=record.source_ref, account_ref=record.account_ref, **values)
+
+
+def _source_changed(record: SourceTransaction, account_ref: str, values: dict, *, full: bool):
+    before = json.loads(record.values)
+    if record.account_ref != account_ref:
+        return True
+    for key in values.keys() - {"tags", "lines", "lot_assignments"}:
+        if key in _DECIMAL_FIELDS:
+            if _decimal(before[key]) != _decimal(values[key]):
+                return True
+        elif before[key] != values[key]:
+            return True
+
+    def lines(raw):
+        return {
+            ln["sequence"]: (ln["category_ref"], _decimal(ln["amount"]), ln["is_transfer"])
+            for ln in raw
+        }
+
+    old_lines, new_lines = lines(before["lines"]), lines(values["lines"])
+    if not full:
+        old_lines = {seq: line for seq, line in old_lines.items() if seq in new_lines}
+    old_tags = {tag.casefold() for tag in before["tags"]}
+    new_tags = {tag.casefold() for tag in values["tags"]}
+    return old_lines != new_lines or (old_tags != new_tags if full else not new_tags <= old_tags)
+
+
+def _source_records(session: Session, source: str) -> dict[str, SourceTransaction]:
+    return {
+        row.source_ref: row
+        for row in session.scalars(
+            select(SourceTransaction).where(SourceTransaction.source == source)
+        )
+    }
 
 
 def _row_key(table: Table, identity: tuple) -> tuple[str, str]:
@@ -359,8 +437,10 @@ def _activity_metadata(
     statement: Statement,
     activities: dict[str, Activity],
     category_ids: dict[str, int],
-) -> set[str]:
-    tags = _tags(session, statement.transactions)
+) -> None:
+    drafts = tuple(draft for draft in statement.transactions if draft.ref in activities)
+    edited = {draft.ref: set(json.loads(activities[draft.ref].edited_fields)) for draft in drafts}
+    tags = _tags(session, tuple(draft for draft in drafts if "tags" not in edited[draft.ref]))
     lines_by_activity: dict[int, dict[int, ActivityLine]] = defaultdict(dict)
     for line in session.scalars(
         select(ActivityLine).join(Activity).where(Activity.source == statement.source)
@@ -374,39 +454,70 @@ def _activity_metadata(
     ):
         tags_by_activity[link.activity_id][link.tag_id] = link
 
-    changed: set[str] = set()
-    for draft in statement.transactions:
+    full = statement.coverage.kind == "full"
+    for draft in drafts:
         activity_id = activities[draft.ref].id
-        existing_lines = lines_by_activity.get(activity_id, {})
-        for line in draft.lines:
-            values = {
-                "category_id": category_ids[line.category_ref] if line.category_ref else None,
-                "amount": line.amount,
-                "is_transfer": line.is_transfer,
-            }
-            row = existing_lines.pop(line.sequence, None)
-            if row is None:
-                session.add(ActivityLine(activity_id=activity_id, sequence=line.sequence, **values))
-                changed.add(draft.ref)
-            elif _refresh(row, **values):
-                changed.add(draft.ref)
-        if statement.coverage.kind == "full":
-            for row in existing_lines.values():
-                session.delete(row)
-                changed.add(draft.ref)
-
-        existing_tags = tags_by_activity.get(activity_id, {})
-        tag_ids = {tags[name.casefold()].id for name in draft.tags}
-        for tag_id in sorted(tag_ids - existing_tags.keys()):
-            session.add(
-                ActivityTag(activity_id=activity_id, tag_id=tag_id, origin=statement.source)
+        if "lines" not in edited[draft.ref]:
+            _write_lines(
+                session,
+                activity_id,
+                lines_by_activity[activity_id],
+                [
+                    (
+                        ln.sequence,
+                        category_ids[ln.category_ref] if ln.category_ref else None,
+                        ln.amount,
+                        ln.is_transfer,
+                    )
+                    for ln in draft.lines
+                ],
+                full=full,
             )
-            changed.add(draft.ref)
-        if statement.coverage.kind == "full":
-            for tag_id in existing_tags.keys() - tag_ids:
-                session.delete(existing_tags[tag_id])
-                changed.add(draft.ref)
-    return changed
+        if "tags" not in edited[draft.ref]:
+            _write_tags(
+                session,
+                activity_id,
+                statement.source,
+                tags_by_activity[activity_id],
+                {tags[name.casefold()].id for name in draft.tags},
+                full=full,
+            )
+
+
+def _write_lines(
+    session: Session,
+    activity_id: int,
+    existing: dict[int, ActivityLine],
+    values: Sequence[tuple[int, int | None, Decimal | None, bool]],
+    *,
+    full: bool,
+) -> None:
+    for sequence, category_id, amount, is_transfer in values:
+        fields = {"category_id": category_id, "amount": amount, "is_transfer": is_transfer}
+        row = existing.pop(sequence, None)
+        if row is None:
+            session.add(ActivityLine(activity_id=activity_id, sequence=sequence, **fields))
+        else:
+            _refresh(row, **fields)
+    if full:
+        for row in existing.values():
+            session.delete(row)
+
+
+def _write_tags(
+    session: Session,
+    activity_id: int,
+    origin: str,
+    existing: Mapping[int, ActivityTag],
+    desired: set[int],
+    *,
+    full: bool,
+) -> None:
+    for tag_id in sorted(desired - existing.keys()):
+        session.add(ActivityTag(activity_id=activity_id, tag_id=tag_id, origin=origin))
+    if full:
+        for tag_id in existing.keys() - desired:
+            session.delete(existing[tag_id])
 
 
 def _activities(
@@ -416,28 +527,96 @@ def _activities(
     security_ids: dict[str, int],
     category_ids: dict[str, int],
     counts: _Removals,
+    choices: Choices,
+    record_counts: _Records,
 ) -> tuple[dict[str, Activity], list[Activity]]:
-    existing = _source_rows(session, Activity, statement.source)
-    activities = {}
-    added: set[str] = set()
-    changed: set[str] = set()
+    full = statement.coverage.kind == "full"
+    existing = _source_records(session, statement.source)
+    linked = {
+        ref: row
+        for ref, row in session.execute(
+            select(SourceTransaction.source_ref, Activity)
+            .join(Activity, SourceTransaction.activity_id == Activity.id)
+            .where(SourceTransaction.source == statement.source)
+        )
+    }
+    activities: dict[str, Activity] = {}
+    new_links: list[tuple[SourceTransaction, Activity]] = []
+    imported_again: dict[str, Activity] = {}
     for draft in statement.transactions:
-        values = _transaction_values(draft, account_ids, security_ids)
-        row = existing.pop(draft.ref, None)
-        if row is None:
-            row = Activity(source=statement.source, source_ref=draft.ref, **values)
-            session.add(row)
-            added.add(draft.ref)
-        elif _refresh(row, **values):
-            changed.add(draft.ref)
+        previous = existing.pop(draft.ref, None)
+        values = source_values(draft)
+        if previous is None:
+            record = SourceTransaction(
+                source=statement.source,
+                source_ref=draft.ref,
+                account_ref=draft.account_ref,
+                values=_row_dict(values),
+                state="linked",
+            )
+        else:
+            record = previous
+            changed = _source_changed(record, draft.account_ref, values, full=full)
+            if changed:
+                record.account_ref, record.values = draft.account_ref, _row_dict(values)
+            if record.state == "ignored":
+                continue
+            if record.state == "linked":
+                row = linked[draft.ref]
+                edited = set(json.loads(row.edited_fields))
+                fields = _transaction_values(draft, account_ids, security_ids)
+                _refresh(row, **{key: value for key, value in fields.items() if key not in edited})
+                counts.changed += changed
+                activities[draft.ref] = row
+                continue
+            answer = choices.exceptions.get(record.id)
+            if answer != "import":
+                if answer == "ignore":
+                    record.state = "ignored"
+                    record_counts.ignored += 1
+                else:
+                    record.state = "held"
+                    record_counts.held += 1
+                continue
+            record_counts.imported_again += 1
+
+        row = Activity(
+            source=statement.source,
+            source_ref=draft.ref,
+            **_transaction_values(draft, account_ids, security_ids),
+        )
+        session.add(row)
+        new_links.append((record, row))
         activities[draft.ref] = row
+        counts.added += 1
+        if previous is not None:
+            imported_again[draft.ref] = row
+
     session.flush()
-    changed.update(_activity_metadata(session, statement, activities, category_ids))
-    counts.added += len(added)
-    counts.changed += len(changed - added)
-    if statement.coverage.kind == "full":
-        return activities, list(existing.values())
-    return {ref: row for ref, row in existing.items() if ref is not None} | activities, []
+    for record, row in new_links:
+        record.state = "linked"
+        record.activity_id = row.id
+        session.add(record)
+    _activity_metadata(session, statement, activities, category_ids)
+    if imported_again and not full:
+        for ref, record in existing.items():
+            if record.state == "linked":
+                partner = imported_again.get(json.loads(record.values)["transfer_ref"])
+                if partner is not None:
+                    linked[ref].transfer_pair_id = partner.id
+    if not full:
+        return linked | activities, []
+
+    removed = []
+    for ref, record in existing.items():
+        if record.state == "linked":
+            row = linked[ref]
+            if json.loads(row.edited_fields):
+                record_counts.kept_edited += 1
+            else:
+                session.delete(record)
+                removed.append(row)
+    return activities, removed
 
 
 def _activity_links(
@@ -445,6 +624,19 @@ def _activity_links(
     statement: Statement,
     activities: dict[str, Activity],
 ) -> int:
+    full = statement.coverage.kind == "full"
+    unlinked = (
+        set()
+        if full
+        else set(
+            session.scalars(
+                select(SourceTransaction.source_ref).where(
+                    SourceTransaction.source == statement.source,
+                    SourceTransaction.activity_id.is_(None),
+                )
+            )
+        )
+    )
     assignments: dict[int, dict[int, LotAssignment]] = defaultdict(dict)
     for row in session.scalars(
         select(LotAssignment)
@@ -454,9 +646,11 @@ def _activity_links(
         assignments[row.activity_id][row.lot_activity_id] = row
     dropped = 0
     for draft in statement.transactions:
-        row = activities[draft.ref]
+        row = activities.get(draft.ref)
+        if row is None:
+            continue
         partner = activities.get(draft.transfer_ref) if draft.transfer_ref is not None else None
-        if partner is not None or statement.coverage.kind == "full":
+        if partner is not None or full or draft.transfer_ref in unlinked:
             row.transfer_pair_id = partner.id if partner is not None else None
         existing = assignments.get(row.id, {})
         quantities: dict[int, Decimal] = defaultdict(lambda: _ZERO)
@@ -474,7 +668,7 @@ def _activity_links(
                 )
             else:
                 assignment.quantity = units
-        if statement.coverage.kind == "full":
+        if full:
             for assignment in existing.values():
                 session.delete(assignment)
     return dropped
@@ -566,7 +760,8 @@ def _snapshots(
     return len(statement.positions)
 
 
-def _store(session: Session, statement: Statement, read_at: datetime, summary: _Summary) -> None:
+def _store(session: Session, plan: ImportPlan, read_at: datetime, summary: _Summary) -> None:
+    statement = plan.statement
     accounts = _accounts(session, statement, summary.accounts)
     securities = _securities(session, statement, summary.securities)
     account_ids = {ref: row.id for ref, row in accounts.items()}
@@ -581,7 +776,14 @@ def _store(session: Session, statement: Statement, read_at: datetime, summary: _
             summary.warnings.append(f"{problem.code} ({problem.count})")
     category_ids = _categories(session, statement)
     activities, removed_activities = _activities(
-        session, statement, account_ids, security_ids, category_ids, summary.activities
+        session,
+        statement,
+        account_ids,
+        security_ids,
+        category_ids,
+        summary.activities,
+        plan.choices,
+        summary.records,
     )
     summary.lot_assignments_dropped = _activity_links(session, statement, activities)
     removed_lots = _lots(session, statement, account_ids, security_ids, summary.lots)
@@ -650,7 +852,7 @@ def commit(
             with log.capture(session):
                 _store(
                     session,
-                    statement,
+                    plan,
                     fetched_at if fetched_at is not None else started_at,
                     summary,
                 )
@@ -661,7 +863,10 @@ def commit(
             run.added = summary.activities.added + summary.lots.added
             run.changed = summary.activities.changed + summary.lots.changed
             run.removed = summary.activities.removed + summary.lots.removed
-            run.summary = json.dumps(asdict(summary))
+            summary_values = asdict(summary)
+            if not any(summary_values["records"].values()):
+                del summary_values["records"]
+            run.summary = json.dumps(summary_values)
             run.undoable = True
             session.flush()
     except Exception as error:
