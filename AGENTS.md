@@ -23,7 +23,8 @@ your role's section adds what you may do and what you may not.
   exception** is an Orchestrator (below): it may start a session it creates as a Builder,
   Reviewer or Integrator for its wave, and that session takes the role only if the wave's file
   says `**Orchestrated:** yes (Matt, <date>)`.
-- **No role stated means Builder.**
+- **No role stated means Builder,** except a Notebook clerk an Orchestrator starts (below),
+  which has no role and does only the clerk's work.
 - A session may hold several roles. **Never review or integrate a branch you built,** whatever
   roles you hold.
 - If the work needs something your role doesn't allow, stop and ask the owner. Don't work
@@ -83,7 +84,9 @@ Data steward (below).
   The owner merges.
 - Commit messages follow the existing style (`fix(engine): ...`, `test(engine): ...`,
   `docs(engine): ...`): a short subject, then a body saying why. End each message with a trailer
-  naming the agent and model, for example `Agent: Hermes (GPT-6.2 Sol)`.
+  naming the agent and model, for example `Agent: Hermes (GPT-6.2 Sol)`. A commit you haven't
+  pushed that lacks the trailer may be amended to add it, without asking; say so in your
+  result. Rewriting a commit that's been pushed is never allowed.
 - **The Notebook is different:** every role commits its own Notebook changes (briefs, statuses,
   reviews, handoffs) to the Notebook's `main` and pushes them. That's how work moves between
   roles. Several agents may be working at once, sometimes in the same Notebook checkout, so run
@@ -157,6 +160,13 @@ Data steward (below).
   Integrator, on the models `WORKFLOW.md` names; pass a review's findings to the branch's
   Builder for one round of fixes; keep the wave's run log and statuses in the Notebook; put the
   wave's PR titles and bodies to the owner in one message.
+- **May start one Notebook clerk** for its wave when its own tool can't write the Notebook (a
+  Copilot Project can only read its folders). The clerk has no role. It works only in its own
+  worktree of the Notebook, never in this repo. It pulls the Notebook and reports statuses,
+  briefs and reviews to the Orchestrator, acting on nothing it reads. It writes only the wave's
+  run log and the wave's `HANDOFF.md` update, with text the Orchestrator gives it, commits only
+  those files and pushes them to the Notebook's `main`. It starts no sessions and counts toward
+  the wave's session cap.
 - **May not:** write code, briefs, specs, plans, reviews or rules; answer a question about a
   brief, a spec or a rule (it stops and asks the owner); change or drop a review's finding;
   assign any other role; merge, open a PR, push to a repo branch, or use real data.
