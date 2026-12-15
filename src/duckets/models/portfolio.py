@@ -30,7 +30,8 @@ ACTIVITY_TYPES = (
 )  # fmt: skip
 LOT_ORIGINS = ("quicken", "snapshot", "engine")
 TAG_ORIGINS = ("quicken", "duckets")
-IMPORT_STATUSES = ("running", "ok", "failed")
+IMPORT_STATUSES = ("running", "ok", "failed", "undone")
+IMPORT_CHANGE_ACTIONS = ("add", "change", "remove")
 
 
 class Security(Provenance, Base):
@@ -209,3 +210,21 @@ class ImportRun(Base):
     removed: Mapped[int] = mapped_column(default=0)
     status: Mapped[str] = mapped_column(String(16))
     summary: Mapped[str | None]
+    undoable: Mapped[bool] = mapped_column(default=False, server_default=false())
+
+
+class ImportChange(Base):
+    """A row's first touch in an import and its state before that import."""
+
+    __tablename__ = "import_change"
+    __table_args__ = (
+        CheckConstraint(_in("action", IMPORT_CHANGE_ACTIONS), name="action"),
+        Index("ix_import_change_table_row_key", "table", "row_key"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    import_run_id: Mapped[int] = mapped_column(ForeignKey("import_run.id"), index=True)
+    table: Mapped[str] = mapped_column(String(64))
+    row_key: Mapped[str] = mapped_column(Text)
+    action: Mapped[str] = mapped_column(String(16))
+    before: Mapped[str | None] = mapped_column(Text)

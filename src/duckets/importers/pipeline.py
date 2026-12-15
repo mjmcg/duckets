@@ -27,6 +27,8 @@ from duckets.importers.quicken.reader import (
     read_quicken,
     snapshot_copy,
 )
+from duckets.importers.undo import undo_import
+from duckets.models.portfolio import ImportChange
 from duckets.models.results import EngineDiagnostic, EngineRun, ReconciliationRow
 from duckets.portfolio.numbers import reconcile
 from duckets.portfolio.runner import run_engine
@@ -117,6 +119,44 @@ def _read_quicken_locked(
         )
         session.commit()
         return result
+
+
+def undo_import_now(
+    settings: Settings,
+    session_factory: sessionmaker[Session],
+    import_run_id: int,
+    *,
+    today: date | None = None,
+) -> ReadResult:
+    if not READ_LOCK.acquire(blocking=False):
+        return ReadResult(None, None, 0, "A Quicken read is already running.", False)
+    try:
+        as_of = today or _today(settings)
+        with session_factory() as session:
+            run = undo_import(session, import_run_id)
+            counts = Counter(
+                session.scalars(
+                    select(ImportChange.action).where(ImportChange.import_run_id == run.id)
+                )
+            )
+            removed, restored = counts["add"], counts["change"] + counts["remove"]
+            message = (
+                f"Undid import {run.id}: {removed} added rows removed, {restored} rows restored."
+            )
+            engine_run = run_engine(session, as_of, settings.timezone, run)
+            ok = engine_run.status == "ok"
+            if ok:
+                rows = reconcile(session, engine_run)
+                differences = sum(row.status != "match" for row in rows)
+            else:
+                engine_run.summary = json.dumps({"error": "EngineError"})
+                message = f"{message.removesuffix('.')}; the engine run failed."
+                differences = 0
+            result = ReadResult(run.id, engine_run.id, differences, message, ok)
+            session.commit()
+            return result
+    finally:
+        READ_LOCK.release()
 
 
 def build_registry(settings: Settings) -> ProviderRegistry:

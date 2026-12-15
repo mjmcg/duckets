@@ -289,3 +289,122 @@ def test_price_status_route(api_client, demo_ids, monkeypatch):
         "current": 0,
         "not_current": ["ABC", "ACME", "FUND", "VTI"],
     }
+
+
+def test_get_import(api_client, api_db, tmp_path):
+    from tests.quicken.test_importer import _import
+
+    run = _import(api_db, tmp_path)
+    api_db.commit()
+    body = api_client.get(f"/api/imports/{run.id}").json()
+    listed = api_client.get("/api/imports").json()["imports"][0]
+    assert body.keys() == listed.keys() | {"summary", "undoable"}
+    assert body.pop("summary")["activities"]["added"] == 7
+    assert body.pop("undoable") is True
+    assert body == listed
+
+
+def test_get_import_missing_is_404(api_client):
+    response = api_client.get("/api/imports/9999")
+    assert response.status_code == 404
+    assert response.json() == {"error": {"code": "not_found", "message": "Import not found."}}
+
+
+def test_undo_route(api_client, api_db, tmp_path):
+    from tests.quicken.test_importer import _import
+
+    run = _import(api_db, tmp_path)
+    api_db.commit()
+    response = api_client.post(f"/api/imports/{run.id}/undo")
+    assert response.status_code == 200
+    body = response.json()
+    assert body.keys() == {"ok", "message", "engine_run_id", "import_run_id"}
+    assert body["ok"] and body["engine_run_id"] is not None and body["import_run_id"] == run.id
+    detail = api_client.get(f"/api/imports/{run.id}").json()
+    assert detail["status"] == "undone" and detail["undoable"] is False
+
+
+def test_undo_route_blocked_is_409(api_client, api_db, tmp_path):
+    from dataclasses import replace
+
+    from tests.quicken.test_importer import _BUNDLE, _import
+
+    first = _import(api_db, tmp_path / "first")
+    second = _import(
+        api_db,
+        tmp_path / "second",
+        replace(_BUNDLE, quotes=(replace(_BUNDLE.quotes[0], close=20), *_BUNDLE.quotes[1:])),
+    )
+    api_db.commit()
+    assert api_client.get(f"/api/imports/{first.id}").json()["undoable"] is False
+    response = api_client.post(f"/api/imports/{first.id}/undo")
+    assert response.status_code == 409
+    assert response.json() == {
+        "error": {
+            "code": "undo_blocked",
+            "later_run_id": second.id,
+            "message": f"Import {second.id} changed the same records; undo it first.",
+        }
+    }
+
+
+def test_undo_route_not_undoable_is_409(api_client, api_db):
+    run = ImportRun(source="snapshot", started_at=datetime(2026, 6, 15, tzinfo=UTC), status="ok")
+    api_db.add(run)
+    api_db.commit()
+    response = api_client.post(f"/api/imports/{run.id}/undo")
+    assert response.status_code == 409
+    assert response.json() == {
+        "error": {"code": "not_undoable", "message": "This import can't be undone."}
+    }
+
+
+def test_undo_route_conflicts_is_409(api_client, api_db, tmp_path):
+    from decimal import Decimal
+
+    from sqlalchemy import select
+
+    from duckets.models.household import Account, AccountOwner, Household, Person
+    from tests.quicken.test_importer import _by_ref, _import
+
+    run = _import(api_db, tmp_path)
+    household = api_db.scalars(select(Household)).one()
+    person = Person(household_id=household.id, name="Test Owner", birth_date=date(1970, 1, 1))
+    api_db.add(
+        AccountOwner(account=_by_ref(api_db, Account)["acct"], person=person, share=Decimal(1))
+    )
+    api_db.commit()
+    route = f"/api/imports/{run.id}"
+    assert api_client.get(route).json()["undoable"] is False
+    response = api_client.post(f"{route}/undo")
+    assert response.status_code == 409
+    assert response.json() == {
+        "error": {
+            "code": "undo_conflicts",
+            "message": "Records changed since this import, so it can't be undone.",
+        }
+    }
+
+
+def test_undo_failure_changes_nothing(api_client, api_db, tmp_path, caplog):
+    from tests.importers.test_resolve_commit_undo import _dump
+    from tests.quicken.test_importer import _import
+
+    run = _import(api_db, tmp_path)
+    api_db.commit()
+    conn = api_db.connection()
+    conn.exec_driver_sql(
+        "CREATE TRIGGER test_fail_undo BEFORE DELETE ON account "
+        "BEGIN SELECT RAISE(ABORT, 'Synthetic private marker'); END"
+    )
+    before = _dump(api_db)
+    api_db.commit()
+    response = api_client.post(f"/api/imports/{run.id}/undo")
+    assert response.status_code == 500
+    assert response.json() == {
+        "error": {"code": "undo_failed", "message": "The undo failed; nothing was changed."}
+    }
+    assert "Synthetic private marker" not in caplog.text
+    assert "IntegrityError" in caplog.text
+    api_db.rollback()
+    assert _dump(api_db) == before
