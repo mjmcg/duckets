@@ -208,9 +208,6 @@ type _Step = tuple[str, Table, tuple, dict | None]
 
 
 def _unique_keys(table: Table):
-    # Migration 0001 enforces this key, although the Institution model omits it.
-    if table.name == "institution":
-        yield (table.c.source, table.c.source_ref), None
     for constraint in table.constraints:
         if isinstance(constraint, UniqueConstraint):
             yield tuple(constraint.columns), None
@@ -434,7 +431,7 @@ def _source_conflicts(session: Session, projected) -> set[tuple[str, str]]:
         activity_id, source = record.activity_id, record.source
         key = _log_key(tables["activity"], {"id": activity_id})
         row = activities.get(activity_id)
-        if row is None:
+        if row is None or (row["source"], row["source_ref"]) != (source, record.source_ref):
             conflicts.add(key)
             continue
         edited = set(json.loads(row["edited_fields"]))
@@ -503,14 +500,6 @@ def _undo_steps(session: Session, run: ImportRun):
         before = None if entry.before is None else _restored_values(table, entry.before)
         log_key = (entry.table, entry.row_key)
         current = current_rows.get(log_key)
-        if entry.action == "change" and current is not None:
-            if _unique_key_values(table, before) != _unique_key_values(table, current):
-                replaced_rows.add(log_key)
-            if entry.table == "activity":
-                for name in flags.get(key[0], set()).intersection(table.c.keys()) | {
-                    "edited_fields"
-                }:
-                    before[name] = current[name]
         if entry.table in {"activity_line", "activity_tag"}:
             if entry.table == "activity_tag":
                 edited_field, activity_id = "tags", key_values["activity_id"]
@@ -520,6 +509,14 @@ def _undo_steps(session: Session, run: ImportRun):
                 activity_id = line["activity_id"] if line is not None else None
             if activity_id not in deleted_activities and edited_field in flags.get(activity_id, ()):
                 continue
+        if entry.action == "change" and current is not None:
+            if _unique_key_values(table, before) != _unique_key_values(table, current):
+                replaced_rows.add(log_key)
+            if entry.table == "activity":
+                for name in flags.get(key[0], set()).intersection(table.c.keys()) | {
+                    "edited_fields"
+                }:
+                    before[name] = current[name]
         steps.append((entry.action, table, key, before))
         projected[table][key] = before
     broken = _broken_references(session, projected, derived)

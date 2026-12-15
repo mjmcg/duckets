@@ -11,7 +11,7 @@ from duckets.importers.commit import commit, source_values
 from duckets.importers.pipeline import read_quicken_now
 from duckets.importers.resolve import Choices, PlannedChange, resolve
 from duckets.importers.statement import Coverage
-from duckets.importers.undo import UndoConflicts, edited_lost, undo_import
+from duckets.importers.undo import UndoBlocked, UndoConflicts, edited_lost, undo_import
 from duckets.models.household import Account
 from duckets.models.portfolio import (
     Activity,
@@ -30,7 +30,7 @@ from duckets.services.transactions import (
 )
 from tests.importers.test_pipeline import _BUNDLE as _PIPELINE_BUNDLE
 from tests.importers.test_resolve_commit_undo import _dump, _statement
-from tests.quicken.synth import build_quicken, split_purchase
+from tests.quicken.synth import SAccount, STxn, SynthQuicken, build_quicken, split_purchase
 from tests.quicken.test_importer import _READ_AT, _by_ref
 
 
@@ -556,3 +556,86 @@ def test_undo_change_on_reused_id_conflicts(session, imported):
     with pytest.raises(UndoConflicts):
         undo_import(session, run.id)
     assert _dump(session) == before
+
+
+@pytest.mark.parametrize("later_import", [False, True], ids=["manual", "later-import"])
+def test_undo_does_not_relink_source_record_to_reused_activity_id(session, tmp_path, later_import):
+    day = date(2025, 1, 2)
+    statement = _statement(
+        tmp_path,
+        SynthQuicken(
+            accounts=(SAccount("checking", "Synthetic Checking", type_name="CHECKING"),),
+            transactions=(STxn("deposit", "checking", 1, day, 20),),
+        ),
+    )
+    _apply(session, statement)
+    row = _by_ref(session, Activity)["deposit"]
+    row_id, account_id = row.id, row.account_id
+    fields = {
+        name: getattr(row, name)
+        for name in (
+            "date",
+            "activity_type",
+            "subtype",
+            "amount",
+            "fee",
+            "payee",
+            "quantity",
+            "unit_price",
+            "acquired",
+            "security_id",
+        )
+    }
+    update_transaction(session, row_id, {"payee": "Local Market"})
+    run = _apply(session, _change(statement, "deposit", payee="Source Market"))
+    delete_transaction(session, row_id)
+
+    if later_import:
+        (draft,) = statement.transactions
+        later = _apply(session, replace(statement, transactions=(replace(draft, ref="other"),)))
+        assert _by_ref(session, Activity)["other"].id == row_id
+    else:
+        manual = Activity(account_id=account_id, source="manual", **fields)
+        session.add(manual)
+        session.flush()
+        assert manual.id == row_id
+        update_transaction(session, manual.id, {"lines": [], "tags": []})
+
+    before = _dump(session)
+    if later_import:
+        with pytest.raises(UndoBlocked) as failed:
+            undo_import(session, run.id)
+        assert failed.value.later_run_id == later.id
+    else:
+        with pytest.raises(UndoConflicts):
+            undo_import(session, run.id)
+    assert _dump(session) == before
+    record = _by_ref(session, SourceTransaction)["deposit"]
+    assert (record.state, record.activity_id) == ("deleted", None)
+
+
+def test_undo_skips_changed_line_with_reused_id_when_lines_were_edited(session, tmp_path):
+    statement = _statement(tmp_path, split_purchase())
+    _apply(session, statement)
+    (draft,) = statement.transactions
+    changed_lines = (draft.lines[0], replace(draft.lines[1], amount=Decimal(-30)))
+    run = _apply(session, _change(statement, draft.ref, lines=changed_lines))
+    purchase = _by_ref(session, Activity)[draft.ref]
+    original_id = session.scalar(
+        select(ActivityLine.id).filter_by(activity_id=purchase.id, sequence=1)
+    )
+    edited = update_transaction(
+        session,
+        purchase.id,
+        {"lines": [{"category_id": None, "amount": Decimal(-100), "is_transfer": False}]},
+    )
+    manual = _manual_replacement(session, purchase.account_id)
+    replacement = update_transaction(
+        session,
+        manual.id,
+        {"lines": [{"category_id": None, "amount": Decimal(20), "is_transfer": False}]},
+    )
+    assert session.get(ActivityLine, original_id).activity_id == manual.id
+    undo_import(session, run.id)
+    assert update_transaction(session, purchase.id, {}).lines == edited.lines
+    assert update_transaction(session, manual.id, {}).lines == replacement.lines
