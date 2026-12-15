@@ -41,6 +41,7 @@ from tests.quicken.test_importer import _BUNDLE, _READ_AT, _by_ref, _import, _re
 
 _EDGE = replace(
     _BUNDLE,
+    accounts=(replace(_BUNDLE.accounts[0], currency="CAD"), _BUNDLE.accounts[1]),
     quotes=(*_BUNDLE.quotes, replace(_BUNDLE.quotes[0], close=30)),
     lots=(*_BUNDLE.lots, replace(_BUNDLE.lots[0], guid="second")),
     transactions=tuple(
@@ -113,6 +114,10 @@ def test_statement_matches_what_the_importer_stores(session, tmp_path, spec, edi
     categories = _refs(session, Category)
     institutions = {i.id: i.name for i in session.scalars(select(Institution))}
     sources = _by_ref(session, AccountSource)
+    # The importer does not persist these source-only account fields.
+    assert Counter(
+        (a.ref, a.currency, a.balance, a.balance_date) for a in result.accounts
+    ) == Counter((a.guid, a.currency, None, None) for a in data.accounts)
     assert Counter(
         (
             a.ref,
@@ -189,7 +194,15 @@ def test_statement_matches_what_the_importer_stores(session, tmp_path, spec, edi
 
 @pytest.mark.parametrize(
     ("number", "expected"),
-    [("12-3456", "3456"), ("1234", "1234"), ("123", None), ("", None), (None, None)],
+    [
+        ("12-3456", "3456"),
+        ("1234", "1234"),
+        ("12-34", "1234"),
+        ("ab-12", None),
+        ("123", None),
+        ("", None),
+        (None, None),
+    ],
 )
 def test_quicken_last_four(tmp_path, number, expected):
     data = _read(tmp_path, _BUNDLE)
@@ -218,7 +231,7 @@ def test_quicken_statement_is_full_coverage(tmp_path):
 
 
 def test_reader_needs_no_database():
-    data = QuickenData((), (), (), (), (), (), (), (), metadata_warnings=(("missing tags", 2),))
+    data = QuickenData((), (), (), (), (), (), (), (), metadata_warnings=(("missing tags", 1),))
     assert quicken_statement(data, date(2025, 3, 1)) == Statement(
-        "quicken", Coverage("full"), problems=(Problem("missing tags", 2),)
+        "quicken", Coverage("full"), problems=(Problem("missing tags", 1),)
     )
