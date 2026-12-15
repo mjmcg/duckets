@@ -1,5 +1,6 @@
-"""Read Quicken, refresh prices, and upload holdings snapshots."""
+"""Read Quicken, manage imports, refresh prices, and upload holdings snapshots."""
 
+import json
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -11,13 +12,21 @@ from starlette.concurrency import run_in_threadpool
 from duckets.api.deps import get_session, get_settings, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
-from duckets.importers.pipeline import read_quicken_now, refresh_prices_now
+from duckets.importers.pipeline import read_quicken_now, refresh_prices_now, undo_import_now
 from duckets.importers.snapshot import (
     SnapshotRefused,
     commit_snapshot,
     parse_snapshot,
     preview_snapshot,
     template_csv,
+)
+from duckets.importers.undo import (
+    ImportNotFound,
+    NotUndoable,
+    UndoBlocked,
+    UndoConflicts,
+    UndoFailed,
+    can_undo,
 )
 from duckets.models.portfolio import ImportRun
 from duckets.prices.service import price_status
@@ -113,27 +122,73 @@ async def upload_snapshot(
     return await run_in_threadpool(_snapshot_response, session, body, commit)
 
 
+def _import_fields(run: ImportRun) -> dict:
+    return {
+        "id": run.id,
+        "source": run.source,
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
+        "file_label": mask_numbers(run.file_label) if run.file_label is not None else None,
+        "added": run.added,
+        "changed": run.changed,
+        "removed": run.removed,
+        "status": run.status,
+    }
+
+
 @router.get("/imports")
 def list_imports(session: DbSession) -> JSONResponse:
     runs = session.scalars(select(ImportRun).order_by(ImportRun.id.desc()).limit(50))
+    return respond({"imports": [_import_fields(run) for run in runs]})
+
+
+@router.get("/imports/{import_run_id}")
+def get_import(import_run_id: int, session: DbSession) -> JSONResponse:
+    run = session.get(ImportRun, import_run_id)
+    if run is None:
+        return error_response(404, "not_found", "Import not found.")
     return respond(
         {
-            "imports": [
-                {
-                    "id": run.id,
-                    "source": run.source,
-                    "started_at": run.started_at,
-                    "finished_at": run.finished_at,
-                    "file_label": mask_numbers(run.file_label)
-                    if run.file_label is not None
-                    else None,
-                    "added": run.added,
-                    "changed": run.changed,
-                    "removed": run.removed,
-                    "status": run.status,
-                }
-                for run in runs
-            ]
+            **_import_fields(run),
+            "summary": json.loads(run.summary) if run.summary is not None else None,
+            "undoable": can_undo(session, run),
+        }
+    )
+
+
+@router.post("/imports/{import_run_id}/undo")
+def undo_import(import_run_id: int, request: Request, settings: AppSettings) -> JSONResponse:
+    try:
+        result = undo_import_now(settings, request.app.state.session_factory, import_run_id)
+    except ImportNotFound:
+        return error_response(404, "not_found", "Import not found.")
+    except NotUndoable:
+        return error_response(409, "not_undoable", "This import can't be undone.")
+    except UndoConflicts:
+        return error_response(
+            409,
+            "undo_conflicts",
+            "Records changed since this import, so it can't be undone.",
+        )
+    except UndoFailed:
+        return error_response(500, "undo_failed", "The undo failed; nothing was changed.")
+    except UndoBlocked as error:
+        response = error_response(
+            409,
+            "undo_blocked",
+            f"Import {error.later_run_id} changed the same records; undo it first.",
+        )
+        body = json.loads(response.body)
+        body["error"]["later_run_id"] = error.later_run_id
+        return respond(body, status=response.status_code)
+    if result.import_run_id is None:
+        return error_response(409, "import_running", result.message)
+    return respond(
+        {
+            "ok": result.ok,
+            "message": mask_numbers(result.message),
+            "engine_run_id": result.engine_run_id,
+            "import_run_id": result.import_run_id,
         }
     )
 

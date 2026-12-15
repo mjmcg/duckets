@@ -186,10 +186,10 @@ def test_failed_read_changes_nothing(configured, factory, bundle, tmp_path):
 
 
 def test_failed_import_keeps_only_its_run(configured, factory, monkeypatch):
-    def boom(data):
+    def boom(*_args):
         raise ValueError("Synthetic private text")
 
-    monkeypatch.setattr(importer.mapping, "map_transactions", boom)
+    monkeypatch.setattr(importer.commit_stage, "_activities", boom)
 
     result = read_quicken_now(configured, factory, today=TODAY)
 
@@ -318,3 +318,38 @@ def test_refresh_prices_now_commits(configured, factory):
     assert result.fetched >= 1
     with factory() as session:
         assert Decimal("13") in session.scalars(select(Price.close)).all()
+
+
+def test_undo_import_now_runs_the_engine(settings, factory, tmp_path):
+    from tests.quicken.test_importer import _import
+
+    with factory.begin() as session:
+        run = _import(session, tmp_path)
+        assert run.status == "ok"
+        run_id = run.id
+    result = pipeline.undo_import_now(settings, factory, run_id, today=TODAY)
+    assert result.ok and result.import_run_id == run_id and result.engine_run_id is not None
+    assert result.message.startswith(f"Undid import {run_id}: ")
+    with factory() as session:
+        assert session.get(ImportRun, run_id).status == "undone"
+        assert session.get(EngineRun, result.engine_run_id).status == "ok"
+
+
+def test_undo_import_now_busy(settings, factory):
+    with pipeline.READ_LOCK:
+        result = pipeline.undo_import_now(settings, factory, 1, today=TODAY)
+    assert result == pipeline.ReadResult(None, None, 0, "A Quicken read is already running.", False)
+
+
+def test_undo_after_engine_run(configured, factory):
+    read = read_quicken_now(configured, factory, today=TODAY)
+    assert read.ok
+    result = pipeline.undo_import_now(configured, factory, read.import_run_id, today=TODAY)
+    assert result.ok and result.engine_run_id != read.engine_run_id
+    with factory() as session:
+        assert session.get(EngineRun, result.engine_run_id).status == "ok"
+        assert session.get(EngineRun, read.engine_run_id).status == "ok"
+        assert session.scalars(select(Account)).all() == []
+        assert session.scalars(select(Security)).all() == []
+        assert session.scalars(select(ReconciliationRow)).all() == []
+        assert session.execute(text("PRAGMA foreign_key_check")).all() == []

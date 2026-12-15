@@ -235,3 +235,21 @@ def test_reader_needs_no_database():
     assert quicken_statement(data, date(2025, 3, 1)) == Statement(
         "quicken", Coverage("full"), problems=(Problem("missing tags", 1),)
     )
+
+
+def test_quicken_empty_institution_is_none(tmp_path):
+    data = _read(tmp_path, _BUNDLE)
+    empty = replace(data.accounts[0], institution="")
+    statement = quicken_statement(
+        replace(data, accounts=(empty, *data.accounts[1:])), _READ_AT.date()
+    )
+    assert statement.accounts[0].institution is None
+
+
+def test_quicken_last_four_ignores_non_ascii_digits(tmp_path):
+    data = _read(tmp_path, _BUNDLE)
+    mixed = replace(data.accounts[0], account_number="12-34\u0665")
+    statement = quicken_statement(
+        replace(data, accounts=(mixed, *data.accounts[1:])), _READ_AT.date()
+    )
+    assert statement.accounts[0].last_four == "1234"

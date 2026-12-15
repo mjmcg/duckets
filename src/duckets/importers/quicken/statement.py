@@ -26,7 +26,7 @@ _ZERO = Decimal(0)
 
 
 def _last_four(number: str | None) -> str | None:
-    digits = "".join(c for c in number or "" if c.isdigit())
+    digits = "".join(c for c in number or "" if c.isascii() and c.isdigit())
     return digits[-4:] if len(digits) >= 4 else None
 
 
@@ -173,7 +173,7 @@ def quicken_statement(data: QuickenData, as_of: date) -> Statement:
                 account_type=proposal.account_type,
                 currency=record.currency,
                 closed=record.closed,
-                institution=record.institution,
+                institution=record.institution or None,
                 account_number=record.account_number,
                 last_four=_last_four(record.account_number),
                 tracking_mode=proposal.tracking_mode,

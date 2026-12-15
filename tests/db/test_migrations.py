@@ -246,3 +246,61 @@ def test_0008_up_and_down(settings):
             assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
     finally:
         engine.dispose()
+
+
+def test_0009_up_and_down(settings):
+    from alembic import command
+
+    from duckets.db import make_engine
+    from duckets.db.engine import alembic_config
+
+    engine = make_engine(settings)
+    cfg = alembic_config()
+    try:
+        with engine.connect() as conn:
+            cfg.attributes["connection"] = conn
+            with conn.begin():
+                command.upgrade(cfg, "0008")
+                conn.exec_driver_sql(
+                    "INSERT INTO import_run "
+                    "(id, source, started_at, added, changed, removed, status) "
+                    "VALUES (1, 'quicken', '2025-01-02', 0, 0, 0, 'ok')"
+                )
+                conn.exec_driver_sql(
+                    "INSERT INTO engine_run (started_at, as_of, status, import_run_id) "
+                    "VALUES ('2025-01-02', '2025-01-02', 'ok', 1)"
+                )
+            migrate(engine)
+            driver = conn.connection.driver_connection
+            driver.execute("PRAGMA foreign_keys=OFF")
+            try:
+                with conn.begin():
+                    assert "import_change" in inspect(conn).get_table_names()
+                    assert conn.exec_driver_sql("SELECT undoable FROM import_run").scalar_one() == 0
+                    indexes = inspect(conn).get_indexes("import_change")
+                    assert ["table", "row_key"] in [index["column_names"] for index in indexes]
+                    assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+                    assert conn.exec_driver_sql("SELECT import_run_id FROM engine_run").all() == [
+                        (1,)
+                    ]
+                    conn.exec_driver_sql("UPDATE import_run SET status = 'undone'")
+                    conn.exec_driver_sql(
+                        'INSERT INTO import_change (import_run_id, "table", row_key, action) '
+                        "VALUES (1, 'activity', '{\"id\": 1}', 'add')"
+                    )
+                    command.downgrade(cfg, "0008")
+                    assert "import_change" not in inspect(conn).get_table_names()
+                    assert "undoable" not in {
+                        c["name"] for c in inspect(conn).get_columns("import_run")
+                    }
+                    assert (
+                        conn.exec_driver_sql("SELECT status FROM import_run").scalar_one() == "ok"
+                    )
+                    assert conn.exec_driver_sql("SELECT import_run_id FROM engine_run").all() == [
+                        (1,)
+                    ]
+                    assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+            finally:
+                driver.execute("PRAGMA foreign_keys=ON")
+    finally:
+        engine.dispose()
