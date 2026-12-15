@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     String,
+    Text,
     UniqueConstraint,
     false,
     func,
@@ -28,6 +29,7 @@ ACTIVITY_TYPES = (
     "return_of_capital", "capital_gain", "short_sell", "buy_to_cover",
 )  # fmt: skip
 LOT_ORIGINS = ("quicken", "snapshot", "engine")
+TAG_ORIGINS = ("quicken", "duckets")
 IMPORT_STATUSES = ("running", "ok", "failed")
 
 
@@ -82,8 +84,45 @@ class Activity(Provenance, Timestamps, Base):
     fee: Mapped[Decimal | None] = mapped_column(Money)
     transfer_pair_id: Mapped[int | None] = mapped_column(ForeignKey("activity.id"))
     memo: Mapped[str | None]
+    payee: Mapped[str | None] = mapped_column(Text)
     is_placeholder: Mapped[bool] = mapped_column(default=False, server_default=false())
     acquired: Mapped[date | None]
+
+
+class Category(Provenance, Base):
+    __tablename__ = "category"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("category.id"))
+
+
+class ActivityLine(Base):
+    __tablename__ = "activity_line"
+    __table_args__ = (UniqueConstraint("activity_id", "sequence"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    activity_id: Mapped[int] = mapped_column(ForeignKey("activity.id"))
+    sequence: Mapped[int]
+    category_id: Mapped[int | None] = mapped_column(ForeignKey("category.id"))
+    amount: Mapped[Decimal | None] = mapped_column(Money)
+    is_transfer: Mapped[bool]
+
+
+class Tag(Base):
+    __tablename__ = "tag"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100, collation="NOCASE"), unique=True)
+
+
+class ActivityTag(Base):
+    __tablename__ = "activity_tag"
+    __table_args__ = (CheckConstraint(_in("origin", TAG_ORIGINS), name="origin"),)
+
+    activity_id: Mapped[int] = mapped_column(ForeignKey("activity.id"), primary_key=True)
+    tag_id: Mapped[int] = mapped_column(ForeignKey("tag.id"), primary_key=True)
+    origin: Mapped[str] = mapped_column(String(16), primary_key=True)
 
 
 class LotAssignment(Base):

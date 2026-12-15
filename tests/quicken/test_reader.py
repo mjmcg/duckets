@@ -335,6 +335,7 @@ def test_entity_numbers_not_hardcoded(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_read_quicken_fields(tmp_path: Path) -> None:
     from duckets.importers.quicken.reader import (
         QAccount,
+        QEntry,
         QLot,
         QLotAssignment,
         QPosition,
@@ -543,6 +544,14 @@ def test_read_quicken_fields(tmp_path: Path) -> None:
         ),  # fmt: skip
         lots=(QLot(1, "l1", 1, day, Decimal("2"), Decimal("51"), Decimal("1"), Decimal("25.5")),),
         lot_assignments=(QLotAssignment("la1", 1, 2, Decimal("1")),),
+        entries=(
+            QEntry(1, 0, Decimal("-51"), None, False, ()),
+            QEntry(2, 0, Decimal("30"), None, False, ()),
+            QEntry(3, 0, Decimal("-10"), None, True, ()),
+            QEntry(4, 0, Decimal("10"), None, True, ()),
+            QEntry(5, -1, None, None, True, ()),
+            QEntry(5, 0, Decimal("5"), None, True, ()),
+        ),
     )
     assert data.accounts[0].closed is True
     assert data.accounts[1].closed is False
@@ -842,3 +851,134 @@ def test_duplicate_entry_ids_do_not_duplicate_transactions(tmp_path: Path) -> No
         ("in", 1),
         ("unrelated", None),
     ]
+
+
+def _read_split_purchase(tmp_path, edit=None):
+    from duckets.importers.quicken.reader import open_readonly, read_quicken
+
+    bundle = build_quicken(tmp_path, synth.split_purchase())
+    if edit is not None:
+        with closing(sqlite3.connect(bundle / "data")) as conn, conn:
+            edit(conn)
+    with closing(open_readonly(bundle / "data")) as conn:
+        return read_quicken(conn)
+
+
+def test_reads_payee_lines_categories_tags(tmp_path):
+    data = _read_split_purchase(tmp_path)
+    (txn,) = data.transactions
+    assert txn.payee == "Corner Market"
+    food, groceries = data.categories
+    assert (food.name, groceries.name, groceries.parent_pk) == ("Food", "Groceries", food.pk)
+    assert [(e.txn_pk, e.sequence, e.amount, e.category_pk) for e in data.entries] == [
+        (txn.pk, 0, Decimal("-60.00"), groceries.pk),
+        (txn.pk, 1, Decimal("-40.00"), food.pk),
+    ]
+    assert [tag.name for tag in data.tags] == ["Vacation", "Reimbursable"]
+
+
+def test_tag_table_found_by_entity_number(tmp_path):
+    def add_decoy(conn):
+        conn.execute("INSERT INTO ZTAG (Z_PK, ZNAME) VALUES (9, 'Decoy')")
+        conn.execute('INSERT INTO "Z_15USERTAGS" VALUES (1, 9)')
+
+    data = _read_split_purchase(tmp_path, add_decoy)
+    vacation, reimbursable = data.tags
+    assert (vacation.name, reimbursable.name) == ("Vacation", "Reimbursable")
+    assert [entry.tag_pks for entry in data.entries] == [
+        (vacation.pk,),
+        (vacation.pk, reimbursable.pk),
+    ]
+
+
+def test_tag_join_quotes_discovered_identifiers(tmp_path):
+    from duckets.importers.quicken.reader import open_readonly, read_quicken
+
+    queries: list[str] = []
+    bundle = build_quicken(tmp_path, synth.split_purchase())
+    with closing(open_readonly(bundle / "data")) as conn:
+        conn.set_trace_callback(queries.append)
+        read_quicken(conn)
+
+    entry, tag = synth._ENT["CashFlowTransactionEntry"], synth._ENT["UserTag"]
+    table = f'"Z_{entry}USERTAGS"'
+    assert f"PRAGMA table_info({table})" in queries
+    (join,) = [query for query in queries if f"LEFT JOIN {table} AS link" in query]
+    assert f'link."Z_{entry}CASHFLOWTRANSACTIONENTRIES"' in join
+    assert f'link."Z_{tag}USERTAGS"' in join
+
+
+@pytest.mark.parametrize("shape", ["missing", "two-tag-columns", "extra-column"])
+def test_no_tag_table(tmp_path, shape):
+    from duckets.importers.quicken.mapping import map_transactions
+
+    def remove_join(conn):
+        ent = conn.execute(
+            "SELECT Z_ENT FROM Z_PRIMARYKEY WHERE Z_NAME = 'CashFlowTransactionEntry'"
+        ).fetchone()[0]
+        conn.execute(f'DROP TABLE "Z_{ent}USERTAGS"')
+        if shape != "missing":
+            extra_column = "Z_801USERTAGS" if shape == "two-tag-columns" else "OTHER"
+            conn.execute(
+                f'CREATE TABLE "Z_{ent}USERTAGS" ("Z_{ent}CASHFLOWTRANSACTIONENTRIES" INTEGER, '
+                f'"Z_800USERTAGS" INTEGER, "{extra_column}" INTEGER)'
+            )
+            conn.execute(f'INSERT INTO "Z_{ent}USERTAGS" VALUES (1, 3, 0)')
+
+    data = _read_split_purchase(tmp_path, remove_join)
+    assert data.tags == () and all(entry.tag_pks == () for entry in data.entries)
+    assert data.transactions[0].payee == "Corner Market"
+    assert [category.name for category in data.categories] == ["Food", "Groceries"]
+    assert "tags not found in this file (1)" in map_transactions(data)[1]
+
+
+def test_deleted_payee_and_category_ignored(tmp_path):
+    from duckets.importers.quicken.mapping import map_transactions
+
+    def delete_rows(conn):
+        conn.execute("UPDATE ZUSERPAYEE SET ZDELETIONCOUNT = 1")
+        conn.execute("UPDATE ZTAG SET ZDELETIONCOUNT = 1 WHERE ZGUID = 'groceries'")
+        conn.execute("UPDATE ZTAG SET ZDELETIONCOUNT = 1 WHERE ZNAME = 'Vacation'")
+
+    data = _read_split_purchase(tmp_path, delete_rows)
+    assert data.transactions[0].payee is None
+    assert [category.name for category in data.categories] == ["Food"]
+    assert [tag.name for tag in data.tags] == ["Reimbursable"]
+    assert data.entries[0].category_pk is None
+    assert "lines with a deleted category left uncategorized (1)" in map_transactions(data)[1]
+
+
+def test_split_metadata_does_not_read_scheduled_transactions(tmp_path):
+    from dataclasses import replace
+
+    from duckets.importers.quicken.reader import open_readonly, read_quicken
+
+    spec = synth.split_purchase()
+    (txn,) = spec.transactions
+    scheduled = replace(
+        txn,
+        guid="scheduled",
+        scheduled=True,
+        lines=(synth.SLine(Decimal("-20.00"), "not-read", ("Not Read Tag",)),),
+    )
+    bundle = build_quicken(
+        tmp_path,
+        replace(
+            spec,
+            transactions=(txn, scheduled),
+            categories=(*spec.categories, synth.SCategory("not-read", "Not Read Category")),
+        ),
+    )
+    with closing(open_readonly(bundle / "data")) as conn:
+        data = read_quicken(conn)
+    assert len(data.entries) == 2
+    assert [category.name for category in data.categories] == ["Food", "Groceries"]
+    assert [tag.name for tag in data.tags] == ["Vacation", "Reimbursable"]
+
+
+def test_split_metadata_names_are_hidden_from_reader_repr(tmp_path):
+    representation = repr(_read_split_purchase(tmp_path))
+    for private_name in ("Corner Market", "Food", "Groceries", "Vacation", "Reimbursable"):
+        assert private_name not in representation
+    # Confirm the test actually read metadata rather than passing on an empty result.
+    assert "QCategory(" in representation and "QTag(" in representation

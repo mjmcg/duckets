@@ -202,3 +202,47 @@ def test_0007_copies_names(settings):
                 driver.execute("PRAGMA foreign_keys=ON")
     finally:
         engine.dispose()
+
+
+def test_0008_up_and_down(settings):
+    from alembic import command
+
+    from duckets.db import make_engine
+    from duckets.db.engine import alembic_config
+
+    engine = make_engine(settings)
+    cfg = alembic_config()
+    try:
+        with engine.begin() as conn:
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, "0007")
+            conn.exec_driver_sql(
+                "INSERT INTO account (id, name, imported_name, account_type, is_closed, "
+                "is_included, tracking_mode, source, created_at, updated_at) VALUES "
+                "(1, 'Example', 'Example', 'CHECKING', 0, 1, 'transactions', 'manual', "
+                "'2025-01-02', '2025-01-02')"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO activity (id, account_id, date, activity_type, source, created_at, "
+                "updated_at) VALUES (1, 1, '2025-01-02', 'deposit', 'manual', "
+                "'2025-01-02', '2025-01-02')"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO lot_assignment (activity_id, lot_activity_id, quantity) "
+                "VALUES (1, 1, '1')"
+            )
+            tables = {"category", "activity_line", "tag", "activity_tag"}
+            command.upgrade(cfg, "0008")
+            assert tables <= set(inspect(conn).get_table_names())
+            payee = next(c for c in inspect(conn).get_columns("activity") if c["name"] == "payee")
+            assert payee["nullable"]
+            assert conn.exec_driver_sql("SELECT id, payee FROM activity").all() == [(1, None)]
+
+            command.downgrade(cfg, "0007")
+            assert tables.isdisjoint(inspect(conn).get_table_names())
+            assert "payee" not in {c["name"] for c in inspect(conn).get_columns("activity")}
+            assert conn.exec_driver_sql("SELECT id FROM activity").all() == [(1,)]
+            assert conn.exec_driver_sql("SELECT activity_id FROM lot_assignment").all() == [(1,)]
+            assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+    finally:
+        engine.dispose()

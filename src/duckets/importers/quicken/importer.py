@@ -16,6 +16,9 @@ from duckets.importers.denylist import add_account_numbers
 from duckets.models.household import Account, AccountSource, Bucket, Institution
 from duckets.models.portfolio import (
     Activity,
+    ActivityLine,
+    ActivityTag,
+    Category,
     HoldingSnapshot,
     ImportRun,
     Lot,
@@ -23,6 +26,7 @@ from duckets.models.portfolio import (
     PositionMethod,
     Price,
     Security,
+    Tag,
 )
 
 from . import mapping
@@ -273,15 +277,105 @@ def _prices(
     session.flush()
 
 
+def _categories(session: Session, data: QuickenData) -> dict[str, int]:
+    existing = _by_ref(session, Category)
+    categories: dict[int, Category] = {}
+    for record in data.categories:
+        row = existing.get(record.guid)
+        if row is None:
+            row = Category(source=_SOURCE, source_ref=record.guid, name=record.name)
+            session.add(row)
+        else:
+            row.name = record.name
+        categories[record.pk] = row
+    session.flush()
+    for record in data.categories:
+        parent = categories.get(record.parent_pk) if record.parent_pk is not None else None
+        categories[record.pk].parent_id = parent.id if parent is not None else None
+    return {record.guid: categories[record.pk].id for record in data.categories}
+
+
+def _tags(session: Session, drafts: list[mapping.ActivityDraft]) -> dict[str, Tag]:
+    names: dict[str, str] = {}
+    for draft in drafts:
+        for name in draft.tags:
+            names.setdefault(name.casefold(), name)
+    if not names:
+        return {}
+    tags: dict[str, Tag] = {}
+    for row in session.scalars(select(Tag).order_by(Tag.id)):
+        tags.setdefault(row.name.casefold(), row)
+    for key, name in names.items():
+        if key not in tags:
+            row = tags[key] = Tag(name=name)
+            session.add(row)
+    session.flush()
+    return tags
+
+
+def _activity_metadata(
+    session: Session,
+    drafts: list[mapping.ActivityDraft],
+    activities: dict[str, Activity],
+    category_ids: dict[str, int],
+) -> set[str]:
+    tags = _tags(session, drafts)
+    lines_by_activity: dict[int, dict[int, ActivityLine]] = defaultdict(dict)
+    for line in session.scalars(
+        select(ActivityLine).join(Activity).where(Activity.source == _SOURCE)
+    ):
+        lines_by_activity[line.activity_id][line.sequence] = line
+    tags_by_activity: dict[int, dict[int, ActivityTag]] = defaultdict(dict)
+    for link in session.scalars(
+        select(ActivityTag)
+        .join(Activity)
+        .where(Activity.source == _SOURCE, ActivityTag.origin == _SOURCE)
+    ):
+        tags_by_activity[link.activity_id][link.tag_id] = link
+
+    changed: set[str] = set()
+    for draft in drafts:
+        activity_id = activities[draft.guid].id
+        existing_lines = lines_by_activity.get(activity_id, {})
+        for line in draft.lines:
+            values = {
+                "category_id": category_ids[line.category_guid] if line.category_guid else None,
+                "amount": line.amount,
+                "is_transfer": line.is_transfer,
+            }
+            row = existing_lines.pop(line.sequence, None)
+            if row is None:
+                session.add(ActivityLine(activity_id=activity_id, sequence=line.sequence, **values))
+                changed.add(draft.guid)
+            elif _refresh(row, **values):
+                changed.add(draft.guid)
+        for row in existing_lines.values():
+            session.delete(row)
+            changed.add(draft.guid)
+
+        existing_tags = tags_by_activity.get(activity_id, {})
+        tag_ids = {tags[name.casefold()].id for name in draft.tags}
+        for tag_id in sorted(tag_ids - existing_tags.keys()):
+            session.add(ActivityTag(activity_id=activity_id, tag_id=tag_id, origin=_SOURCE))
+            changed.add(draft.guid)
+        for tag_id in existing_tags.keys() - tag_ids:
+            session.delete(existing_tags[tag_id])
+            changed.add(draft.guid)
+    return changed
+
+
 def _activities(
     session: Session,
     drafts: list[mapping.ActivityDraft],
     account_ids: dict[str | None, int],
     security_ids: dict[str | None, int],
+    category_ids: dict[str, int],
     counts: _Removals,
 ) -> tuple[dict[str, Activity], list[Activity]]:
     existing = _by_ref(session, Activity)
     activities = {}
+    added: set[str] = set()
+    changed: set[str] = set()
     for draft in drafts:
         values = {
             "account_id": account_ids[draft.account_guid],
@@ -298,16 +392,20 @@ def _activities(
             "acquired": draft.acquired,
             "is_placeholder": draft.is_placeholder,
             "memo": None,
+            "payee": draft.payee,
         }
         row = existing.pop(draft.guid, None)
         if row is None:
             row = Activity(source=_SOURCE, source_ref=draft.guid, **values)
             session.add(row)
-            counts.added += 1
-        else:
-            counts.changed += _refresh(row, **values)
+            added.add(draft.guid)
+        elif _refresh(row, **values):
+            changed.add(draft.guid)
         activities[draft.guid] = row
     session.flush()
+    changed.update(_activity_metadata(session, drafts, activities, category_ids))
+    counts.added += len(added)
+    counts.changed += len(changed - added)
     return activities, list(existing.values())
 
 
@@ -395,6 +493,8 @@ def _lots(
 
 def _remove_activities(session: Session, activities: list[Activity]) -> None:
     for ids in batched((row.id for row in activities), _BATCH_SIZE):
+        session.execute(delete(ActivityLine).where(ActivityLine.activity_id.in_(ids)))
+        session.execute(delete(ActivityTag).where(ActivityTag.activity_id.in_(ids)))
         session.execute(
             delete(LotAssignment).where(
                 or_(LotAssignment.activity_id.in_(ids), LotAssignment.lot_activity_id.in_(ids))
@@ -455,8 +555,9 @@ def _store(session: Session, data: QuickenData, read_at: datetime, summary: _Sum
     _prices(session, data, securities, read_at, summary.prices)
 
     drafts, summary.warnings = mapping.map_transactions(data)
+    category_ids = _categories(session, data)
     activities, removed_activities = _activities(
-        session, drafts, account_ids, security_ids, summary.activities
+        session, drafts, account_ids, security_ids, category_ids, summary.activities
     )
     summary.lot_assignments_dropped = _activity_links(session, drafts, activities)
     positions = {

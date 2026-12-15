@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, localcontext
 
-from .reader import QAccount, QLotAssignment, QTransaction, QuickenData, qdec
+from .reader import QAccount, QEntry, QLotAssignment, QTransaction, QuickenData, qdec
 
 COST_BASIS_CODES = {0: "FIFO", 1: "FIFO"}
 SECURITY_TYPES = {3: "other", 4: "mutual_fund", 6: "other", 7: "stock"}
@@ -39,6 +39,14 @@ _HSA = re.compile(r"\bhsa\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
+class LineDraft:
+    sequence: int
+    category_guid: str | None = field(repr=False)
+    amount: Decimal | None = field(repr=False)
+    is_transfer: bool
+
+
+@dataclass(frozen=True)
 class ActivityDraft:
     guid: str = field(repr=False)
     account_guid: str = field(repr=False)
@@ -54,6 +62,9 @@ class ActivityDraft:
     transfer_partner: str | None = field(repr=False)
     is_placeholder: bool = field(repr=False)
     lot_assignments: tuple[tuple[str, Decimal], ...] = field(repr=False)
+    payee: str | None = field(default=None, repr=False)
+    lines: tuple[LineDraft, ...] = ()
+    tags: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -204,14 +215,29 @@ def map_transactions(data: QuickenData) -> tuple[list[ActivityDraft], list[str]]
     assignments: dict[int, list[QLotAssignment]] = defaultdict(list)
     for assignment in data.lot_assignments:
         assignments[assignment.dest_txn_pk].append(assignment)
+    entries: dict[int, list[QEntry]] = defaultdict(list)
+    for entry in data.entries:
+        entries[entry.txn_pk].append(entry)
+    category_guids = {category.pk: category.guid for category in data.categories}
+    tag_names = {tag.pk: tag.name for tag in data.tags}
 
     drafts = []
-    warnings: Counter[str] = Counter()
+    warnings: Counter[str] = Counter(dict(data.metadata_warnings))
     for txn in data.transactions:
         if txn.day is None:
             warnings["transactions without a date skipped"] += 1
             continue
         security_pk = positions.get(txn.position_pk) if txn.position_pk is not None else None
+        lines = []
+        tags: dict[str, str] = {}
+        for sequence, entry in enumerate(entries.get(txn.pk, ())):
+            category_guid = (
+                category_guids[entry.category_pk] if entry.category_pk is not None else None
+            )
+            lines.append(LineDraft(sequence, category_guid, entry.amount, entry.is_transfer))
+            for tag_pk in entry.tag_pks:
+                name = tag_names[tag_pk]
+                tags.setdefault(name.casefold(), name)
         draft = ActivityDraft(
             guid=txn.guid,
             account_guid=accounts[txn.account_pk],
@@ -227,6 +253,9 @@ def map_transactions(data: QuickenData) -> tuple[list[ActivityDraft], list[str]]
             transfer_partner=None,
             is_placeholder="laceholder" in (txn.note or "").lower(),
             lot_assignments=(),
+            payee=txn.payee if txn.payee and txn.payee.strip() else None,
+            lines=tuple(lines),
+            tags=tuple(tags[key] for key in sorted(tags)),
         )
         ratio = txn.ratio
         if txn.ztype == 23 and ratio is None and security_pk is not None:
