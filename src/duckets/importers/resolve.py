@@ -126,7 +126,7 @@ def _transactions(
     exceptions: list[int],
 ) -> Iterator[PlannedChange]:
     # Commit also uses the shared mapping functions above.
-    from .commit import _source_changed, _source_records, source_values
+    from .commit import _source_changed, _source_records, merge_window_values, source_values
 
     full = statement.coverage.kind == "full"
     existing = _source_records(session, statement.source)
@@ -137,10 +137,13 @@ def _transactions(
         elif record.state in {"deleted", "held"}:
             exceptions.append(record.id)
             yield PlannedChange("exception", draft.ref, "add")
-        elif record.state == "linked" and _source_changed(
-            record, draft.account_ref, source_values(draft), full=full
-        ):
-            yield PlannedChange("transaction", draft.ref, "change")
+        elif record.state == "linked":
+            before = json.loads(record.values)
+            values = source_values(draft)
+            if not full:
+                values = merge_window_values(before, values)
+            if record.account_ref != draft.account_ref or _source_changed(before, values):
+                yield PlannedChange("transaction", draft.ref, "change")
     if full:
         for ref, edited in session.execute(
             select(SourceTransaction.source_ref, Activity.edited_fields)

@@ -374,7 +374,9 @@ def test_0010_up_and_down(settings):
                 ("[]",),
             ]
             assert conn.exec_driver_sql("SELECT undoable FROM import_run").scalar_one() == 0
+            conn.exec_driver_sql("UPDATE import_run SET undoable = 1")
             command.downgrade(cfg, "0009")
+            assert conn.exec_driver_sql("SELECT undoable FROM import_run").scalar_one() == 0
             assert "source_transaction" not in inspect(conn).get_table_names()
             assert "edited_fields" not in {
                 col["name"] for col in inspect(conn).get_columns("activity")

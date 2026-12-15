@@ -11,17 +11,25 @@ from duckets.importers.commit import commit, source_values
 from duckets.importers.pipeline import read_quicken_now
 from duckets.importers.resolve import Choices, PlannedChange, resolve
 from duckets.importers.statement import Coverage
-from duckets.importers.undo import undo_import
+from duckets.importers.undo import UndoConflicts, edited_lost, undo_import
 from duckets.models.household import Account
-from duckets.models.portfolio import Activity, ActivityTag, LotAssignment, SourceTransaction, Tag
+from duckets.models.portfolio import (
+    Activity,
+    ActivityLine,
+    ActivityTag,
+    LotAssignment,
+    SourceTransaction,
+    Tag,
+)
 from duckets.services.transactions import (
     answer_exception,
     clear_ignored,
     delete_transaction,
+    revert_transaction,
     update_transaction,
 )
 from tests.importers.test_pipeline import _BUNDLE as _PIPELINE_BUNDLE
-from tests.importers.test_resolve_commit_undo import _statement
+from tests.importers.test_resolve_commit_undo import _dump, _statement
 from tests.quicken.synth import build_quicken, split_purchase
 from tests.quicken.test_importer import _READ_AT, _by_ref
 
@@ -360,3 +368,191 @@ def test_identical_reread_plans_nothing(session, tmp_path):
     assert resolve(session, same).changes == ()
     run = _apply(session, same)
     assert run.changed == 0 and record.values == before
+
+
+def _window(statement, ref, **changes):
+    draft = next(draft for draft in statement.transactions if draft.ref == ref)
+    return replace(
+        statement, coverage=Coverage("window"), transactions=(replace(draft, **changes),)
+    )
+
+
+def test_window_without_lines_keeps_record_lines(session, tmp_path):
+    statement = _statement(tmp_path, split_purchase())
+    _apply(session, statement)
+    record = _by_ref(session, SourceTransaction)["purchase"]
+    before = json.loads(record.values)
+    _apply(session, _window(statement, "purchase", amount=Decimal(-120), lines=(), tags=()))
+    stored = json.loads(record.values)
+    assert stored["amount"] == "-120"
+    assert stored["lines"] == before["lines"]
+    assert stored["tags"] == ["Reimbursable", "Vacation"]
+    row = revert_transaction(session, record.activity_id)
+    assert [line.amount for line in row.lines] == [Decimal(-60), Decimal(-40)]
+    assert set(row.tags) == {"Reimbursable", "Vacation"}
+
+
+def test_window_line_overrides_by_sequence(session, tmp_path):
+    statement = _statement(tmp_path, split_purchase())
+    _apply(session, statement)
+    (draft,) = statement.transactions
+    change = replace(draft.lines[0], amount=Decimal("-80.00"))
+    _apply(session, _window(statement, draft.ref, lines=(change,), tags=("vacation",)))
+    record = _by_ref(session, SourceTransaction)[draft.ref]
+    stored = json.loads(record.values)
+    assert [(line["sequence"], line["amount"]) for line in stored["lines"]] == [
+        (0, "-80.00"),
+        (1, "-40"),
+    ]
+    assert stored["tags"] == ["Reimbursable", "vacation"]
+
+
+def test_window_omitting_lines_is_not_a_change(session, tmp_path):
+    statement = _statement(tmp_path, split_purchase())
+    _apply(session, statement)
+    (draft,) = statement.transactions
+    window = _window(statement, draft.ref, amount=Decimal(-120), lines=(), tags=())
+    _apply(session, window)
+    assert resolve(session, window).changes == ()
+    assert resolve(session, _window(statement, draft.ref, amount=Decimal(-120))).changes == ()
+
+
+def test_window_none_transfer_keeps_stored_ref(session, imported):
+    statement, _, records = imported
+    _apply(session, _window(statement, "out", amount=Decimal(-700), transfer_ref=None))
+    assert json.loads(records["out"].values)["transfer_ref"] == "in"
+
+
+def _revert_after_run(session, imported, **changes):
+    statement, activities, records = imported
+    row = activities["div"]
+    update_transaction(session, row.id, {"payee": "Local Market"})
+    run = _apply(session, _change(statement, "div", payee="New Market", **changes))
+    revert_transaction(session, row.id)
+    return row, records["div"], run
+
+
+def test_undo_after_revert_of_edit_made_before_run_conflicts(session, imported):
+    _, _, run = _revert_after_run(session, imported)
+    before = _dump(session)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert _dump(session) == before
+
+
+def test_undo_after_revert_with_logged_activity_conflicts(session, imported):
+    _, _, run = _revert_after_run(session, imported, amount=Decimal(40))
+    before = _dump(session)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert _dump(session) == before
+
+
+def test_undo_after_reedit_passes(session, imported):
+    row, record, run = _revert_after_run(session, imported)
+    update_transaction(session, row.id, {"payee": "Another Market"})
+    undo_import(session, run.id)
+    assert row.payee == "Another Market"
+    assert row.edited_fields == '["payee"]'
+    assert json.loads(record.values)["payee"] is None
+
+
+def test_undo_keeps_empty_edit_flags(session, imported):
+    statement, activities, _ = imported
+    row = activities["div"]
+    update_transaction(session, row.id, {"memo": "Local note"})
+    run = _apply(session, _change(statement, "div", amount=Decimal(40)))
+    revert_transaction(session, row.id)
+    undo_import(session, run.id)
+    assert row.amount == Decimal(10)
+    assert row.edited_fields == "[]"
+
+
+def test_full_read_links_to_kept_edited_partner(session, imported):
+    statement, activities, _ = imported
+    for ref in ("in", "buy"):
+        update_transaction(session, activities[ref].id, {"memo": "Keep"})
+    full = replace(
+        statement,
+        transactions=tuple(d for d in statement.transactions if d.ref not in {"in", "buy"}),
+    )
+    run = _apply(session, full)
+    assert (activities["out"].transfer_pair_id, activities["in"].transfer_pair_id) == (
+        activities["in"].id,
+        activities["out"].id,
+    )
+    assignment = session.scalar(select(LotAssignment))
+    assert (assignment.activity_id, assignment.lot_activity_id) == (
+        activities["sell"].id,
+        activities["buy"].id,
+    )
+    assert json.loads(run.summary).get("lot_assignments_dropped", 0) == 0
+
+
+def test_repointed_transfer_clears_old_partner(session, imported):
+    statement, activities, _ = imported
+    _apply(session, _window(statement, "out", transfer_ref="div"))
+    assert activities["out"].transfer_pair_id == activities["div"].id
+    assert activities["in"].transfer_pair_id is None
+
+
+def test_window_none_transfer_keeps_link(session, imported):
+    statement, activities, _ = imported
+    _apply(session, _window(statement, "out", transfer_ref=None))
+    assert activities["out"].transfer_pair_id == activities["in"].id
+    assert activities["in"].transfer_pair_id == activities["out"].id
+
+
+def _manual_replacement(session, account_id):
+    manual = Activity(
+        account_id=account_id,
+        date=date(2025, 1, 2),
+        activity_type="deposit",
+        amount=Decimal(20),
+        source="manual",
+    )
+    session.add(manual)
+    session.flush()
+    return manual
+
+
+def test_undo_skips_reused_activity_line_id(session, tmp_path):
+    statement = _statement(tmp_path, split_purchase())
+    _apply(session, statement)
+    (purchase,) = statement.transactions
+    purchase_id = _by_ref(session, Activity)["purchase"].id
+    update_transaction(
+        session,
+        purchase_id,
+        {"lines": [{"category_id": None, "amount": Decimal(-60), "is_transfer": False}]},
+    )
+    extra = replace(purchase, ref="extra", lines=purchase.lines[:1])
+    run = _apply(session, replace(statement, transactions=(purchase, extra)))
+    activities = _by_ref(session, Activity)
+    extra_row = activities["extra"]
+    extra_id, account_id = extra_row.id, extra_row.account_id
+    old_line_id = session.scalar(select(ActivityLine.id).filter_by(activity_id=extra_id))
+    delete_transaction(session, extra_id)
+    manual = _manual_replacement(session, account_id)
+    assert manual.id == extra_id
+    update_transaction(session, manual.id, {"memo": "Keep this"})
+    assert len(revert_transaction(session, purchase_id).lines) == 2
+    assert session.get(ActivityLine, old_line_id).activity_id == purchase_id
+    assert edited_lost(session, run) == 0
+    undo_import(session, run.id)
+    assert session.get(ActivityLine, old_line_id).activity_id == purchase_id
+    assert session.get(Activity, extra_id).memo == "Keep this"
+
+
+def test_undo_change_on_reused_id_conflicts(session, imported):
+    statement, activities, _ = imported
+    ref, row = max(activities.items(), key=lambda item: item[1].id)
+    run = _apply(session, _change(statement, ref, amount=Decimal(40)))
+    row_id, account_id = row.id, row.account_id
+    delete_transaction(session, row_id)
+    manual = _manual_replacement(session, account_id)
+    assert manual.id == row_id
+    before = _dump(session)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert _dump(session) == before

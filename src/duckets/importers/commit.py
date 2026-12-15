@@ -4,7 +4,7 @@ import json
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
 from itertools import batched
@@ -13,7 +13,7 @@ from pathlib import Path
 from sqlalchemy import Table, event, inspect, or_, select
 from sqlalchemy.orm import Session
 
-from duckets.db.base import utcnow
+from duckets.db.base import Base, utcnow
 from duckets.importers.denylist import add_account_numbers
 from duckets.models.household import Account, AccountSource, Bucket, Institution
 from duckets.models.portfolio import (
@@ -127,10 +127,24 @@ def _source_draft(record: SourceTransaction) -> StatementTransaction:
     return StatementTransaction(ref=record.source_ref, account_ref=record.account_ref, **values)
 
 
-def _source_changed(record: SourceTransaction, account_ref: str, values: dict, *, full: bool):
-    before = json.loads(record.values)
-    if record.account_ref != account_ref:
-        return True
+def merge_window_values(stored: dict, incoming: dict) -> dict:
+    lines = {line["sequence"]: line for line in (*stored["lines"], *incoming["lines"])}
+    tags = {tag.casefold(): tag for tag in (*stored["tags"], *incoming["tags"])}
+    incoming_lots = {ref for ref, _ in incoming["lot_assignments"]}
+    return incoming | {
+        "lines": [lines[seq] for seq in sorted(lines)],
+        "tags": [tags[name] for name in sorted(tags)],
+        "transfer_ref": (
+            stored["transfer_ref"] if incoming["transfer_ref"] is None else incoming["transfer_ref"]
+        ),
+        "lot_assignments": [
+            pair for pair in stored["lot_assignments"] if pair[0] not in incoming_lots
+        ]
+        + incoming["lot_assignments"],
+    }
+
+
+def _source_changed(before: dict, values: dict) -> bool:
     for key in values.keys() - {"tags", "lines", "lot_assignments"}:
         if key in _DECIMAL_FIELDS:
             if _decimal(before[key]) != _decimal(values[key]):
@@ -144,12 +158,9 @@ def _source_changed(record: SourceTransaction, account_ref: str, values: dict, *
             for ln in raw
         }
 
-    old_lines, new_lines = lines(before["lines"]), lines(values["lines"])
-    if not full:
-        old_lines = {seq: line for seq, line in old_lines.items() if seq in new_lines}
     old_tags = {tag.casefold() for tag in before["tags"]}
     new_tags = {tag.casefold() for tag in values["tags"]}
-    return old_lines != new_lines or (old_tags != new_tags if full else not new_tags <= old_tags)
+    return lines(before["lines"]) != lines(values["lines"]) or old_tags != new_tags
 
 
 def _source_records(session: Session, source: str) -> dict[str, SourceTransaction]:
@@ -220,13 +231,35 @@ class _ChangeLog:
             self._record(state.mapper.local_table, identity, None, True)
         self._pending.clear()
 
-    def entries(self, run_id: int):
+    def entries(self, session: Session, run_id: int):
+        from .undo import _matching_rows, _unique_key_values
+
+        additions: dict[str, list[tuple]] = defaultdict(list)
+        for (table, key), (before, exists) in self._rows.items():
+            if (
+                before is None
+                and exists
+                and Base.metadata.tables[table].primary_key.columns.keys() == ["id"]
+            ):
+                additions[table].append((json.loads(key)["id"],))
+        added_keys = {}
+        for name, ids in additions.items():
+            table = Base.metadata.tables[name]
+            for row in _matching_rows(session, table, ("id",), ids):
+                added_keys[_row_key(table, (row["id"],))] = _row_dict(
+                    _unique_key_values(table, row)
+                )
         for (table, key), (before, exists) in self._rows.items():
             if before is None and not exists:
                 continue
             action = ("add" if before is None else "change") if exists else "remove"
             yield ImportChange(
-                import_run_id=run_id, table=table, row_key=key, action=action, before=before
+                import_run_id=run_id,
+                table=table,
+                row_key=key,
+                action=action,
+                before=before,
+                added_key=added_keys.get((table, key)),
             )
 
 
@@ -529,7 +562,7 @@ def _activities(
     counts: _Removals,
     choices: Choices,
     record_counts: _Records,
-) -> tuple[dict[str, Activity], list[Activity]]:
+) -> tuple[int, list[Activity]]:
     full = statement.coverage.kind == "full"
     existing = _source_records(session, statement.source)
     linked = {
@@ -543,6 +576,7 @@ def _activities(
     activities: dict[str, Activity] = {}
     new_links: list[tuple[SourceTransaction, Activity]] = []
     imported_again: dict[str, Activity] = {}
+    restored_drafts: dict[str, StatementTransaction] = {}
     for draft in statement.transactions:
         previous = existing.pop(draft.ref, None)
         values = source_values(draft)
@@ -556,7 +590,10 @@ def _activities(
             )
         else:
             record = previous
-            changed = _source_changed(record, draft.account_ref, values, full=full)
+            before = json.loads(record.values)
+            if not full:
+                values = merge_window_values(before, values)
+            changed = record.account_ref != draft.account_ref or _source_changed(before, values)
             if changed:
                 record.account_ref, record.values = draft.account_ref, _row_dict(values)
             if record.state == "ignored":
@@ -580,6 +617,9 @@ def _activities(
                 continue
             record_counts.imported_again += 1
 
+        if previous is not None:
+            draft = _source_draft(record)
+            restored_drafts[draft.ref] = draft
         row = Activity(
             source=statement.source,
             source_ref=draft.ref,
@@ -597,15 +637,21 @@ def _activities(
         record.state = "linked"
         record.activity_id = row.id
         session.add(record)
+    if restored_drafts:
+        statement = replace(
+            statement,
+            transactions=tuple(restored_drafts.get(d.ref, d) for d in statement.transactions),
+        )
     _activity_metadata(session, statement, activities, category_ids)
+    backlinks = {}
     if imported_again and not full:
         for ref, record in existing.items():
             if record.state == "linked":
                 partner = imported_again.get(json.loads(record.values)["transfer_ref"])
                 if partner is not None:
-                    linked[ref].transfer_pair_id = partner.id
+                    backlinks[ref] = partner
     if not full:
-        return linked | activities, []
+        return _activity_links(session, statement, linked | activities, backlinks), []
 
     removed = []
     for ref, record in existing.items():
@@ -613,16 +659,18 @@ def _activities(
             row = linked[ref]
             if json.loads(row.edited_fields):
                 record_counts.kept_edited += 1
+                activities[ref] = row
             else:
                 session.delete(record)
                 removed.append(row)
-    return activities, removed
+    return _activity_links(session, statement, activities, backlinks), removed
 
 
 def _activity_links(
     session: Session,
     statement: Statement,
     activities: dict[str, Activity],
+    backlinks: dict[str, Activity],
 ) -> int:
     full = statement.coverage.kind == "full"
     unlinked = (
@@ -645,13 +693,16 @@ def _activity_links(
     ):
         assignments[row.activity_id][row.lot_activity_id] = row
     dropped = 0
+    transfers = {
+        activities[ref].id: (activities[ref], partner.id) for ref, partner in backlinks.items()
+    }
     for draft in statement.transactions:
         row = activities.get(draft.ref)
         if row is None:
             continue
         partner = activities.get(draft.transfer_ref) if draft.transfer_ref is not None else None
         if partner is not None or full or draft.transfer_ref in unlinked:
-            row.transfer_pair_id = partner.id if partner is not None else None
+            transfers[row.id] = (row, partner.id if partner is not None else None)
         existing = assignments.get(row.id, {})
         quantities: dict[int, Decimal] = defaultdict(lambda: _ZERO)
         for guid, units in draft.lot_assignments:
@@ -671,6 +722,14 @@ def _activity_links(
         if full:
             for assignment in existing.values():
                 session.delete(assignment)
+    by_id = {row.id: row for row in activities.values()}
+    for row, partner_id in transfers.values():
+        old_id = row.transfer_pair_id
+        if old_id != partner_id and old_id not in transfers:
+            old = by_id.get(old_id)
+            if old is not None and old.transfer_pair_id == row.id:
+                old.transfer_pair_id = None
+        row.transfer_pair_id = partner_id
     return dropped
 
 
@@ -775,7 +834,7 @@ def _store(session: Session, plan: ImportPlan, read_at: datetime, summary: _Summ
         else:
             summary.warnings.append(f"{problem.code} ({problem.count})")
     category_ids = _categories(session, statement)
-    activities, removed_activities = _activities(
+    summary.lot_assignments_dropped, removed_activities = _activities(
         session,
         statement,
         account_ids,
@@ -785,7 +844,6 @@ def _store(session: Session, plan: ImportPlan, read_at: datetime, summary: _Summ
         plan.choices,
         summary.records,
     )
-    summary.lot_assignments_dropped = _activity_links(session, statement, activities)
     removed_lots = _lots(session, statement, account_ids, security_ids, summary.lots)
     session.flush()
     _remove_activities(session, removed_activities)
@@ -857,7 +915,7 @@ def commit(
                     summary,
                 )
                 session.flush()
-            session.add_all(log.entries(run.id))
+            session.add_all(log.entries(session, run.id))
             run.status = "ok"
             run.finished_at = utcnow()
             run.added = summary.activities.added + summary.lots.added

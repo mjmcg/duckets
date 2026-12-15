@@ -67,6 +67,7 @@ def _records(conn):
 
 
 def upgrade():
+    op.add_column("import_change", sa.Column("added_key", sa.Text()))
     op.add_column(
         "activity", sa.Column("edited_fields", sa.Text(), nullable=False, server_default="[]")
     )
@@ -95,5 +96,7 @@ def upgrade():
 
 
 def downgrade():
+    op.execute("UPDATE import_run SET undoable = 0")
     op.drop_table("source_transaction")
     op.drop_column("activity", "edited_fields")
+    op.drop_column("import_change", "added_key")

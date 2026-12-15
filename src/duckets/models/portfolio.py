@@ -247,3 +247,4 @@ class ImportChange(Base):
     row_key: Mapped[str] = mapped_column(Text)
     action: Mapped[str] = mapped_column(String(16))
     before: Mapped[str | None] = mapped_column(Text)
+    added_key: Mapped[str | None] = mapped_column(Text)
