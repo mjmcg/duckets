@@ -826,3 +826,47 @@ def test_undo_after_clearing_already_deleted_record_succeeds(session, imported):
     assert clear_ignored(session, _by_ref(session, Account)["acct"].id) == 1
     undo_import(session, ignored.id)
     assert record.state == "deleted"
+
+
+@pytest.mark.parametrize(
+    ("coverage", "draft_partner", "expected_partner"),
+    [("window", None, "in"), ("window", "div", "div"), ("full", None, None)],
+    ids=["omitted-window-partner", "explicit-window-partner", "omitted-full-partner"],
+)
+def test_window_none_transfer_relinks_restored_partner(
+    session, imported, coverage, draft_partner, expected_partner
+):
+    statement, activities, records = imported
+    outgoing = activities["out"]
+    delete_transaction(session, activities["in"].id)
+    assert outgoing.transfer_pair_id is None
+    changed = _change(statement, "out", transfer_ref=draft_partner)
+    if coverage == "window":
+        changed = replace(
+            changed,
+            coverage=Coverage("window"),
+            transactions=tuple(
+                draft for draft in changed.transactions if draft.ref in {"in", "out"}
+            ),
+        )
+    run = _apply(session, changed, Choices(exceptions={records["in"].id: "import"}))
+    restored = _by_ref(session, Activity)
+    assert restored["in"].transfer_pair_id == outgoing.id
+    assert outgoing.transfer_pair_id == (
+        restored[expected_partner].id if expected_partner is not None else None
+    )
+    undo_import(session, run.id)
+    assert outgoing.transfer_pair_id is None
+    assert "in" not in _by_ref(session, Activity)
+
+
+def test_undo_after_reimport_then_delete_keeps_deleted(session, imported):
+    statement, activities, records = imported
+    record = records["div"]
+    delete_transaction(session, activities["div"].id)
+    run = _apply(session, statement, Choices(exceptions={record.id: "import"}))
+    assert record.state == "linked"
+    delete_transaction(session, _by_ref(session, Activity)["div"].id)
+    undo_import(session, run.id)
+    assert (record.state, record.activity_id) == ("deleted", None)
+    assert "div" not in _by_ref(session, Activity)

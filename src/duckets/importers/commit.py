@@ -585,7 +585,7 @@ def _activities(
     new_links: list[tuple[SourceTransaction, Activity]] = []
     imported_again: dict[str, Activity] = {}
     restored_drafts: dict[str, StatementTransaction] = {}
-    window_sales: list[tuple[str, SourceTransaction, set[str]]] = []
+    window_records: list[tuple[SourceTransaction, StatementTransaction]] = []
     for draft in statement.transactions:
         previous = existing.pop(draft.ref, None)
         values = source_values(draft)
@@ -618,10 +618,11 @@ def _activities(
                 _refresh(row, **{key: value for key, value in fields.items() if key not in edited})
                 counts.changed += changed
                 activities[draft.ref] = row
-                if not full and values["lot_assignments"]:
-                    window_sales.append(
-                        (draft.ref, record, {ref for ref, _ in draft.lot_assignments})
-                    )
+                if not full and (
+                    values["lot_assignments"]
+                    or (draft.transfer_ref is None and values["transfer_ref"] is not None)
+                ):
+                    window_records.append((record, draft))
                 continue
             answer = choices.exceptions.get(record.id)
             if answer != "import":
@@ -676,17 +677,19 @@ def _activities(
 
     backlinks = {}
     if imported_again:
-        absent = ((ref, record, None) for ref, record in existing.items())
-        for ref, record, draft_lots in chain(absent, window_sales):
+        absent = ((record, None) for record in existing.values())
+        for record, draft in chain(absent, window_records):
+            ref = record.source_ref
             if record.state != "linked" or ref not in activities:
                 continue
             values = json.loads(record.values)
-            if not full and draft_lots is None:
+            if not full and (draft is None or draft.transfer_ref is None):
                 partner = imported_again.get(values["transfer_ref"])
                 if partner is not None:
                     backlinks[ref] = partner
+            draft_lots = {ref for ref, _ in draft.lot_assignments} if draft is not None else set()
             for purchase_ref, units in _lot_units_by_ref(values["lot_assignments"]).items():
-                if draft_lots is not None and purchase_ref in draft_lots:
+                if purchase_ref in draft_lots:
                     continue
                 purchase = imported_again.get(purchase_ref)
                 if purchase is not None:
