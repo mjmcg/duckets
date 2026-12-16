@@ -29,7 +29,6 @@ ACTIVITY_TYPES = (
     "return_of_capital", "capital_gain", "short_sell", "buy_to_cover",
 )  # fmt: skip
 LOT_ORIGINS = ("quicken", "snapshot", "engine")
-TAG_ORIGINS = ("quicken", "duckets")
 IMPORT_STATUSES = ("running", "ok", "failed", "undone")
 IMPORT_CHANGE_ACTIONS = ("add", "change", "remove")
 
@@ -109,12 +108,34 @@ class SourceTransaction(Base):
     state: Mapped[str] = mapped_column(String(16))
 
 
-class Category(Provenance, Base):
+class Category(Base):
     __tablename__ = "category"
+    __table_args__ = (
+        Index(
+            "uq_category_parent_name",
+            func.coalesce(literal_column("parent_id"), 0),
+            literal_column("name").collate("NOCASE"),
+            unique=True,
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
     parent_id: Mapped[int | None] = mapped_column(ForeignKey("category.id"))
+    name_set_by_user: Mapped[bool] = mapped_column(default=False, server_default=false())
+
+
+class SourceCategory(Base):
+    __tablename__ = "source_category"
+    __table_args__ = (UniqueConstraint("source", "source_ref"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source: Mapped[str] = mapped_column(String(32))
+    source_ref: Mapped[str] = mapped_column(String(128))
+    name: Mapped[str] = mapped_column(String(200))
+    parent_ref: Mapped[str | None] = mapped_column(String(128))
+    category_id: Mapped[int | None] = mapped_column(ForeignKey("category.id"))
+    category_set_by_user: Mapped[bool] = mapped_column(default=False, server_default=false())
 
 
 class ActivityLine(Base):
@@ -136,13 +157,21 @@ class Tag(Base):
     name: Mapped[str] = mapped_column(String(100, collation="NOCASE"), unique=True)
 
 
+class SourceTag(Base):
+    __tablename__ = "source_tag"
+    __table_args__ = (UniqueConstraint("source", "name"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source: Mapped[str] = mapped_column(String(32))
+    name: Mapped[str] = mapped_column(String(100, collation="NOCASE"))
+    tag_id: Mapped[int | None] = mapped_column(ForeignKey("tag.id"))
+
+
 class ActivityTag(Base):
     __tablename__ = "activity_tag"
-    __table_args__ = (CheckConstraint(_in("origin", TAG_ORIGINS), name="origin"),)
 
     activity_id: Mapped[int] = mapped_column(ForeignKey("activity.id"), primary_key=True)
     tag_id: Mapped[int] = mapped_column(ForeignKey("tag.id"), primary_key=True)
-    origin: Mapped[str] = mapped_column(String(16), primary_key=True)
 
 
 class LotAssignment(Base):
@@ -233,7 +262,7 @@ class ImportRun(Base):
 
 
 class ImportChange(Base):
-    """A row's first touch in an import and its state before that import."""
+    """A row's first touch, before-image and key written for Undo conflict checks."""
 
     __tablename__ = "import_change"
     __table_args__ = (
@@ -247,4 +276,5 @@ class ImportChange(Base):
     row_key: Mapped[str] = mapped_column(Text)
     action: Mapped[str] = mapped_column(String(16))
     before: Mapped[str | None] = mapped_column(Text)
+    # Also stores the written link fields when an import changes a taxonomy link.
     added_key: Mapped[str | None] = mapped_column(Text)

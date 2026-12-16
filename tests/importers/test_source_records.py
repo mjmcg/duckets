@@ -1042,3 +1042,24 @@ def test_reorder_keeps_row_missing_from_record_list(session, imported_with_two_s
     ]
     undo_import(session, run.id)
     assert _ordered_sale_lots(session, sale_id) == original_rows
+
+
+def test_revert_follows_links(session, tmp_path):
+    from duckets.models import Category
+    from duckets.services.categories import delete_category, delete_tag, rename_tag
+
+    statement = _statement(tmp_path, split_purchase())
+    _apply(session, statement)
+    activity = _by_ref(session, Activity)["purchase"]
+    food = session.scalars(select(Category).filter_by(name="Food")).one()
+    groceries = session.scalars(select(Category).filter_by(name="Groceries")).one()
+    vacation = session.scalars(select(Tag).filter_by(name="Vacation")).one()
+    reimbursable = session.scalars(select(Tag).filter_by(name="Reimbursable")).one()
+    update_transaction(session, activity.id, {"lines": [], "tags": []})
+    delete_category(session, groceries.id, move_to=food.id)
+    delete_tag(session, vacation.id)
+    rename_tag(session, reimbursable.id, "Repayment")
+    row = revert_transaction(session, activity.id)
+    assert row.edited_fields == ()
+    assert [line.category_id for line in row.lines] == [food.id, food.id]
+    assert row.tags == ("Repayment",)

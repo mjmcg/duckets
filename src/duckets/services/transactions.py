@@ -14,7 +14,6 @@ from duckets.engine.arith import MAX_MAGNITUDE
 from duckets.importers.commit import (
     _remove_activities,
     _source_draft,
-    _tags,
     _write_lines,
     _write_tags,
     commit,
@@ -38,6 +37,7 @@ from duckets.models.portfolio import (
     Tag,
 )
 from duckets.services.accounts import _sqlite_id
+from duckets.services.categories import linked_category_ids, linked_tag_ids
 
 EDITABLE_FIELDS = (
     "date", "activity_type", "subtype", "amount", "fee", "payee", "memo", "quantity",
@@ -170,14 +170,12 @@ def _row(session: Session, row: Activity, record: SourceTransaction | None) -> T
     )
 
 
-def _replace_tags(session: Session, activity_id: int, origin: str, desired: set[int]) -> None:
-    existing = {}
-    for row in session.scalars(select(ActivityTag).filter_by(activity_id=activity_id)):
-        if row.origin == origin:
-            existing[row.tag_id] = row
-        else:
-            session.delete(row)
-    _write_tags(session, activity_id, origin, existing, desired, full=True)
+def _replace_tags(session: Session, activity_id: int, desired: set[int]) -> None:
+    existing = {
+        row.tag_id: row
+        for row in session.scalars(select(ActivityTag).filter_by(activity_id=activity_id))
+    }
+    _write_tags(session, activity_id, existing, desired)
 
 
 def update_transaction(
@@ -236,7 +234,7 @@ def update_transaction(
             full=True,
         )
     if tags is not None:
-        _replace_tags(session, row.id, "duckets", tags)
+        _replace_tags(session, row.id, tags)
     row.edited_fields = json.dumps(sorted(set(json.loads(row.edited_fields)) | changes.keys()))
     session.flush()
     return _row(session, row, _linked_record(session, row.id))
@@ -256,15 +254,7 @@ def revert_transaction(session: Session, activity_id: int) -> TransactionRow:
         if security_id is None:
             raise InvalidReference()
         security_ids[draft.security_ref] = security_id
-    category_ids = {
-        ref: category_id
-        for ref, category_id in session.execute(
-            select(Category.source_ref, Category.id).where(
-                Category.source == record.source,
-                Category.source_ref.in_([ln.category_ref for ln in draft.lines if ln.category_ref]),
-            )
-        )
-    }
+    category_ids = linked_category_ids(session, record.source)
     for name, value in _transaction_values(
         draft, {draft.account_ref: row.account_id}, security_ids
     ).items():
@@ -280,8 +270,8 @@ def revert_transaction(session: Session, activity_id: int) -> TransactionRow:
         ],
         full=True,
     )
-    tags = _tags(session, (draft,))
-    _replace_tags(session, row.id, record.source, {tags[name.casefold()].id for name in draft.tags})
+    tags = linked_tag_ids(session, record.source, draft.tags, create=True)
+    _replace_tags(session, row.id, {id_ for id_ in tags.values() if id_ is not None})
     row.edited_fields = "[]"
     session.flush()
     return _row(session, row, record)

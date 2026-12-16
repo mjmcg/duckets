@@ -411,3 +411,181 @@ def test_0010_then_same_read_changes_nothing(engine, tmp_path):
         run = _import(session, tmp_path / "second", bundle)
         assert run.status == "ok"
         assert (run.added, run.changed, run.removed) == (0, 0, 0)
+
+
+def _migration_0011_seed(conn):
+    conn.exec_driver_sql(
+        "INSERT INTO account (id, name, imported_name, account_type, is_closed, is_included,"
+        " tracking_mode, source, source_ref, created_at, updated_at) VALUES"
+        " (1, 'Example', 'Example', 'checking', 0, 1, 'transactions', 'quicken',"
+        " 'checking', '2025-01-02', '2025-01-02')"
+    )
+    conn.exec_driver_sql(
+        "INSERT INTO category (id, name, parent_id, source, source_ref) VALUES"
+        " (1, 'Food', NULL, 'quicken', 'food'), (2, 'food', NULL, 'quicken', 'food-alt'),"
+        " (3, 'Groceries', 1, 'quicken', 'groceries'),"
+        " (4, 'groceries', 2, 'quicken', 'groceries-alt'),"
+        " (5, 'Household', NULL, 'duckets', NULL), (6, 'Supplies', 5, 'quicken', 'supplies')"
+    )
+    conn.exec_driver_sql(
+        "INSERT INTO activity (id, account_id, date, activity_type, source, source_ref,"
+        " created_at, updated_at) VALUES"
+        " (1, 1, '2025-01-02', 'withdrawal', 'quicken', 'purchase', '2025-01-02', '2025-01-02'),"
+        " (2, 1, '2025-01-02', 'withdrawal', 'manual', NULL, '2025-01-02', '2025-01-02')"
+    )
+    conn.exec_driver_sql(
+        "INSERT INTO activity_line (activity_id, sequence, category_id, amount, is_transfer)"
+        " VALUES (1, 0, 3, '-10', 0), (1, 1, 4, '-20', 0), (2, 0, 6, '-30', 0)"
+    )
+    conn.exec_driver_sql("INSERT INTO tag (id, name) VALUES (1, 'Vacation'), (2, 'Office')")
+    conn.exec_driver_sql(
+        "INSERT INTO activity_tag VALUES (1, 1, 'quicken'), (1, 1, 'duckets'),"
+        " (1, 2, 'duckets'), (2, 1, 'duckets')"
+    )
+    conn.exec_driver_sql(
+        "INSERT INTO import_run (id, source, started_at, added, changed, removed, status, undoable)"
+        " VALUES (1, 'quicken', '2025-01-02', 1, 0, 0, 'ok', 1)"
+    )
+
+
+def test_0011_up_and_down(settings, tmp_path):
+    from alembic import command
+    from fastapi.testclient import TestClient
+
+    from duckets.app import create_app
+    from duckets.db.engine import alembic_config
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    engine, cfg = app.state.engine, alembic_config()
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:8423") as client:
+            with engine.begin() as conn:
+                cfg.attributes["connection"] = conn
+                command.downgrade(cfg, "0009")
+                _migration_0011_seed(conn)
+                command.upgrade(cfg, "0010")
+                conn.exec_driver_sql("UPDATE import_run SET undoable = 1")
+                command.upgrade(cfg, "0011")
+                index = conn.exec_driver_sql(
+                    "SELECT sql FROM sqlite_master WHERE name='uq_category_parent_name'"
+                ).scalar_one()
+                assert "coalesce(parent_id, 0)" in index.lower() and "COLLATE NOCASE" in index
+                assert conn.exec_driver_sql("SELECT last_four FROM account").scalar_one() is None
+                assert "source_balance" in inspect(conn).get_table_names()
+                assert conn.exec_driver_sql(
+                    "SELECT id FROM category ORDER BY id"
+                ).scalars().all() == [
+                    1,
+                    3,
+                    5,
+                    6,
+                ]
+                assert conn.exec_driver_sql(
+                    "SELECT parent_ref, category_id FROM source_category"
+                    " WHERE source_ref='supplies'"
+                ).one() == (None, 6)
+                assert not conn.exec_driver_sql(
+                    "SELECT 1 FROM source_category WHERE category_id=5"
+                ).all()
+                assert conn.exec_driver_sql(
+                    "SELECT DISTINCT category_set_by_user FROM source_category"
+                ).scalars().all() == [0]
+                assert conn.exec_driver_sql(
+                    "SELECT source, name, tag_id FROM source_tag"
+                ).one() == ("quicken", "Vacation", 1)
+                assert (
+                    conn.exec_driver_sql(
+                        "SELECT edited_fields FROM activity WHERE id=1"
+                    ).scalar_one()
+                    == '["tags"]'
+                )
+                assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+            response = client.get("/api/imports/1")
+            assert response.status_code == 200 and response.json()["undoable"] is False
+            with engine.begin() as conn:
+                cfg.attributes["connection"] = conn
+                conn.exec_driver_sql("UPDATE import_run SET undoable = 1")
+                command.downgrade(cfg, "0010")
+                assert "last_four" not in {
+                    col["name"] for col in inspect(conn).get_columns("account")
+                }
+                assert {"source_category", "source_tag", "source_balance"}.isdisjoint(
+                    inspect(conn).get_table_names()
+                )
+                assert conn.exec_driver_sql(
+                    "SELECT source, source_ref FROM category WHERE id=5"
+                ).one() == ("duckets", None)
+                assert (
+                    conn.exec_driver_sql(
+                        "SELECT origin FROM activity_tag WHERE activity_id=2"
+                    ).scalar_one()
+                    == "duckets"
+                )
+                assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+            response = client.get("/api/imports/1")
+            assert response.status_code == 200 and response.json()["undoable"] is False
+    finally:
+        engine.dispose()
+
+
+def _shown_taxonomy(conn):
+    categories = {
+        id_: (name.casefold(), parent)
+        for id_, name, parent in conn.exec_driver_sql("SELECT id, name, parent_id FROM category")
+    }
+
+    def path(id_):
+        names = []
+        while id_ is not None:
+            name, id_ = categories[id_]
+            names.append(name)
+        return tuple(reversed(names))
+
+    return (
+        [
+            (activity, sequence, path(category))
+            for activity, sequence, category in conn.exec_driver_sql(
+                "SELECT activity_id, sequence, category_id FROM activity_line"
+                " ORDER BY activity_id, sequence"
+            )
+        ],
+        set(
+            conn.exec_driver_sql(
+                "SELECT activity_id, name FROM activity_tag JOIN tag ON tag.id=activity_tag.tag_id"
+            ).all()
+        ),
+    )
+
+
+def test_migration_keeps_shown_names(settings):
+    from alembic import command
+
+    from duckets.db import make_engine
+    from duckets.db.engine import alembic_config
+
+    engine, cfg = make_engine(settings), alembic_config()
+    try:
+        with engine.begin() as conn:
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, "0009")
+            _migration_0011_seed(conn)
+            command.upgrade(cfg, "0010")
+            expected = _shown_taxonomy(conn)
+            command.upgrade(cfg, "0011")
+            assert _shown_taxonomy(conn) == expected
+            assert (
+                conn.exec_driver_sql(
+                    "SELECT category_id FROM source_category WHERE source_ref = 'groceries-alt'"
+                ).scalar_one()
+                == 3
+            )
+            command.downgrade(cfg, "0010")
+            assert _shown_taxonomy(conn) == expected
+            assert (
+                conn.exec_driver_sql(
+                    "SELECT count(*) FROM category WHERE source='quicken'"
+                ).scalar_one()
+                == 5
+            )
+    finally:
+        engine.dispose()

@@ -11,6 +11,7 @@ from itertools import batched
 from sqlalchemy import (
     Date,
     Integer,
+    String,
     Table,
     UniqueConstraint,
     and_,
@@ -229,6 +230,27 @@ def _unique_key_values(table: Table, row: Mapping) -> dict:
     }
 
 
+def _taxonomy_columns(table: str, action: str) -> tuple[str, ...]:
+    if action in {"add", "change"}:
+        if table == "source_category":
+            return ("source", "source_ref", "category_id", "category_set_by_user")
+        if table == "source_tag":
+            return ("source", "name", "tag_id")
+    if action == "add":
+        if table == "category":
+            return ("name", "parent_id")
+        if table == "tag":
+            return ("name",)
+    return ()
+
+
+def _logged_key(table: Table, row: Mapping, action: str) -> str:
+    columns = _taxonomy_columns(table.name, action)
+    return _row_dict(
+        {name: row[name] for name in columns} if columns else _unique_key_values(table, row)
+    )
+
+
 def _key_collisions(session: Session, table: Table, steps: list[_Step], criteria):
     pk = tuple(table.primary_key)
     pk_names = table.primary_key.columns.keys()
@@ -355,9 +377,14 @@ def _entry_rows(session: Session, entries: Iterable[ImportChange]) -> dict:
 
 
 def _is_reused_add(entry: ImportChange, row: Mapping | None) -> bool:
-    if entry.action != "add" or row is None or entry.added_key is None:
+    if (
+        entry.action != "add"
+        or row is None
+        or entry.added_key is None
+        or _taxonomy_columns(entry.table, entry.action)
+    ):
         return False
-    return _row_dict(_unique_key_values(Base.metadata.tables[entry.table], row)) != entry.added_key
+    return _logged_key(Base.metadata.tables[entry.table], row, entry.action) != entry.added_key
 
 
 def _projected_rows(session: Session, projected, table: Table, names: Sequence[str], keys: set):
@@ -369,6 +396,37 @@ def _projected_rows(session: Session, projected, table: Table, names: Sequence[s
     for row in changes.values():
         if row is not None and _values(row, names) in keys:
             yield row
+
+
+def _projected_tag_ids(session: Session, projected, keys: set[tuple[str, str]]) -> dict:
+    table = Base.metadata.tables["source_tag"]
+    changes = projected.get(table, {})
+    restored = [
+        (row["source"], row["name"], row["tag_id"]) for row in changes.values() if row is not None
+    ]
+    result = {}
+    for batch in batched(keys, 200):
+        names = values(column("source", String), column("name", String)).data(list(batch)).cte()
+        current = select(names.c.source, names.c.name, table.c.id, table.c.tag_id).join(
+            table, (names.c.source == table.c.source) & (table.c.name == names.c.name)
+        )
+        for source, name, id_, tag_id in session.execute(current):
+            if (id_,) not in changes:
+                result[source, name] = tag_id
+        for old in batched(restored, 100):
+            links = (
+                values(column("source", String), column("name", String), column("tag_id", Integer))
+                .data(list(old))
+                .cte()
+            )
+            query = select(names.c.source, names.c.name, links.c.tag_id).join(
+                links,
+                (names.c.source == links.c.source)
+                & (links.c.name.collate("NOCASE") == names.c.name),
+            )
+            for source, name, tag_id in session.execute(query):
+                result[source, name] = tag_id
+    return result
 
 
 def _source_conflicts(session: Session, projected) -> set[tuple[str, str]]:
@@ -410,9 +468,9 @@ def _source_conflicts(session: Session, projected) -> set[tuple[str, str]]:
         )
     }
     categories = {
-        (row["source"], row["source_ref"]): row["id"]
+        (row["source"], row["source_ref"]): row["category_id"]
         for row in rows(
-            "category",
+            "source_category",
             ("source", "source_ref"),
             {
                 (record.source, line.category_ref)
@@ -427,15 +485,12 @@ def _source_conflicts(session: Session, projected) -> set[tuple[str, str]]:
         lines[row["activity_id"]][row["sequence"]] = _values(
             row, ("category_id", "amount", "is_transfer")
         )
-    links = list(rows("activity_tag", ("activity_id",), keys))
-    tag_names = {
-        row["id"]: row["name"].casefold()
-        for row in rows("tag", ("id",), {(link["tag_id"],) for link in links})
-    }
-    tags: dict[tuple[int, str], set[str]] = defaultdict(set)
-    for link in links:
-        if link["tag_id"] in tag_names:
-            tags[link["activity_id"], link["origin"]].add(tag_names[link["tag_id"]])
+    tags: dict[int, set[int]] = defaultdict(set)
+    for link in rows("activity_tag", ("activity_id",), keys):
+        tags[link["activity_id"]].add(link["tag_id"])
+    tag_ids = _projected_tag_ids(
+        session, projected, {(record.source, tag) for record, draft in drafts for tag in draft.tags}
+    )
 
     conflicts = set()
     for record, draft in drafts:
@@ -473,7 +528,12 @@ def _source_conflicts(session: Session, projected) -> set[tuple[str, str]]:
             )
             or (
                 "tags" not in edited
-                and tags.get((activity_id, source), set()) != {tag.casefold() for tag in draft.tags}
+                and tags.get(activity_id, set())
+                != {
+                    tag_id
+                    for tag in draft.tags
+                    if (tag_id := tag_ids.get((source, tag))) is not None
+                }
             )
         ):
             conflicts.add(key)
@@ -511,6 +571,10 @@ def _undo_steps(session: Session, run: ImportRun):
         before = None if entry.before is None else _restored_values(table, entry.before)
         log_key = (entry.table, entry.row_key)
         current = current_rows.get(log_key)
+        if _taxonomy_columns(entry.table, entry.action) and (
+            current is None or _logged_key(table, current, entry.action) != entry.added_key
+        ):
+            changed_rows.add(log_key)
         if entry.table in {"activity_line", "activity_tag"}:
             if entry.table == "activity_tag":
                 edited_field, activity_id = "tags", key_values["activity_id"]
@@ -529,7 +593,11 @@ def _undo_steps(session: Session, run: ImportRun):
         ):
             changed_rows.add(log_key)
         if entry.action == "change" and current is not None:
-            if _unique_key_values(table, before) != _unique_key_values(table, current):
+            if entry.table == "category":
+                # This row keeps its key, so do not project it as vacating it during replay.
+                if current["name_set_by_user"]:
+                    continue
+            elif _unique_key_values(table, before) != _unique_key_values(table, current):
                 changed_rows.add(log_key)
             if entry.table == "activity":
                 for name in flags.get(key[0], set()).intersection(table.c.keys()) | {

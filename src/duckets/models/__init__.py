@@ -20,6 +20,7 @@ from duckets.models.household import (
     Household,
     Institution,
     Person,
+    SourceBalance,
     reorder_buckets,
     validate_owner_shares,
 )
@@ -43,6 +44,8 @@ from duckets.models.portfolio import (
     PositionMethod,
     Price,
     Security,
+    SourceCategory,
+    SourceTag,
     SourceTransaction,
     Tag,
 )
@@ -73,6 +76,8 @@ __all__ = [
     "PositionMethod",
     "Price",
     "Security",
+    "SourceCategory",
+    "SourceTag",
     "SourceTransaction",
     "Tag",
     "AccountValuation",
@@ -86,6 +91,7 @@ __all__ = [
     "Household",
     "Institution",
     "Person",
+    "SourceBalance",
     "reorder_buckets",
     "validate_owner_shares",
 ]

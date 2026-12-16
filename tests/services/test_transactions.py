@@ -49,9 +49,7 @@ def test_update_transaction(session, purchase):
         Decimal("-80"),
         True,
     )
-    assert [(link.tag_id, link.origin) for link in session.scalars(select(ActivityTag))] == [
-        (tag.id, "duckets")
-    ]
+    assert [link.tag_id for link in session.scalars(select(ActivityTag))] == [tag.id]
 
 
 def test_update_rejects_unknown_field_without_partial_write(session, purchase):
@@ -93,7 +91,12 @@ def test_revert_restores_source_values(session, purchase):
         },
     )
     assert revert_transaction(session, purchase.id) == original
-    assert {link.origin for link in session.scalars(select(ActivityTag))} == {"quicken"}
+    assert set(
+        session.scalars(select(Tag.name).join(ActivityTag, ActivityTag.tag_id == Tag.id))
+    ) == {
+        "Vacation",
+        "Reimbursable",
+    }
 
 
 def _manual(session, purchase):

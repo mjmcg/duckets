@@ -76,6 +76,7 @@ class Account(Provenance, Timestamps, Base):
     )
     name_set_by_user: Mapped[bool] = mapped_column(default=False, server_default=false())
     account_type: Mapped[str] = mapped_column(String(32))
+    last_four: Mapped[str | None] = mapped_column(String(4))
     cost_basis_method: Mapped[str | None] = mapped_column(String(32))
     is_closed: Mapped[bool] = mapped_column(default=False)
     is_included: Mapped[bool] = mapped_column(default=True)
@@ -93,6 +94,17 @@ class Account(Provenance, Timestamps, Base):
     sources: Mapped[list[AccountSource]] = relationship(
         back_populates="account", cascade="all, delete-orphan"
     )
+
+
+class SourceBalance(Base):
+    __tablename__ = "source_balance"
+    __table_args__ = (UniqueConstraint("account_id", "source", "date"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("account.id"))
+    source: Mapped[str] = mapped_column(String(32))
+    balance: Mapped[Decimal] = mapped_column(Money)
+    date: Mapped[date]
 
 
 class AccountOwner(Base):

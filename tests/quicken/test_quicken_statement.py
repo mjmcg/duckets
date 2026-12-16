@@ -27,13 +27,13 @@ from duckets.models.portfolio import (
     Activity,
     ActivityLine,
     ActivityTag,
-    Category,
     HoldingSnapshot,
     Lot,
     LotAssignment,
     PositionMethod,
     Price,
     Security,
+    SourceCategory,
     Tag,
 )
 from tests.quicken.synth import split_purchase
@@ -58,7 +58,7 @@ def _stored_transactions(session, accounts, securities, categories):
     activities = _refs(session, Activity)
     tags = {tag.id: tag.name for tag in session.scalars(select(Tag))}
     lines = session.scalars(select(ActivityLine).order_by(ActivityLine.sequence)).all()
-    links = session.scalars(select(ActivityTag).filter_by(origin="quicken")).all()
+    links = session.scalars(select(ActivityTag)).all()
     assignments = session.scalars(select(LotAssignment)).all()
     for ref, row in _by_ref(session, Activity).items():
         yield StatementTransaction(
@@ -111,7 +111,8 @@ def test_statement_matches_what_the_importer_stores(session, tmp_path, spec, edi
     summary = _summary(_import(session, tmp_path / "import", spec, edit_sql=edit_sql))
     accounts = _refs(session, Account)
     securities = _refs(session, Security)
-    categories = _refs(session, Category)
+    category_links = _by_ref(session, SourceCategory)
+    categories = {link.category_id: ref for ref, link in category_links.items()}
     institutions = {i.id: i.name for i in session.scalars(select(Institution))}
     sources = _by_ref(session, AccountSource)
     # The importer does not persist these source-only account fields.
@@ -161,8 +162,7 @@ def test_statement_matches_what_the_importer_stores(session, tmp_path, spec, edi
         _stored_transactions(session, accounts, securities, categories)
     )
     assert Counter(result.categories) == Counter(
-        StatementCategory(ref, c.name, categories.get(c.parent_id))
-        for ref, c in _by_ref(session, Category).items()
+        StatementCategory(ref, link.name, link.parent_ref) for ref, link in category_links.items()
     )
     assert Counter(result.lots) == Counter(
         StatementLot(

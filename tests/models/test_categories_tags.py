@@ -1,6 +1,7 @@
 from datetime import date
 
 import pytest
+from sqlalchemy import insert
 from sqlalchemy.exc import IntegrityError
 
 from duckets.models import Account, Activity
@@ -16,7 +17,7 @@ def test_tag_names_unique_ignoring_case(session):
         session.flush()
 
 
-def test_activity_tag_origin_checked(session):
+def test_activity_tag_unique_per_activity(session):
     from duckets.models import ActivityTag, Tag
 
     account = Account(
@@ -33,6 +34,10 @@ def test_activity_tag_origin_checked(session):
     )
     session.add(activity)
     session.flush()
-    session.add(ActivityTag(activity_id=activity.id, tag_id=tag.id, origin="other"))
-    with pytest.raises(IntegrityError, match="CHECK constraint failed: ck_activity_tag_origin"):
-        session.flush()
+    session.add(ActivityTag(activity_id=activity.id, tag_id=tag.id))
+    session.flush()
+    with pytest.raises(
+        IntegrityError,
+        match="UNIQUE constraint failed: activity_tag.activity_id, activity_tag.tag_id",
+    ):
+        session.execute(insert(ActivityTag).values(activity_id=activity.id, tag_id=tag.id))

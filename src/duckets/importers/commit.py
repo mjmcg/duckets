@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from duckets.db.base import Base, utcnow
 from duckets.importers.denylist import add_account_numbers
-from duckets.models.household import Account, AccountSource, Bucket, Institution
+from duckets.models.household import Account, AccountSource, Bucket, Institution, SourceBalance
 from duckets.models.portfolio import (
     Activity,
     ActivityLine,
@@ -29,15 +29,18 @@ from duckets.models.portfolio import (
     PositionMethod,
     Price,
     Security,
+    SourceCategory,
     SourceTransaction,
-    Tag,
 )
+from duckets.services.categories import linked_tag_ids
 
 from .quicken.statement import _add_exact
 from .resolve import (
     Choices,
     ImportPlan,
     _account_values,
+    _category_links,
+    _category_steps,
     _security_values,
     _source_rows,
     _transaction_values,
@@ -49,7 +52,7 @@ _BATCH_SIZE = 400
 _LOGGED_TABLES = frozenset({
     "institution", "account", "account_source", "security", "position_method", "price",
     "category", "tag", "activity", "activity_line", "activity_tag", "lot_assignment", "lot",
-    "holding_snapshot", "source_transaction",
+    "holding_snapshot", "source_transaction", "source_category", "source_tag", "source_balance",
 })  # fmt: skip
 
 
@@ -249,23 +252,23 @@ class _ChangeLog:
         self._pending.clear()
 
     def entries(self, session: Session, run_id: int):
-        from .undo import _matching_rows, _unique_key_values
+        from .undo import _logged_key, _matching_rows, _taxonomy_columns
 
-        additions: dict[str, list[tuple]] = defaultdict(list)
+        logged_ids: dict[str, dict[tuple, str]] = defaultdict(dict)
         for (table, key), (before, exists) in self._rows.items():
+            action = "add" if before is None else "change"
             if (
-                before is None
-                and exists
+                exists
+                and (action == "add" or _taxonomy_columns(table, action))
                 and Base.metadata.tables[table].primary_key.columns.keys() == ["id"]
             ):
-                additions[table].append((json.loads(key)["id"],))
-        added_keys = {}
-        for name, ids in additions.items():
+                logged_ids[table][(json.loads(key)["id"],)] = action
+        logged_keys = {}
+        for name, ids in logged_ids.items():
             table = Base.metadata.tables[name]
             for row in _matching_rows(session, table, ("id",), ids):
-                added_keys[_row_key(table, (row["id"],))] = _row_dict(
-                    _unique_key_values(table, row)
-                )
+                identity = (row["id"],)
+                logged_keys[_row_key(table, identity)] = _logged_key(table, row, ids[identity])
         for (table, key), (before, exists) in self._rows.items():
             if before is None and not exists:
                 continue
@@ -276,7 +279,7 @@ class _ChangeLog:
                 row_key=key,
                 action=action,
                 before=before,
-                added_key=added_keys.get((table, key)),
+                added_key=logged_keys.get((table, key)),
             )
 
 
@@ -350,6 +353,22 @@ def _accounts(
         accounts[record.ref] = account
     session.flush()
     return accounts
+
+
+def _source_balances(session: Session, statement: Statement, accounts: dict[str, Account]) -> None:
+    for record in statement.accounts:
+        if record.balance is None or record.balance_date is None:
+            continue
+        key = {
+            "account_id": accounts[record.ref].id,
+            "source": statement.source,
+            "date": record.balance_date,
+        }
+        row = session.scalar(select(SourceBalance).filter_by(**key))
+        if row is None:
+            session.add(SourceBalance(**key, balance=record.balance))
+        else:
+            row.balance = record.balance
 
 
 def _securities(
@@ -442,96 +461,108 @@ def _prices(
     session.flush()
 
 
-def _categories(session: Session, statement: Statement) -> dict[str, int]:
-    existing = _source_rows(session, Category, statement.source)
-    categories = (
-        {ref: row for ref, row in existing.items() if ref is not None}
-        if statement.coverage.kind == "window"
-        else {}
-    )
-    for record in statement.categories:
-        row = existing.get(record.ref)
-        if row is None:
-            row = Category(source=statement.source, source_ref=record.ref, name=record.name)
-            session.add(row)
+def _categories(session: Session, statement: Statement) -> dict[str, int | None]:
+    links = _category_links(session, statement.source)
+    ids = {ref: row.category_id for ref, row in links.items()}
+    inserted: dict[int | None, int] = {}
+    for step in _category_steps(session, statement, links):
+        record = step.record
+        link = links.get(record.ref)
+        parent_id = inserted.get(step.parent_id, step.parent_id)
+        if step.write == "add":
+            category = Category(name=record.name, parent_id=parent_id)
+            session.add(category)
+            session.flush()
+            inserted[step.category_id] = category.id
+        elif step.write == "change":
+            category = session.get(Category, inserted.get(step.category_id, step.category_id))
+            if category is None:
+                raise RuntimeError("Projected category is missing.")
+            category.name, category.parent_id = record.name, parent_id
+        ids[record.ref] = inserted.get(step.category_id, step.category_id)
+        if link is None:
+            session.add(
+                SourceCategory(
+                    source=statement.source,
+                    source_ref=record.ref,
+                    name=record.name,
+                    parent_ref=record.parent_ref,
+                    category_id=ids[record.ref],
+                )
+            )
         else:
-            row.name = record.name
-        categories[record.ref] = row
-    session.flush()
-    for record in statement.categories:
-        parent = categories.get(record.parent_ref) if record.parent_ref is not None else None
-        categories[record.ref].parent_id = parent.id if parent is not None else None
-    return {ref: row.id for ref, row in categories.items()}
+            link.name, link.parent_ref, link.category_id = (
+                record.name,
+                record.parent_ref,
+                ids[record.ref],
+            )
+        session.flush()
+    return ids
 
 
-def _tags(session: Session, drafts: tuple[StatementTransaction, ...]) -> dict[str, Tag]:
-    names: dict[str, str] = {}
-    for draft in drafts:
-        for name in draft.tags:
-            names.setdefault(name.casefold(), name)
-    if not names:
-        return {}
-    tags: dict[str, Tag] = {}
-    for row in session.scalars(select(Tag).order_by(Tag.id)):
-        tags.setdefault(row.name.casefold(), row)
-    for key, name in names.items():
-        if key not in tags:
-            row = tags[key] = Tag(name=name)
-            session.add(row)
-    session.flush()
-    return tags
-
-
-def _activity_metadata(
-    session: Session,
-    statement: Statement,
-    activities: dict[str, Activity],
-    category_ids: dict[str, int],
-) -> None:
-    drafts = tuple(draft for draft in statement.transactions if draft.ref in activities)
-    edited = {draft.ref: set(json.loads(activities[draft.ref].edited_fields)) for draft in drafts}
-    tags = _tags(session, tuple(draft for draft in drafts if "tags" not in edited[draft.ref]))
+def _metadata_rows(session: Session, source: str):
     lines_by_activity: dict[int, dict[int, ActivityLine]] = defaultdict(dict)
     for line in session.scalars(
-        select(ActivityLine).join(Activity).where(Activity.source == statement.source)
+        select(ActivityLine).join(Activity).where(Activity.source == source)
     ):
         lines_by_activity[line.activity_id][line.sequence] = line
     tags_by_activity: dict[int, dict[int, ActivityTag]] = defaultdict(dict)
     for link in session.scalars(
-        select(ActivityTag)
-        .join(Activity)
-        .where(Activity.source == statement.source, ActivityTag.origin == statement.source)
+        select(ActivityTag).join(Activity).where(Activity.source == source)
     ):
         tags_by_activity[link.activity_id][link.tag_id] = link
+    return lines_by_activity, tags_by_activity
 
-    full = statement.coverage.kind == "full"
+
+def _activity_metadata(
+    session: Session,
+    source: str,
+    drafts: tuple[StatementTransaction, ...],
+    activities: dict[str, Activity],
+    category_ids: dict[str, int | None],
+) -> set[str]:
+    edited = {draft.ref: set(json.loads(activities[draft.ref].edited_fields)) for draft in drafts}
+    tags = linked_tag_ids(
+        session,
+        source,
+        (name for draft in drafts if "tags" not in edited[draft.ref] for name in draft.tags),
+        create=True,
+    )
+    lines_by_activity, tags_by_activity = _metadata_rows(session, source)
+    changed = set()
     for draft in drafts:
         activity_id = activities[draft.ref].id
         if "lines" not in edited[draft.ref]:
+            values = [
+                (ln.sequence, category_ids.get(ln.category_ref), ln.amount, ln.is_transfer)
+                for ln in draft.lines
+            ]
+            if [
+                _line_fields(ln) for _, ln in sorted(lines_by_activity[activity_id].items())
+            ] != sorted(values):
+                changed.add(draft.ref)
             _write_lines(
                 session,
                 activity_id,
                 lines_by_activity[activity_id],
-                [
-                    (
-                        ln.sequence,
-                        category_ids[ln.category_ref] if ln.category_ref else None,
-                        ln.amount,
-                        ln.is_transfer,
-                    )
-                    for ln in draft.lines
-                ],
-                full=full,
+                values,
+                full=True,
             )
         if "tags" not in edited[draft.ref]:
+            desired = {id_ for name in draft.tags if (id_ := tags[name]) is not None}
+            if tags_by_activity[activity_id].keys() != desired:
+                changed.add(draft.ref)
             _write_tags(
                 session,
                 activity_id,
-                statement.source,
                 tags_by_activity[activity_id],
-                {tags[name.casefold()].id for name in draft.tags},
-                full=full,
+                desired,
             )
+    return changed
+
+
+def _line_fields(line: ActivityLine) -> tuple[int, int | None, Decimal | None, bool]:
+    return line.sequence, line.category_id, line.amount, line.is_transfer
 
 
 def _write_lines(
@@ -557,17 +588,13 @@ def _write_lines(
 def _write_tags(
     session: Session,
     activity_id: int,
-    origin: str,
     existing: Mapping[int, ActivityTag],
     desired: set[int],
-    *,
-    full: bool,
 ) -> None:
     for tag_id in sorted(desired - existing.keys()):
-        session.add(ActivityTag(activity_id=activity_id, tag_id=tag_id, origin=origin))
-    if full:
-        for tag_id in existing.keys() - desired:
-            session.delete(existing[tag_id])
+        session.add(ActivityTag(activity_id=activity_id, tag_id=tag_id))
+    for tag_id in existing.keys() - desired:
+        session.delete(existing[tag_id])
 
 
 def _activities(
@@ -575,7 +602,7 @@ def _activities(
     statement: Statement,
     account_ids: dict[str, int],
     security_ids: dict[str, int],
-    category_ids: dict[str, int],
+    category_ids: dict[str, int | None],
     counts: _Removals,
     choices: Choices,
     record_counts: _Records,
@@ -597,6 +624,9 @@ def _activities(
     window_records: list[tuple[SourceTransaction, StatementTransaction]] = []
     lot_records: dict[str, dict[str, Decimal]] = {}
     refreshed_lots: set[str] = set()
+    metadata_records: dict[str, SourceTransaction] = {}
+    source_changes: set[str] = set()
+    added: set[str] = set()
     for draft in statement.transactions:
         previous = existing.pop(draft.ref, None)
         values = source_values(draft)
@@ -632,8 +662,10 @@ def _activities(
                 edited = set(json.loads(row.edited_fields))
                 fields = _transaction_values(draft, account_ids, security_ids)
                 _refresh(row, **{key: value for key, value in fields.items() if key not in edited})
-                counts.changed += changed
+                if changed:
+                    source_changes.add(draft.ref)
                 activities[draft.ref] = row
+                metadata_records[draft.ref] = record
                 if not full and (
                     values["lot_assignments"]
                     or (draft.transfer_ref is None and values["transfer_ref"] is not None)
@@ -662,6 +694,8 @@ def _activities(
         session.add(row)
         new_links.append((record, row))
         activities[draft.ref] = row
+        metadata_records[draft.ref] = record
+        added.add(draft.ref)
         counts.added += 1
         if previous is not None:
             imported_again[draft.ref] = row
@@ -676,7 +710,15 @@ def _activities(
             statement,
             transactions=tuple(restored_drafts.get(d.ref, d) for d in statement.transactions),
         )
-    _activity_metadata(session, statement, activities, category_ids)
+    metadata_drafts = tuple(
+        draft if full else _source_draft(metadata_records[draft.ref])
+        for draft in statement.transactions
+        if draft.ref in activities
+    )
+    metadata_changes = _activity_metadata(
+        session, statement.source, metadata_drafts, activities, category_ids
+    )
+    counts.changed += len((source_changes | metadata_changes) - added)
     removed = []
     if full:
         for ref, record in existing.items():
@@ -936,6 +978,7 @@ def _snapshots(
 def _store(session: Session, plan: ImportPlan, read_at: datetime, summary: _Summary) -> None:
     statement = plan.statement
     accounts = _accounts(session, statement, summary.accounts)
+    _source_balances(session, statement, accounts)
     securities = _securities(session, statement, summary.securities)
     account_ids = {ref: row.id for ref, row in accounts.items()}
     security_ids = {ref: row.id for ref, row in securities.items()}

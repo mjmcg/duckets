@@ -322,6 +322,9 @@ def test_undo_conflicts_from_a_hand_edit(session, tmp_path):
 
 
 def test_undo_cannot_restore_a_reference_to_a_missing_row(session, tmp_path):
+    from duckets.models.portfolio import SourceCategory
+    from duckets.services.categories import delete_category
+
     original = replace(
         _BUNDLE,
         categories=(SCategory("school", "Test School"),),
@@ -334,7 +337,7 @@ def test_undo_cannot_restore_a_reference_to_a_missing_row(session, tmp_path):
     changed = replace(original, transactions=_BUNDLE.transactions, categories=())
     second = _import(session, tmp_path / "second", changed)
     assert second.status == "ok"
-    session.delete(_by_ref(session, Category)["school"])
+    delete_category(session, _by_ref(session, SourceCategory)["school"].category_id, move_to=None)
     session.flush()
     before = _dump(session)
     with pytest.raises(UndoConflicts):
@@ -439,6 +442,8 @@ def test_quicken_run_start_is_independent_of_price_fetch_time(session, tmp_path)
 
 
 def test_window_commit_uses_stored_source_records(session, tmp_path):
+    from duckets.models.portfolio import SourceCategory
+
     original = _statement(
         tmp_path,
     )
@@ -480,7 +485,10 @@ def test_window_commit_uses_stored_source_records(session, tmp_path):
     assert [(row.lot_activity_id, row.quantity) for row in assignments] == [
         (activities["buy"].id, Decimal(4))
     ]
-    categories = _by_ref(session, Category)
+    categories = {
+        ref: session.get(Category, link.category_id)
+        for ref, link in _by_ref(session, SourceCategory).items()
+    }
     assert categories["child"].parent_id == categories["parent"].id
     assert resolve(session, window).changes == ()
 
@@ -575,3 +583,126 @@ def test_fetched_providers_match_the_price_service():
         for provider in PROVIDER_PRECEDENCE
         if provider not in {"quicken", "snapshot", "manual"}
     )
+
+
+def test_commit_then_undo_restores_exactly_with_links(session, tmp_path):
+    tables = _WRITTEN | {"source_transaction", "source_category", "source_tag", "source_balance"}
+    statement = _statement(tmp_path, split_purchase())
+    (account,) = statement.accounts
+    before = _dump(session, tables)
+    statement = replace(
+        statement,
+        accounts=(
+            replace(
+                account,
+                balance=Decimal(100),
+                balance_date=date(2025, 1, 2),
+            ),
+        ),
+    )
+    run = commit_stage.commit(
+        session, resolve(session, statement), file_label="Test", started_at=_READ_AT
+    )
+    assert run.status == "ok"
+    assert {"category", "tag", "source_category", "source_tag", "source_balance"} <= {
+        row.table for row in _changes(session, run)
+    }
+    assert undo_import(session, run.id).status == "undone"
+    assert _dump(session, tables) == before
+
+
+@pytest.mark.parametrize("action", ["add", "change"])
+def test_undo_conflicts_after_category_delete(session, tmp_path, action):
+    from duckets.services.categories import delete_category
+    from tests.importers.test_source_records import _apply
+
+    pantry = StatementCategory("pantry", "Pantry", None)
+    spare = StatementCategory("spare", "Spare", None)
+    statement = replace(_statement(tmp_path), categories=(pantry, spare), transactions=())
+    if action == "change":
+        _apply(session, statement)
+        statement = replace(statement, categories=(replace(pantry, name="Spare"), spare))
+    run = _apply(session, statement)
+    row = session.scalars(select(Category).filter_by(name="Spare")).one()
+    delete_category(session, row.id, move_to=None)
+    before = _dump(session)
+    assert not can_undo(session, run)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert _dump(session) == before
+
+
+@pytest.mark.parametrize("rename", ["pantry", "Meals"])
+def test_undo_conflicts_after_rename_of_added_category(session, tmp_path, rename):
+    from duckets.services.categories import rename_category
+    from tests.importers.test_source_records import _apply
+
+    statement = replace(
+        _statement(tmp_path),
+        categories=(StatementCategory("pantry", "Pantry", None),),
+        transactions=(),
+    )
+    run = _apply(session, statement)
+    row = session.scalars(select(Category).filter_by(name="Pantry")).one()
+    rename_category(session, row.id, rename)
+    assert not can_undo(session, run)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+
+
+def test_undo_after_rename_back_succeeds(session, tmp_path):
+    from duckets.services.categories import rename_category
+    from tests.importers.test_source_records import _apply
+
+    statement = replace(
+        _statement(tmp_path),
+        categories=(StatementCategory("pantry", "Pantry", None),),
+        transactions=(),
+    )
+    run = _apply(session, statement)
+    row = session.scalars(select(Category).filter_by(name="Pantry")).one()
+    rename_category(session, row.id, "Meals")
+    assert not can_undo(session, run)
+    rename_category(session, row.id, "Pantry")
+    assert can_undo(session, run)
+    assert undo_import(session, run.id).status == "undone"
+    assert session.scalars(select(Category)).all() == []
+
+
+@pytest.mark.parametrize("action", ["renamed", "deleted_and_reused"])
+def test_undo_conflicts_after_edit_to_imported_tag(session, tmp_path, action):
+    from duckets.services.categories import delete_tag, rename_tag
+
+    run = _import(session, tmp_path, split_purchase())
+    row = session.scalars(select(Tag).filter_by(name="Vacation")).one()
+    if action == "renamed":
+        rename_tag(session, row.id, "vacation")
+    else:
+        row_id = row.id
+        delete_tag(session, row_id)
+        session.add(Tag(id=row_id, name="Vacation"))
+        session.flush()
+    assert not can_undo(session, run)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+
+
+def test_undo_preflight_conflicts_on_a_category_key_kept_by_an_earlier_step(session, tmp_path):
+    from duckets.services.categories import rename_category
+    from tests.importers.test_source_records import _apply
+
+    pantry = StatementCategory("pantry", "Pantry", None)
+    spare = StatementCategory("spare", "Spare", None)
+    statement = replace(_statement(tmp_path), categories=(pantry, spare), transactions=())
+    _apply(session, statement)
+    renamed = replace(
+        statement, categories=(replace(pantry, name="Market"), replace(spare, name="Other"))
+    )
+    run = _apply(session, renamed)
+    row = session.scalars(select(Category).filter_by(name="Other")).one()
+    rename_category(session, row.id, "pantry")
+    before = _dump(session)
+    assert not can_undo(session, run)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert _dump(session) == before
