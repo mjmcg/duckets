@@ -1,7 +1,7 @@
 """Compare a Statement with stored rows without making any writes."""
 
 import json
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -21,9 +21,8 @@ from duckets.models.portfolio import (
     Price,
     Security,
     SourceCategory,
-    SourceTransaction,
 )
-from duckets.services.categories import linked_tag_ids
+from duckets.services.categories import linked_tag_ids, nocase_name_keys
 
 from .statement import (
     Statement,
@@ -151,30 +150,33 @@ def _category_steps(
 ) -> Iterator[_CategoryStep]:
     """Project category operations in commit order without writing rows."""
     incoming = {record.ref: record for record in statement.categories}
+    old_records = {
+        ref: StatementCategory(ref, link.name, link.parent_ref) for ref, link in links.items()
+    }
 
     def unchanged(record: StatementCategory) -> bool:
-        link = links.get(record.ref)
-        return link is not None and (link.name, link.parent_ref) == (record.name, record.parent_ref)
+        return old_records.get(record.ref) == record
 
     if all(map(unchanged, incoming.values())):
         return
+    children: dict[str, list[StatementCategory]] = defaultdict(list)
+    for record in old_records.values():
+        if record.ref not in incoming and record.parent_ref is not None:
+            children[record.parent_ref].append(record)
+    remaining = deque(incoming)
+    while remaining:
+        for child in children[remaining.popleft()]:
+            incoming[child.ref] = child
+            remaining.append(child.ref)
     rows = session.execute(
         select(Category.id, Category.name, Category.parent_id, Category.name_set_by_user)
     ).all()
     names = {name for _, name, _, _ in rows}
     names.update(link.name for link in links.values())
     names.update(record.name for record in incoming.values())
-    # Rank equivalent spellings together using the same SQLite collation as the unique index.
-    spellings = func.json_each(json.dumps(sorted(names))).table_valued("value")
-    name_keys = dict(
-        session.execute(
-            select(
-                spellings.c.value,
-                func.dense_rank().over(order_by=spellings.c.value.collate("NOCASE")),
-            )
-        ).all()
-    )
+    name_keys = nocase_name_keys(session, names)
     nodes = {id_: (parent_id, name_keys[name]) for id_, name, parent_id, _ in rows}
+    original_nodes = nodes.copy()
     paths = {path: id_ for id_, path in nodes.items()}
     user_named = {id_ for id_, _, _, edited in rows if edited}
     shares = Counter(
@@ -190,6 +192,19 @@ def _category_steps(
     ids = original_ids.copy()
     temporary_id = min(0, min(nodes, default=0)) - 1
 
+    def old_ancestors_match(ref: str | None) -> bool:
+        seen: set[int] = set()
+        while ref is not None and (id_ := original_ids.get(ref)) is not None:
+            old = old_records[ref]
+            if id_ in seen or original_nodes.get(id_) != (
+                original_ids.get(old.parent_ref),
+                name_keys[old.name],
+            ):
+                return False
+            seen.add(id_)
+            ref = old.parent_ref
+        return True
+
     def would_cycle(id_: int, parent_id: int | None) -> bool:
         seen = {id_}
         while parent_id is not None:
@@ -204,23 +219,33 @@ def _category_steps(
         if record is None:
             raise ValueError("Invalid source category hierarchy.")
         del incoming[record.ref]
-        if unchanged(record):
-            continue
         link = links.get(record.ref)
+        old = old_records.get(record.ref)
         prior = ids.get(record.ref)
         target = prior
         parent_id = ids.get(record.parent_ref)
+        if (
+            link is not None
+            and unchanged(record)
+            and (
+                parent_id == original_ids.get(record.parent_ref)
+                or prior is None
+                or link.category_set_by_user
+            )
+        ):
+            continue
         write: Literal["add", "change"] | None = None
         if link is None or (prior is not None and not link.category_set_by_user):
             path = (parent_id, name_keys[record.name])
             target = paths.get(path)
             if (
-                link is not None
+                old is not None
                 and prior is not None
                 and target in (None, prior)
                 and prior not in user_named
                 and shares[prior] == 1
-                and nodes[prior] == (original_ids.get(link.parent_ref), name_keys[link.name])
+                and nodes[prior] == (original_ids.get(old.parent_ref), name_keys[old.name])
+                and old_ancestors_match(old.parent_ref)
                 and not would_cycle(prior, parent_id)
             ):
                 target, write = prior, "change"
@@ -244,10 +269,12 @@ def _transactions(
     statement: Statement,
     exceptions: list[int],
     categories: Mapping[str, int | None],
+    recategorized: Mapping[str, int | None],
 ) -> Iterator[PlannedChange]:
     # Commit also uses the shared mapping functions above.
     from .commit import (
         _metadata_rows,
+        _relinked_lines,
         _source_changed,
         _source_records,
         merge_window_values,
@@ -274,8 +301,8 @@ def _transactions(
             before = json.loads(record.values)
             values = source_values(draft)
             if not full:
-                values = merge_window_values(before, values)
-            if record.account_ref != draft.account_ref or _source_changed(before, values):
+                values = merge_window_values(before, values, session=session)
+            if record.account_ref != draft.account_ref or _source_changed(session, before, values):
                 yield PlannedChange("transaction", draft.ref, "change")
                 continue
             flags = json.loads(edited[record.activity_id])
@@ -302,14 +329,20 @@ def _transactions(
                     != {id_ for id_ in linked.values() if id_ is not None}
                 ):
                     yield PlannedChange("transaction", draft.ref, "change")
-    if full:
-        for ref, edited in session.execute(
-            select(SourceTransaction.source_ref, Activity.edited_fields)
-            .join(Activity, SourceTransaction.activity_id == Activity.id)
-            .where(SourceTransaction.source == statement.source)
-        ):
-            if ref in existing and not json.loads(edited):
+    if full or recategorized:
+        for ref, record in existing.items():
+            if record.state != "linked":
+                continue
+            flags = json.loads(edited[record.activity_id])
+            if full and not flags:
                 yield PlannedChange("transaction", ref, "remove")
+            elif (
+                recategorized
+                and "lines" not in flags
+                and next(_relinked_lines(record, lines[record.activity_id], recategorized), None)
+                is not None
+            ):
+                yield PlannedChange("transaction", ref, "change")
 
 
 def _key(*parts) -> str:
@@ -342,16 +375,10 @@ def resolve(session: Session, statement: Statement, choices: Choices | None = No
     for record in statement.securities:
         row = securities.get(record.ref)
         compare("security", record.ref, row, _security_values(record, row))
-    for category in statement.categories:
-        compare(
-            "category",
-            category.ref,
-            categories.get(category.ref),
-            {
-                "name": category.name,
-                "parent_ref": category.parent_ref,
-            },
-        )
+    category_steps = tuple(_category_steps(session, statement, categories))
+    for step in category_steps:
+        ref = step.record.ref
+        changes.append(PlannedChange("category", ref, "change" if ref in categories else "add"))
 
     prices = {
         (row.security_id, row.date): row
@@ -362,12 +389,11 @@ def resolve(session: Session, statement: Statement, choices: Choices | None = No
         compare("price", _key(price.security_ref, price.date), row, {"close": price.close})
 
     exceptions: list[int] = []
-    category_ids = {ref: row.category_id for ref, row in categories.items()}
-    category_ids.update(
-        (step.record.ref, step.category_id)
-        for step in _category_steps(session, statement, categories)
-    )
-    changes.extend(_transactions(session, statement, exceptions, category_ids))
+    original_ids = {ref: row.category_id for ref, row in categories.items()}
+    category_ids = original_ids.copy()
+    category_ids.update((step.record.ref, step.category_id) for step in category_steps)
+    recategorized = {ref: id_ for ref, id_ in category_ids.items() if original_ids.get(ref) != id_}
+    changes.extend(_transactions(session, statement, exceptions, category_ids, recategorized))
     lots = _source_rows(session, Lot, source)
     for lot in statement.lots:
         row = lots.pop(lot.ref, None)

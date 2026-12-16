@@ -706,3 +706,28 @@ def test_undo_preflight_conflicts_on_a_category_key_kept_by_an_earlier_step(sess
     with pytest.raises(UndoConflicts):
         undo_import(session, run.id)
     assert _dump(session) == before
+
+
+@pytest.mark.parametrize("hand_move", [True, False])
+def test_undo_rejects_a_projected_category_cycle(session, tmp_path, hand_move):
+    from duckets.models.portfolio import SourceCategory
+    from duckets.services.categories import rename_category
+    from tests.importers.test_source_records import _apply
+
+    statement = _statement(tmp_path, split_purchase())
+    _apply(session, statement)
+    parent, child = statement.categories
+    root = replace(parent, parent_ref=None if hand_move else child.ref)
+    detached = replace(child, parent_ref=None)
+    changed = _apply(session, replace(statement, categories=(detached, root)))
+    links = _by_ref(session, SourceCategory)
+    food_id, child_id = links[parent.ref].category_id, links[child.ref].category_id
+    if hand_move:
+        rename_category(session, food_id, parent_id=child_id)
+    else:
+        rename_category(session, food_id, "My Food")
+    snapshot = _dump(session)
+    assert not can_undo(session, changed)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, changed.id)
+    assert _dump(session) == snapshot

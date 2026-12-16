@@ -1,11 +1,12 @@
 """Duckets' categories and tags, independent of the source names linked to them."""
 
+import json
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from duckets.models.portfolio import (
@@ -83,6 +84,19 @@ def find_category(session: Session, name: str, parent_id: int | None) -> Categor
         select(Category).where(
             Category.parent_id == parent_id, Category.name.collate("NOCASE") == name
         )
+    )
+
+
+def nocase_name_keys(session: Session, names: Iterable[str]) -> dict[str, int]:
+    """Rank equivalent spellings together with the taxonomy indexes' SQLite collation."""
+    spellings = func.json_each(json.dumps(sorted(set(names)))).table_valued("value")
+    return dict(
+        session.execute(
+            select(
+                spellings.c.value,
+                func.dense_rank().over(order_by=spellings.c.value.collate("NOCASE")),
+            )
+        ).all()
     )
 
 

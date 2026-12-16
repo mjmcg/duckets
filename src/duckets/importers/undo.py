@@ -429,7 +429,73 @@ def _projected_tag_ids(session: Session, projected, keys: set[tuple[str, str]]) 
     return result
 
 
-def _source_conflicts(session: Session, projected) -> set[tuple[str, str]]:
+def _category_cycles(
+    session: Session, changes: Mapping[tuple, dict | None]
+) -> set[tuple[str, str]]:
+    if not any(row is not None for row in changes.values()):
+        return set()
+    table = Base.metadata.tables["category"]
+    parents = dict(session.execute(select(table.c.id, table.c.parent_id)).all())
+    for (id_,), row in changes.items():
+        if row is None:
+            parents.pop(id_, None)
+        else:
+            parents[id_] = row["parent_id"]
+    checked: set[int] = set()
+    conflicts = set()
+    for (id_,), row in changes.items():
+        if row is None:
+            continue
+        path: dict[int, int] = {}
+        node = id_
+        while node is not None and node not in checked:
+            if node in path:
+                conflicts.update(_log_key(table, {"id": id_}) for id_ in list(path)[path[node] :])
+                break
+            path[node] = len(path)
+            node = parents.get(node)
+        checked.update(path)
+    return conflicts
+
+
+def _taxonomy_dependents(session: Session, projected, current_rows) -> dict[int, set[str]]:
+    dependents: dict[int, set[str]] = defaultdict(set)
+    for table_name, field, ref, target in (
+        ("source_category", "lines", "source_ref", "category_id"),
+        ("source_tag", "tags", "name", "tag_id"),
+    ):
+        table = Base.metadata.tables[table_name]
+        changed = set()
+        for (id_,), before in projected.get(table, {}).items():
+            current = current_rows.get(_log_key(table, {"id": id_}))
+            old_key = _values(before, ("source", ref, target)) if before is not None else None
+            new_key = _values(current, ("source", ref, target)) if current is not None else None
+            if old_key != new_key:
+                changed.update(key[:2] for key in (old_key, new_key) if key is not None)
+        for batch in batched(changed, 200):
+            refs = values(column("source", String), column("ref", String)).data(list(batch)).cte()
+            items = func.json_each(SourceTransaction.values, f"$.{field}").table_valued("value")
+            value = (
+                func.json_extract(items.c.value, "$.category_ref")
+                if field == "lines"
+                else items.c.value.collate("NOCASE")
+            )
+            matching = (
+                select(1)
+                .select_from(items.join(refs, value == refs.c.ref))
+                .where(refs.c.source == SourceTransaction.source)
+                .exists()
+            )
+            for id_ in session.scalars(
+                select(SourceTransaction.activity_id).where(
+                    SourceTransaction.state == "linked", matching
+                )
+            ):
+                dependents[id_].add(field)
+    return dependents
+
+
+def _source_conflicts(session: Session, projected, current_rows) -> set[tuple[str, str]]:
     from duckets.services.transactions import EDITABLE_FIELDS
 
     tables = Base.metadata.tables
@@ -443,6 +509,9 @@ def _source_conflicts(session: Session, projected) -> set[tuple[str, str]]:
         for row in projected.get(tables["source_transaction"], {}).values()
         if row is not None and row["state"] == "linked"
     )
+    direct_ids = {id_ for (id_,) in keys}
+    dependents = _taxonomy_dependents(session, projected, current_rows)
+    keys.update((id_,) for id_ in dependents)
     if not keys:
         return set()
     records = [
@@ -501,21 +570,30 @@ def _source_conflicts(session: Session, projected) -> set[tuple[str, str]]:
             conflicts.add(key)
             continue
         edited = set(json.loads(row["edited_fields"]))
+        complete = activity_id in direct_ids
+        fields = dependents.get(activity_id, set())
         security_id = securities.get((source, draft.security_ref))
-        if draft.security_ref is not None and security_id is None and "security_id" not in edited:
+        if (
+            complete
+            and draft.security_ref is not None
+            and security_id is None
+            and "security_id" not in edited
+        ):
             conflicts.add(key)
             continue
         expected = _transaction_values(
             draft, {draft.account_ref: row["account_id"]}, {draft.security_ref: security_id}
         )
         if (
-            any(
+            complete
+            and any(
                 row[name] != value
                 for name, value in expected.items()
                 if name != "memo" and name in EDITABLE_FIELDS and name not in edited
             )
             or (
-                "lines" not in edited
+                (complete or "lines" in fields)
+                and "lines" not in edited
                 and lines.get(activity_id, {})
                 != {
                     line.sequence: (
@@ -527,16 +605,22 @@ def _source_conflicts(session: Session, projected) -> set[tuple[str, str]]:
                 }
             )
             or (
-                "tags" not in edited
-                and tags.get(activity_id, set())
-                != {
-                    tag_id
-                    for tag in draft.tags
-                    if (tag_id := tag_ids.get((source, tag))) is not None
-                }
+                (complete or "tags" in fields)
+                and "tags" not in edited
+                and (
+                    any((source, tag) not in tag_ids for tag in draft.tags)
+                    or tags.get(activity_id, set())
+                    != {
+                        tag_id
+                        for tag in draft.tags
+                        if (tag_id := tag_ids.get((source, tag))) is not None
+                    }
+                )
             )
         ):
             conflicts.add(key)
+            if fields:
+                conflicts.add(_log_key(tables["source_transaction"], {"id": record.id}))
     return conflicts
 
 
@@ -608,8 +692,9 @@ def _undo_steps(session: Session, run: ImportRun):
         projected[table][key] = before
     broken = _broken_references(session, projected, derived)
     broken.update(_row_conflicts(session, steps, derived))
+    broken.update(_category_cycles(session, projected.get(Base.metadata.tables["category"], {})))
     broken.update(changed_rows)
-    broken.update(_source_conflicts(session, projected))
+    broken.update(_source_conflicts(session, projected, current_rows))
     later_run = max(
         _later_overlapping_run(session, run.id) or 0, _newest_related_run(session, run.id, broken)
     )

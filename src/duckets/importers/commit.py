@@ -2,7 +2,7 @@
 
 import json
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
@@ -32,7 +32,7 @@ from duckets.models.portfolio import (
     SourceCategory,
     SourceTransaction,
 )
-from duckets.services.categories import linked_tag_ids
+from duckets.services.categories import linked_tag_ids, nocase_name_keys
 
 from .quicken.statement import _add_exact
 from .resolve import (
@@ -137,9 +137,15 @@ def _source_draft(record: SourceTransaction) -> StatementTransaction:
     return StatementTransaction(ref=record.source_ref, account_ref=record.account_ref, **values)
 
 
-def merge_window_values(stored: dict, incoming: dict) -> dict:
+def merge_window_values(stored: dict, incoming: dict, *, session: Session | None = None) -> dict:
     lines = {line["sequence"]: line for line in (*stored["lines"], *incoming["lines"])}
-    tags = {tag.casefold(): tag for tag in (*stored["tags"], *incoming["tags"])}
+    spellings = (*stored["tags"], *incoming["tags"])
+    tags = {}
+    if spellings:
+        if session is None:
+            raise TypeError("A database session is required to merge source tags.")
+        name_keys = nocase_name_keys(session, spellings)
+        tags = {name_keys[tag]: tag for tag in spellings}
     incoming_lots: dict[str, list] = defaultdict(list)
     for pair in incoming["lot_assignments"]:
         incoming_lots[pair[0]].append(pair)
@@ -163,7 +169,7 @@ def merge_window_values(stored: dict, incoming: dict) -> dict:
     }
 
 
-def _source_changed(before: dict, values: dict) -> bool:
+def _source_changed(session: Session, before: dict, values: dict) -> bool:
     for key in values.keys() - {"tags", "lines", "lot_assignments"}:
         if key in _DECIMAL_FIELDS:
             if _decimal(before[key]) != _decimal(values[key]):
@@ -177,9 +183,13 @@ def _source_changed(before: dict, values: dict) -> bool:
             for ln in raw
         }
 
-    old_tags = {tag.casefold() for tag in before["tags"]}
-    new_tags = {tag.casefold() for tag in values["tags"]}
-    return lines(before["lines"]) != lines(values["lines"]) or old_tags != new_tags
+    if lines(before["lines"]) != lines(values["lines"]):
+        return True
+    old_tags, new_tags = set(before["tags"]), set(values["tags"])
+    if old_tags == new_tags:
+        return False
+    name_keys = nocase_name_keys(session, old_tags | new_tags)
+    return {name_keys[tag] for tag in old_tags} != {name_keys[tag] for tag in new_tags}
 
 
 def _source_records(session: Session, source: str) -> dict[str, SourceTransaction]:
@@ -461,9 +471,12 @@ def _prices(
     session.flush()
 
 
-def _categories(session: Session, statement: Statement) -> dict[str, int | None]:
+def _categories(
+    session: Session, statement: Statement
+) -> tuple[dict[str, int | None], dict[str, int | None]]:
     links = _category_links(session, statement.source)
-    ids = {ref: row.category_id for ref, row in links.items()}
+    original_ids = {ref: row.category_id for ref, row in links.items()}
+    ids = original_ids.copy()
     inserted: dict[int | None, int] = {}
     for step in _category_steps(session, statement, links):
         record = step.record
@@ -497,7 +510,7 @@ def _categories(session: Session, statement: Statement) -> dict[str, int | None]
                 ids[record.ref],
             )
         session.flush()
-    return ids
+    return ids, {ref: id_ for ref, id_ in ids.items() if original_ids.get(ref) != id_}
 
 
 def _metadata_rows(session: Session, source: str):
@@ -565,6 +578,36 @@ def _line_fields(line: ActivityLine) -> tuple[int, int | None, Decimal | None, b
     return line.sequence, line.category_id, line.amount, line.is_transfer
 
 
+def _relinked_lines(
+    record: SourceTransaction,
+    lines: Mapping[int, ActivityLine],
+    recategorized: Mapping[str, int | None],
+) -> Iterator[tuple[ActivityLine, int | None]]:
+    for source_line in json.loads(record.values)["lines"]:
+        ref = source_line["category_ref"]
+        row = lines.get(source_line["sequence"])
+        if ref in recategorized and row is not None and row.category_id != recategorized[ref]:
+            yield row, recategorized[ref]
+
+
+def _recategorize_absent_lines(
+    session: Session,
+    records: Sequence[SourceTransaction],
+    recategorized: Mapping[str, int | None],
+) -> int:
+    lines: dict[int, dict[int, ActivityLine]] = defaultdict(dict)
+    for ids in batched((record.activity_id for record in records), _BATCH_SIZE):
+        for row in session.scalars(select(ActivityLine).where(ActivityLine.activity_id.in_(ids))):
+            lines[row.activity_id][row.sequence] = row
+    changed = 0
+    for record in records:
+        updates = list(_relinked_lines(record, lines[record.activity_id], recategorized))
+        for row, category_id in updates:
+            row.category_id = category_id
+        changed += bool(updates)
+    return changed
+
+
 def _write_lines(
     session: Session,
     activity_id: int,
@@ -603,6 +646,7 @@ def _activities(
     account_ids: dict[str, int],
     security_ids: dict[str, int],
     category_ids: dict[str, int | None],
+    recategorized: dict[str, int | None],
     counts: _Removals,
     choices: Choices,
     record_counts: _Records,
@@ -643,9 +687,11 @@ def _activities(
             record = previous
             before = json.loads(record.values)
             if not full:
-                values = merge_window_values(before, values)
+                values = merge_window_values(before, values, session=session)
             lot_units = lot_records[draft.ref] = _lot_units_by_ref(values["lot_assignments"])
-            changed = record.account_ref != draft.account_ref or _source_changed(before, values)
+            changed = record.account_ref != draft.account_ref or _source_changed(
+                session, before, values
+            )
             if changed:
                 record.account_ref = draft.account_ref
             lots_changed = list(_lot_units_by_ref(before["lot_assignments"]).items()) != list(
@@ -732,6 +778,19 @@ def _activities(
                     removed.append(row)
     else:
         activities = linked | activities
+
+    if recategorized:
+        counts.changed += _recategorize_absent_lines(
+            session,
+            [
+                record
+                for ref, record in existing.items()
+                if record.state == "linked"
+                and ref in activities
+                and "lines" not in json.loads(activities[ref].edited_fields)
+            ],
+            recategorized,
+        )
 
     backlinks: dict[str, Activity] = {}
     restored_lots: dict[str, dict[int, Decimal]] = defaultdict(dict)
@@ -990,13 +1049,14 @@ def _store(session: Session, plan: ImportPlan, read_at: datetime, summary: _Summ
             summary.lots.skipped += problem.count
         else:
             summary.warnings.append(f"{problem.code} ({problem.count})")
-    category_ids = _categories(session, statement)
+    category_ids, recategorized = _categories(session, statement)
     summary.lot_assignments_dropped, removed_activities = _activities(
         session,
         statement,
         account_ids,
         security_ids,
         category_ids,
+        recategorized,
         summary.activities,
         plan.choices,
         summary.records,

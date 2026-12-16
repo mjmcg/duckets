@@ -1063,3 +1063,104 @@ def test_revert_follows_links(session, tmp_path):
     assert row.edited_fields == ()
     assert [line.category_id for line in row.lines] == [food.id, food.id]
     assert row.tags == ("Repayment",)
+
+
+def test_undo_conflicts_when_an_unedited_transaction_would_need_an_unseen_tag(session, tmp_path):
+    from duckets.importers.undo import can_undo
+    from duckets.models.portfolio import SourceTag
+
+    statement = _statement(tmp_path, split_purchase())
+    _apply(session, statement)
+    activity = _by_ref(session, Activity)["purchase"]
+    update_transaction(session, activity.id, {"tags": []})
+    _apply(session, _change(statement, "purchase", tags=("New Label",)))
+    assert session.scalar(select(SourceTag).filter_by(name="New Label")) is None
+    cleared = _apply(session, _change(statement, "purchase", tags=()))
+    assert revert_transaction(session, activity.id).edited_fields == ()
+    assert not can_undo(session, cleared)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, cleared.id)
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_import_updates_absent_linked_lines_when_a_category_link_moves(session, tmp_path, full):
+    from duckets.models.portfolio import Category
+    from duckets.services.categories import rename_category
+
+    original = _statement(tmp_path, split_purchase())
+    _apply(session, original)
+    activity = _by_ref(session, Activity)["purchase"]
+    old = session.scalars(select(Category).filter_by(name="Groceries")).one()
+    rename_category(session, old.id, "My Pantry")
+    if full:
+        update_transaction(session, activity.id, {"payee": "My Shop"})
+    parent, child = original.categories
+    coverage = original.coverage if full else Coverage("window", date(2025, 2, 1), date(2025, 2, 2))
+    changed = replace(
+        original,
+        categories=(parent, replace(child, name="Kitchen")),
+        coverage=coverage,
+        transactions=(),
+    )
+    assert PlannedChange("transaction", "purchase", "change") in resolve(session, changed).changes
+    run = _apply(session, changed)
+    assert run.changed == 1
+    line = session.scalars(
+        select(ActivityLine).filter_by(activity_id=activity.id, sequence=0)
+    ).one()
+    assert session.get(Category, line.category_id).name == "Kitchen"
+    assert resolve(session, changed).changes == ()
+    assert undo_import(session, run.id).status == "undone"
+    assert line.category_id == old.id
+
+
+@pytest.mark.parametrize("metadata", ["category", "tag"])
+def test_undo_of_taxonomy_link_is_blocked_by_a_later_dependent_transaction(
+    session, tmp_path, metadata
+):
+    from duckets.importers.statement import StatementCategory
+    from duckets.importers.undo import can_undo
+
+    initial = _change(_statement(tmp_path, split_purchase()), "purchase", tags=())
+    _apply(session, initial)
+    (draft,) = initial.transactions
+    window = replace(initial, coverage=Coverage("window", date(2025, 1, 1), date(2025, 1, 5)))
+    if metadata == "category":
+        alias = StatementCategory("alias-food", "Food", None)
+        read = replace(window, categories=(alias,), transactions=())
+        later = replace(
+            draft,
+            ref="later",
+            lines=(replace(draft.lines[0], category_ref=alias.ref),),
+        )
+    else:
+        session.add(Tag(name="Vacation"))
+        session.flush()
+        read = replace(window, transactions=(replace(draft, tags=("Vacation",)),))
+        later = replace(draft, ref="later", tags=("vacation",))
+    made_link = _apply(session, read)
+    dependent = _apply(session, replace(window, transactions=(later,)))
+    before = _dump(session)
+    assert not can_undo(session, made_link)
+    with pytest.raises(UndoBlocked) as exc:
+        undo_import(session, made_link.id)
+    assert exc.value.later_run_id == dependent.id
+    assert _dump(session) == before
+
+
+@pytest.mark.parametrize("window_read", [True, False])
+def test_import_and_undo_follow_sqlite_nocase_for_source_tags(session, tmp_path, window_read):
+    from duckets.importers.undo import can_undo
+
+    initial = _change(_statement(tmp_path, split_purchase()), "purchase", tags=("caf\u00e9", "Tax"))
+    _apply(session, initial)
+    changed = _change(initial, "purchase", tags=("CAF\u00c9", "tax"))
+    if window_read:
+        changed = replace(changed, coverage=Coverage("window", date(2025, 1, 1), date(2025, 1, 5)))
+    _apply(session, changed)
+    record = _by_ref(session, SourceTransaction)["purchase"]
+    expected_names = {"CAF\u00c9", "caf\u00e9", "tax"} if window_read else {"CAF\u00c9", "tax"}
+    assert set(json.loads(record.values)["tags"]) == expected_names
+    edited = _apply(session, _change(changed, "purchase", payee="New Shop"))
+    assert can_undo(session, edited)
+    assert undo_import(session, edited.id).status == "undone"
