@@ -311,3 +311,17 @@ def test_clear_ignored_runs_no_engine(api_client, api_db, tmp_path, bought):
     assert api_client.post(url).json() == {"cleared": 0}
     assert api_db.scalar(count_runs) == before
     assert api_db.get(SourceTransaction, record_id).state == "deleted"
+
+
+def test_patch_unexpected_engine_error_hides_text(api_client, api_db, bought, monkeypatch):
+    def fail(_facts):
+        raise ValueError("Synthetic Market 98765432")
+
+    monkeypatch.setattr("duckets.portfolio.runner.engine.run", fail)
+    response = _patch_buy(api_client, bought, amount="120")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["engine_run_id"] is None
+    assert "Synthetic" not in response.text
+    assert api_db.get(Activity, bought[0]).amount == Decimal(120)
+    assert api_db.scalars(select(EngineRun.summary)).one() == '{"error": "EngineError"}'
