@@ -10,6 +10,7 @@ from typing import TypedDict, cast
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
+from duckets.engine.arith import MAX_MAGNITUDE
 from duckets.importers.commit import (
     _remove_activities,
     _source_draft,
@@ -56,6 +57,12 @@ class UnknownField(Exception):
 
 class InvalidReference(Exception):
     pass
+
+
+class InvalidValue(Exception):
+    def __init__(self, field: str):
+        self.field = field
+        super().__init__(field)
 
 
 class NoSourceRecord(Exception):
@@ -181,6 +188,21 @@ def update_transaction(
         if name not in EDITABLE_FIELDS:
             raise UnknownField(name)
 
+    normalized = dict(changes)
+    for field in ("amount", "fee", "quantity", "unit_price"):
+        value = changes.get(field)
+        if value is None:
+            continue
+        if isinstance(value, int) and not isinstance(value, bool):
+            value = Decimal(value)
+        if (
+            not isinstance(value, Decimal)
+            or not value.is_finite()
+            or value.copy_abs() > MAX_MAGNITUDE
+        ):
+            raise InvalidValue(field)
+        normalized[field] = value
+
     lines = cast(list[_LineEdit], changes["lines"]) if "lines" in changes else None
     tags = set(cast(list[int], changes["tags"])) if "tags" in changes else None
     security_id = cast(int | None, changes.get("security_id"))
@@ -201,7 +223,7 @@ def update_transaction(
         raise InvalidReference()
 
     for name in changes.keys() - {"lines", "tags"}:
-        setattr(row, name, changes[name])
+        setattr(row, name, normalized[name])
     if lines is not None:
         _write_lines(
             session,

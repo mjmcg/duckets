@@ -516,7 +516,7 @@ def _manual_replacement(session, account_id):
     return manual
 
 
-def test_undo_skips_reused_activity_line_id(session, tmp_path):
+def test_undo_with_reused_activity_line_id_conflicts(session, tmp_path):
     statement = _statement(tmp_path, split_purchase())
     _apply(session, statement)
     (purchase,) = statement.transactions
@@ -539,9 +539,10 @@ def test_undo_skips_reused_activity_line_id(session, tmp_path):
     assert len(revert_transaction(session, purchase_id).lines) == 2
     assert session.get(ActivityLine, old_line_id).activity_id == purchase_id
     assert edited_lost(session, run) == 0
-    undo_import(session, run.id)
-    assert session.get(ActivityLine, old_line_id).activity_id == purchase_id
-    assert session.get(Activity, extra_id).memo == "Keep this"
+    before = _dump(session)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert _dump(session) == before
 
 
 def test_undo_change_on_reused_id_conflicts(session, imported):
@@ -639,3 +640,405 @@ def test_undo_skips_changed_line_with_reused_id_when_lines_were_edited(session, 
     undo_import(session, run.id)
     assert update_transaction(session, purchase.id, {}).lines == edited.lines
     assert update_transaction(session, manual.id, {}).lines == replacement.lines
+
+
+def test_lot_change_refreshes_record_without_counting(session, imported):
+    from duckets.models.portfolio import ImportChange
+
+    statement, _, records = imported
+    changed = _change(statement, "sell", lot_assignments=(("buy", Decimal(1)), ("buy", Decimal(2))))
+    assert resolve(session, changed).changes == ()
+    run = _apply(session, changed)
+    assert run.changed == 0
+    assert json.loads(records["sell"].values)["lot_assignments"] == [["buy", "1"], ["buy", "2"]]
+    entry = session.scalars(
+        select(ImportChange).filter_by(import_run_id=run.id, table="source_transaction")
+    ).one()
+    assert entry.action == "change"
+    assert json.loads(json.loads(entry.before)["values"])["lot_assignments"] == [["buy", "4"]]
+
+    equivalent = _change(statement, "sell", lot_assignments=(("buy", Decimal("3.00")),))
+    for reread in (changed, equivalent):
+        rerun = _apply(session, reread)
+        assert rerun.added == rerun.changed == rerun.removed == 0
+        assert (
+            session.scalar(
+                select(ImportChange).filter_by(import_run_id=rerun.id, table="source_transaction")
+            )
+            is None
+        )
+
+
+def test_imported_again_sale_gets_current_lots(session, imported):
+    statement, activities, records = imported
+    changed = _change(statement, "sell", lot_assignments=(("buy", Decimal(3)),))
+    _apply(session, changed)
+    delete_transaction(session, activities["sell"].id)
+    _apply(session, changed, Choices(exceptions={records["sell"].id: "import"}))
+    restored = _by_ref(session, Activity)["sell"]
+    assignment = session.scalars(select(LotAssignment).filter_by(activity_id=restored.id)).one()
+    assert (assignment.lot_activity_id, assignment.quantity) == (activities["buy"].id, Decimal(3))
+
+
+def test_answer_import_restores_sales_lots(session, imported):
+    statement, activities, records = imported
+    changed = _change(statement, "sell", lot_assignments=(("buy", Decimal(1)), ("buy", Decimal(2))))
+    _apply(session, changed)
+    delete_transaction(session, activities["buy"].id)
+    _apply(session, changed)
+    assert records["buy"].state == "held"
+    assert session.scalar(select(LotAssignment)) is None
+
+    run = answer_exception(session, records["buy"].id, "import", started_at=_READ_AT)
+    assert run.status == "ok"
+    purchase = _by_ref(session, Activity)["buy"]
+    assignments = session.execute(
+        select(LotAssignment.activity_id, LotAssignment.lot_activity_id, LotAssignment.quantity)
+    )
+    assert assignments.all() == [(activities["sell"].id, purchase.id, Decimal(3))]
+    undo_import(session, run.id)
+    assert records["buy"].state == "held"
+    assert session.scalar(select(LotAssignment)) is None
+
+
+def test_full_read_restores_lots_only_for_kept_sales(session, imported):
+    statement, activities, records = imported
+    sell = next(draft for draft in statement.transactions if draft.ref == "sell")
+    second_sale = replace(sell, ref="other-sell")
+    both_sales = replace(statement, transactions=(*statement.transactions, second_sale))
+    _apply(session, both_sales)
+    update_transaction(session, activities["sell"].id, {"memo": "Keep sale"})
+    delete_transaction(session, activities["buy"].id)
+    full = replace(
+        both_sales,
+        transactions=tuple(
+            draft for draft in both_sales.transactions if draft.ref not in {"sell", "other-sell"}
+        ),
+    )
+    _apply(session, full, Choices(exceptions={records["buy"].id: "import"}))
+    restored = _by_ref(session, Activity)
+    assert "other-sell" not in restored
+    assignments = session.execute(
+        select(LotAssignment.activity_id, LotAssignment.lot_activity_id, LotAssignment.quantity)
+    )
+    assert assignments.all() == [(restored["sell"].id, restored["buy"].id, Decimal(4))]
+
+
+def test_undo_after_clear_ignored_conflicts(session, imported):
+    statement, activities, records = imported
+    record = records["div"]
+    delete_transaction(session, activities["div"].id)
+    _apply(session, statement, Choices(exceptions={record.id: "ignore"}))
+    run = _apply(session, _change(statement, "div", amount=Decimal(40)))
+    assert (record.state, json.loads(record.values)["amount"]) == ("ignored", "40")
+    assert clear_ignored(session, _by_ref(session, Account)["acct"].id) == 1
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert (record.state, json.loads(record.values)["amount"]) == ("deleted", "40")
+
+
+def test_undo_after_deleting_changed_transaction_conflicts(session, imported):
+    statement, activities, records = imported
+    run = _apply(session, _change(statement, "div", amount=Decimal(40)))
+    delete_transaction(session, activities["div"].id)
+    before = _dump(session)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert _dump(session) == before
+    record = records["div"]
+    assert (record.state, record.activity_id, json.loads(record.values)["amount"]) == (
+        "deleted",
+        None,
+        "40",
+    )
+
+
+@pytest.mark.parametrize(
+    ("coverage", "draft_lots", "expected_units"),
+    [
+        ("window", (), Decimal(4)),
+        ("window", (("buy", Decimal(3)),), Decimal(3)),
+        ("full", (), None),
+    ],
+    ids=["omitted-window-lots", "explicit-window-lots", "omitted-full-lots"],
+)
+def test_window_restore_keeps_present_sales_lots(
+    session, imported, coverage, draft_lots, expected_units
+):
+    statement, activities, records = imported
+    delete_transaction(session, activities["buy"].id)
+    sale_id = activities["sell"].id
+    changed = _change(statement, "sell", lot_assignments=draft_lots)
+    if coverage == "window":
+        changed = replace(
+            changed,
+            coverage=Coverage("window"),
+            transactions=tuple(
+                draft for draft in changed.transactions if draft.ref in {"buy", "sell"}
+            ),
+        )
+    run = _apply(session, changed, Choices(exceptions={records["buy"].id: "import"}))
+    purchase_id = _by_ref(session, Activity)["buy"].id
+    assignments = session.execute(
+        select(LotAssignment.activity_id, LotAssignment.lot_activity_id, LotAssignment.quantity)
+    )
+    assert assignments.all() == (
+        [] if expected_units is None else [(sale_id, purchase_id, expected_units)]
+    )
+    undo_import(session, run.id)
+    assert session.scalar(select(LotAssignment)) is None
+
+
+def test_undo_after_answer_ignore_and_clear_conflicts(session, imported):
+    statement, activities, records = imported
+    record = records["div"]
+    delete_transaction(session, activities["div"].id)
+    _apply(session, statement)
+    assert record.state == "held"
+    run = answer_exception(session, record.id, "ignore", started_at=_READ_AT)
+    assert run.status == "ok" and record.state == "ignored"
+    assert clear_ignored(session, _by_ref(session, Account)["acct"].id) == 1
+    before = _dump(session)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert _dump(session) == before
+
+
+def test_undo_after_deleting_added_transaction_conflicts(session, imported):
+    statement, _, _ = imported
+    div = next(draft for draft in statement.transactions if draft.ref == "div")
+    added = replace(statement, transactions=(*statement.transactions, replace(div, ref="extra")))
+    run = _apply(session, added)
+    delete_transaction(session, _by_ref(session, Activity)["extra"].id)
+    assert _by_ref(session, SourceTransaction)["extra"].state == "deleted"
+    before = _dump(session)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert _dump(session) == before
+
+
+def test_undo_after_clearing_already_deleted_record_succeeds(session, imported):
+    statement, activities, records = imported
+    record = records["div"]
+    delete_transaction(session, activities["div"].id)
+    ignored = _apply(session, statement, Choices(exceptions={record.id: "ignore"}))
+    assert record.state == "ignored"
+    assert clear_ignored(session, _by_ref(session, Account)["acct"].id) == 1
+    undo_import(session, ignored.id)
+    assert record.state == "deleted"
+
+
+@pytest.mark.parametrize(
+    ("coverage", "draft_partner", "expected_partner"),
+    [("window", None, "in"), ("window", "div", "div"), ("full", None, None)],
+    ids=["omitted-window-partner", "explicit-window-partner", "omitted-full-partner"],
+)
+def test_window_none_transfer_relinks_restored_partner(
+    session, imported, coverage, draft_partner, expected_partner
+):
+    statement, activities, records = imported
+    outgoing = activities["out"]
+    delete_transaction(session, activities["in"].id)
+    assert outgoing.transfer_pair_id is None
+    changed = _change(statement, "out", transfer_ref=draft_partner)
+    if coverage == "window":
+        changed = replace(
+            changed,
+            coverage=Coverage("window"),
+            transactions=tuple(
+                draft for draft in changed.transactions if draft.ref in {"in", "out"}
+            ),
+        )
+    run = _apply(session, changed, Choices(exceptions={records["in"].id: "import"}))
+    restored = _by_ref(session, Activity)
+    assert restored["in"].transfer_pair_id == outgoing.id
+    assert outgoing.transfer_pair_id == (
+        restored[expected_partner].id if expected_partner is not None else None
+    )
+    undo_import(session, run.id)
+    assert outgoing.transfer_pair_id is None
+    assert "in" not in _by_ref(session, Activity)
+
+
+def test_undo_after_reimport_then_delete_keeps_deleted(session, imported):
+    statement, activities, records = imported
+    record = records["div"]
+    delete_transaction(session, activities["div"].id)
+    run = _apply(session, statement, Choices(exceptions={record.id: "import"}))
+    assert record.state == "linked"
+    delete_transaction(session, _by_ref(session, Activity)["div"].id)
+    undo_import(session, run.id)
+    assert (record.state, record.activity_id) == ("deleted", None)
+    assert "div" not in _by_ref(session, Activity)
+
+
+def test_back_link_needs_partner_to_point_back(session, imported):
+    statement, activities, records = imported
+    outgoing, incoming = (
+        next(draft for draft in statement.transactions if draft.ref == ref) for ref in ("out", "in")
+    )
+    delete_transaction(session, activities["in"].id)
+    window = replace(
+        statement,
+        coverage=Coverage("window"),
+        transactions=(
+            replace(outgoing, transfer_ref=None),
+            replace(outgoing, ref="out2", transfer_ref="in"),
+            replace(incoming, transfer_ref="out2"),
+        ),
+    )
+    _apply(session, window, Choices(exceptions={records["in"].id: "import"}))
+    restored = _by_ref(session, Activity)
+    assert restored["out"].transfer_pair_id is None
+    assert restored["out2"].transfer_pair_id == restored["in"].id
+    assert restored["in"].transfer_pair_id == restored["out2"].id
+
+
+def test_full_read_back_links_kept_edited_partner(session, imported):
+    statement, activities, records = imported
+    outgoing = activities["out"]
+    update_transaction(session, outgoing.id, {"memo": "Keep transfer"})
+    delete_transaction(session, activities["in"].id)
+    full = replace(
+        statement,
+        transactions=tuple(draft for draft in statement.transactions if draft.ref != "out"),
+    )
+    _apply(session, full, Choices(exceptions={records["in"].id: "import"}))
+    incoming = _by_ref(session, Activity)["in"]
+    assert incoming.transfer_pair_id == outgoing.id
+    assert outgoing.transfer_pair_id == incoming.id
+
+
+def test_undo_after_back_link_and_revert_conflicts(session, imported):
+    statement, activities, records = imported
+    outgoing = activities["out"]
+    update_transaction(session, outgoing.id, {"payee": "Local Market"})
+    delete_transaction(session, activities["in"].id)
+    run = _apply(
+        session, _window(statement, "in"), Choices(exceptions={records["in"].id: "import"})
+    )
+    assert outgoing.transfer_pair_id == _by_ref(session, Activity)["in"].id
+    reverted = revert_transaction(session, outgoing.id)
+    assert reverted.edited_fields == () and reverted.payee != "Local Market"
+    before = _dump(session)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert _dump(session) == before
+
+
+@pytest.fixture
+def imported_with_two_sale_lots(session, imported):
+    statement, _, _ = imported
+    buy = next(draft for draft in statement.transactions if draft.ref == "buy")
+    extended = replace(statement, transactions=(*statement.transactions, replace(buy, ref="buy2")))
+    extended = _change(
+        extended, "sell", lot_assignments=(("buy", Decimal(2)), ("buy2", Decimal(2)))
+    )
+    _apply(session, extended)
+    return extended
+
+
+def _ordered_sale_lots(session, sale_id):
+    return session.execute(
+        select(LotAssignment.id, LotAssignment.lot_activity_id, LotAssignment.quantity)
+        .where(LotAssignment.activity_id == sale_id)
+        .order_by(LotAssignment.id)
+    ).all()
+
+
+def test_lot_reorder_refreshes_record_and_rows(session, imported_with_two_sale_lots):
+    from duckets.models.portfolio import ImportChange
+
+    statement = imported_with_two_sale_lots
+    activities = _by_ref(session, Activity)
+    sale_id, buy_id, buy2_id = (activities[ref].id for ref in ("sell", "buy", "buy2"))
+    original_rows = _ordered_sale_lots(session, sale_id)
+    assert [(purchase, units) for _, purchase, units in original_rows] == [
+        (buy_id, Decimal(2)),
+        (buy2_id, Decimal(2)),
+    ]
+    changed = _change(
+        statement, "sell", lot_assignments=(("buy2", Decimal(2)), ("buy", Decimal(2)))
+    )
+    assert resolve(session, changed).changes == ()
+    run = _apply(session, changed)
+    assert run.changed == 0
+    record = _by_ref(session, SourceTransaction)["sell"]
+    assert json.loads(record.values)["lot_assignments"] == [["buy2", "2"], ["buy", "2"]]
+    new_rows = _ordered_sale_lots(session, sale_id)
+    assert [(purchase, units) for _, purchase, units in new_rows] == [
+        (buy2_id, Decimal(2)),
+        (buy_id, Decimal(2)),
+    ]
+    assert min(row.id for row in new_rows) > max(row.id for row in original_rows)
+    reread = _apply(session, changed)
+    assert session.scalar(select(ImportChange).filter_by(import_run_id=reread.id)) is None
+    undo_import(session, run.id)
+    assert _ordered_sale_lots(session, sale_id) == original_rows
+    assert json.loads(record.values)["lot_assignments"] == [["buy", "2"], ["buy2", "2"]]
+
+
+def test_restored_purchase_keeps_lot_order(session, imported_with_two_sale_lots):
+    statement = imported_with_two_sale_lots
+    activities, records = _by_ref(session, Activity), _by_ref(session, SourceTransaction)
+    sale_id, remaining_purchase_id = activities["sell"].id, activities["buy2"].id
+    delete_transaction(session, activities["buy"].id)
+    _apply(session, statement)
+    remaining = _ordered_sale_lots(session, sale_id)
+    assert [(purchase, units) for _, purchase, units in remaining] == [
+        (remaining_purchase_id, Decimal(2))
+    ]
+    assert records["buy"].state == "held"
+    run = answer_exception(session, records["buy"].id, "import", started_at=_READ_AT)
+    assert run.status == "ok"
+    restored_id = _by_ref(session, Activity)["buy"].id
+    assert [(purchase, units) for _, purchase, units in _ordered_sale_lots(session, sale_id)] == [
+        (restored_id, Decimal(2)),
+        (remaining_purchase_id, Decimal(2)),
+    ]
+    undo_import(session, run.id)
+    assert _ordered_sale_lots(session, sale_id) == remaining
+
+
+def test_window_merge_keeps_lot_order():
+    from duckets.importers.commit import merge_window_values
+
+    common = {"lines": [], "tags": [], "transfer_ref": None}
+    stored = common | {"lot_assignments": [["a", "1"], ["b", "1"]]}
+    incoming = common | {"lot_assignments": [["a", "3"]]}
+    assert merge_window_values(stored, incoming)["lot_assignments"] == [["a", "3"], ["b", "1"]]
+    incoming = common | {"lot_assignments": [["c", "2"], ["b", "3"], ["b", "1"], ["d", "1"]]}
+    assert merge_window_values(stored, incoming)["lot_assignments"] == [
+        ["a", "1"],
+        ["b", "3"],
+        ["b", "1"],
+        ["c", "2"],
+        ["d", "1"],
+    ]
+
+
+def test_reorder_keeps_row_missing_from_record_list(session, imported_with_two_sale_lots):
+    activities = _by_ref(session, Activity)
+    records = _by_ref(session, SourceTransaction)
+    sale_id, buy2_id = activities["sell"].id, activities["buy2"].id
+    delete_transaction(session, activities["buy"].id)
+    _apply(session, imported_with_two_sale_lots)
+    assert records["buy"].state == "held"
+    original_rows = _ordered_sale_lots(session, sale_id)
+    assert [(purchase, units) for _, purchase, units in original_rows] == [(buy2_id, Decimal(2))]
+
+    record = records["sell"]
+    values = json.loads(record.values)
+    values["lot_assignments"] = [["buy", "2"]]
+    record.values = json.dumps(values)
+    session.commit()
+
+    run = answer_exception(session, records["buy"].id, "import", started_at=_READ_AT)
+    assert run.status == "ok"
+    restored_id = _by_ref(session, Activity)["buy"].id
+    assert [(purchase, units) for _, purchase, units in _ordered_sale_lots(session, sale_id)] == [
+        (restored_id, Decimal(2)),
+        (buy2_id, Decimal(2)),
+    ]
+    undo_import(session, run.id)
+    assert _ordered_sale_lots(session, sale_id) == original_rows

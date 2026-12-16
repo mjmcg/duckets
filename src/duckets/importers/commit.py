@@ -7,10 +7,10 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
-from itertools import batched
+from itertools import batched, chain
 from pathlib import Path
 
-from sqlalchemy import Table, event, inspect, or_, select
+from sqlalchemy import Table, event, func, inspect, or_, select
 from sqlalchemy.orm import Session
 
 from duckets.db.base import Base, utcnow
@@ -110,6 +110,13 @@ def _decimal(value: str | None) -> Decimal | None:
     return None if value is None else Decimal(value)
 
 
+def _lot_units_by_ref(assignments: Sequence[Sequence[str]]) -> dict[str, Decimal]:
+    quantities: dict[str, Decimal] = {}
+    for ref, units in assignments:
+        quantities[ref] = _add_exact(quantities.get(ref, _ZERO), Decimal(units))
+    return quantities
+
+
 def _source_draft(record: SourceTransaction) -> StatementTransaction:
     values = json.loads(record.values)
     for key in _DECIMAL_FIELDS:
@@ -130,17 +137,26 @@ def _source_draft(record: SourceTransaction) -> StatementTransaction:
 def merge_window_values(stored: dict, incoming: dict) -> dict:
     lines = {line["sequence"]: line for line in (*stored["lines"], *incoming["lines"])}
     tags = {tag.casefold(): tag for tag in (*stored["tags"], *incoming["tags"])}
-    incoming_lots = {ref for ref, _ in incoming["lot_assignments"]}
+    incoming_lots: dict[str, list] = defaultdict(list)
+    for pair in incoming["lot_assignments"]:
+        incoming_lots[pair[0]].append(pair)
+    lots = []
+    replaced = set()
+    for pair in stored["lot_assignments"]:
+        ref = pair[0]
+        if ref not in incoming_lots:
+            lots.append(pair)
+        elif ref not in replaced:
+            lots.extend(incoming_lots[ref])
+            replaced.add(ref)
+    lots.extend(pair for pair in incoming["lot_assignments"] if pair[0] not in replaced)
     return incoming | {
         "lines": [lines[seq] for seq in sorted(lines)],
         "tags": [tags[name] for name in sorted(tags)],
         "transfer_ref": (
             stored["transfer_ref"] if incoming["transfer_ref"] is None else incoming["transfer_ref"]
         ),
-        "lot_assignments": [
-            pair for pair in stored["lot_assignments"] if pair[0] not in incoming_lots
-        ]
-        + incoming["lot_assignments"],
+        "lot_assignments": lots,
     }
 
 
@@ -578,10 +594,14 @@ def _activities(
     new_links: list[tuple[SourceTransaction, Activity]] = []
     imported_again: dict[str, Activity] = {}
     restored_drafts: dict[str, StatementTransaction] = {}
+    window_records: list[tuple[SourceTransaction, StatementTransaction]] = []
+    lot_records: dict[str, dict[str, Decimal]] = {}
+    refreshed_lots: set[str] = set()
     for draft in statement.transactions:
         previous = existing.pop(draft.ref, None)
         values = source_values(draft)
         if previous is None:
+            lot_records[draft.ref] = _lot_units_by_ref(values["lot_assignments"])
             record = SourceTransaction(
                 source=statement.source,
                 source_ref=draft.ref,
@@ -594,9 +614,17 @@ def _activities(
             before = json.loads(record.values)
             if not full:
                 values = merge_window_values(before, values)
+            lot_units = lot_records[draft.ref] = _lot_units_by_ref(values["lot_assignments"])
             changed = record.account_ref != draft.account_ref or _source_changed(before, values)
             if changed:
-                record.account_ref, record.values = draft.account_ref, _row_dict(values)
+                record.account_ref = draft.account_ref
+            lots_changed = list(_lot_units_by_ref(before["lot_assignments"]).items()) != list(
+                lot_units.items()
+            )
+            if changed or lots_changed:
+                record.values = _row_dict(values)
+                if before["lot_assignments"] != values["lot_assignments"]:
+                    refreshed_lots.add(draft.ref)
             if record.state == "ignored":
                 continue
             if record.state == "linked":
@@ -606,6 +634,11 @@ def _activities(
                 _refresh(row, **{key: value for key, value in fields.items() if key not in edited})
                 counts.changed += changed
                 activities[draft.ref] = row
+                if not full and (
+                    values["lot_assignments"]
+                    or (draft.transfer_ref is None and values["transfer_ref"] is not None)
+                ):
+                    window_records.append((record, draft))
                 continue
             answer = choices.exceptions.get(record.id)
             if answer != "import":
@@ -644,27 +677,48 @@ def _activities(
             transactions=tuple(restored_drafts.get(d.ref, d) for d in statement.transactions),
         )
     _activity_metadata(session, statement, activities, category_ids)
-    backlinks = {}
-    if imported_again and not full:
+    removed = []
+    if full:
         for ref, record in existing.items():
             if record.state == "linked":
-                partner = imported_again.get(json.loads(record.values)["transfer_ref"])
-                if partner is not None:
-                    backlinks[ref] = partner
-    if not full:
-        return _activity_links(session, statement, linked | activities, backlinks), []
+                row = linked[ref]
+                if json.loads(row.edited_fields):
+                    record_counts.kept_edited += 1
+                    activities[ref] = row
+                else:
+                    session.delete(record)
+                    removed.append(row)
+    else:
+        activities = linked | activities
 
-    removed = []
-    for ref, record in existing.items():
-        if record.state == "linked":
-            row = linked[ref]
-            if json.loads(row.edited_fields):
-                record_counts.kept_edited += 1
-                activities[ref] = row
-            else:
-                session.delete(record)
-                removed.append(row)
-    return _activity_links(session, statement, activities, backlinks), removed
+    backlinks: dict[str, Activity] = {}
+    restored_lots: dict[str, dict[int, Decimal]] = defaultdict(dict)
+    if imported_again or removed:
+        absent = ((record, None) for record in existing.values())
+        for record, draft in chain(absent, window_records):
+            ref = record.source_ref
+            if record.state != "linked" or ref not in activities:
+                continue
+            values = json.loads(record.values)
+            if draft is None or draft.transfer_ref is None:
+                partner_ref = values["transfer_ref"]
+                partner = imported_again.get(partner_ref)
+                if partner is not None and restored_drafts[partner_ref].transfer_ref == ref:
+                    backlinks[ref] = partner
+            if draft is None:
+                lot_records[ref] = _lot_units_by_ref(values["lot_assignments"])
+            draft_lots = {ref for ref, _ in draft.lot_assignments} if draft is not None else set()
+            for purchase_ref, units in lot_records[ref].items():
+                if purchase_ref in draft_lots:
+                    continue
+                purchase = imported_again.get(purchase_ref)
+                if purchase is not None:
+                    restored_lots[ref][purchase.id] = units
+    _activity_links(session, statement, activities, backlinks)
+    dropped = _lot_assignments(
+        session, statement, activities, lot_records, refreshed_lots, restored_lots
+    )
+    return dropped, removed
 
 
 def _activity_links(
@@ -672,7 +726,7 @@ def _activity_links(
     statement: Statement,
     activities: dict[str, Activity],
     backlinks: dict[str, Activity],
-) -> int:
+) -> None:
     full = statement.coverage.kind == "full"
     unlinked = (
         set()
@@ -686,14 +740,6 @@ def _activity_links(
             )
         )
     )
-    assignments: dict[int, dict[int, LotAssignment]] = defaultdict(dict)
-    for row in session.scalars(
-        select(LotAssignment)
-        .join(Activity, Activity.id == LotAssignment.activity_id)
-        .where(Activity.source == statement.source)
-    ):
-        assignments[row.activity_id][row.lot_activity_id] = row
-    dropped = 0
     transfers = {
         activities[ref].id: (activities[ref], partner.id) for ref, partner in backlinks.items()
     }
@@ -704,25 +750,6 @@ def _activity_links(
         partner = activities.get(draft.transfer_ref) if draft.transfer_ref is not None else None
         if partner is not None or full or draft.transfer_ref in unlinked:
             transfers[row.id] = (row, partner.id if partner is not None else None)
-        existing = assignments.get(row.id, {})
-        quantities: dict[int, Decimal] = defaultdict(lambda: _ZERO)
-        for guid, units in draft.lot_assignments:
-            purchase = activities.get(guid)
-            if purchase is None:
-                dropped += 1
-            else:
-                quantities[purchase.id] = _add_exact(quantities[purchase.id], units)
-        for purchase_id, units in quantities.items():
-            assignment = existing.pop(purchase_id, None)
-            if assignment is None:
-                session.add(
-                    LotAssignment(activity_id=row.id, lot_activity_id=purchase_id, quantity=units)
-                )
-            else:
-                assignment.quantity = units
-        if full:
-            for assignment in existing.values():
-                session.delete(assignment)
     by_id = {row.id: row for row in activities.values()}
     for row, partner_id in transfers.values():
         old_id = row.transfer_pair_id
@@ -731,6 +758,92 @@ def _activity_links(
             if old is not None and old.transfer_pair_id == row.id:
                 old.transfer_pair_id = None
         row.transfer_pair_id = partner_id
+
+
+def _lot_assignments(
+    session: Session,
+    statement: Statement,
+    activities: dict[str, Activity],
+    lot_records: dict[str, dict[str, Decimal]],
+    refreshed_lots: set[str],
+    restored_lots: dict[str, dict[int, Decimal]],
+) -> int:
+    assignments: dict[int, dict[int, LotAssignment]] = defaultdict(dict)
+    for assignment in session.scalars(
+        select(LotAssignment)
+        .join(Activity, Activity.id == LotAssignment.activity_id)
+        .where(Activity.source == statement.source)
+        .order_by(LotAssignment.id)
+    ):
+        assignments[assignment.activity_id][assignment.lot_activity_id] = assignment
+    activity_ids = {row.id for row in activities.values()}
+    drafts = {draft.ref: draft for draft in statement.transactions}
+    dropped = 0
+    additions = []
+    reordered = False
+    for ref, lot_units in lot_records.items():
+        sale = activities.get(ref)
+        if sale is None:
+            continue
+        existing = assignments.get(sale.id, {})
+        draft = drafts.get(ref)
+        quantities = (
+            {}
+            if draft is not None and statement.coverage.kind == "full"
+            else {
+                purchase_id: row.quantity
+                for purchase_id, row in existing.items()
+                if purchase_id in activity_ids
+            }
+        )
+        quantities.update(restored_lots.get(ref, {}))
+        if draft is not None:
+            incoming: dict[int, Decimal] = {}
+            for purchase_ref, units in draft.lot_assignments:
+                purchase = activities.get(purchase_ref)
+                if purchase is None:
+                    dropped += 1
+                else:
+                    incoming[purchase.id] = _add_exact(incoming.get(purchase.id, _ZERO), units)
+            quantities.update(incoming)
+        if ref not in refreshed_lots and quantities == {
+            purchase_id: row.quantity for purchase_id, row in existing.items()
+        }:
+            continue
+        ordered_ids = [
+            purchase.id
+            for purchase_ref in lot_units
+            if (purchase := activities.get(purchase_ref)) is not None and purchase.id in quantities
+        ]
+        named_ids = set(ordered_ids)
+        ordered_ids.extend(
+            purchase_id for purchase_id in quantities if purchase_id not in named_ids
+        )
+        append_order = [purchase_id for purchase_id in existing if purchase_id in quantities] + [
+            purchase_id for purchase_id in ordered_ids if purchase_id not in existing
+        ]
+        if append_order != ordered_ids:
+            reordered = True
+            for row in existing.values():
+                session.delete(row)
+            existing = {}
+        for purchase_id, row in existing.items():
+            if purchase_id in quantities:
+                _refresh(row, quantity=quantities[purchase_id])
+            else:
+                session.delete(row)
+        additions.extend(
+            LotAssignment(activity_id=sale.id, lot_activity_id=pid, quantity=quantities[pid])
+            for pid in ordered_ids
+            if pid not in existing
+        )
+    if reordered:
+        # A reinsert must not reuse a deleted id: Undo logs by primary key.
+        max_id = session.connection().scalar(select(func.max(LotAssignment.id))) or 0
+        session.flush()
+        for id_, assignment in enumerate(additions, start=max_id + 1):
+            assignment.id = id_
+    session.add_all(additions)
     return dropped
 
 

@@ -153,3 +153,68 @@ def test_missing_transaction(session):
     ):
         with pytest.raises(TransactionNotFound):
             edit()
+
+
+@pytest.mark.parametrize("field", ["amount", "fee", "quantity", "unit_price"])
+@pytest.mark.parametrize("value", ["100000000000000000001", "-100000000000000000001"])
+def test_update_refuses_out_of_range_amount(session, purchase, field, value):
+    before = _dump(session)
+    with pytest.raises(Exception, match=rf"^{field}$") as failure:
+        update_transaction(session, purchase.id, {"payee": "Not saved", field: Decimal(value)})
+
+    from duckets.services.transactions import InvalidValue
+
+    assert isinstance(failure.value, InvalidValue)
+    assert failure.value.field == field
+    assert not isinstance(failure.value, ValueError)
+    assert _dump(session) == before
+
+
+def test_update_accepts_range_boundary_and_does_not_check_lines(session, purchase):
+    amount = Decimal("-100000000000000000000")
+    line_amount = Decimal("100000000000000000001")
+    row = update_transaction(
+        session,
+        purchase.id,
+        {
+            "amount": amount,
+            "lines": [{"category_id": None, "amount": line_amount, "is_transfer": False}],
+        },
+    )
+    assert row.amount == amount
+    assert row.lines[0].amount == line_amount
+
+
+@pytest.mark.parametrize("field", ["amount", "fee", "quantity", "unit_price"])
+@pytest.mark.parametrize("value", [10**21, -(10**21)])
+def test_update_refuses_out_of_range_integer(session, purchase, field, value):
+    from duckets.services.transactions import InvalidValue
+
+    before = _dump(session)
+    with pytest.raises(InvalidValue) as failure:
+        update_transaction(session, purchase.id, {"payee": "Not saved", field: value})
+    assert failure.value.field == field
+    assert _dump(session) == before
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, 1.5, "12", Decimal("NaN"), Decimal("sNaN"), Decimal("Infinity")],
+    ids=["bool", "float", "str", "nan", "signaling-nan", "infinity"],
+)
+def test_update_refuses_bool_float_and_nan(session, purchase, value):
+    from duckets.services.transactions import InvalidValue
+
+    before = _dump(session)
+    with pytest.raises(InvalidValue) as failure:
+        update_transaction(session, purchase.id, {"payee": "Not saved", "amount": value})
+    assert failure.value.field == "amount"
+    assert _dump(session) == before
+
+
+def test_update_stores_int_as_decimal(session, purchase):
+    row = update_transaction(session, purchase.id, {"amount": 10**20})
+    assert isinstance(row.amount, Decimal) and row.amount == Decimal("100000000000000000000")
+    assert isinstance(purchase.amount, Decimal) and purchase.amount == row.amount
+    session.refresh(purchase)
+    assert isinstance(purchase.amount, Decimal) and purchase.amount == row.amount
