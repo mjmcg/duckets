@@ -815,6 +815,10 @@ def _lot_assignments(
             for purchase_ref in lot_units
             if (purchase := activities.get(purchase_ref)) is not None and purchase.id in quantities
         ]
+        named_ids = set(ordered_ids)
+        ordered_ids.extend(
+            purchase_id for purchase_id in quantities if purchase_id not in named_ids
+        )
         append_order = [purchase_id for purchase_id in existing if purchase_id in quantities] + [
             purchase_id for purchase_id in ordered_ids if purchase_id not in existing
         ]

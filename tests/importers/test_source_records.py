@@ -1015,3 +1015,30 @@ def test_window_merge_keeps_lot_order():
         ["c", "2"],
         ["d", "1"],
     ]
+
+
+def test_reorder_keeps_row_missing_from_record_list(session, imported_with_two_sale_lots):
+    activities = _by_ref(session, Activity)
+    records = _by_ref(session, SourceTransaction)
+    sale_id, buy2_id = activities["sell"].id, activities["buy2"].id
+    delete_transaction(session, activities["buy"].id)
+    _apply(session, imported_with_two_sale_lots)
+    assert records["buy"].state == "held"
+    original_rows = _ordered_sale_lots(session, sale_id)
+    assert [(purchase, units) for _, purchase, units in original_rows] == [(buy2_id, Decimal(2))]
+
+    record = records["sell"]
+    values = json.loads(record.values)
+    values["lot_assignments"] = [["buy", "2"]]
+    record.values = json.dumps(values)
+    session.commit()
+
+    run = answer_exception(session, records["buy"].id, "import", started_at=_READ_AT)
+    assert run.status == "ok"
+    restored_id = _by_ref(session, Activity)["buy"].id
+    assert [(purchase, units) for _, purchase, units in _ordered_sale_lots(session, sale_id)] == [
+        (restored_id, Decimal(2)),
+        (buy2_id, Decimal(2)),
+    ]
+    undo_import(session, run.id)
+    assert _ordered_sale_lots(session, sale_id) == original_rows
