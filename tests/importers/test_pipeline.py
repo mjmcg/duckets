@@ -353,3 +353,52 @@ def test_undo_after_engine_run(configured, factory):
         assert session.scalars(select(Security)).all() == []
         assert session.scalars(select(ReconciliationRow)).all() == []
         assert session.execute(text("PRAGMA foreign_key_check")).all() == []
+
+
+def test_mapping_failure_still_adds_account_numbers(configured, factory, monkeypatch):
+    def boom(*_args):
+        raise ValueError("Synthetic mapping failure")
+
+    monkeypatch.setattr(importer, "quicken_statement", boom)
+
+    result = read_quicken_now(configured, factory, today=TODAY)
+
+    assert result.ok is False
+    assert result.message == "The import failed (ValueError); nothing was imported."
+    with factory() as session:
+        assert session.scalars(select(ImportRun.status)).all() == ["failed"]
+    assert "000000700010" in configured.denylist.read_text(encoding="utf-8").split()
+
+
+def test_undo_engine_failure_changes_nothing(configured, factory, monkeypatch, caplog):
+    import logging
+
+    from duckets.importers.undo import can_undo
+
+    def boom(facts):
+        raise EngineError("synthetic")
+
+    read = read_quicken_now(configured, factory, today=TODAY)
+    assert read.ok
+    run_id = read.import_run_id
+    assert run_id is not None
+    before = _counts(factory)
+    monkeypatch.setattr(runner.engine, "run", boom)
+    caplog.clear()
+
+    result = pipeline.undo_import_now(configured, factory, run_id, today=TODAY)
+
+    assert _counts(factory) == before
+    assert result == pipeline.ReadResult(
+        run_id, None, 0, "Undo couldn't finish: the engine run failed. Nothing changed.", False
+    )
+    with factory() as session:
+        run = session.get(ImportRun, run_id)
+        assert run is not None and run.status == "ok"
+        assert can_undo(session, run)
+    (warning,) = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert f"import {run_id}" in warning.getMessage()
+    assert "synthetic" not in caplog.text
+
+    monkeypatch.undo()
+    assert pipeline.undo_import_now(configured, factory, run_id, today=TODAY).ok

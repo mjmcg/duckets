@@ -201,10 +201,11 @@ class _ChangeLog:
         self._pending = [
             row for row in session.new if inspect(row).mapper.local_table.name in _LOGGED_TABLES
         ]
-        for row in (*session.dirty, *session.deleted):
+        deleted_rows = session.deleted
+        for row in (*session.dirty, *deleted_rows):
             state = inspect(row)
             table = state.mapper.local_table
-            deleted = row in session.deleted
+            deleted = row in deleted_rows
             if table.name not in _LOGGED_TABLES or not (
                 deleted or session.is_modified(row, include_collections=False)
             ):

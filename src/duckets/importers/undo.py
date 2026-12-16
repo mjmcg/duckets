@@ -35,6 +35,8 @@ from .resolve import _transaction_values
 
 log = logging.getLogger(__name__)
 
+_FETCHED_PROVIDERS = ("yahoo", "finnhub")
+
 
 class UndoBlocked(Exception):
     def __init__(self, later_run_id: int) -> None:
@@ -102,7 +104,8 @@ def _derived_filters(removed_ids: dict[str, list[int]]):
     if removed_ids.get("security"):
         table = tables["price"]
         filters[table] = and_(
-            table.c.security_id.in_(removed_ids["security"]), table.c.provider != "quicken"
+            table.c.security_id.in_(removed_ids["security"]),
+            table.c.provider.in_(_FETCHED_PROVIDERS),
         )
     if removed_ids.get("activity"):
         for name in ("activity_line", "activity_tag"):

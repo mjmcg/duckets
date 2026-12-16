@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from duckets.db.base import utcnow
 from duckets.importers import commit as commit_stage
+from duckets.importers.denylist import add_account_numbers
 from duckets.importers.resolve import resolve
 from duckets.models.portfolio import ImportRun
 
@@ -25,8 +26,12 @@ def import_quicken(
     """Import without taking ownership of the caller's transaction."""
     started_at = utcnow()
     try:
+        denylist_added = (
+            add_account_numbers(denylist, [a.account_number for a in data.accounts])
+            if denylist is not None
+            else 0
+        )
         statement = quicken_statement(data, read_at.date())
-        denylist_added = commit_stage.add_statement_numbers(statement, denylist)
         plan = resolve(session, statement)
     except Exception as error:
         return commit_stage.record_failed_run(
