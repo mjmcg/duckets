@@ -375,18 +375,26 @@ def _source_conflicts(session: Session, projected) -> set[tuple[str, str]]:
     from duckets.services.transactions import EDITABLE_FIELDS
 
     tables = Base.metadata.tables
-    records = [
-        SourceTransaction(**row)
-        for row in projected.get(tables["source_transaction"], {}).values()
-        if row is not None and row["state"] == "linked"
-    ]
-    if not records:
-        return set()
-    drafts = [(record, _source_draft(record)) for record in records]
 
     def rows(name: str, columns: tuple, keys: set):
         return _projected_rows(session, projected, tables[name], columns, keys)
 
+    keys = {key for key, row in projected.get(tables["activity"], {}).items() if row is not None}
+    keys.update(
+        (row["activity_id"],)
+        for row in projected.get(tables["source_transaction"], {}).values()
+        if row is not None and row["state"] == "linked"
+    )
+    if not keys:
+        return set()
+    records = [
+        SourceTransaction(**row)
+        for row in rows("source_transaction", ("activity_id",), keys)
+        if row["state"] == "linked"
+    ]
+    if not records:
+        return set()
+    drafts = [(record, _source_draft(record)) for record in records]
     keys = {(record.activity_id,) for record in records}
     activities = {row["id"]: row for row in rows("activity", ("id",), keys)}
     securities = {

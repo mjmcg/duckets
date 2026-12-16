@@ -188,10 +188,20 @@ def update_transaction(
         if name not in EDITABLE_FIELDS:
             raise UnknownField(name)
 
+    normalized = dict(changes)
     for field in ("amount", "fee", "quantity", "unit_price"):
         value = changes.get(field)
-        if isinstance(value, (int, Decimal)) and Decimal(value).copy_abs() > MAX_MAGNITUDE:
+        if value is None:
+            continue
+        if isinstance(value, int) and not isinstance(value, bool):
+            value = Decimal(value)
+        if (
+            not isinstance(value, Decimal)
+            or not value.is_finite()
+            or value.copy_abs() > MAX_MAGNITUDE
+        ):
             raise InvalidValue(field)
+        normalized[field] = value
 
     lines = cast(list[_LineEdit], changes["lines"]) if "lines" in changes else None
     tags = set(cast(list[int], changes["tags"])) if "tags" in changes else None
@@ -213,7 +223,7 @@ def update_transaction(
         raise InvalidReference()
 
     for name in changes.keys() - {"lines", "tags"}:
-        setattr(row, name, changes[name])
+        setattr(row, name, normalized[name])
     if lines is not None:
         _write_lines(
             session,
