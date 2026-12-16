@@ -1,6 +1,7 @@
 """Run the portfolio engine and replace the stored view of its results."""
 
 import json
+import logging
 from datetime import date
 from decimal import Decimal
 
@@ -19,6 +20,8 @@ from duckets.models import (
     Lot,
 )
 from duckets.portfolio.facts import build_facts
+
+log = logging.getLogger(__name__)
 
 
 def run_engine(
@@ -41,10 +44,15 @@ def run_engine(
     try:
         facts = build_facts(session, as_of, timezone)
         result = engine.run(facts)
-    except EngineError as error:
+    except Exception as error:
+        if isinstance(error, EngineError):
+            detail = str(error)
+        else:
+            detail = type(error).__name__
+            log.warning("Engine run %s failed (%s).", current.id, detail)
         current.status = "failed"
         current.finished_at = utcnow()
-        current.summary = json.dumps({"error": str(error)})
+        current.summary = json.dumps({"error": detail})
         session.flush()
         return current
 

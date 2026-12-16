@@ -301,3 +301,64 @@ def test_short_rejections_are_stored_on_successful_run(session):
         (stored.id, "ACTIVITY_REJECTED", account.id, f"act{cover.id}"),
     ]
     assert json.loads(stored.summary)["diagnostics"] == 2
+
+
+_PRIVATE_ERROR_TEXT = "Zanzibar 000000987654 /Users/marmoset/Family.quicken"
+
+
+def _assert_unexpected_engine_failure(session, records, monkeypatch, caplog, target, error):
+    import logging
+
+    account, security, _ = records
+    _snapshot(session, account, security, AS_OF, "quicken", 2, 20)
+    first = _run(session)
+    reconcile(session, first)
+    result_tables = (Lot, HoldingSnapshot, AccountValuation, EngineDiagnostic, ReconciliationRow)
+    before = {model: _rows(session, model) for model in result_tables}
+    assert all(before.values())
+    old_run = _rows(session, EngineRun)[0]
+
+    def fail(*args):
+        raise error
+
+    monkeypatch.setattr(target, fail)
+    caplog.clear()
+    failed = _run(session)
+
+    assert failed.status == "failed"
+    assert failed.finished_at >= failed.started_at
+    assert _rows(session, EngineRun)[0] == old_run
+    assert set(session.scalars(select(EngineRun.id))) == {first.id, failed.id}
+    assert {model: _rows(session, model) for model in result_tables} == before
+    (warning,) = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert warning.name == "duckets.portfolio.runner"
+    assert f"Engine run {failed.id} " in warning.getMessage()
+    assert type(error).__name__ in warning.getMessage()
+    for private in ("Zanzibar", "000000987654", "marmoset"):
+        assert private not in failed.summary
+        assert private not in caplog.text
+    return failed
+
+
+def test_unexpected_error_marks_run_failed(session, records, monkeypatch, caplog):
+    failed = _assert_unexpected_engine_failure(
+        session,
+        records,
+        monkeypatch,
+        caplog,
+        "duckets.portfolio.runner.engine.run",
+        ValueError(_PRIVATE_ERROR_TEXT),
+    )
+    assert failed.summary == '{"error": "ValueError"}'
+
+
+def test_unexpected_error_in_facts_marks_run_failed(session, records, monkeypatch, caplog):
+    failed = _assert_unexpected_engine_failure(
+        session,
+        records,
+        monkeypatch,
+        caplog,
+        "duckets.portfolio.runner.build_facts",
+        KeyError(_PRIVATE_ERROR_TEXT),
+    )
+    assert failed.summary == '{"error": "KeyError"}'
