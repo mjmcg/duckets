@@ -28,9 +28,10 @@ from sqlalchemy.sql.elements import ColumnClause
 
 from duckets.db.base import Base
 from duckets.db.types import Money, Quantity, UtcDateTime
-from duckets.models.portfolio import ImportChange, ImportRun
+from duckets.models.portfolio import Activity, ImportChange, ImportRun, SourceTransaction
 
-from .commit import _LOGGED_TABLES
+from .commit import _LOGGED_TABLES, _row_dict, _source_draft
+from .resolve import _transaction_values
 
 log = logging.getLogger(__name__)
 
@@ -76,11 +77,15 @@ def _later_overlapping_run(session: Session, import_run_id: int) -> int | None:
     )
 
 
-def _derived_filters(entries: list[ImportChange]):
+def _added_ids(entries: Iterable[ImportChange]) -> dict[str, list[int]]:
     removed_ids: dict[str, list[int]] = defaultdict(list)
     for entry in entries:
-        if entry.action == "add" and entry.table in {"account", "security"}:
+        if entry.action == "add" and entry.table in {"account", "security", "activity"}:
             removed_ids[entry.table].append(json.loads(entry.row_key)["id"])
+    return removed_ids
+
+
+def _derived_filters(removed_ids: dict[str, list[int]]):
     tables = Base.metadata.tables
     filters = {
         tables["account_valuation"]: None,
@@ -88,17 +93,21 @@ def _derived_filters(entries: list[ImportChange]):
         tables["lot"]: tables["lot"].c.origin == "engine",
         tables["holding_snapshot"]: tables["holding_snapshot"].c.origin == "engine",
     }
-    if removed_ids:
+    if removed_ids.get("account") or removed_ids.get("security"):
         table = tables["reconciliation_row"]
         filters[table] = or_(
             table.c.account_id.in_(removed_ids["account"]),
             table.c.security_id.in_(removed_ids["security"]),
         )
-    if removed_ids["security"]:
+    if removed_ids.get("security"):
         table = tables["price"]
         filters[table] = and_(
             table.c.security_id.in_(removed_ids["security"]), table.c.provider != "quicken"
         )
+    if removed_ids.get("activity"):
+        for name in ("activity_line", "activity_tag"):
+            table = tables[name]
+            filters[table] = table.c.activity_id.in_(removed_ids["activity"])
     return filters
 
 
@@ -207,6 +216,16 @@ def _unique_keys(table: Table):
             yield tuple(index.expressions), index.dialect_options["sqlite"].get("where")
 
 
+def _unique_key_values(table: Table, row: Mapping) -> dict:
+    return {
+        element.name: row[element.name]
+        for expressions, _ in _unique_keys(table)
+        for expression in expressions
+        for element in visitors.iterate(expression)
+        if isinstance(element, ColumnClause) and element.name in table.c
+    }
+
+
 def _key_collisions(session: Session, table: Table, steps: list[_Step], criteria):
     pk = tuple(table.primary_key)
     pk_names = table.primary_key.columns.keys()
@@ -310,29 +329,200 @@ def _newest_related_run(session: Session, run_id: int, keys: set[tuple[str, str]
     return newest
 
 
-def _undo_steps(session: Session, run: ImportRun):
-    if run.status != "ok" or not run.undoable:
-        raise NotUndoable()
-    entries = list(
-        session.scalars(
-            select(ImportChange)
-            .where(ImportChange.import_run_id == run.id)
-            .order_by(ImportChange.id.desc())
-        )
-    )
-    derived = _derived_filters(entries)
-    projected: dict[Table, dict[tuple, dict | None]] = defaultdict(dict)
-    steps: list[_Step] = []
+def _entries(session: Session, run: ImportRun):
+    return session.scalars(
+        select(ImportChange)
+        .where(ImportChange.import_run_id == run.id)
+        .order_by(ImportChange.id.desc())
+    ).all()
+
+
+def _entry_rows(session: Session, entries: Iterable[ImportChange]) -> dict:
+    keys: dict[Table, list[tuple]] = defaultdict(list)
     for entry in entries:
         if entry.table not in _LOGGED_TABLES:
             raise RuntimeError("Unexpected import change table")
         table = Base.metadata.tables[entry.table]
-        key = _values(json.loads(entry.row_key), table.primary_key.columns.keys())
+        keys[table].append(_values(json.loads(entry.row_key), table.primary_key.columns.keys()))
+    return {
+        _log_key(table, row): row
+        for table, table_keys in keys.items()
+        for row in _matching_rows(session, table, table.primary_key.columns.keys(), table_keys)
+    }
+
+
+def _is_reused_add(entry: ImportChange, row: Mapping | None) -> bool:
+    if entry.action != "add" or row is None or entry.added_key is None:
+        return False
+    return _row_dict(_unique_key_values(Base.metadata.tables[entry.table], row)) != entry.added_key
+
+
+def _projected_rows(session: Session, projected, table: Table, names: Sequence[str], keys: set):
+    changes = projected.get(table, {})
+    pk = table.primary_key.columns.keys()
+    for row in _matching_rows(session, table, names, keys):
+        if _values(row, pk) not in changes:
+            yield row
+    for row in changes.values():
+        if row is not None and _values(row, names) in keys:
+            yield row
+
+
+def _source_conflicts(session: Session, projected) -> set[tuple[str, str]]:
+    from duckets.services.transactions import EDITABLE_FIELDS
+
+    tables = Base.metadata.tables
+    records = [
+        SourceTransaction(**row)
+        for row in projected.get(tables["source_transaction"], {}).values()
+        if row is not None and row["state"] == "linked"
+    ]
+    if not records:
+        return set()
+    drafts = [(record, _source_draft(record)) for record in records]
+
+    def rows(name: str, columns: tuple, keys: set):
+        return _projected_rows(session, projected, tables[name], columns, keys)
+
+    keys = {(record.activity_id,) for record in records}
+    activities = {row["id"]: row for row in rows("activity", ("id",), keys)}
+    securities = {
+        (row["source"], row["source_ref"]): row["id"]
+        for row in rows(
+            "security",
+            ("source", "source_ref"),
+            {
+                (record.source, draft.security_ref)
+                for record, draft in drafts
+                if draft.security_ref is not None
+            },
+        )
+    }
+    categories = {
+        (row["source"], row["source_ref"]): row["id"]
+        for row in rows(
+            "category",
+            ("source", "source_ref"),
+            {
+                (record.source, line.category_ref)
+                for record, draft in drafts
+                for line in draft.lines
+                if line.category_ref is not None
+            },
+        )
+    }
+    lines: dict[int, dict] = defaultdict(dict)
+    for row in rows("activity_line", ("activity_id",), keys):
+        lines[row["activity_id"]][row["sequence"]] = _values(
+            row, ("category_id", "amount", "is_transfer")
+        )
+    links = list(rows("activity_tag", ("activity_id",), keys))
+    tag_names = {
+        row["id"]: row["name"].casefold()
+        for row in rows("tag", ("id",), {(link["tag_id"],) for link in links})
+    }
+    tags: dict[tuple[int, str], set[str]] = defaultdict(set)
+    for link in links:
+        if link["tag_id"] in tag_names:
+            tags[link["activity_id"], link["origin"]].add(tag_names[link["tag_id"]])
+
+    conflicts = set()
+    for record, draft in drafts:
+        activity_id, source = record.activity_id, record.source
+        key = _log_key(tables["activity"], {"id": activity_id})
+        row = activities.get(activity_id)
+        if row is None or (row["source"], row["source_ref"]) != (source, record.source_ref):
+            conflicts.add(key)
+            continue
+        edited = set(json.loads(row["edited_fields"]))
+        security_id = securities.get((source, draft.security_ref))
+        if draft.security_ref is not None and security_id is None and "security_id" not in edited:
+            conflicts.add(key)
+            continue
+        expected = _transaction_values(
+            draft, {draft.account_ref: row["account_id"]}, {draft.security_ref: security_id}
+        )
+        if (
+            any(
+                row[name] != value
+                for name, value in expected.items()
+                if name != "memo" and name in EDITABLE_FIELDS and name not in edited
+            )
+            or (
+                "lines" not in edited
+                and lines.get(activity_id, {})
+                != {
+                    line.sequence: (
+                        categories.get((source, line.category_ref)),
+                        line.amount,
+                        line.is_transfer,
+                    )
+                    for line in draft.lines
+                }
+            )
+            or (
+                "tags" not in edited
+                and tags.get((activity_id, source), set()) != {tag.casefold() for tag in draft.tags}
+            )
+        ):
+            conflicts.add(key)
+    return conflicts
+
+
+def _undo_steps(session: Session, run: ImportRun):
+    if run.status != "ok" or not run.undoable:
+        raise NotUndoable()
+    entries = _entries(session, run)
+    current_rows = _entry_rows(session, entries)
+    entries = [
+        entry
+        for entry in entries
+        if not _is_reused_add(entry, current_rows.get((entry.table, entry.row_key)))
+    ]
+    removed_ids = _added_ids(entries)
+    derived = _derived_filters(removed_ids)
+    flags = {
+        id_: set(json.loads(fields))
+        for id_, fields in session.execute(
+            select(Activity.id, Activity.edited_fields).where(Activity.edited_fields != "[]")
+        )
+    }
+    deleted_activities = set(removed_ids.get("activity", ()))
+    projected: dict[Table, dict[tuple, dict | None]] = defaultdict(dict)
+    steps: list[_Step] = []
+    replaced_rows = set()
+    for entry in entries:
+        if entry.table not in _LOGGED_TABLES:
+            raise RuntimeError("Unexpected import change table")
+        table = Base.metadata.tables[entry.table]
+        key_values = json.loads(entry.row_key)
+        key = _values(key_values, table.primary_key.columns.keys())
         before = None if entry.before is None else _restored_values(table, entry.before)
+        log_key = (entry.table, entry.row_key)
+        current = current_rows.get(log_key)
+        if entry.table in {"activity_line", "activity_tag"}:
+            if entry.table == "activity_tag":
+                edited_field, activity_id = "tags", key_values["activity_id"]
+            else:
+                edited_field = "lines"
+                line = before if before is not None else current
+                activity_id = line["activity_id"] if line is not None else None
+            if activity_id not in deleted_activities and edited_field in flags.get(activity_id, ()):
+                continue
+        if entry.action == "change" and current is not None:
+            if _unique_key_values(table, before) != _unique_key_values(table, current):
+                replaced_rows.add(log_key)
+            if entry.table == "activity":
+                for name in flags.get(key[0], set()).intersection(table.c.keys()) | {
+                    "edited_fields"
+                }:
+                    before[name] = current[name]
         steps.append((entry.action, table, key, before))
         projected[table][key] = before
     broken = _broken_references(session, projected, derived)
     broken.update(_row_conflicts(session, steps, derived))
+    broken.update(replaced_rows)
+    broken.update(_source_conflicts(session, projected))
     later_run = max(
         _later_overlapping_run(session, run.id) or 0, _newest_related_run(session, run.id, broken)
     )
@@ -349,6 +539,20 @@ def can_undo(session: Session, run: ImportRun) -> bool:
     except (NotUndoable, UndoBlocked, UndoConflicts):
         return False
     return True
+
+
+def edited_lost(session: Session, run: ImportRun) -> int:
+    entries = [
+        entry
+        for entry in _entries(session, run)
+        if entry.table == "activity" and entry.action == "add"
+    ]
+    rows = _entry_rows(session, entries)
+    return sum(
+        row is not None and row["edited_fields"] != "[]" and not _is_reused_add(entry, row)
+        for entry in entries
+        for row in (rows.get((entry.table, entry.row_key)),)
+    )
 
 
 def undo_import(session: Session, import_run_id: int) -> ImportRun:
@@ -375,6 +579,10 @@ def undo_import(session: Session, import_run_id: int) -> ImportRun:
                 elif action == "remove":
                     session.execute(table.insert().values(before))
                 else:
+                    if table.name == "activity":
+                        before = {
+                            name: value for name, value in before.items() if name != "edited_fields"
+                        }
                     session.execute(table.update().where(*predicate).values(before))
             if connection.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
                 raise UndoFailed()

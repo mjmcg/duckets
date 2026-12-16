@@ -27,6 +27,7 @@ from duckets.importers.undo import (
     UndoConflicts,
     UndoFailed,
     can_undo,
+    edited_lost,
 )
 from duckets.models.portfolio import ImportRun
 from duckets.prices.service import price_status
@@ -147,11 +148,13 @@ def get_import(import_run_id: int, session: DbSession) -> JSONResponse:
     run = session.get(ImportRun, import_run_id)
     if run is None:
         return error_response(404, "not_found", "Import not found.")
+    undoable = can_undo(session, run)
     return respond(
         {
             **_import_fields(run),
             "summary": json.loads(run.summary) if run.summary is not None else None,
-            "undoable": can_undo(session, run),
+            "undoable": undoable,
+            "edited_lost": edited_lost(session, run) if undoable else 0,
         }
     )
 

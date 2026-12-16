@@ -298,9 +298,10 @@ def test_get_import(api_client, api_db, tmp_path):
     api_db.commit()
     body = api_client.get(f"/api/imports/{run.id}").json()
     listed = api_client.get("/api/imports").json()["imports"][0]
-    assert body.keys() == listed.keys() | {"summary", "undoable"}
+    assert body.keys() == listed.keys() | {"summary", "undoable", "edited_lost"}
     assert body.pop("summary")["activities"]["added"] == 7
     assert body.pop("undoable") is True
+    assert body.pop("edited_lost") == 0
     assert body == listed
 
 
@@ -408,3 +409,21 @@ def test_undo_failure_changes_nothing(api_client, api_db, tmp_path, caplog):
     assert "IntegrityError" in caplog.text
     api_db.rollback()
     assert _dump(api_db) == before
+
+
+def test_get_import_counts_edited_lost(api_client, api_db, tmp_path):
+    from duckets.models.portfolio import Activity
+    from tests.quicken.test_importer import _by_ref, _import
+
+    run = _import(api_db, tmp_path)
+    row_id = _by_ref(api_db, Activity)["div"].id
+    run_id = run.id
+    api_db.commit()
+    assert (
+        api_client.patch(f"/api/transactions/{row_id}", json={"memo": "Local note"}).status_code
+        == 200
+    )
+    url = f"/api/imports/{run_id}"
+    assert api_client.get(url).json()["edited_lost"] == 1
+    assert api_client.post(f"{url}/undo").status_code == 200
+    assert api_client.get(url).json()["edited_lost"] == 0

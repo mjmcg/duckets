@@ -304,3 +304,110 @@ def test_0009_up_and_down(settings):
                 driver.execute("PRAGMA foreign_keys=ON")
     finally:
         engine.dispose()
+
+
+def test_0010_up_and_down(settings):
+    import json
+
+    from alembic import command
+
+    from duckets.db import make_engine
+    from duckets.db.engine import alembic_config
+
+    engine = make_engine(settings)
+    cfg = alembic_config()
+    try:
+        with engine.begin() as conn:
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, "0009")
+            conn.exec_driver_sql(
+                "INSERT INTO account (id, name, account_type, is_closed, is_included,"
+                " tracking_mode,"
+                " source, source_ref, created_at, updated_at, opening_mode, imported_name)"
+                " VALUES (1, 'Synthetic Checking', 'checking', 0, 1, 'transactions',"
+                " 'quicken', 'checking', '2025-01-02', '2025-01-02', 'full_history', 'Checking')"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO activity (id, account_id, date, activity_type, amount, source,"
+                " source_ref, created_at, updated_at) VALUES"
+                " (1, 1, '2025-01-02', 'deposit', '10.00', 'quicken', 'deposit', '2025-01-02',"
+                " '2025-01-02'), (2, 1, '2025-01-02', 'deposit', '20', 'manual', NULL,"
+                " '2025-01-02', '2025-01-02')"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO import_run (source, started_at, added, changed, removed,"
+                " status, undoable)"
+                " VALUES ('quicken', '2025-01-02', 1, 0, 0, 'ok', 1)"
+            )
+            command.upgrade(cfg, "0010")
+            (source, ref, account, activity, state, raw) = conn.exec_driver_sql(
+                'SELECT source, source_ref, account_ref, activity_id, state, "values"'
+                " FROM source_transaction"
+            ).one()
+            assert (source, ref, account, activity, state) == (
+                "quicken",
+                "deposit",
+                "checking",
+                1,
+                "linked",
+            )
+            assert json.loads(raw) == {
+                "date": "2025-01-02",
+                "activity_type": "deposit",
+                "subtype": None,
+                "amount": "10.00",
+                "fee": None,
+                "payee": None,
+                "security_ref": None,
+                "quantity": None,
+                "unit_price": None,
+                "acquired": None,
+                "transfer_ref": None,
+                "is_placeholder": False,
+                "pending": False,
+                "lot_assignments": [],
+                "lines": [],
+                "tags": [],
+            }
+            assert conn.exec_driver_sql("SELECT edited_fields FROM activity ORDER BY id").all() == [
+                ("[]",),
+                ("[]",),
+            ]
+            assert conn.exec_driver_sql("SELECT undoable FROM import_run").scalar_one() == 0
+            conn.exec_driver_sql("UPDATE import_run SET undoable = 1")
+            command.downgrade(cfg, "0009")
+            assert conn.exec_driver_sql("SELECT undoable FROM import_run").scalar_one() == 0
+            assert "source_transaction" not in inspect(conn).get_table_names()
+            assert "edited_fields" not in {
+                col["name"] for col in inspect(conn).get_columns("activity")
+            }
+            assert conn.exec_driver_sql("SELECT id FROM activity ORDER BY id").all() == [(1,), (2,)]
+            assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+    finally:
+        engine.dispose()
+
+
+def test_0010_then_same_read_changes_nothing(engine, tmp_path):
+    from alembic import command
+
+    from duckets.db.engine import alembic_config
+    from duckets.importers.resolve import resolve
+    from tests.importers.test_resolve_commit_undo import _statement
+    from tests.quicken.synth import split_purchase
+    from tests.quicken.test_importer import _import
+
+    bundle = split_purchase()
+    cfg = alembic_config()
+    factory = session_factory(engine)
+    with factory.begin() as session:
+        assert _import(session, tmp_path / "first", bundle).status == "ok"
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        assert "source_transaction" in inspect(conn).get_table_names()
+        command.downgrade(cfg, "0009")
+        command.upgrade(cfg, "head")
+    with factory.begin() as session:
+        assert resolve(session, _statement(tmp_path / "plan", bundle)).changes == ()
+        run = _import(session, tmp_path / "second", bundle)
+        assert run.status == "ok"
+        assert (run.added, run.changed, run.removed) == (0, 0, 0)

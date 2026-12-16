@@ -388,6 +388,9 @@ def test_undo_conflicts_on_out_of_band_row_changes(session, tmp_path, conflict):
     else:
         row_id = _by_ref(session, Activity)["div"].id
         session.execute(ActivityLine.__table__.delete().where(ActivityLine.activity_id == row_id))
+        session.connection().exec_driver_sql(
+            "DELETE FROM source_transaction WHERE activity_id=?", (row_id,)
+        )
         session.execute(Activity.__table__.delete().where(Activity.id == row_id))
     session.flush()
     before = _dump(session)
@@ -522,3 +525,25 @@ def test_undo_respects_sqlite_unique_key_semantics(session, tmp_path, kind):
     with pytest.raises(UndoConflicts):
         undo_import(session, run.id)
     assert _dump(session) == current
+
+
+def test_commit_then_undo_restores_exactly_with_source_records(session, tmp_path):
+    from duckets.importers.resolve import Choices
+    from duckets.models.portfolio import SourceTransaction
+    from duckets.services.transactions import delete_transaction
+
+    assert _import(session, tmp_path / "first").status == "ok"
+    activities = _by_ref(session, Activity)
+    records = _by_ref(session, SourceTransaction)
+    for ref in ("div", "drip", "in"):
+        delete_transaction(session, activities[ref].id)
+    before = _dump(session, _WRITTEN | {"source_transaction"})
+    statement = _statement(tmp_path / "second")
+    choices = Choices(exceptions={records["div"].id: "import", records["drip"].id: "ignore"})
+    run = commit_stage.commit(
+        session, resolve(session, statement, choices), file_label="Test", started_at=_READ_AT
+    )
+    assert run.status == "ok", run.summary
+    assert [records[r].state for r in ("div", "drip", "in")] == ["linked", "ignored", "held"]
+    undo_import(session, run.id)
+    assert _dump(session, _WRITTEN | {"source_transaction"}) == before

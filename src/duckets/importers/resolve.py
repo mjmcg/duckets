@@ -2,9 +2,8 @@
 
 import json
 from collections import Counter, defaultdict
-from collections.abc import Mapping
-from dataclasses import dataclass
-from decimal import Decimal
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from typing import Literal
 
 from sqlalchemy import select
@@ -14,30 +13,35 @@ from duckets.db.base import Provenance
 from duckets.models.household import Account, Institution
 from duckets.models.portfolio import (
     Activity,
-    ActivityLine,
-    ActivityTag,
     Category,
     HoldingSnapshot,
     Lot,
-    LotAssignment,
     PositionMethod,
     Price,
     Security,
-    Tag,
+    SourceTransaction,
 )
 
-from .quicken.statement import _add_exact
 from .statement import Statement, StatementAccount, StatementSecurity, StatementTransaction
 
 Kind = Literal[
-    "account", "security", "price", "transaction", "category", "lot", "position", "position_method"
+    "account",
+    "security",
+    "price",
+    "transaction",
+    "category",
+    "lot",
+    "position",
+    "position_method",
+    "exception",
 ]
 Action = Literal["add", "change", "remove"]
+ExceptionAnswer = Literal["import", "ignore"]
 
 
 @dataclass(frozen=True)
 class Choices:
-    pass
+    exceptions: Mapping[int, ExceptionAnswer] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -53,6 +57,7 @@ class ImportPlan:
     choices: Choices
     changes: tuple[PlannedChange, ...]
     counts: Mapping[str, Mapping[str, int]]
+    exceptions: tuple[int, ...] = ()
 
 
 def _source_rows[T: Provenance](
@@ -118,92 +123,42 @@ def _different(row: object, values: Mapping[str, object]) -> bool:
 def _transactions(
     session: Session,
     statement: Statement,
-    account_ids: Mapping[str, int],
-    security_ids: Mapping[str, int],
-    category_ids: Mapping[str, int],
-):
-    source = statement.source
+    exceptions: list[int],
+) -> Iterator[PlannedChange]:
+    # Commit also uses the shared mapping functions above.
+    from .commit import _source_changed, _source_records, merge_window_values, source_values
+
     full = statement.coverage.kind == "full"
-    existing = _source_rows(session, Activity, source)
-    incoming = {item.ref for item in statement.transactions}
-    lines, tags, assignments = defaultdict(dict), defaultdict(set), defaultdict(dict)
-    for row in session.scalars(
-        select(ActivityLine).join(Activity).where(Activity.source == source)
-    ):
-        lines[row.activity_id][row.sequence] = (row.category_id, row.amount, row.is_transfer)
-    for activity_id, name in session.execute(
-        select(ActivityTag.activity_id, Tag.name)
-        .join(Activity, ActivityTag.activity_id == Activity.id)
-        .join(Tag, ActivityTag.tag_id == Tag.id)
-        .where(Activity.source == source, ActivityTag.origin == source)
-    ):
-        tags[activity_id].add(name.casefold())
-    for row in session.scalars(
-        select(LotAssignment)
-        .join(Activity, LotAssignment.activity_id == Activity.id)
-        .where(Activity.source == source)
-    ):
-        assignments[row.activity_id][row.lot_activity_id] = row.quantity
-
-    def target(ref: str | None) -> int | None:
-        if ref is None or (full and ref not in incoming):
-            return None
-        row = existing.get(ref)
-        return row.id if row is not None else (0 if ref in incoming else None)
-
+    existing = _source_records(session, statement.source)
     for draft in statement.transactions:
-        row = existing.get(draft.ref)
-        if row is None:
+        record = existing.pop(draft.ref, None)
+        if record is None:
             yield PlannedChange("transaction", draft.ref, "add")
-            continue
-        desired = _transaction_values(
-            draft, defaultdict(int, account_ids), defaultdict(int, security_ids)
-        )
-        partner = target(draft.transfer_ref)
-        if partner is not None or full:
-            desired["transfer_pair_id"] = partner
-        new_lines = {
-            ln.sequence: (
-                category_ids.get(ln.category_ref, 0) if ln.category_ref else None,
-                ln.amount,
-                ln.is_transfer,
-            )
-            for ln in draft.lines
-        }
-        new_tags = {tag.casefold() for tag in draft.tags}
-        new_assignments: dict[int | str, Decimal] = {}
-        for ref, units in draft.lot_assignments:
-            if (purchase := target(ref)) is not None:
-                key = purchase or ref
-                new_assignments[key] = _add_exact(new_assignments.get(key, Decimal(0)), units)
-        if (
-            _different(row, desired)
-            or new_lines
-            != (
-                lines[row.id]
-                if full
-                else {k: v for k, v in lines[row.id].items() if k in new_lines}
-            )
-            or (new_tags != tags[row.id] if full else not new_tags <= tags[row.id])
-            or new_assignments
-            != (
-                assignments[row.id]
-                if full
-                else {k: v for k, v in assignments[row.id].items() if k in new_assignments}
-            )
-        ):
-            yield PlannedChange("transaction", draft.ref, "change")
+        elif record.state in {"deleted", "held"}:
+            exceptions.append(record.id)
+            yield PlannedChange("exception", draft.ref, "add")
+        elif record.state == "linked":
+            before = json.loads(record.values)
+            values = source_values(draft)
+            if not full:
+                values = merge_window_values(before, values)
+            if record.account_ref != draft.account_ref or _source_changed(before, values):
+                yield PlannedChange("transaction", draft.ref, "change")
     if full:
-        for ref, row in existing.items():
-            if ref not in incoming:
-                yield PlannedChange("transaction", ref or str(row.id), "remove")
+        for ref, edited in session.execute(
+            select(SourceTransaction.source_ref, Activity.edited_fields)
+            .join(Activity, SourceTransaction.activity_id == Activity.id)
+            .where(SourceTransaction.source == statement.source)
+        ):
+            if ref in existing and not json.loads(edited):
+                yield PlannedChange("transaction", ref, "remove")
 
 
 def _key(*parts) -> str:
     return json.dumps(parts, default=str)
 
 
-def resolve(session: Session, statement: Statement, choices: Choices = Choices()) -> ImportPlan:
+def resolve(session: Session, statement: Statement, choices: Choices | None = None) -> ImportPlan:
     """Describe the changes the current Statement would make."""
     source = statement.source
     full = statement.coverage.kind == "full"
@@ -251,7 +206,8 @@ def resolve(session: Session, statement: Statement, choices: Choices = Choices()
         row = prices.get((security_ids.get(price.security_ref), price.date))
         compare("price", _key(price.security_ref, price.date), row, {"close": price.close})
 
-    changes.extend(_transactions(session, statement, account_ids, security_ids, category_ids))
+    exceptions: list[int] = []
+    changes.extend(_transactions(session, statement, exceptions))
     lots = _source_rows(session, Lot, source)
     for lot in statement.lots:
         row = lots.pop(lot.ref, None)
@@ -342,7 +298,8 @@ def resolve(session: Session, statement: Statement, choices: Choices = Choices()
         counts[change.kind][change.action] += 1
     return ImportPlan(
         statement,
-        choices,
+        choices if choices is not None else Choices(),
         tuple(changes),
         {kind: dict(actions) for kind, actions in counts.items()},
+        tuple(exceptions),
     )
