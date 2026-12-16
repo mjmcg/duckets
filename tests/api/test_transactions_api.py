@@ -236,3 +236,57 @@ def test_exception_routes_list_answer_and_clear(api_client, api_db, tmp_path, bo
     closed = api_client.post(url, json={"answer": "import"})
     assert (closed.status_code, closed.json()["error"]["code"]) == (409, "exception_not_open")
     assert api_client.post(f"/api/accounts/{bought[1]}/ignored/clear").json() == {"cleared": 1}
+
+
+def test_clear_ignored_busy_is_409(api_client, api_db, tmp_path, bought):
+    assert api_client.delete(_url(bought[0])).status_code == 200
+    assert _import(api_db, tmp_path / "held", _TRADES).status == "ok"
+    record_id = _by_ref(api_db, SourceTransaction)["buy"].id
+    api_db.commit()
+    response = api_client.post(f"{_EXCEPTIONS}/{record_id}", json={"answer": "ignore"})
+    assert response.status_code == 200 and response.json()["ok"]
+
+    with READ_LOCK:
+        response = api_client.post(f"/api/accounts/{bought[1]}/ignored/clear")
+    assert response.status_code == 409
+    assert response.json() == {
+        "error": {"code": "import_running", "message": "Duckets is busy; try again in a moment."}
+    }
+    assert api_db.get(SourceTransaction, record_id).state == "ignored"
+
+
+def test_answer_saved_when_engine_fails(api_client, api_db, tmp_path, bought, monkeypatch):
+    assert api_client.delete(_url(bought[0])).status_code == 200
+    assert _import(api_db, tmp_path / "held", _TRADES).status == "ok"
+    record = _by_ref(api_db, SourceTransaction)["buy"]
+    assert record.state == "held"
+    record_id = record.id
+    api_db.expire(record)
+    api_db.commit()
+
+    def fail(_facts):
+        raise EngineError("Synthetic Market 98765432")
+
+    monkeypatch.setattr("duckets.portfolio.runner.engine.run", fail)
+    response = api_client.post(f"{_EXCEPTIONS}/{record_id}", json={"answer": "import"})
+    assert response.status_code == 200
+    body = response.json()
+    assert api_db.get(SourceTransaction, record_id).state == "linked"
+    assert not body["ok"]
+    run = api_db.get(ImportRun, body["import_run_id"])
+    assert run.status == "ok"
+    engine_run = api_db.get(EngineRun, body["engine_run_id"])
+    assert engine_run.status != "ok"
+    assert engine_run.summary == '{"error": "EngineError"}'
+    assert body["message"] == "Answered 1 import exception; the engine run failed."
+
+
+def test_patch_out_of_range_is_422(api_client, api_db, bought):
+    response = _patch_buy(api_client, bought, amount="100000000000000000001", payee="Not saved")
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {"code": "invalid", "message": "amount is outside the supported range."}
+    }
+    assert api_db.scalar(select(func.count()).select_from(EngineRun)) == 0
+    row = api_db.get(Activity, bought[0])
+    assert (row.amount, row.payee, row.edited_fields) == (Decimal(100), None, "[]")

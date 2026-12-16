@@ -241,7 +241,7 @@ def answer_exception_now(
                         run.id,
                         engine_run.id,
                         0,
-                        "The import exception couldn't be answered.",
+                        "Answered 1 import exception; the engine run failed.",
                         False,
                     )
             session.commit()

@@ -110,6 +110,13 @@ def _decimal(value: str | None) -> Decimal | None:
     return None if value is None else Decimal(value)
 
 
+def _lot_units_by_ref(assignments: Sequence[Sequence[str]]) -> dict[str, Decimal]:
+    quantities: dict[str, Decimal] = {}
+    for ref, units in assignments:
+        quantities[ref] = _add_exact(quantities.get(ref, _ZERO), Decimal(units))
+    return quantities
+
+
 def _source_draft(record: SourceTransaction) -> StatementTransaction:
     values = json.loads(record.values)
     for key in _DECIMAL_FIELDS:
@@ -596,7 +603,11 @@ def _activities(
                 values = merge_window_values(before, values)
             changed = record.account_ref != draft.account_ref or _source_changed(before, values)
             if changed:
-                record.account_ref, record.values = draft.account_ref, _row_dict(values)
+                record.account_ref = draft.account_ref
+            if changed or _lot_units_by_ref(before["lot_assignments"]) != _lot_units_by_ref(
+                values["lot_assignments"]
+            ):
+                record.values = _row_dict(values)
             if record.state == "ignored":
                 continue
             if record.state == "linked":
@@ -644,26 +655,40 @@ def _activities(
             transactions=tuple(restored_drafts.get(d.ref, d) for d in statement.transactions),
         )
     _activity_metadata(session, statement, activities, category_ids)
-    backlinks = {}
-    if imported_again and not full:
+    removed = []
+    if full:
         for ref, record in existing.items():
             if record.state == "linked":
-                partner = imported_again.get(json.loads(record.values)["transfer_ref"])
+                row = linked[ref]
+                if json.loads(row.edited_fields):
+                    record_counts.kept_edited += 1
+                    activities[ref] = row
+                else:
+                    session.delete(record)
+                    removed.append(row)
+    else:
+        activities = linked | activities
+
+    backlinks = {}
+    if imported_again:
+        for ref, record in existing.items():
+            if record.state != "linked" or ref not in activities:
+                continue
+            values = json.loads(record.values)
+            if not full:
+                partner = imported_again.get(values["transfer_ref"])
                 if partner is not None:
                     backlinks[ref] = partner
-    if not full:
-        return _activity_links(session, statement, linked | activities, backlinks), []
-
-    removed = []
-    for ref, record in existing.items():
-        if record.state == "linked":
-            row = linked[ref]
-            if json.loads(row.edited_fields):
-                record_counts.kept_edited += 1
-                activities[ref] = row
-            else:
-                session.delete(record)
-                removed.append(row)
+            for purchase_ref, units in _lot_units_by_ref(values["lot_assignments"]).items():
+                purchase = imported_again.get(purchase_ref)
+                if purchase is not None:
+                    session.add(
+                        LotAssignment(
+                            activity_id=activities[ref].id,
+                            lot_activity_id=purchase.id,
+                            quantity=units,
+                        )
+                    )
     return _activity_links(session, statement, activities, backlinks), removed
 
 

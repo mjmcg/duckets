@@ -22,6 +22,7 @@ from duckets.services.transactions import (
     ExceptionNotFound,
     ExceptionNotOpen,
     InvalidReference,
+    InvalidValue,
     NoSourceRecord,
     TransactionNotFound,
     TransactionRow,
@@ -91,6 +92,8 @@ def _edit_response(
         return error_response(404, "not_found", "Transaction not found.")
     except UnknownField as error:
         return error_response(422, "unknown_field", f"Unknown field: {mask_numbers(error.name)}.")
+    except InvalidValue as error:
+        return error_response(422, "invalid", f"{error.field} is outside the supported range.")
     except InvalidReference:
         if reverting:
             return error_response(409, "source_reference_missing", "A source reference is missing.")
@@ -181,10 +184,15 @@ def answer(
 
 
 @router.post("/accounts/{account_id}/ignored/clear")
-def clear(account_id: int, session: DbSession) -> JSONResponse:
+def clear(account_id: int, request: Request, settings: AppSettings) -> JSONResponse:
     try:
-        cleared = clear_ignored(session, account_id)
+        result = edit_now(
+            settings,
+            request.app.state.session_factory,
+            lambda session: clear_ignored(session, account_id),
+        )
+    except EditBusy:
+        return error_response(409, "import_running", EDIT_BUSY)
     except AccountNotFound:
         return error_response(404, "not_found", "Account not found.")
-    session.commit()
-    return respond({"cleared": cleared})
+    return respond({"cleared": result.value})

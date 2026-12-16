@@ -153,3 +153,33 @@ def test_missing_transaction(session):
     ):
         with pytest.raises(TransactionNotFound):
             edit()
+
+
+@pytest.mark.parametrize("field", ["amount", "fee", "quantity", "unit_price"])
+@pytest.mark.parametrize("value", ["100000000000000000001", "-100000000000000000001"])
+def test_update_refuses_out_of_range_amount(session, purchase, field, value):
+    before = _dump(session)
+    with pytest.raises(Exception, match=rf"^{field}$") as failure:
+        update_transaction(session, purchase.id, {"payee": "Not saved", field: Decimal(value)})
+
+    from duckets.services.transactions import InvalidValue
+
+    assert isinstance(failure.value, InvalidValue)
+    assert failure.value.field == field
+    assert not isinstance(failure.value, ValueError)
+    assert _dump(session) == before
+
+
+def test_update_accepts_range_boundary_and_does_not_check_lines(session, purchase):
+    amount = Decimal("-100000000000000000000")
+    line_amount = Decimal("100000000000000000001")
+    row = update_transaction(
+        session,
+        purchase.id,
+        {
+            "amount": amount,
+            "lines": [{"category_id": None, "amount": line_amount, "is_transfer": False}],
+        },
+    )
+    assert row.amount == amount
+    assert row.lines[0].amount == line_amount

@@ -493,7 +493,7 @@ def _undo_steps(session: Session, run: ImportRun):
     deleted_activities = set(removed_ids.get("activity", ()))
     projected: dict[Table, dict[tuple, dict | None]] = defaultdict(dict)
     steps: list[_Step] = []
-    replaced_rows = set()
+    changed_rows = set()
     for entry in entries:
         if entry.table not in _LOGGED_TABLES:
             raise RuntimeError("Unexpected import change table")
@@ -513,8 +513,12 @@ def _undo_steps(session: Session, run: ImportRun):
             if activity_id not in deleted_activities and edited_field in flags.get(activity_id, ()):
                 continue
         if entry.action == "change" and current is not None:
-            if _unique_key_values(table, before) != _unique_key_values(table, current):
-                replaced_rows.add(log_key)
+            if _unique_key_values(table, before) != _unique_key_values(table, current) or (
+                entry.table == "source_transaction"
+                and before["state"] in {"ignored", "linked"}
+                and current["state"] == "deleted"
+            ):
+                changed_rows.add(log_key)
             if entry.table == "activity":
                 for name in flags.get(key[0], set()).intersection(table.c.keys()) | {
                     "edited_fields"
@@ -524,7 +528,7 @@ def _undo_steps(session: Session, run: ImportRun):
         projected[table][key] = before
     broken = _broken_references(session, projected, derived)
     broken.update(_row_conflicts(session, steps, derived))
-    broken.update(replaced_rows)
+    broken.update(changed_rows)
     broken.update(_source_conflicts(session, projected))
     later_run = max(
         _later_overlapping_run(session, run.id) or 0, _newest_related_run(session, run.id, broken)

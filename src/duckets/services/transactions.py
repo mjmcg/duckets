@@ -10,6 +10,7 @@ from typing import TypedDict, cast
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
+from duckets.engine.arith import MAX_MAGNITUDE
 from duckets.importers.commit import (
     _remove_activities,
     _source_draft,
@@ -56,6 +57,12 @@ class UnknownField(Exception):
 
 class InvalidReference(Exception):
     pass
+
+
+class InvalidValue(Exception):
+    def __init__(self, field: str):
+        self.field = field
+        super().__init__(field)
 
 
 class NoSourceRecord(Exception):
@@ -180,6 +187,11 @@ def update_transaction(
     for name in changes:
         if name not in EDITABLE_FIELDS:
             raise UnknownField(name)
+
+    for field in ("amount", "fee", "quantity", "unit_price"):
+        value = changes.get(field)
+        if isinstance(value, Decimal) and value.copy_abs() > MAX_MAGNITUDE:
+            raise InvalidValue(field)
 
     lines = cast(list[_LineEdit], changes["lines"]) if "lines" in changes else None
     tags = set(cast(list[int], changes["tags"])) if "tags" in changes else None
