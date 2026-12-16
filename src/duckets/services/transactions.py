@@ -190,7 +190,7 @@ def update_transaction(
 
     for field in ("amount", "fee", "quantity", "unit_price"):
         value = changes.get(field)
-        if isinstance(value, Decimal) and value.copy_abs() > MAX_MAGNITUDE:
+        if isinstance(value, (int, Decimal)) and Decimal(value).copy_abs() > MAX_MAGNITUDE:
             raise InvalidValue(field)
 
     lines = cast(list[_LineEdit], changes["lines"]) if "lines" in changes else None

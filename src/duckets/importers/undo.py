@@ -512,12 +512,16 @@ def _undo_steps(session: Session, run: ImportRun):
                 activity_id = line["activity_id"] if line is not None else None
             if activity_id not in deleted_activities and edited_field in flags.get(activity_id, ()):
                 continue
+        if (
+            entry.table == "source_transaction"
+            and entry.action in {"add", "change"}
+            and current is not None
+            and current["state"] == "deleted"
+            and (before is None or before["state"] != "deleted")
+        ):
+            changed_rows.add(log_key)
         if entry.action == "change" and current is not None:
-            if _unique_key_values(table, before) != _unique_key_values(table, current) or (
-                entry.table == "source_transaction"
-                and before["state"] in {"ignored", "linked"}
-                and current["state"] == "deleted"
-            ):
+            if _unique_key_values(table, before) != _unique_key_values(table, current):
                 changed_rows.add(log_key)
             if entry.table == "activity":
                 for name in flags.get(key[0], set()).intersection(table.c.keys()) | {

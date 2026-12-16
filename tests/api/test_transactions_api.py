@@ -290,3 +290,24 @@ def test_patch_out_of_range_is_422(api_client, api_db, bought):
     assert api_db.scalar(select(func.count()).select_from(EngineRun)) == 0
     row = api_db.get(Activity, bought[0])
     assert (row.amount, row.payee, row.edited_fields) == (Decimal(100), None, "[]")
+
+
+def test_clear_ignored_runs_no_engine(api_client, api_db, tmp_path, bought):
+    assert api_client.delete(_url(bought[0])).status_code == 200
+    assert _import(api_db, tmp_path / "held", _TRADES).status == "ok"
+    record_id = _by_ref(api_db, SourceTransaction)["buy"].id
+    api_db.commit()
+    answer = api_client.post(f"{_EXCEPTIONS}/{record_id}", json={"answer": "ignore"})
+    assert answer.status_code == 200 and answer.json()["ok"]
+    count_runs = select(func.count()).select_from(EngineRun)
+    before = api_db.scalar(count_runs)
+    api_db.commit()
+
+    url = f"/api/accounts/{bought[1]}/ignored/clear"
+    response = api_client.post(url)
+    assert response.status_code == 200 and response.json() == {"cleared": 1}
+    assert api_db.scalar(count_runs) == before
+    api_db.commit()
+    assert api_client.post(url).json() == {"cleared": 0}
+    assert api_db.scalar(count_runs) == before
+    assert api_db.get(SourceTransaction, record_id).state == "deleted"

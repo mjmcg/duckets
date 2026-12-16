@@ -184,6 +184,18 @@ def undo_import_now(
         READ_LOCK.release()
 
 
+def lock_now[T](session_factory: sessionmaker[Session], edit: Callable[[Session], T]) -> T:
+    if not READ_LOCK.acquire(blocking=False):
+        raise EditBusy()
+    try:
+        with session_factory() as session:
+            value = edit(session)
+            session.commit()
+            return value
+    finally:
+        READ_LOCK.release()
+
+
 def edit_now[T](
     settings: Settings,
     session_factory: sessionmaker[Session],

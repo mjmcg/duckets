@@ -183,3 +183,15 @@ def test_update_accepts_range_boundary_and_does_not_check_lines(session, purchas
     )
     assert row.amount == amount
     assert row.lines[0].amount == line_amount
+
+
+@pytest.mark.parametrize("field", ["amount", "fee", "quantity", "unit_price"])
+@pytest.mark.parametrize("value", [10**21, -(10**21)])
+def test_update_refuses_out_of_range_integer(session, purchase, field, value):
+    from duckets.services.transactions import InvalidValue
+
+    before = _dump(session)
+    with pytest.raises(InvalidValue) as failure:
+        update_transaction(session, purchase.id, {"payee": "Not saved", field: value})
+    assert failure.value.field == field
+    assert _dump(session) == before

@@ -13,7 +13,7 @@ from duckets.api.deps import get_session, get_settings
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.api.inputs import DateText, DecimalText
-from duckets.importers.pipeline import EDIT_BUSY, EditBusy, answer_exception_now, edit_now
+from duckets.importers.pipeline import EDIT_BUSY, EditBusy, answer_exception_now, edit_now, lock_now
 from duckets.importers.resolve import ExceptionAnswer
 from duckets.models.portfolio import ACTIVITY_TYPES
 from duckets.services.transactions import (
@@ -184,10 +184,9 @@ def answer(
 
 
 @router.post("/accounts/{account_id}/ignored/clear")
-def clear(account_id: int, request: Request, settings: AppSettings) -> JSONResponse:
+def clear(account_id: int, request: Request) -> JSONResponse:
     try:
-        result = edit_now(
-            settings,
+        cleared = lock_now(
             request.app.state.session_factory,
             lambda session: clear_ignored(session, account_id),
         )
@@ -195,4 +194,4 @@ def clear(account_id: int, request: Request, settings: AppSettings) -> JSONRespo
         return error_response(409, "import_running", EDIT_BUSY)
     except AccountNotFound:
         return error_response(404, "not_found", "Account not found.")
-    return respond({"cleared": result.value})
+    return respond({"cleared": cleared})

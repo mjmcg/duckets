@@ -516,7 +516,7 @@ def _manual_replacement(session, account_id):
     return manual
 
 
-def test_undo_skips_reused_activity_line_id(session, tmp_path):
+def test_undo_with_reused_activity_line_id_conflicts(session, tmp_path):
     statement = _statement(tmp_path, split_purchase())
     _apply(session, statement)
     (purchase,) = statement.transactions
@@ -539,9 +539,10 @@ def test_undo_skips_reused_activity_line_id(session, tmp_path):
     assert len(revert_transaction(session, purchase_id).lines) == 2
     assert session.get(ActivityLine, old_line_id).activity_id == purchase_id
     assert edited_lost(session, run) == 0
-    undo_import(session, run.id)
-    assert session.get(ActivityLine, old_line_id).activity_id == purchase_id
-    assert session.get(Activity, extra_id).memo == "Keep this"
+    before = _dump(session)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert _dump(session) == before
 
 
 def test_undo_change_on_reused_id_conflicts(session, imported):
@@ -750,3 +751,78 @@ def test_undo_after_deleting_changed_transaction_conflicts(session, imported):
         None,
         "40",
     )
+
+
+@pytest.mark.parametrize(
+    ("coverage", "draft_lots", "expected_units"),
+    [
+        ("window", (), Decimal(4)),
+        ("window", (("buy", Decimal(3)),), Decimal(3)),
+        ("full", (), None),
+    ],
+    ids=["omitted-window-lots", "explicit-window-lots", "omitted-full-lots"],
+)
+def test_window_restore_keeps_present_sales_lots(
+    session, imported, coverage, draft_lots, expected_units
+):
+    statement, activities, records = imported
+    delete_transaction(session, activities["buy"].id)
+    sale_id = activities["sell"].id
+    changed = _change(statement, "sell", lot_assignments=draft_lots)
+    if coverage == "window":
+        changed = replace(
+            changed,
+            coverage=Coverage("window"),
+            transactions=tuple(
+                draft for draft in changed.transactions if draft.ref in {"buy", "sell"}
+            ),
+        )
+    run = _apply(session, changed, Choices(exceptions={records["buy"].id: "import"}))
+    purchase_id = _by_ref(session, Activity)["buy"].id
+    assignments = session.execute(
+        select(LotAssignment.activity_id, LotAssignment.lot_activity_id, LotAssignment.quantity)
+    )
+    assert assignments.all() == (
+        [] if expected_units is None else [(sale_id, purchase_id, expected_units)]
+    )
+    undo_import(session, run.id)
+    assert session.scalar(select(LotAssignment)) is None
+
+
+def test_undo_after_answer_ignore_and_clear_conflicts(session, imported):
+    statement, activities, records = imported
+    record = records["div"]
+    delete_transaction(session, activities["div"].id)
+    _apply(session, statement)
+    assert record.state == "held"
+    run = answer_exception(session, record.id, "ignore", started_at=_READ_AT)
+    assert run.status == "ok" and record.state == "ignored"
+    assert clear_ignored(session, _by_ref(session, Account)["acct"].id) == 1
+    before = _dump(session)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert _dump(session) == before
+
+
+def test_undo_after_deleting_added_transaction_conflicts(session, imported):
+    statement, _, _ = imported
+    div = next(draft for draft in statement.transactions if draft.ref == "div")
+    added = replace(statement, transactions=(*statement.transactions, replace(div, ref="extra")))
+    run = _apply(session, added)
+    delete_transaction(session, _by_ref(session, Activity)["extra"].id)
+    assert _by_ref(session, SourceTransaction)["extra"].state == "deleted"
+    before = _dump(session)
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+    assert _dump(session) == before
+
+
+def test_undo_after_clearing_already_deleted_record_succeeds(session, imported):
+    statement, activities, records = imported
+    record = records["div"]
+    delete_transaction(session, activities["div"].id)
+    ignored = _apply(session, statement, Choices(exceptions={record.id: "ignore"}))
+    assert record.state == "ignored"
+    assert clear_ignored(session, _by_ref(session, Account)["acct"].id) == 1
+    undo_import(session, ignored.id)
+    assert record.state == "deleted"
