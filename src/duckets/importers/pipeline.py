@@ -7,6 +7,7 @@ account number: a failure keeps only fixed texts and class names.
 from __future__ import annotations
 
 import json
+import logging
 import tempfile
 import threading
 from collections import Counter
@@ -40,6 +41,8 @@ from duckets.prices.service import PriceRefresh, refresh_prices
 from duckets.prices.yahoo import YahooProvider
 from duckets.services.transactions import answer_exception
 from duckets.settings import Settings
+
+log = logging.getLogger(__name__)
 
 FILE_LABEL = "Quicken file"
 MISSING_FILE = "Quicken file not found. Check DUCKETS_QUICKEN_PATH or --file."
@@ -160,15 +163,21 @@ def undo_import_now(
                 f"Undid import {run.id}: {removed} added rows removed, {restored} rows restored."
             )
             engine_run = run_engine(session, as_of, settings.timezone, run)
-            ok = engine_run.status == "ok"
-            if ok:
-                rows = reconcile(session, engine_run)
-                differences = sum(row.status != "match" for row in rows)
-            else:
-                engine_run.summary = json.dumps({"error": "EngineError"})
-                message = f"{message.removesuffix('.')}; the engine run failed."
-                differences = 0
-            result = ReadResult(run.id, engine_run.id, differences, message, ok)
+            if engine_run.status != "ok":
+                session.rollback()
+                log.warning(
+                    "Undo of import %s rolled back after the engine run failed.", import_run_id
+                )
+                return ReadResult(
+                    import_run_id,
+                    None,
+                    0,
+                    "Undo couldn't finish: the engine run failed. Nothing changed.",
+                    False,
+                )
+            rows = reconcile(session, engine_run)
+            differences = sum(row.status != "match" for row in rows)
+            result = ReadResult(run.id, engine_run.id, differences, message, True)
             session.commit()
             return result
     finally:

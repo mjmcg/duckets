@@ -427,3 +427,15 @@ def test_get_import_counts_edited_lost(api_client, api_db, tmp_path):
     assert api_client.get(url).json()["edited_lost"] == 1
     assert api_client.post(f"{url}/undo").status_code == 200
     assert api_client.get(url).json()["edited_lost"] == 0
+
+
+def test_get_import_out_of_range_is_404(api_client):
+    response = api_client.get("/api/imports/9223372036854775808")
+    assert response.status_code == 404
+    assert response.json() == {"error": {"code": "not_found", "message": "Import not found."}}
+
+
+def test_undo_out_of_range_is_404(api_client):
+    response = api_client.post("/api/imports/9223372036854775808/undo")
+    assert response.status_code == 404
+    assert response.json() == {"error": {"code": "not_found", "message": "Import not found."}}

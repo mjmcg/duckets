@@ -547,3 +547,31 @@ def test_commit_then_undo_restores_exactly_with_source_records(session, tmp_path
     assert [records[r].state for r in ("div", "drip", "in")] == ["linked", "ignored", "held"]
     undo_import(session, run.id)
     assert _dump(session, _WRITTEN | {"source_transaction"}) == before
+
+
+@pytest.mark.parametrize("provider", ["manual", "snapshot"])
+def test_undo_refuses_when_a_manual_price_names_an_added_security(session, tmp_path, provider):
+    run = _import(session, tmp_path)
+    assert run.status == "ok"
+    security_id = _by_ref(session, Security)[_BUNDLE.securities[0].guid].id
+    session.add(
+        Price(security_id=security_id, date=date(2025, 1, 2), provider=provider, close=Decimal(10))
+    )
+    session.flush()
+    before = _dump(session, {"price", "security"})
+
+    with pytest.raises(UndoConflicts):
+        undo_import(session, run.id)
+
+    assert _dump(session, {"price", "security"}) == before
+
+
+def test_fetched_providers_match_the_price_service():
+    from duckets.importers.undo import _FETCHED_PROVIDERS
+    from duckets.prices.service import PROVIDER_PRECEDENCE
+
+    assert _FETCHED_PROVIDERS == tuple(
+        provider
+        for provider in PROVIDER_PRECEDENCE
+        if provider not in {"quicken", "snapshot", "manual"}
+    )

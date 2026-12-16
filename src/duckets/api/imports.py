@@ -31,6 +31,7 @@ from duckets.importers.undo import (
 )
 from duckets.models.portfolio import ImportRun
 from duckets.prices.service import price_status
+from duckets.services.accounts import _sqlite_id
 from duckets.settings import Settings
 from duckets.text import mask_numbers
 
@@ -145,7 +146,7 @@ def list_imports(session: DbSession) -> JSONResponse:
 
 @router.get("/imports/{import_run_id}")
 def get_import(import_run_id: int, session: DbSession) -> JSONResponse:
-    run = session.get(ImportRun, import_run_id)
+    run = session.get(ImportRun, import_run_id) if _sqlite_id(import_run_id) else None
     if run is None:
         return error_response(404, "not_found", "Import not found.")
     undoable = can_undo(session, run)
@@ -161,6 +162,8 @@ def get_import(import_run_id: int, session: DbSession) -> JSONResponse:
 
 @router.post("/imports/{import_run_id}/undo")
 def undo_import(import_run_id: int, request: Request, settings: AppSettings) -> JSONResponse:
+    if not _sqlite_id(import_run_id):
+        return error_response(404, "not_found", "Import not found.")
     try:
         result = undo_import_now(settings, request.app.state.session_factory, import_run_id)
     except ImportNotFound:
