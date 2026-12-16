@@ -24,7 +24,12 @@ your role's section adds what you may do and what you may not.
   Reviewer or Integrator for its wave, and that session takes the role only if the wave's file
   says `**Orchestrated:** yes (Matt, <date>)`.
 - **No role stated means Builder,** except a Notebook clerk an Orchestrator starts (below),
-  which has no role and does only the clerk's work.
+  which has no role and does only the clerk's work, and GitHub's automated pull-request review.
+- **GitHub's automated pull-request review** (Copilot code review, or any reviewer GitHub runs
+  on a pull request) holds no role and needs no skills: "Required skills" doesn't apply to it.
+  It reviews the whole diff and reports every finding as a review comment. It changes nothing,
+  pushes nothing and approves no merge; the owner weighs its findings and merges.
+  The privacy rules below still apply.
 - A session may hold several roles. **Never review or integrate a branch you built,** whatever
   roles you hold.
 - If the work needs something your role doesn't allow, stop and ask the owner. Don't work
