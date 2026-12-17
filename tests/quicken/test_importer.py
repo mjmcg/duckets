@@ -732,13 +732,13 @@ def test_failure_rolls_back(session, tmp_path, monkeypatch):
     class TestImportError(Exception):
         pass
 
-    def fail(*_args):
+    def fail(_data):
         assert number in denylist.read_text()
         assert _by_ref(session, Account)["acct"].name == "Test Updated Brokerage"
         assert session.scalars(stock_price).one().close == Decimal(80)
         raise TestImportError(marker)
 
-    monkeypatch.setattr(importer.commit_stage, "_activities", fail)
+    monkeypatch.setattr(importer.mapping, "map_transactions", fail)
     updated = replace(
         _BUNDLE,
         accounts=(replace(_ACCOUNT, name="Test Updated Brokerage", account_number=number), _CLOSED),
@@ -761,11 +761,11 @@ def test_failure_rolls_back(session, tmp_path, monkeypatch):
 def test_failed_import_preserves_a_safe_materialized_caller_savepoint(
     session, engine, tmp_path, monkeypatch
 ):
-    def fail(*_args):
+    def fail(_data):
         assert _by_ref(session, Account)
         raise ValueError("Synthetic private error")
 
-    monkeypatch.setattr(importer.commit_stage, "_activities", fail)
+    monkeypatch.setattr(importer.mapping, "map_transactions", fail)
     with session.begin_nested() as caller_savepoint:
         caller_row = Institution(source="manual", name="Test Caller Firm")
         session.add(caller_row)

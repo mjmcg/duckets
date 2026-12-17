@@ -30,8 +30,7 @@ ACTIVITY_TYPES = (
 )  # fmt: skip
 LOT_ORIGINS = ("quicken", "snapshot", "engine")
 TAG_ORIGINS = ("quicken", "duckets")
-IMPORT_STATUSES = ("running", "ok", "failed", "undone")
-IMPORT_CHANGE_ACTIONS = ("add", "change", "remove")
+IMPORT_STATUSES = ("running", "ok", "failed")
 
 
 class Security(Provenance, Base):
@@ -88,25 +87,6 @@ class Activity(Provenance, Timestamps, Base):
     payee: Mapped[str | None] = mapped_column(Text)
     is_placeholder: Mapped[bool] = mapped_column(default=False, server_default=false())
     acquired: Mapped[date | None]
-    edited_fields: Mapped[str] = mapped_column(Text, server_default="[]")
-
-
-class SourceTransaction(Base):
-    """The source's latest transaction values, independent of register edits."""
-
-    __tablename__ = "source_transaction"
-    __table_args__ = (
-        UniqueConstraint("source", "source_ref"),
-        CheckConstraint(_in("state", ("linked", "deleted", "ignored", "held")), name="state"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    source: Mapped[str] = mapped_column(String(32))
-    source_ref: Mapped[str] = mapped_column(String(128))
-    account_ref: Mapped[str] = mapped_column(String(128))
-    values: Mapped[str] = mapped_column(Text)
-    activity_id: Mapped[int | None] = mapped_column(ForeignKey("activity.id"), index=True)
-    state: Mapped[str] = mapped_column(String(16))
 
 
 class Category(Provenance, Base):
@@ -229,22 +209,3 @@ class ImportRun(Base):
     removed: Mapped[int] = mapped_column(default=0)
     status: Mapped[str] = mapped_column(String(16))
     summary: Mapped[str | None]
-    undoable: Mapped[bool] = mapped_column(default=False, server_default=false())
-
-
-class ImportChange(Base):
-    """A row's first touch in an import and its state before that import."""
-
-    __tablename__ = "import_change"
-    __table_args__ = (
-        CheckConstraint(_in("action", IMPORT_CHANGE_ACTIONS), name="action"),
-        Index("ix_import_change_table_row_key", "table", "row_key"),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    import_run_id: Mapped[int] = mapped_column(ForeignKey("import_run.id"), index=True)
-    table: Mapped[str] = mapped_column(String(64))
-    row_key: Mapped[str] = mapped_column(Text)
-    action: Mapped[str] = mapped_column(String(16))
-    before: Mapped[str | None] = mapped_column(Text)
-    added_key: Mapped[str | None] = mapped_column(Text)

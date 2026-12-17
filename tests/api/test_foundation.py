@@ -317,3 +317,16 @@ def test_mask_numbers_moved():
 
     assert mask_numbers("Acct 123456789") == "Acct …6789"
     assert cli.mask_numbers is mask_numbers
+
+
+def test_no_transaction_edit_or_undo_routes(api_app):
+    paths = api_app.openapi()["paths"]
+    retired_paths = sorted(
+        path
+        for path in paths
+        if path.startswith(("/api/transactions", "/api/imports/{"))
+        or "import-exceptions" in path
+        or "/ignored/" in path
+        or path.endswith("/undo")
+    )
+    assert not retired_paths, "\n".join(retired_paths)
