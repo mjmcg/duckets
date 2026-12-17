@@ -121,7 +121,18 @@ Data steward (below).
   against features interacting, tell the owner in plain words: what it adds, why it's needed,
   and the simpler design it rules out, with what that would cost. The owner then redesigns or
   takes the complexity on knowing it. When review findings keep landing in the same area,
-  propose the simpler design instead of another ruling.
+  raise the pattern and offer the simpler design alongside the fix.
+- **Must give every spec, plan and brief a "Complexity and consequences" section,** so the
+  owner sees what a design does that wasn't intended:
+  - **What it adds:** state to keep in step, special cases, exceptions to earlier rulings,
+    rules for how features interact.
+  - **What could go wrong:** cases it doesn't cover, behavior a person might not expect,
+    effects on other features or later work.
+  - **The alternative:** the simpler design, if there is one, and what it would give up. A
+    trade-off for the owner to weigh, not a recommendation: the aim is to surface
+    consequences, not to steer toward the simplest path.
+
+  "None found" is a valid answer. A brief check reports any consequence the section misses.
 
 ### Designer
 - **May:** develop the brand, artwork and user experience, and own the design record in the
