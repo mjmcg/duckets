@@ -687,52 +687,6 @@ def test_undo_conflicts_after_edit_to_imported_tag(session, tmp_path, action):
         undo_import(session, run.id)
 
 
-def test_undo_preflight_conflicts_on_a_category_key_kept_by_an_earlier_step(session, tmp_path):
-    from duckets.services.categories import rename_category
-    from tests.importers.test_source_records import _apply
-
-    pantry = StatementCategory("pantry", "Pantry", None)
-    spare = StatementCategory("spare", "Spare", None)
-    statement = replace(_statement(tmp_path), categories=(pantry, spare), transactions=())
-    _apply(session, statement)
-    renamed = replace(
-        statement, categories=(replace(pantry, name="Market"), replace(spare, name="Other"))
-    )
-    run = _apply(session, renamed)
-    row = session.scalars(select(Category).filter_by(name="Other")).one()
-    rename_category(session, row.id, "pantry")
-    before = _dump(session)
-    assert not can_undo(session, run)
-    with pytest.raises(UndoConflicts):
-        undo_import(session, run.id)
-    assert _dump(session) == before
-
-
-@pytest.mark.parametrize("hand_move", [True, False])
-def test_undo_rejects_a_projected_category_cycle(session, tmp_path, hand_move):
-    from duckets.models.portfolio import SourceCategory
-    from duckets.services.categories import rename_category
-    from tests.importers.test_source_records import _apply
-
-    statement = _statement(tmp_path, split_purchase())
-    _apply(session, statement)
-    parent, child = statement.categories
-    root = replace(parent, parent_ref=None if hand_move else child.ref)
-    detached = replace(child, parent_ref=None)
-    changed = _apply(session, replace(statement, categories=(detached, root)))
-    links = _by_ref(session, SourceCategory)
-    food_id, child_id = links[parent.ref].category_id, links[child.ref].category_id
-    if hand_move:
-        rename_category(session, food_id, parent_id=child_id)
-    else:
-        rename_category(session, food_id, "My Food")
-    snapshot = _dump(session)
-    assert not can_undo(session, changed)
-    with pytest.raises(UndoConflicts):
-        undo_import(session, changed.id)
-    assert _dump(session) == snapshot
-
-
 def test_undo_rejects_a_projected_source_category_cycle(session, tmp_path):
     from duckets.models.portfolio import SourceCategory
     from duckets.services.categories import rename_category
@@ -754,3 +708,44 @@ def test_undo_rejects_a_projected_source_category_cycle(session, tmp_path):
         undo_import(session, detached.id)
     assert exc.value.later_run_id == moved.id
     assert _dump(session) == snapshot
+
+
+def test_undo_leaves_a_later_runs_link_alone(session, tmp_path):
+    from tests.importers.test_source_records import _apply
+
+    initial = _statement(tmp_path, split_purchase())
+    _apply(session, initial)
+    root, child = initial.categories
+    pantry = replace(child, name="Pantry")
+    renamed = replace(initial, categories=(root, pantry))
+    changed = _apply(session, renamed)
+    (draft,) = renamed.transactions
+    snacks = replace(pantry, ref="snacks")
+    later_purchase = replace(
+        draft, ref="later", lines=(replace(draft.lines[0], category_ref=snacks.ref),)
+    )
+    later = _apply(
+        session,
+        replace(renamed, categories=(root, pantry, snacks), transactions=(draft, later_purchase)),
+    )
+
+    def line_names():
+        return {
+            (ref, seq): name
+            for ref, seq, name in session.execute(
+                select(Activity.source_ref, ActivityLine.sequence, Category.name)
+                .join(ActivityLine, ActivityLine.activity_id == Activity.id)
+                .join(Category, Category.id == ActivityLine.category_id)
+            )
+        }
+
+    both = {("purchase", 0): "Pantry", ("purchase", 1): "Food", ("later", 0): "Pantry"}
+    assert line_names() == both
+    with pytest.raises(UndoBlocked) as exc:
+        undo_import(session, changed.id)
+    assert exc.value.later_run_id == later.id
+    assert line_names() == both
+    assert undo_import(session, later.id).status == "undone"
+    assert line_names() == {("purchase", 0): "Pantry", ("purchase", 1): "Food"}
+    assert undo_import(session, changed.id).status == "undone"
+    assert line_names() == {("purchase", 0): "Groceries", ("purchase", 1): "Food"}

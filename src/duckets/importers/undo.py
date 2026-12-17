@@ -32,7 +32,7 @@ from duckets.db.types import Money, Quantity, UtcDateTime
 from duckets.models.portfolio import Activity, ImportChange, ImportRun, SourceTransaction
 
 from .commit import _LOGGED_TABLES, _row_dict, _source_draft
-from .resolve import _transaction_values
+from .resolve import _cycle_members, _transaction_values
 
 log = logging.getLogger(__name__)
 
@@ -429,50 +429,23 @@ def _projected_tag_ids(session: Session, projected, keys: set[tuple[str, str]]) 
     return result
 
 
-def _cycle_members[K](parents: Mapping[K, K | None], restored: Iterable[K]) -> set[K]:
-    checked: set[K] = set()
-    members: set[K] = set()
-    for start in restored:
-        node: K | None = start
-        path: dict[K, int] = {}
-        while node is not None and node not in checked:
-            if node in path:
-                members.update(list(path)[path[node] :])
-                break
-            path[node] = len(path)
-            node = parents.get(node)
-        checked.update(path)
-    return members
-
-
-def _category_cycles(session: Session, projected) -> set[tuple[str, str]]:
-    conflicts = set()
-    for name, scope, ref, parent in (
-        ("category", (), "id", "parent_id"),
-        ("source_category", ("source",), "source_ref", "parent_ref"),
-    ):
-        table = Base.metadata.tables[name]
-        changes = projected.get(table, {})
-        restored = [row for row in changes.values() if row is not None]
-        if not restored:
-            continue
-        columns = tuple(dict.fromkeys(("id", *scope, ref, parent)))
-        query = select(*(table.c[col] for col in columns))
-        if scope:
-            query = query.where(table.c.source.in_(sorted({row["source"] for row in restored})))
-        rows = (row for row in session.execute(query).mappings() if (row["id"],) not in changes)
-        key_columns = (*scope, ref)
-        keys = {}
-        parents = {}
-        for row in chain(rows, restored):
-            key = _values(row, key_columns)
-            keys[key] = row["id"]
-            parents[key] = _values(row, (*scope, parent)) if row[parent] is not None else None
-        conflicts.update(
-            _log_key(table, {"id": keys[key]})
-            for key in _cycle_members(parents, (_values(row, key_columns) for row in restored))
-        )
-    return conflicts
+def _source_category_cycles(session: Session, changes) -> set[tuple[str, str]]:
+    restored = [row for row in changes.values() if row is not None]
+    if not restored:
+        return set()
+    table = Base.metadata.tables["source_category"]
+    query = select(table).where(table.c.source.in_({row["source"] for row in restored}))
+    rows = (row for row in session.execute(query).mappings() if (row["id"],) not in changes)
+    keys = {}
+    parents = {}
+    for row in chain(rows, restored):
+        source, ref, parent = row["source"], row["source_ref"], row["parent_ref"]
+        keys[source, ref] = row["id"]
+        parents[source, ref] = (source, parent) if parent is not None else None
+    return {
+        _log_key(table, {"id": keys[key]})
+        for key in _cycle_members(parents, ((row["source"], row["source_ref"]) for row in restored))
+    }
 
 
 def _taxonomy_dependents(session: Session, projected, current_rows) -> dict[int, set[str]]:
@@ -645,6 +618,8 @@ def _undo_steps(session: Session, run: ImportRun):
     if run.status != "ok" or not run.undoable:
         raise NotUndoable()
     entries = _entries(session, run)
+    if any(entry.table == "category" and entry.action != "add" for entry in entries):
+        raise NotUndoable()
     current_rows = _entry_rows(session, entries)
     entries = [
         entry
@@ -694,11 +669,7 @@ def _undo_steps(session: Session, run: ImportRun):
         ):
             changed_rows.add(log_key)
         if entry.action == "change" and current is not None:
-            if entry.table == "category":
-                # This row keeps its key, so do not project it as vacating it during replay.
-                if current["name_set_by_user"]:
-                    continue
-            elif _unique_key_values(table, before) != _unique_key_values(table, current):
+            if _unique_key_values(table, before) != _unique_key_values(table, current):
                 changed_rows.add(log_key)
             if entry.table == "activity":
                 for name in flags.get(key[0], set()).intersection(table.c.keys()) | {
@@ -709,7 +680,9 @@ def _undo_steps(session: Session, run: ImportRun):
         projected[table][key] = before
     broken = _broken_references(session, projected, derived)
     broken.update(_row_conflicts(session, steps, derived))
-    broken.update(_category_cycles(session, projected))
+    broken.update(
+        _source_category_cycles(session, projected.get(Base.metadata.tables["source_category"], {}))
+    )
     broken.update(changed_rows)
     broken.update(_source_conflicts(session, projected, current_rows))
     later_run = max(

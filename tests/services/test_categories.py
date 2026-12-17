@@ -1,9 +1,6 @@
-from dataclasses import replace
-
 import pytest
 from sqlalchemy import select
 
-from duckets.importers.undo import undo_import
 from duckets.models.portfolio import Activity, Category, Tag
 from duckets.services.transactions import revert_transaction, update_transaction
 from tests.importers.test_resolve_commit_undo import _statement
@@ -75,23 +72,6 @@ def test_revert_links_unseen_tag(session, tmp_path):
     assert revert_transaction(session, activity.id).tags == ("New Label",)
     link = session.scalars(select(SourceTag).filter_by(name="New Label")).one()
     assert (link.source, session.get(Tag, link.tag_id).name) == ("quicken", "New Label")
-
-
-def test_undo_keeps_user_category_rename(session, tmp_path):
-    from duckets.services.categories import rename_category
-
-    statement = _statement(tmp_path, split_purchase())
-    _apply(session, statement)
-    root, child = statement.categories
-    last = _apply(session, replace(statement, categories=(root, replace(child, name="Pantry"))))
-    category = session.scalars(select(Category).filter_by(name="Pantry")).one()
-    rename_category(session, category.id, "My Pantry", parent_id=None)
-    assert undo_import(session, last.id).status == "undone"
-    assert (category.name, category.parent_id, category.name_set_by_user) == (
-        "My Pantry",
-        None,
-        True,
-    )
 
 
 @pytest.mark.parametrize(("model", "limit"), [(Category, 200), (Tag, 100)])

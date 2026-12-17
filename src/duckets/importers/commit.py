@@ -481,17 +481,12 @@ def _categories(
     for step in _category_steps(session, statement, links):
         record = step.record
         link = links.get(record.ref)
-        parent_id = inserted.get(step.parent_id, step.parent_id)
-        if step.write == "add":
+        if step.create:
+            parent_id = inserted.get(step.parent_id, step.parent_id)
             category = Category(name=record.name, parent_id=parent_id)
             session.add(category)
             session.flush()
             inserted[step.category_id] = category.id
-        elif step.write == "change":
-            category = session.get(Category, inserted.get(step.category_id, step.category_id))
-            if category is None:
-                raise RuntimeError("Projected category is missing.")
-            category.name, category.parent_id = record.name, parent_id
         ids[record.ref] = inserted.get(step.category_id, step.category_id)
         if link is None:
             session.add(

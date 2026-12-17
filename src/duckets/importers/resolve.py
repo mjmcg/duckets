@@ -1,13 +1,13 @@
 """Compare a Statement with stored rows without making any writes."""
 
 import json
-from collections import Counter, defaultdict, deque
-from collections.abc import Iterator, Mapping
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Literal
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from duckets.db.base import Provenance
@@ -135,7 +135,7 @@ class _CategoryStep:
     record: StatementCategory
     category_id: int | None
     parent_id: int | None
-    write: Literal["add", "change"] | None
+    create: bool
 
 
 def _category_links(session: Session, source: str) -> dict[str, SourceCategory]:
@@ -145,132 +145,66 @@ def _category_links(session: Session, source: str) -> dict[str, SourceCategory]:
     }
 
 
+def _cycle_members[K](parents: Mapping[K, K | None], starts: Iterable[K]) -> set[K]:
+    checked: set[K] = set()
+    members: set[K] = set()
+    for start in starts:
+        node: K | None = start
+        path: dict[K, int] = {}
+        while node is not None and node not in checked:
+            if node in path:
+                members.update(list(path)[path[node] :])
+                break
+            path[node] = len(path)
+            node = parents.get(node)
+        checked.update(path)
+    return members
+
+
 def _category_steps(
     session: Session, statement: Statement, links: Mapping[str, SourceCategory]
 ) -> Iterator[_CategoryStep]:
     """Project category operations in commit order without writing rows."""
     incoming = {record.ref: record for record in statement.categories}
-    old_records = {
-        ref: StatementCategory(ref, link.name, link.parent_ref) for ref, link in links.items()
-    }
-
-    def unchanged(record: StatementCategory) -> bool:
-        return old_records.get(record.ref) == record
-
-    if all(map(unchanged, incoming.values())):
+    if not incoming:
         return
-    children: dict[str, list[StatementCategory]] = defaultdict(list)
-    for record in old_records.values():
-        if record.ref not in incoming and record.parent_ref is not None:
-            children[record.parent_ref].append(record)
-    remaining = deque(incoming)
-    while remaining:
-        for child in children[remaining.popleft()]:
-            incoming[child.ref] = child
-            remaining.append(child.ref)
+    parents = {ref: link.parent_ref for ref, link in links.items()}
+    parents.update((ref, record.parent_ref) for ref, record in incoming.items())
+    if _cycle_members(parents, incoming):
+        raise ValueError("Invalid source category hierarchy.")
     rows = session.execute(
         select(Category.id, Category.name, Category.parent_id, Category.name_set_by_user)
     ).all()
     names = {name for _, name, _, _ in rows}
-    names.update(link.name for link in links.values())
     names.update(record.name for record in incoming.values())
     name_keys = nocase_name_keys(session, names)
-    nodes = {id_: (parent_id, name_keys[name]) for id_, name, parent_id, _ in rows}
-    original_nodes = nodes.copy()
-    paths = {path: id_ for id_, path in nodes.items()}
+    paths = {(parent_id, name_keys[name]): id_ for id_, name, parent_id, _ in rows}
     user_named = {id_ for id_, _, _, edited in rows if edited}
-    shares = Counter(
-        dict(
-            session.execute(
-                select(SourceCategory.category_id, func.count())
-                .where(SourceCategory.category_id.is_not(None))
-                .group_by(SourceCategory.category_id)
-            ).all()
-        )
-    )
-    original_ids = {ref: row.category_id for ref, row in links.items()}
-    ids = original_ids.copy()
-    temporary_id = min(0, min(nodes, default=0)) - 1
-
-    def old_ancestors_match(ref: str | None) -> bool:
-        seen: set[int] = set()
-        while ref is not None and (id_ := original_ids.get(ref)) is not None:
-            # A stable ancestor link is already the source path's anchor.
-            if ids.get(ref) == id_:
-                break
-            old = old_records[ref]
-            if (
-                id_ in seen
-                or id_ in user_named
-                or original_nodes.get(id_)
-                != (original_ids.get(old.parent_ref), name_keys[old.name])
-            ):
-                return False
-            seen.add(id_)
-            ref = old.parent_ref
-        return True
-
-    def would_cycle(id_: int, parent_id: int | None) -> bool:
-        seen = {id_}
-        while parent_id is not None:
-            if parent_id in seen or parent_id not in nodes:
-                return True
-            seen.add(parent_id)
-            parent_id = nodes[parent_id][0]
-        return False
+    ids = {ref: row.category_id for ref, row in links.items()}
+    temporary_id = min(0, min(paths.values(), default=0)) - 1
 
     while incoming:
-        record = next((row for row in incoming.values() if row.parent_ref not in incoming), None)
-        if record is None:
-            raise ValueError("Invalid source category hierarchy.")
+        record = next(row for row in incoming.values() if row.parent_ref not in incoming)
         del incoming[record.ref]
         link = links.get(record.ref)
-        old = old_records.get(record.ref)
-        prior = ids.get(record.ref)
-        target = prior
+        target = ids.get(record.ref)
         parent_id = ids.get(record.parent_ref)
-        same_source_path = unchanged(record)
-        if (
-            link is not None
-            and same_source_path
-            and (
-                parent_id == original_ids.get(record.parent_ref)
-                or prior is None
-                or link.category_set_by_user
-                or prior in user_named
-            )
-        ):
-            continue
-        write: Literal["add", "change"] | None = None
-        if link is None or (prior is not None and not link.category_set_by_user):
+        create = False
+        if link is None or not (link.category_set_by_user or target in user_named):
             path = (parent_id, name_keys[record.name])
             target = paths.get(path)
-            if (
-                old is not None
-                and prior is not None
-                and target in (None, prior)
-                and prior not in user_named
-                and shares[prior] == 1
-                and nodes[prior] == (original_ids.get(old.parent_ref), name_keys[old.name])
-                and old_ancestors_match(old.parent_ref)
-                and not would_cycle(prior, parent_id)
-            ):
-                target, write = prior, "change"
-                del paths[nodes[prior]]
-            elif target is None:
-                target, write = temporary_id, "add"
+            if target is None:
+                target = paths[path] = temporary_id
                 temporary_id -= 1
-            if write is not None:
-                nodes[target], paths[path] = path, target
-        if same_source_path and target == prior and write is None:
+                create = True
+        if link is not None and (record.name, record.parent_ref, target) == (
+            link.name,
+            link.parent_ref,
+            link.category_id,
+        ):
             continue
-        if target != prior:
-            if prior is not None:
-                shares[prior] -= 1
-            if target is not None:
-                shares[target] += 1
         ids[record.ref] = target
-        yield _CategoryStep(record, target, parent_id, write)
+        yield _CategoryStep(record, target, parent_id, create)
 
 
 def _transactions(

@@ -1131,7 +1131,7 @@ def test_reimport_updates_lines_and_payee_once(session, tmp_path):
 
 
 def test_category_rename_and_reparent(session, tmp_path):
-    from duckets.models.portfolio import Category
+    from duckets.models.portfolio import Category, SourceCategory
     from tests.quicken.synth import SCategory, split_purchase
 
     spec = split_purchase()
@@ -1149,12 +1149,17 @@ def test_category_rename_and_reparent(session, tmp_path):
     _summary(_import(session, tmp_path / "changed", renamed))
     current = _purchase_categories(session)
     assert current.keys() == {"food", "groceries", "home"}
-    assert session.scalars(select(Category)).all() == list(current.values())
-    assert (current["groceries"].id, old.name, old.parent_id) == (
-        old.id,
+    purchase = _by_ref(session, Activity)["purchase"]
+    line = _purchase_lines(session, purchase.id)[0]
+    pantry = session.get(Category, line.category_id)
+    assert pantry == current["groceries"]
+    assert (current["home"].name, pantry.name, pantry.parent_id) == (
+        "Home",
         "Pantry",
         current["home"].id,
     )
+    assert session.get(Category, old.id).name == "Groceries"
+    assert session.scalar(select(SourceCategory).filter_by(category_id=old.id)) is None
 
 
 def test_removed_activity_takes_lines_and_tags(session, tmp_path):

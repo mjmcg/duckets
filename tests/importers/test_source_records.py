@@ -1088,13 +1088,11 @@ def test_import_updates_absent_linked_lines_when_a_category_link_moves(
     session, tmp_path, full, lines_edited
 ):
     from duckets.models.portfolio import Category
-    from duckets.services.categories import rename_category
 
     original = _statement(tmp_path, split_purchase())
     _apply(session, original)
     activity = _by_ref(session, Activity)["purchase"]
     old = session.scalars(select(Category).filter_by(name="Groceries")).one()
-    rename_category(session, old.id, "My Pantry")
     if lines_edited:
         update_transaction(
             session,
@@ -1121,7 +1119,7 @@ def test_import_updates_absent_linked_lines_when_a_category_link_moves(
         select(ActivityLine).filter_by(activity_id=activity.id, sequence=0)
     ).one()
     assert session.get(Category, line.category_id).name == (
-        "My Pantry" if lines_edited else "Kitchen"
+        "Groceries" if lines_edited else "Kitchen"
     )
     assert resolve(session, changed).changes == ()
     assert undo_import(session, run.id).status == "undone"
