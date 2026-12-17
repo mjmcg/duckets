@@ -116,6 +116,26 @@ Data steward (below).
 - **May:** write specs, plans, task briefs, rulings and handoffs in the Notebook.
 - **May not:** change code in this repo, or change any rules file (`AGENTS.md`, `CLAUDE.md`, the
   owner's standards) unless the owner asks for that change in the session itself.
+- **Must name the complexity a design adds before it's settled.** When a spec, plan or ruling
+  adds state to keep in step, a special case, an exception to an earlier ruling, or a guard
+  against features interacting, tell the owner in plain words: what it adds, why it's needed,
+  and the simpler design it rules out, with what that would cost. The owner then redesigns or
+  takes the complexity on knowing it. When review findings keep landing in the same area,
+  raise the pattern and offer the simpler design alongside the fix.
+- **Must give every spec, plan and brief a "Complexity and consequences" section,** so the
+  owner sees what a design does that wasn't intended:
+  - **What it adds:** state to keep in step, special cases, exceptions to earlier rulings,
+    rules for how features interact.
+  - **What could go wrong:** cases it doesn't cover, behavior a person might not expect,
+    effects on other features or later work.
+  - **The alternative:** the simpler design, if there is one, and what it would give up. A
+    trade-off for the owner to weigh, not a recommendation: the aim is to surface
+    consequences, not to steer toward the simplest path.
+
+  "None found" is a valid answer. Before handing a spec, plan or brief to the owner, the Planner
+  rereads it against this section and adds what the section missed. Where `WORKFLOW.md` requires
+  a brief check (high-risk briefs), the checking subagent also lists consequences the section
+  misses; the Planner adds them and tells the owner before any Builder starts.
 
 ### Designer
 - **May:** develop the brand, artwork and user experience, and own the design record in the
