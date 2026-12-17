@@ -186,10 +186,10 @@ def test_failed_read_changes_nothing(configured, factory, bundle, tmp_path):
 
 
 def test_failed_import_keeps_only_its_run(configured, factory, monkeypatch):
-    def boom(*_args):
+    def boom(data):
         raise ValueError("Synthetic private text")
 
-    monkeypatch.setattr(importer.commit_stage, "_activities", boom)
+    monkeypatch.setattr(importer.mapping, "map_transactions", boom)
 
     result = read_quicken_now(configured, factory, today=TODAY)
 
@@ -320,130 +320,24 @@ def test_refresh_prices_now_commits(configured, factory):
         assert Decimal("13") in session.scalars(select(Price.close)).all()
 
 
-def test_undo_import_now_runs_the_engine(settings, factory, tmp_path):
-    from tests.quicken.test_importer import _import
+def test_read_with_unexpected_engine_error_stores_no_text(configured, factory, monkeypatch):
+    private_text = ("Purple Kestrel", "000000700020", "/synthetic/Example.quicken")
 
-    with factory.begin() as session:
-        run = _import(session, tmp_path)
-        assert run.status == "ok"
-        run_id = run.id
-    result = pipeline.undo_import_now(settings, factory, run_id, today=TODAY)
-    assert result.ok and result.import_run_id == run_id and result.engine_run_id is not None
-    assert result.message.startswith(f"Undid import {run_id}: ")
-    with factory() as session:
-        assert session.get(ImportRun, run_id).status == "undone"
-        assert session.get(EngineRun, result.engine_run_id).status == "ok"
+    def boom(facts):
+        raise ValueError(" ".join(private_text))
 
-
-def test_undo_import_now_busy(settings, factory):
-    with pipeline.READ_LOCK:
-        result = pipeline.undo_import_now(settings, factory, 1, today=TODAY)
-    assert result == pipeline.ReadResult(None, None, 0, "A Quicken read is already running.", False)
-
-
-def test_undo_after_engine_run(configured, factory):
-    read = read_quicken_now(configured, factory, today=TODAY)
-    assert read.ok
-    result = pipeline.undo_import_now(configured, factory, read.import_run_id, today=TODAY)
-    assert result.ok and result.engine_run_id != read.engine_run_id
-    with factory() as session:
-        assert session.get(EngineRun, result.engine_run_id).status == "ok"
-        assert session.get(EngineRun, read.engine_run_id).status == "ok"
-        assert session.scalars(select(Account)).all() == []
-        assert session.scalars(select(Security)).all() == []
-        assert session.scalars(select(ReconciliationRow)).all() == []
-        assert session.execute(text("PRAGMA foreign_key_check")).all() == []
-
-
-def test_mapping_failure_still_adds_account_numbers(configured, factory, monkeypatch):
-    def boom(*_args):
-        raise ValueError("Synthetic mapping failure")
-
-    monkeypatch.setattr(importer, "quicken_statement", boom)
+    monkeypatch.setattr(runner.engine, "run", boom)
 
     result = read_quicken_now(configured, factory, today=TODAY)
 
     assert result.ok is False
-    assert result.message == "The import failed (ValueError); nothing was imported."
+    for fragment in (*private_text, "0020", "Example.quicken"):
+        assert fragment not in result.message
     with factory() as session:
-        assert session.scalars(select(ImportRun.status)).all() == ["failed"]
-    assert "000000700010" in configured.denylist.read_text(encoding="utf-8").split()
-
-
-def test_undo_engine_failure_changes_nothing(configured, factory, monkeypatch, caplog):
-    import logging
-
-    from duckets.importers.undo import can_undo
-
-    def boom(facts):
-        raise EngineError("synthetic")
-
-    read = read_quicken_now(configured, factory, today=TODAY)
-    assert read.ok
-    run_id = read.import_run_id
-    assert run_id is not None
-    before = _counts(factory)
-    with monkeypatch.context() as patch:
-        patch.setattr(runner.engine, "run", boom)
-        caplog.clear()
-
-        result = pipeline.undo_import_now(configured, factory, run_id, today=TODAY)
-
-        assert _counts(factory) == before
-        assert result == pipeline.ReadResult(
-            run_id, None, 0, "Undo couldn't finish: the engine run failed. Nothing changed.", False
-        )
-        with factory() as session:
-            run = session.get(ImportRun, run_id)
-            assert run is not None and run.status == "ok"
-            assert can_undo(session, run)
-        (warning,) = [record for record in caplog.records if record.levelno == logging.WARNING]
-        assert f"import {run_id}" in warning.getMessage()
-        assert "synthetic" not in caplog.text
-
-    assert pipeline.undo_import_now(configured, factory, run_id, today=TODAY).ok
-
-
-def test_undo_unexpected_engine_error_changes_nothing(configured, factory, monkeypatch, caplog):
-    import logging
-    import re
-
-    from duckets.importers.undo import can_undo
-
-    def boom(_facts):
-        raise ValueError("synthetic")
-
-    read = read_quicken_now(configured, factory, today=TODAY)
-    assert read.ok
-    run_id = read.import_run_id
-    assert run_id is not None
-    before = _counts(factory)
-    with monkeypatch.context() as patch:
-        patch.setattr(runner.engine, "run", boom)
-        caplog.clear()
-
-        result = pipeline.undo_import_now(configured, factory, run_id, today=TODAY)
-
-        assert _counts(factory) == before
-        assert result == pipeline.ReadResult(
-            run_id, None, 0, "Undo couldn't finish: the engine run failed. Nothing changed.", False
-        )
-        with factory() as session:
-            run = session.get(ImportRun, run_id)
-            assert run is not None and run.status == "ok"
-            assert can_undo(session, run)
-        warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
-        assert len(warnings) == 2
-        (runner_warning,) = [
-            record for record in warnings if record.name == "duckets.portfolio.runner"
-        ]
-        assert re.search(r"\bEngine run \d+\b", runner_warning.getMessage())
-        assert "ValueError" in runner_warning.getMessage()
-        (undo_warning,) = [
-            record for record in warnings if record.name == "duckets.importers.pipeline"
-        ]
-        assert f"import {run_id}" in undo_warning.getMessage()
-        assert "synthetic" not in caplog.text
-        assert "synthetic" not in result.message
-
-    assert pipeline.undo_import_now(configured, factory, run_id, today=TODAY).ok
+        import_run = session.scalars(select(ImportRun)).one()
+        engine_run = session.scalars(select(EngineRun)).one()
+        assert import_run.id == result.import_run_id == engine_run.import_run_id
+        assert import_run.status == "ok"
+        assert engine_run.id == result.engine_run_id
+        assert engine_run.status == "failed"
+        assert engine_run.summary == '{"error": "EngineError"}'

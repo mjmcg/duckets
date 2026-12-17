@@ -9,7 +9,6 @@ from duckets.api import (
     imports,
     panel,
     standing,
-    transactions,
 )
 
 
@@ -21,5 +20,4 @@ def build_router() -> APIRouter:
     router.include_router(imports.router)
     router.include_router(panel.router)
     router.include_router(standing.router)
-    router.include_router(transactions.router)
     return router
