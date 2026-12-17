@@ -138,6 +138,14 @@ Data steward (below).
     design is settled: the owner either has the foundation written first or goes on knowing
     this work sets that rule, and the section records which. Foundation specs live in the
     Notebook's `Duckets/foundation/` and are written when one is needed, not ahead of time.
+  - **Security:** design as if Duckets is reachable from the internet and an AI agent may be
+    acting for an attacker. Say what the work exposes (data, actions, new input from outside
+    such as files, imported text, network responses or requests), who or what can reach it
+    (the household, a signed-in device, an AI connection, anyone on the network), how each is
+    checked (sign-in, permission, scope, limits, logging), and which sections of the security
+    foundation spec (`Duckets/foundation/security.md`) it follows, or "not specified", which
+    goes to the owner as above. "None" is a valid answer for work that adds no route, input,
+    data path, stored secret or permission.
 
   "None found" is a valid answer, and the section is as short as the work is small: it's there
   to catch unintended consequences, not to add process. Before handing a spec, plan or brief to
@@ -177,6 +185,14 @@ Data steward (below).
   data guard (with the denylist, which only the guard reads); make temporary edits for mutation
   checks and restore them; write reviews and findings in the Notebook; dispatch reviewer
   subagents.
+- **Must** have the security reviewer check every branch that `WORKFLOW.md` names for it (the
+  API, sign-in and sessions, access checks, importers and files from outside, network calls,
+  secrets and encryption, logging, and the AI and MCP), whether or not its brief is tagged
+  security.
+- **The whole-app security audit** (before launch, and before Duckets can be reached from
+  outside the computer it runs on) is Reviewer work the owner assigns in the session
+  ("Role: Reviewer, security audit"). `WORKFLOW.md` says how it runs. Launch and remote access
+  wait until the owner has its findings.
 - **May not:** fix the code it reviews (findings go back to the Builder), or push to the
   branch under review.
 
