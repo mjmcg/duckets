@@ -132,7 +132,10 @@ Data steward (below).
     trade-off for the owner to weigh, not a recommendation: the aim is to surface
     consequences, not to steer toward the simplest path.
 
-  "None found" is a valid answer. A brief check reports any consequence the section misses.
+  "None found" is a valid answer. Before handing a spec, plan or brief to the owner, the Planner
+  rereads it against this section and adds what the section missed. Where `WORKFLOW.md` requires
+  a brief check (high-risk briefs), the checking subagent also lists consequences the section
+  misses; the Planner adds them and tells the owner before any Builder starts.
 
 ### Designer
 - **May:** develop the brand, artwork and user experience, and own the design record in the
