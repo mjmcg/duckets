@@ -131,11 +131,20 @@ Data steward (below).
   - **The alternative:** the simpler design, if there is one, and what it would give up. A
     trade-off for the owner to weigh, not a recommendation: the aim is to surface
     consequences, not to steer toward the simplest path.
+  - **What it rests on:** each core concept (an account, a transaction, a category, a security,
+    a person, a plan) whose behavior the work decides (creating, changing or deleting it, who
+    owns it, what it allows), with the foundation spec section it follows, or "not specified".
+    Work that only reads a concept doesn't count. "Not specified" goes to the owner before the
+    design is settled: the owner either has the foundation written first or goes on knowing
+    this work sets that rule, and the section records which. Foundation specs live in the
+    Notebook's `Duckets/foundation/` and are written when one is needed, not ahead of time.
 
-  "None found" is a valid answer. Before handing a spec, plan or brief to the owner, the Planner
-  rereads it against this section and adds what the section missed. Where `WORKFLOW.md` requires
-  a brief check (high-risk briefs), the checking subagent also lists consequences the section
-  misses; the Planner adds them and tells the owner before any Builder starts.
+  "None found" is a valid answer, and the section is as short as the work is small: it's there
+  to catch unintended consequences, not to add process. Before handing a spec, plan or brief to
+  the owner, the Planner rereads it against this section and adds what the section missed.
+  Where `WORKFLOW.md` requires a brief check (high-risk briefs), the checking subagent also
+  lists consequences the section misses and core concepts the brief decides that no foundation
+  spec defines; the Planner adds them and tells the owner before any Builder starts.
 
 ### Designer
 - **May:** develop the brand, artwork and user experience, and own the design record in the
