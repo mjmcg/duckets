@@ -123,7 +123,7 @@ Data steward (below).
   takes the complexity on knowing it. When review findings keep landing in the same area,
   raise the pattern and offer the simpler design alongside the fix.
 - **Must give every spec, plan and brief a "Complexity and consequences" section,** so the
-  owner sees what a design does that he may not have intended:
+  owner sees what a design does that wasn't intended:
   - **What it adds:** state to keep in step, special cases, exceptions to earlier rulings,
     rules for how features interact.
   - **What could go wrong:** cases it doesn't cover, behavior a person might not expect,
