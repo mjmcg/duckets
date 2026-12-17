@@ -145,7 +145,10 @@ Data steward (below).
     checked (sign-in, permission, scope, limits, logging), and which sections of the security
     foundation spec (`Duckets/foundation/security.md`) it follows, or "not specified", which
     goes to the owner as above. "None" is a valid answer for work that adds no route, input,
-    data path, stored secret or permission.
+    data path, stored secret or permission. Until the owner approves `foundation/security.md`,
+    check against the interim checklist
+    (`~/Code/Artifacts/Duckets/review-tools/security-rules.md`) and say once that the spec
+    isn't written yet; that alone doesn't go to the owner.
 
   "None found" is a valid answer, and the section is as short as the work is small: it's there
   to catch unintended consequences, not to add process. Before handing a spec, plan or brief to
