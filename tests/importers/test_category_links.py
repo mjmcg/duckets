@@ -240,11 +240,9 @@ def test_resolve_previews_a_transaction_recategorized_by_source_link(
     assert resolve(session, statement).changes == ()
 
 
-@pytest.mark.parametrize("hand_renamed_parent", [False, True])
+@pytest.mark.parametrize("parent_name", [None, "My Food", "FOOD", "Food"])
 @pytest.mark.parametrize("descendants_in_statement", [False, True])
-def test_child_follows_parent_relink(
-    session, purchase, hand_renamed_parent, descendants_in_statement
-):
+def test_child_follows_parent_relink(session, purchase, parent_name, descendants_in_statement):
     from duckets.services.categories import rename_category
 
     root, child = purchase.categories
@@ -253,8 +251,8 @@ def test_child_follows_parent_relink(
     initial = replace(purchase, categories=(root, child, dining, fresh))
     _apply(session, initial)
     before = _categories(session)
-    if hand_renamed_parent:
-        rename_category(session, before[root.ref].id, "My Food")
+    if parent_name is not None:
+        rename_category(session, before[root.ref].id, parent_name)
     changed_parent = replace(root, name="Dining")
     changes = (
         (fresh, child, changed_parent, dining) if descendants_in_statement else (changed_parent,)
@@ -267,9 +265,98 @@ def test_child_follows_parent_relink(
     assert after[root.ref].id == before[dining.ref].id
     assert after[child.ref].parent_id == after[root.ref].id
     assert after[fresh.ref].parent_id == after[child.ref].id
-    assert (after[child.ref].id != before[child.ref].id) is hand_renamed_parent
-    assert (after[fresh.ref].id != before[fresh.ref].id) is hand_renamed_parent
+    assert (after[child.ref].id != before[child.ref].id) is (parent_name is not None)
+    assert (after[fresh.ref].id != before[fresh.ref].id) is (parent_name is not None)
     assert resolve(session, changed).changes == ()
+
+
+def test_source_child_rename_uses_unchanged_parent_link(session, purchase):
+    from duckets.services.categories import rename_category
+
+    _apply(session, purchase)
+    root, child = purchase.categories
+    categories = _categories(session)
+    linked_child = categories[child.ref]
+    rename_category(session, categories[root.ref].id, "Food and Drink")
+    statement = replace(purchase, categories=(root, replace(child, name="Pantry")))
+    _apply(session, statement)
+    assert _links(session)[child.ref].category_id == linked_child.id
+    assert (linked_child.name, linked_child.parent_id) == ("Pantry", categories[root.ref].id)
+    assert set(session.scalars(select(Category.name))) == {"Food and Drink", "Pantry"}
+
+
+def test_child_moves_in_place_below_an_unchanged_grandparent_link(session, purchase):
+    from duckets.services.categories import rename_category
+
+    food, groceries = purchase.categories
+    living = StatementCategory("living", "Living", None)
+    dining = StatementCategory("dining", "Dining", living.ref)
+    food = replace(food, parent_ref=living.ref)
+    initial = replace(purchase, categories=(living, food, groceries, dining))
+    _apply(session, initial)
+    before = _categories(session)
+    rename_category(session, before[living.ref].id, "Household")
+
+    _apply(session, replace(initial, categories=(replace(food, name="Dining"),)))
+    child = _categories(session)[groceries.ref]
+    assert (child.id, child.parent_id) == (before[groceries.ref].id, before[dining.ref].id)
+    assert list(session.scalars(select(Category.name).where(Category.name == "Groceries"))) == [
+        "Groceries"
+    ]
+
+
+def test_user_renamed_child_kept_when_parent_relinks(session, purchase):
+    from duckets.services.categories import rename_category
+    from tests.importers.test_resolve_commit_undo import _changes
+
+    root, child = purchase.categories
+    dining = StatementCategory("dining", "Dining", None)
+    initial = replace(purchase, categories=(root, child, dining))
+    (draft,) = initial.transactions
+    initial = _change(initial, draft.ref, lines=(draft.lines[0],))
+    _apply(session, initial)
+    linked_child = _categories(session)[child.ref]
+    rename_category(session, linked_child.id, "Supermarket", parent_id=None)
+    changed = replace(initial, categories=(replace(root, name="Dining"),))
+    assert resolve(session, changed).changes == (PlannedChange("category", root.ref, "change"),)
+    run = _apply(session, changed)
+    assert {row.table for row in _changes(session, run)} == {"source_category"}
+    assert run.changed == 0
+    assert _links(session)[child.ref].category_id == linked_child.id
+    assert (linked_child.name, linked_child.parent_id) == ("Supermarket", None)
+    assert _purchase_lines(session)[0].category_id == linked_child.id
+
+    own_rename = replace(changed, categories=(replace(child, name="Pantry"),))
+    _apply(session, own_rename)
+    assert _categories(session)[child.ref].name == "Pantry"
+    assert linked_child.name == "Supermarket"
+
+
+@pytest.mark.parametrize("hand_move", [False, True])
+def test_child_already_at_target_has_no_planned_or_logged_change(session, purchase, hand_move):
+    from duckets.services.categories import rename_category
+    from tests.importers.test_resolve_commit_undo import _changes
+
+    root, child = purchase.categories
+    dining = StatementCategory("dining", "Dining", None)
+    initial = replace(purchase, categories=(root, child, dining))
+    _apply(session, initial)
+    categories = _categories(session)
+    linked_child = categories[child.ref]
+    target = categories[dining.ref].id
+    if hand_move:
+        rename_category(session, linked_child.id, parent_id=target)
+    else:
+        linked_child.parent_id = target
+        session.flush()
+    changed = replace(initial, categories=(replace(root, name="Dining"),))
+    category_changes = tuple(c for c in resolve(session, changed).changes if c.kind == "category")
+    assert category_changes == (PlannedChange("category", root.ref, "change"),)
+    run = _apply(session, changed)
+    links = [row for row in _changes(session, run) if row.table == "source_category"]
+    assert len(links) == 1
+    assert _links(session)[child.ref].category_id == linked_child.id
+    assert linked_child.parent_id == target
 
 
 def test_source_rename_does_not_move_a_shared_category(session, purchase):
@@ -313,9 +400,38 @@ def test_source_reparent_does_not_cycle_the_category_tree(session, purchase):
     assert after[root.ref].parent_id == before[child.ref].id
 
 
-@pytest.mark.parametrize("reverse", [False, True])
-def test_chained_rename_names_follow_source(session, purchase, reverse):
+@pytest.mark.parametrize("order", ["forward", "reverse", "shared"])
+def test_chained_rename_names_follow_source(session, purchase, order):
     root, child = purchase.categories
+    if order == "shared":
+        (draft,) = purchase.transactions
+        alias = StatementCategory(child.ref, "Food", None)
+        initial = replace(
+            purchase,
+            categories=(root, alias),
+            transactions=(
+                replace(draft, lines=(draft.lines[0],)),
+                replace(
+                    draft, ref="second", lines=(replace(draft.lines[0], category_ref=root.ref),)
+                ),
+            ),
+        )
+        _apply(session, initial)
+        _apply(
+            session,
+            replace(
+                initial, categories=(replace(root, name="Meals"), replace(alias, name="Meals"))
+            ),
+        )
+        lines = _purchase_lines(session)
+        assert len(lines) == 2
+        assert [session.get(Category, line.category_id).name for line in lines] == [
+            "Meals",
+            "Meals",
+        ]
+        assert set(session.scalars(select(Category.name))) == {"Food", "Meals"}
+        return
+    reverse = order == "reverse"
     alpha = StatementCategory(root.ref, "Alpha", None)
     beta = StatementCategory(child.ref, "Beta", None)
     _apply(session, replace(purchase, categories=(alpha, beta)))

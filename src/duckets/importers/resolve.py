@@ -195,10 +195,15 @@ def _category_steps(
     def old_ancestors_match(ref: str | None) -> bool:
         seen: set[int] = set()
         while ref is not None and (id_ := original_ids.get(ref)) is not None:
+            # A stable ancestor link is already the source path's anchor.
+            if ids.get(ref) == id_:
+                break
             old = old_records[ref]
-            if id_ in seen or original_nodes.get(id_) != (
-                original_ids.get(old.parent_ref),
-                name_keys[old.name],
+            if (
+                id_ in seen
+                or id_ in user_named
+                or original_nodes.get(id_)
+                != (original_ids.get(old.parent_ref), name_keys[old.name])
             ):
                 return False
             seen.add(id_)
@@ -224,13 +229,15 @@ def _category_steps(
         prior = ids.get(record.ref)
         target = prior
         parent_id = ids.get(record.parent_ref)
+        same_source_path = unchanged(record)
         if (
             link is not None
-            and unchanged(record)
+            and same_source_path
             and (
                 parent_id == original_ids.get(record.parent_ref)
                 or prior is None
                 or link.category_set_by_user
+                or prior in user_named
             )
         ):
             continue
@@ -255,6 +262,8 @@ def _category_steps(
                 temporary_id -= 1
             if write is not None:
                 nodes[target], paths[path] = path, target
+        if same_source_path and target == prior and write is None:
+            continue
         if target != prior:
             if prior is not None:
                 shares[prior] -= 1

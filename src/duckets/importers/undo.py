@@ -6,7 +6,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime
 from decimal import Decimal
-from itertools import batched
+from itertools import batched, chain
 
 from sqlalchemy import (
     Date,
@@ -429,32 +429,49 @@ def _projected_tag_ids(session: Session, projected, keys: set[tuple[str, str]]) 
     return result
 
 
-def _category_cycles(
-    session: Session, changes: Mapping[tuple, dict | None]
-) -> set[tuple[str, str]]:
-    if not any(row is not None for row in changes.values()):
-        return set()
-    table = Base.metadata.tables["category"]
-    parents = dict(session.execute(select(table.c.id, table.c.parent_id)).all())
-    for (id_,), row in changes.items():
-        if row is None:
-            parents.pop(id_, None)
-        else:
-            parents[id_] = row["parent_id"]
-    checked: set[int] = set()
-    conflicts = set()
-    for (id_,), row in changes.items():
-        if row is None:
-            continue
-        path: dict[int, int] = {}
-        node = id_
+def _cycle_members[K](parents: Mapping[K, K | None], restored: Iterable[K]) -> set[K]:
+    checked: set[K] = set()
+    members: set[K] = set()
+    for start in restored:
+        node: K | None = start
+        path: dict[K, int] = {}
         while node is not None and node not in checked:
             if node in path:
-                conflicts.update(_log_key(table, {"id": id_}) for id_ in list(path)[path[node] :])
+                members.update(list(path)[path[node] :])
                 break
             path[node] = len(path)
             node = parents.get(node)
         checked.update(path)
+    return members
+
+
+def _category_cycles(session: Session, projected) -> set[tuple[str, str]]:
+    conflicts = set()
+    for name, scope, ref, parent in (
+        ("category", (), "id", "parent_id"),
+        ("source_category", ("source",), "source_ref", "parent_ref"),
+    ):
+        table = Base.metadata.tables[name]
+        changes = projected.get(table, {})
+        restored = [row for row in changes.values() if row is not None]
+        if not restored:
+            continue
+        columns = tuple(dict.fromkeys(("id", *scope, ref, parent)))
+        query = select(*(table.c[col] for col in columns))
+        if scope:
+            query = query.where(table.c.source.in_(sorted({row["source"] for row in restored})))
+        rows = (row for row in session.execute(query).mappings() if (row["id"],) not in changes)
+        key_columns = (*scope, ref)
+        keys = {}
+        parents = {}
+        for row in chain(rows, restored):
+            key = _values(row, key_columns)
+            keys[key] = row["id"]
+            parents[key] = _values(row, (*scope, parent)) if row[parent] is not None else None
+        conflicts.update(
+            _log_key(table, {"id": keys[key]})
+            for key in _cycle_members(parents, (_values(row, key_columns) for row in restored))
+        )
     return conflicts
 
 
@@ -692,7 +709,7 @@ def _undo_steps(session: Session, run: ImportRun):
         projected[table][key] = before
     broken = _broken_references(session, projected, derived)
     broken.update(_row_conflicts(session, steps, derived))
-    broken.update(_category_cycles(session, projected.get(Base.metadata.tables["category"], {})))
+    broken.update(_category_cycles(session, projected))
     broken.update(changed_rows)
     broken.update(_source_conflicts(session, projected, current_rows))
     later_run = max(

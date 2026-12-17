@@ -731,3 +731,26 @@ def test_undo_rejects_a_projected_category_cycle(session, tmp_path, hand_move):
     with pytest.raises(UndoConflicts):
         undo_import(session, changed.id)
     assert _dump(session) == snapshot
+
+
+def test_undo_rejects_a_projected_source_category_cycle(session, tmp_path):
+    from duckets.models.portfolio import SourceCategory
+    from duckets.services.categories import rename_category
+    from tests.importers.test_source_records import _apply
+
+    alpha = StatementCategory("a", "Alpha", None)
+    beta = StatementCategory("b", "Beta", "a")
+    initial = replace(_statement(tmp_path), categories=(alpha, beta), transactions=())
+    _apply(session, initial)
+    detached = _apply(session, replace(initial, categories=(replace(beta, parent_ref=None),)))
+    links = _by_ref(session, SourceCategory)
+    rename_category(session, links["a"].category_id, "My Alpha")
+    moved = _apply(session, replace(initial, categories=(replace(alpha, parent_ref="b"),)))
+    assert links["b"].parent_ref is None
+    assert session.get(Category, links["b"].category_id).parent_id is None
+    snapshot = _dump(session)
+    assert not can_undo(session, detached)
+    with pytest.raises(UndoBlocked) as exc:
+        undo_import(session, detached.id)
+    assert exc.value.later_run_id == moved.id
+    assert _dump(session) == snapshot

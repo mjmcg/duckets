@@ -1083,7 +1083,10 @@ def test_undo_conflicts_when_an_unedited_transaction_would_need_an_unseen_tag(se
 
 
 @pytest.mark.parametrize("full", [True, False])
-def test_import_updates_absent_linked_lines_when_a_category_link_moves(session, tmp_path, full):
+@pytest.mark.parametrize("lines_edited", [False, True])
+def test_import_updates_absent_linked_lines_when_a_category_link_moves(
+    session, tmp_path, full, lines_edited
+):
     from duckets.models.portfolio import Category
     from duckets.services.categories import rename_category
 
@@ -1092,7 +1095,13 @@ def test_import_updates_absent_linked_lines_when_a_category_link_moves(session, 
     activity = _by_ref(session, Activity)["purchase"]
     old = session.scalars(select(Category).filter_by(name="Groceries")).one()
     rename_category(session, old.id, "My Pantry")
-    if full:
+    if lines_edited:
+        update_transaction(
+            session,
+            activity.id,
+            {"lines": [{"category_id": old.id, "amount": Decimal("-100"), "is_transfer": False}]},
+        )
+    elif full:
         update_transaction(session, activity.id, {"payee": "My Shop"})
     parent, child = original.categories
     coverage = original.coverage if full else Coverage("window", date(2025, 2, 1), date(2025, 2, 2))
@@ -1102,13 +1111,18 @@ def test_import_updates_absent_linked_lines_when_a_category_link_moves(session, 
         coverage=coverage,
         transactions=(),
     )
-    assert PlannedChange("transaction", "purchase", "change") in resolve(session, changed).changes
+    planned = (
+        PlannedChange("transaction", "purchase", "change") in resolve(session, changed).changes
+    )
+    assert planned is (not lines_edited)
     run = _apply(session, changed)
-    assert run.changed == 1
+    assert run.changed == (0 if lines_edited else 1)
     line = session.scalars(
         select(ActivityLine).filter_by(activity_id=activity.id, sequence=0)
     ).one()
-    assert session.get(Category, line.category_id).name == "Kitchen"
+    assert session.get(Category, line.category_id).name == (
+        "My Pantry" if lines_edited else "Kitchen"
+    )
     assert resolve(session, changed).changes == ()
     assert undo_import(session, run.id).status == "undone"
     assert line.category_id == old.id
