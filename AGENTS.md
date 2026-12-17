@@ -116,6 +116,12 @@ Data steward (below).
 - **May:** write specs, plans, task briefs, rulings and handoffs in the Notebook.
 - **May not:** change code in this repo, or change any rules file (`AGENTS.md`, `CLAUDE.md`, the
   owner's standards) unless the owner asks for that change in the session itself.
+- **Must name the complexity a design adds before it's settled.** When a spec, plan or ruling
+  adds state to keep in step, a special case, an exception to an earlier ruling, or a guard
+  against features interacting, tell the owner in plain words: what it adds, why it's needed,
+  and the simpler design it rules out, with what that would cost. The owner then redesigns or
+  takes the complexity on knowing it. When review findings keep landing in the same area,
+  propose the simpler design instead of another ruling.
 
 ### Designer
 - **May:** develop the brand, artwork and user experience, and own the design record in the
