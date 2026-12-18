@@ -223,39 +223,28 @@ class HouseholdRegistry:
         if not valid_id(household_id):
             raise UnknownHousehold("Unknown household.")
 
-        while True:
+        with self._state_changed:
+            self._wait_for_close()
+            opened = self._open.get(household_id)
+            if self._households.get(household_id) is None and opened is None:
+                return
+            write_lock = self._write_locks.setdefault(household_id, threading.Lock())
+
+        if not write_lock.acquire(timeout=30):
+            raise HouseholdBusy("Household is busy.")
+        try:
             with self._state_changed:
                 self._wait_for_close()
-                write_lock = self._write_locks.setdefault(household_id, threading.Lock())
                 opened = self._open.get(household_id)
-            if opened is None:
-                if not write_lock.acquire(timeout=30):
-                    raise HouseholdBusy("Household is busy.")
-                try:
-                    with self._state_changed:
-                        self._wait_for_close()
-                        if self._open.get(household_id) is not None:
-                            continue
-                        self._households.remove(household_id)
-                        self._open.pop(household_id, None)
-                        self._write_locks.pop(household_id, None)
-                        return
-                finally:
-                    write_lock.release()
-            try:
-                with opened.writing(timeout=30):
-                    with self._state_changed:
-                        self._wait_for_close()
-                        if self._open.get(household_id) is not opened:
-                            continue
-                        opened.engine.dispose()
-                        self._households.remove(household_id)
-                        self._open.pop(household_id)
-                        self._write_locks.pop(household_id, None)
-                        opened._retire()
-                        return
-            except HouseholdUnavailable:
-                continue
+                if opened is not None:
+                    opened.engine.dispose()
+                self._households.remove(household_id)
+                if opened is not None:
+                    self._open.pop(household_id, None)
+                    opened._retire()
+                self._write_locks.pop(household_id, None)
+        finally:
+            write_lock.release()
 
     def ids(self) -> list[str]:
         with self._lock:

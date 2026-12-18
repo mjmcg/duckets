@@ -280,6 +280,25 @@ def test_remove_keeps_the_file(settings):
         registry.close()
 
 
+def test_remove_unlists_when_households_dir_is_broken(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    database = settings.households_dir / f"{household_id}.sqlite3"
+    backup = settings.data_dir / "backed-up-household.sqlite3"
+    database.rename(backup)
+    settings.households_dir.rmdir()
+    marker = b"database directory is temporarily unavailable"
+    settings.households_dir.write_bytes(marker)
+    try:
+        registry.remove(household_id)
+
+        assert household_id not in registry.ids()
+        assert backup.exists()
+        assert settings.households_dir.read_bytes() == marker
+    finally:
+        registry.close()
+
+
 def test_remove_failure_keeps_cached_handle(settings, monkeypatch):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Example household")
@@ -296,6 +315,7 @@ def test_remove_failure_keeps_cached_handle(settings, monkeypatch):
         assert registry.open(household_id) is opened
         with opened.writing():
             assert _row(opened).uid == household_id
+        assert registry._write_locks[household_id] is opened.write_lock
     finally:
         registry.close()
 
@@ -392,6 +412,56 @@ def test_refused_open_leaves_file_unchanged(settings, file_state):
     try:
         with pytest.raises(HouseholdUnavailable):
             registry.open(household_id)
+        assert hashlib.sha256(path.read_bytes()).digest() == before
+    finally:
+        registry.close()
+
+
+def test_preflight_restores_writes_before_migration(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    real_migrate = registry_module.migrate
+
+    def migrate_then_write(engine):
+        real_migrate(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("CREATE TABLE future_table (id INTEGER)")
+
+    monkeypatch.setattr(registry_module, "migrate", migrate_then_write)
+    try:
+        opened = registry.open(household_id)
+
+        with opened.engine.connect() as connection:
+            table = connection.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'future_table'"
+            ).scalar_one_or_none()
+        assert table == "future_table"
+    finally:
+        registry.close()
+
+
+def test_preflight_refuses_wrong_uid_before_migration(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Listed household")
+    other_id = registry.create("Other household")
+    path = settings.households_dir / f"{household_id}.sqlite3"
+    shutil.copyfile(settings.households_dir / f"{other_id}.sqlite3", path)
+    before = hashlib.sha256(path.read_bytes()).digest()
+    real_migrate = registry_module.migrate
+    migration_calls = []
+
+    def migrate_then_write(engine):
+        migration_calls.append(engine)
+        real_migrate(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("CREATE TABLE future_table (id INTEGER)")
+
+    monkeypatch.setattr(registry_module, "migrate", migrate_then_write)
+    try:
+        with pytest.raises(HouseholdUnavailable):
+            registry.open(household_id)
+
+        assert migration_calls == []
         assert hashlib.sha256(path.read_bytes()).digest() == before
     finally:
         registry.close()
@@ -557,6 +627,73 @@ def test_remove_waits_for_writer_after_cache_retirement(settings):
         registry.close()
 
 
+def test_remove_survives_open_during_wait(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    path = settings.households_dir / f"{household_id}.sqlite3"
+    aside = settings.data_dir / "household.sqlite3.aside"
+    opened = registry.open(household_id)
+    holding = threading.Event()
+    release = threading.Event()
+
+    class ObservedLock:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self.removal_waiting = threading.Event()
+            self.remove_acquisitions = 0
+
+        def acquire(self, *args, **kwargs):
+            if kwargs.get("timeout") == 30:
+                self.remove_acquisitions += 1
+                self.removal_waiting.set()
+            return self._lock.acquire(*args, **kwargs)
+
+        def release(self):
+            self._lock.release()
+
+    gate = ObservedLock()
+    opened.write_lock = gate
+    registry._write_locks[household_id] = gate
+
+    def hold_writer():
+        with opened.writing():
+            holding.set()
+            assert release.wait(2)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            writer = executor.submit(hold_writer)
+            assert holding.wait(1)
+            path.rename(aside)
+            try:
+                with pytest.raises(HouseholdUnavailable):
+                    registry.open(household_id)
+                assert registry._open.get(household_id) is None
+                aside.rename(path)
+                removal = executor.submit(registry.remove, household_id)
+                assert gate.removal_waiting.wait(1)
+                reopened = registry.open(household_id)
+                assert reopened is not opened
+                with pytest.raises(TimeoutError):
+                    removal.result(timeout=0.1)
+            finally:
+                release.set()
+                writer.result(timeout=1)
+            removal.result(timeout=1)
+
+        assert gate.remove_acquisitions == 1
+        assert household_id not in registry.ids()
+        assert household_id not in registry._write_locks
+        with pytest.raises(HouseholdUnavailable):
+            with reopened.writing():
+                pass
+    finally:
+        release.set()
+        if not path.exists() and aside.exists():
+            aside.rename(path)
+        registry.close()
+
+
 def test_missing_file_is_unavailable_and_not_recreated(settings):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Missing household")
@@ -593,6 +730,22 @@ def test_remove_refuses_bad_ids_without_reading_list(settings, household_id):
         registry.remove(household_id)
 
     assert not settings.data_dir.exists()
+
+
+def test_remove_unlisted_household_does_not_make_gate(settings):
+    registry = HouseholdRegistry(settings)
+
+    class RejectGateCreation(dict):
+        def setdefault(self, _key, _default):
+            raise AssertionError("remove made a gate for an unlisted id")
+
+    registry._write_locks = RejectGateCreation()
+    try:
+        registry.remove("0123456789abcdef")
+        assert registry._write_locks == {}
+        assert not settings.data_dir.exists()
+    finally:
+        registry.close()
 
 
 def test_writing_times_out(settings):
@@ -652,7 +805,7 @@ def test_remove_waits_for_writer(settings):
         registry.close()
 
 
-def test_remove_does_not_hold_registry_lock_while_waiting(settings, monkeypatch):
+def test_remove_does_not_hold_registry_lock_while_waiting(settings):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Example household")
     opened = registry.open(household_id)
@@ -660,36 +813,61 @@ def test_remove_does_not_hold_registry_lock_while_waiting(settings, monkeypatch)
     waiting = threading.Event()
     release = threading.Event()
 
+    class ObservedLock:
+        def __init__(self, lock):
+            self._lock = lock
+
+        def acquire(self, *args, **kwargs):
+            if kwargs.get("timeout") == 30:
+                waiting.set()
+            return self._lock.acquire(*args, **kwargs)
+
+        def release(self):
+            self._lock.release()
+
+    gate = ObservedLock(opened.write_lock)
+    opened.write_lock = gate
+    registry._write_locks[household_id] = gate
+
     def hold_writer():
         with opened.writing():
             holding.set()
             release.wait()
 
-    original_writing = opened.writing
-
-    @contextmanager
-    def observe_wait(timeout=None):
-        waiting.set()
-        with original_writing(timeout=timeout):
-            yield
-
     try:
         with ThreadPoolExecutor(max_workers=3) as executor:
             writer = executor.submit(hold_writer)
-            assert holding.wait(1)
-            monkeypatch.setattr(opened, "writing", observe_wait)
-            removal = executor.submit(registry.remove, household_id)
-            assert waiting.wait(1)
-            listed = executor.submit(registry.ids)
             try:
+                assert holding.wait(1)
+                removal = executor.submit(registry.remove, household_id)
+                assert waiting.wait(1)
+                listed = executor.submit(registry.ids)
                 assert listed.result(timeout=0.5) == [household_id]
             finally:
                 release.set()
             writer.result(timeout=1)
             removal.result(timeout=1)
-            listed.result(timeout=1)
     finally:
         release.set()
+        registry.close()
+
+
+def test_remove_and_close_keep_write_lock_table_accurate(settings):
+    registry = HouseholdRegistry(settings)
+    first_id = registry.create("First household")
+    second_id = registry.create("Second household")
+    registry.open(first_id)
+    registry.open(second_id)
+    try:
+        registry.remove(first_id)
+        assert set(registry._write_locks) == {second_id}
+
+        registry.close()
+        assert set(registry._write_locks) == {second_id}
+
+        registry.remove(second_id)
+        assert registry._write_locks == {}
+    finally:
         registry.close()
 
 

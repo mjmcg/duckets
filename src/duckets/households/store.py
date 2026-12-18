@@ -129,7 +129,8 @@ class HouseholdList:
         return entries
 
     def _write(self, entries: list[HouseholdEntry]) -> None:
-        ensure_private_dirs(self.settings)
+        if not self.settings.list_path.exists():
+            ensure_private_dirs(self.settings)
         fd, name = tempfile.mkstemp(dir=self.settings.data_dir)
         temporary = Path(name)
         try:
