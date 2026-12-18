@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import logging
 import os
@@ -16,6 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 
+from duckets.db import engine as engine_module
 from duckets.db import make_engine
 from duckets.db.engine import alembic_config
 from duckets.households import registry as registry_module
@@ -122,13 +124,19 @@ def test_create_file_setup_failure_removes_file(settings, monkeypatch):
     registry = HouseholdRegistry(settings)
 
     def fail_chmod(_path, _mode, **_kwargs):
-        raise OSError("synthetic chmod failure")
+        raise PermissionError(errno.EACCES, "synthetic chmod failure", str(settings.data_dir))
 
     monkeypatch.setattr(registry_module.os, "chmod", fail_chmod)
     try:
-        with pytest.raises(OSError, match="^synthetic chmod failure$"):
+        with pytest.raises(
+            HouseholdUnavailable,
+            match="^Household is unavailable\\.$",
+        ) as exc_info:
             registry.create("Example household")
 
+        assert str(settings.data_dir) not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
         assert registry.ids() == []
         assert list(settings.households_dir.glob("*.sqlite3")) == []
     finally:
@@ -296,6 +304,36 @@ def test_reader_refuses_wal_database_without_writing_sidecars(settings):
         writer.close()
 
 
+def test_reader_refuses_non_regular_database_before_opening(settings, monkeypatch):
+    writer = HouseholdRegistry(settings)
+    reader = None
+    try:
+        household_id = writer.create("Rollback household")
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        aside = settings.data_dir / "household.sqlite3.aside"
+        path.rename(aside)
+        path.mkdir()
+        opened_paths = []
+        real_open = type(path).open
+
+        def observe_open(value, *args, **kwargs):
+            if value == path:
+                opened_paths.append(value)
+            return real_open(value, *args, **kwargs)
+
+        monkeypatch.setattr(type(path), "open", observe_open)
+        reader = HouseholdRegistry(settings, read_only=True)
+
+        with pytest.raises(HouseholdUnavailable):
+            reader.open(household_id)
+
+        assert opened_paths == []
+    finally:
+        if reader is not None:
+            reader.close()
+        writer.close()
+
+
 def test_reader_guard_refuses_revision_change_on_returned_handle(settings):
     writer = HouseholdRegistry(settings)
     reader = None
@@ -311,6 +349,104 @@ def test_reader_guard_refuses_revision_change_on_returned_handle(settings):
         with pytest.raises(HouseholdUnavailable):
             with reader_handle.factory() as session:
                 session.get(Household, 1)
+    finally:
+        if reader_handle is not None:
+            reader_handle.engine.dispose()
+        if reader is not None:
+            reader.close()
+        writer.close()
+
+
+def test_reader_guard_refuses_multiple_revision_rows_on_returned_handle(settings):
+    writer = HouseholdRegistry(settings)
+    reader = None
+    reader_handle = None
+    try:
+        household_id = writer.create("Current household")
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        reader = HouseholdRegistry(settings, read_only=True)
+        reader_handle = reader.open(household_id)
+        with sqlite3.connect(path) as connection:
+            connection.execute("DROP TABLE alembic_version")
+            connection.execute("CREATE TABLE alembic_version (version_num VARCHAR(32))")
+            connection.executemany(
+                "INSERT INTO alembic_version (version_num) VALUES (?)",
+                [("0009",), ("0009",)],
+            )
+
+        with pytest.raises(HouseholdUnavailable):
+            with reader_handle.factory() as session:
+                session.get(Household, 1)
+    finally:
+        if reader_handle is not None:
+            reader_handle.engine.dispose()
+        if reader is not None:
+            reader.close()
+        writer.close()
+
+
+def test_reader_handle_refuses_file_replacement(settings):
+    writer = HouseholdRegistry(settings)
+    reader = None
+    reader_handle = None
+    try:
+        household_id = writer.create("Current household")
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        replacement = settings.data_dir / "replacement.sqlite3"
+        reader = HouseholdRegistry(settings, read_only=True)
+        reader_handle = reader.open(household_id)
+        shutil.copyfile(path, replacement)
+        os.replace(replacement, path)
+
+        with pytest.raises(HouseholdUnavailable):
+            with reader_handle.factory() as session:
+                session.get(Household, 1)
+    finally:
+        if reader_handle is not None:
+            reader_handle.engine.dispose()
+        if reader is not None:
+            reader.close()
+        writer.close()
+
+
+def test_reader_handle_refuses_new_sessions_after_close(settings):
+    writer = HouseholdRegistry(settings)
+    reader = HouseholdRegistry(settings, read_only=True)
+    reader_handle = None
+    try:
+        household_id = writer.create("Current household")
+        reader_handle = reader.open(household_id)
+        reader.close()
+
+        with pytest.raises(HouseholdUnavailable):
+            with reader_handle.factory() as session:
+                session.get(Household, 1)
+    finally:
+        if reader_handle is not None:
+            reader_handle.engine.dispose()
+        reader.close()
+        writer.close()
+
+
+def test_readonly_connections_keep_the_five_second_timeout(settings, monkeypatch):
+    writer = HouseholdRegistry(settings)
+    reader = None
+    reader_handle = None
+    timeouts = []
+    real_connect = engine_module.sqlite3.connect
+
+    def observe_connect(*args, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        return real_connect(*args, **kwargs)
+
+    try:
+        household_id = writer.create("Current household")
+        monkeypatch.setattr(engine_module.sqlite3, "connect", observe_connect)
+        reader = HouseholdRegistry(settings, read_only=True)
+        reader_handle = reader.open(household_id)
+
+        assert timeouts
+        assert set(timeouts) == {5}
     finally:
         if reader_handle is not None:
             reader_handle.engine.dispose()
@@ -509,6 +645,31 @@ def test_removed_handle_cannot_write_again(settings):
         registry.close()
 
 
+@pytest.mark.parametrize("retirement", ["remove", "close", "replace"])
+def test_retired_handle_refuses_new_sessions(settings, retirement):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    path = settings.households_dir / f"{household_id}.sqlite3"
+    opened = registry.open(household_id)
+    try:
+        if retirement == "remove":
+            registry.remove(household_id)
+        elif retirement == "close":
+            registry.close()
+        else:
+            replacement = settings.data_dir / "replacement-household.sqlite3"
+            shutil.copyfile(path, replacement)
+            os.replace(replacement, path)
+            with pytest.raises(HouseholdUnavailable):
+                registry.open(household_id)
+
+        with pytest.raises(HouseholdUnavailable):
+            with opened.factory() as session:
+                session.get(Household, 1)
+    finally:
+        registry.close()
+
+
 def test_cached_open_still_requires_a_listed_household(settings):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Example household")
@@ -570,6 +731,35 @@ def test_cached_open_rechecks_file_identity(settings):
         with ThreadPoolExecutor(max_workers=1) as executor:
             with pytest.raises(HouseholdUnavailable):
                 executor.submit(read_from_first).result(timeout=1)
+    finally:
+        registry.close()
+
+
+def test_transient_cached_stat_error_does_not_retire(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    opened = registry.open(household_id)
+    path = settings.households_dir / f"{household_id}.sqlite3"
+    real_identity = registry._file_identity
+    failed = False
+
+    def fail_once(value):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise OSError(errno.EIO, "synthetic stat failure", str(value))
+        return real_identity(value)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(registry, "_file_identity", fail_once)
+            with pytest.raises(HouseholdUnavailable):
+                registry.open(household_id)
+
+        assert registry.open(household_id) is opened
+        assert _row(opened).uid == household_id
+        assert household_id not in registry._gone
+        assert path.exists()
     finally:
         registry.close()
 
@@ -739,6 +929,24 @@ def test_missing_cached_file_stays_unavailable(settings):
         fresh.close()
 
 
+def test_create_skips_gone_household_ids(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Gone household")
+    path = settings.households_dir / f"{household_id}.sqlite3"
+    registry.open(household_id)
+    path.unlink()
+    try:
+        with pytest.raises(HouseholdUnavailable):
+            registry.open(household_id)
+        registry.remove(household_id)
+        replacements = iter([household_id, "abcdef0123456789"])
+        monkeypatch.setattr(registry_module.secrets, "token_hex", lambda _size: next(replacements))
+
+        assert registry.create("New household") == "abcdef0123456789"
+    finally:
+        registry.close()
+
+
 def test_replaced_file_stays_unavailable(settings):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Original household")
@@ -779,6 +987,7 @@ def test_replaced_file_stays_unavailable(settings):
         fresh.close()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
 def test_cached_chmod_failure_does_not_retire_same_file(settings, monkeypatch):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Example household")
@@ -875,6 +1084,42 @@ def test_remove_waits_for_writer_after_cache_retirement(settings):
         release.set()
         if not path.exists() and aside.exists():
             aside.rename(path)
+        registry.close()
+
+
+def test_remove_waits_for_writer_after_unlisted_retirement(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Original household")
+    opened = registry.open(household_id)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold_writer():
+        with opened.writing():
+            holding.set()
+            assert release.wait(2)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            writer = executor.submit(hold_writer)
+            try:
+                assert holding.wait(1)
+                HouseholdList(settings).remove(household_id)
+                with pytest.raises(UnknownHousehold):
+                    registry.open(household_id)
+                removal = executor.submit(registry.remove, household_id)
+
+                with pytest.raises(TimeoutError):
+                    removal.result(timeout=0.1)
+            finally:
+                release.set()
+                writer.result(timeout=1)
+            removal.result(timeout=1)
+
+        assert household_id not in registry.ids()
+        assert household_id not in registry._write_locks
+    finally:
+        release.set()
         registry.close()
 
 
@@ -1319,6 +1564,31 @@ def test_symlinked_households_dir_is_refused(settings):
             aside.rename(settings.households_dir)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
+def test_symlinked_households_dir_after_construction_is_refused(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    aside = settings.data_dir / "households-real"
+    settings.households_dir.rename(aside)
+    settings.households_dir.symlink_to(aside, target_is_directory=True)
+    try:
+        with pytest.raises(HouseholdUnavailable):
+            registry.create("Blocked household")
+        with pytest.raises(HouseholdUnavailable):
+            registry.open(household_id)
+        assert len(list(aside.glob("*.sqlite3"))) == 1
+
+        settings.households_dir.unlink()
+        aside.rename(settings.households_dir)
+        assert _row(registry.open(household_id)).uid == household_id
+    finally:
+        if settings.households_dir.is_symlink():
+            settings.households_dir.unlink()
+        if not settings.households_dir.exists() and aside.exists():
+            aside.rename(settings.households_dir)
+        registry.close()
+
+
 def test_windows_reparse_point_households_dir_is_refused(settings, monkeypatch):
     settings.data_dir.mkdir()
     settings.households_dir.mkdir()
@@ -1366,8 +1636,8 @@ def test_open_refuses_database_symlink_outside_households_dir(settings, tmp_path
 def test_writer_tightens_wide_modes(settings):
     settings.data_dir.mkdir(parents=True)
     settings.households_dir.mkdir()
-    settings.data_dir.chmod(0o777)
-    settings.households_dir.chmod(0o777)
+    settings.data_dir.chmod(0o750)
+    settings.households_dir.chmod(0o750)
 
     registry = HouseholdRegistry(settings)
     try:
@@ -1378,12 +1648,31 @@ def test_writer_tightens_wide_modes(settings):
 
         household_id = registry.create("Example household")
         database = settings.households_dir / f"{household_id}.sqlite3"
-        database.chmod(0o666)
+        database.chmod(0o640)
         registry.open(household_id)
 
         assert stat.S_IMODE(database.stat().st_mode) == 0o600
     finally:
         registry.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_writer_leaves_narrower_folder_modes_alone(settings):
+    settings.data_dir.mkdir(parents=True)
+    settings.households_dir.mkdir()
+    lock = settings.data_dir / "duckets.lock"
+    lock.touch(mode=0o600)
+    settings.data_dir.chmod(0o500)
+    settings.households_dir.chmod(0o500)
+
+    registry = HouseholdRegistry(settings)
+    try:
+        assert stat.S_IMODE(settings.data_dir.stat().st_mode) == 0o500
+        assert stat.S_IMODE(settings.households_dir.stat().st_mode) == 0o500
+    finally:
+        registry.close()
+        settings.data_dir.chmod(0o700)
+        settings.households_dir.chmod(0o700)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")

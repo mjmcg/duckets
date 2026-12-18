@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 from pathlib import Path
 
 from alembic import command
@@ -54,7 +55,7 @@ def open_existing_engine(path: Path) -> Engine:
 def open_readonly_engine(path: Path) -> Engine:
     """Open an existing rollback-journal database without creating files."""
     path = Path(path).resolve()
-    _refuse_wal_mode(path)
+    _check_readonly_file(path)
     uri = f"{path.as_uri()}?mode=ro"
     return _configured_engine(
         create_engine(
@@ -70,7 +71,9 @@ def open_readonly_engine(path: Path) -> Engine:
     )
 
 
-def _refuse_wal_mode(path: Path) -> None:
+def _check_readonly_file(path: Path) -> None:
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise sqlite3.OperationalError("Database is unavailable read-only.")
     with path.open("rb") as database:
         header = database.read(20)
     if len(header) == 20 and header[:16] == _SQLITE_HEADER and (header[18] == 2 or header[19] == 2):

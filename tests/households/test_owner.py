@@ -30,6 +30,10 @@ def _stop_child(process, connection):
     connection.close()
 
 
+def _release_owner(owner):
+    owner.release()
+
+
 def test_second_owner_in_one_process_is_refused(settings):
     first = OwnerLock.acquire(settings)
     try:
@@ -43,6 +47,24 @@ def test_second_owner_in_one_process_is_refused(settings):
         first.release()
 
     OwnerLock.acquire(settings).release()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process lock")
+def test_child_release_does_not_unlock_its_parent(settings):
+    owner = OwnerLock.acquire(settings)
+    context = get_context("fork")
+    process = context.Process(target=_release_owner, args=(owner,))
+    process.start()
+    process.join(5)
+    try:
+        assert process.exitcode == 0
+        with pytest.raises(DataFolderBusy):
+            OwnerLock.acquire(settings)
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(5)
+        owner.release()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process lock")
@@ -106,7 +128,7 @@ def test_lock_file_is_private(settings):
         ("Library/Mobile Documents/com~apple~CloudDocs/duckets", "iCloud Drive"),
         ("Library/CloudStorage/Dropbox/duckets", "a cloud storage folder"),
         ("Dropbox/duckets", "Dropbox"),
-        ("OneDrive Personal/duckets", "OneDrive"),
+        ("OneDrive - Personal/duckets", "OneDrive"),
         ("Google Drive/duckets", "Google Drive"),
         ("My Drive/duckets", "Google Drive"),
         pytest.param(
@@ -158,17 +180,35 @@ def test_synced_folder_matches_macos_paths_case_insensitively(tmp_path):
 def test_synced_folder_matches_onedrive_paths_on_linux(tmp_path, monkeypatch):
     monkeypatch.setattr(owner_module.sys, "platform", "linux")
     home = tmp_path / "home"
-    path = home / "OneDrive Personal" / "duckets"
+    path = home / "onedrive - Example" / "duckets"
     path.mkdir(parents=True)
 
     assert synced_folder(path, home) == "OneDrive"
 
 
-@pytest.mark.parametrize("relative", ["Library/Application Support/duckets", "Downloads/duckets"])
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "Library/Application Support/duckets",
+        "Downloads/duckets",
+        "OneDrive Personal/duckets",
+        "OneDriveBackup/duckets",
+    ],
+)
 def test_synced_folder_ignores_unsynced_home_paths(tmp_path, relative):
     home = tmp_path / "home"
     path = home / relative
     path.mkdir(parents=True)
+
+    assert synced_folder(path, home) is None
+
+
+@pytest.mark.parametrize("marker", [".stfolder", ".dropbox"])
+def test_synced_folder_ignores_sync_markers_on_home(tmp_path, marker):
+    home = tmp_path / "home"
+    path = home / "Library" / "Application Support" / "duckets"
+    path.mkdir(parents=True)
+    (home / marker).touch()
 
     assert synced_folder(path, home) is None
 

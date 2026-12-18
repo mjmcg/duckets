@@ -60,8 +60,8 @@ class OpenHousehold:
     factory: sessionmaker[Session]
     _file_identity: tuple[int, int] = field(repr=False)
     write_lock: threading.Lock
+    _retirement: threading.Event = field(repr=False)
     _read_only: bool = field(default=False, repr=False)
-    _retired: bool = field(default=False, init=False, repr=False)
 
     @contextmanager
     def writing(self, timeout: float | None = None) -> Iterator[None]:
@@ -76,14 +76,14 @@ class OpenHousehold:
         if not acquired:
             raise HouseholdBusy("Household is busy.")
         try:
-            if self._retired:
+            if self._retirement.is_set():
                 raise HouseholdUnavailable("Household is unavailable.")
             yield
         finally:
             self.write_lock.release()
 
     def _retire(self) -> None:
-        self._retired = True
+        self._retirement.set()
 
 
 class HouseholdRegistry:
@@ -98,6 +98,7 @@ class HouseholdRegistry:
         self._gone: set[str] = set()
         self._open: dict[str, OpenHousehold] = {}
         self._write_locks: dict[str, threading.Lock] = {}
+        self._reader_retirements: set[threading.Event] = set()
         self._owner: OwnerLock | None = None
         if not read_only:
             owner = OwnerLock.acquire(settings)
@@ -116,6 +117,14 @@ class HouseholdRegistry:
             self._owner = owner
 
     def create(self, name: str) -> str:
+        try:
+            return self._create(name)
+        except OSError as error:
+            failure_type = type(error).__name__
+        logger.warning("Household creation failed: %s", failure_type)
+        raise HouseholdUnavailable("Household is unavailable.") from None
+
+    def _create(self, name: str) -> str:
         with self._state_changed:
             self._wait_for_close()
             self._require_writable()
@@ -128,7 +137,7 @@ class HouseholdRegistry:
             ensure_private_dirs(self.settings)
             self._tighten_writer_folder_modes()
             while True:
-                if household_id in listed:
+                if household_id in listed or household_id in self._gone:
                     household_id = secrets.token_hex(8)
                     if not valid_id(household_id):
                         raise RuntimeError("household id generator failed")
@@ -226,7 +235,7 @@ class HouseholdRegistry:
             try:
                 file_identity = self._file_identity(path)
             except OSError as error:
-                if opened is not None:
+                if opened is not None and isinstance(error, FileNotFoundError):
                     self._retire_cached(household_id, opened)
                 logger.warning("Household unavailable: %s", type(error).__name__)
                 raise HouseholdUnavailable("Household is unavailable.") from None
@@ -237,8 +246,6 @@ class HouseholdRegistry:
             try:
                 self._check_database_path(path)
             except Exception as error:
-                if opened is not None:
-                    self._retire_cached(household_id, opened)
                 logger.warning("Household unavailable: %s", type(error).__name__)
                 raise HouseholdUnavailable("Household is unavailable.") from None
             try:
@@ -250,10 +257,17 @@ class HouseholdRegistry:
                 return opened
 
             engine = None
+            retirement = threading.Event()
             try:
                 engine = open_existing_engine(path)
                 self._check_file_household_id(engine, household_id)
-                self._guard_household_id(engine, household_id)
+                self._guard_household_id(
+                    engine,
+                    household_id,
+                    path,
+                    file_identity,
+                    retirement,
+                )
                 migrate(engine)
                 factory = session_factory(engine)
                 with factory() as session:
@@ -272,6 +286,7 @@ class HouseholdRegistry:
                         household_id,
                         threading.Lock(),
                     ),
+                    _retirement=retirement,
                 )
             except Exception as error:
                 if engine is not None:
@@ -296,7 +311,12 @@ class HouseholdRegistry:
             if not valid_id(household_id):
                 raise UnknownHousehold("Unknown household.")
             opened = self._open.get(household_id)
-            if self._households.get(household_id) is None and opened is None:
+            if (
+                self._households.get(household_id) is None
+                and opened is None
+                and household_id not in self._write_locks
+                and household_id not in self._gone
+            ):
                 return
             write_lock = self._write_locks.setdefault(household_id, threading.Lock())
 
@@ -327,6 +347,7 @@ class HouseholdRegistry:
         return True
 
     def close(self) -> None:
+        """Drain handles, then finish the registry; never call this from writing()."""
         with self._state_changed:
             while self._closing:
                 self._state_changed.wait()
@@ -336,6 +357,8 @@ class HouseholdRegistry:
             opened = list(self._open.values())
             self._open.clear()
             write_locks = list(self._write_locks.values())
+            reader_retirements = list(self._reader_retirements)
+            self._reader_retirements.clear()
 
         error: BaseException | None = None
         try:
@@ -373,6 +396,8 @@ class HouseholdRegistry:
                                 error = caught
                         break
         finally:
+            for retirement in reader_retirements:
+                retirement.set()
             if self._owner is not None:
                 try:
                     self._owner.release()
@@ -388,6 +413,7 @@ class HouseholdRegistry:
 
     def _open_reader(self, path: Path, household_id: str) -> OpenHousehold:
         engine = None
+        retirement = threading.Event()
         try:
             file_identity = self._file_identity(path)
             self._check_database_path(path)
@@ -399,7 +425,14 @@ class HouseholdRegistry:
             engine = open_readonly_engine(path)
             self._check_file_household_id(engine, household_id)
             expected_revision = self._current_revision()
-            self._guard_household_id(engine, household_id, expected_revision)
+            self._guard_household_id(
+                engine,
+                household_id,
+                path,
+                file_identity,
+                retirement,
+                expected_revision,
+            )
             self._check_current_revision(engine, expected_revision)
             factory = session_factory(engine)
             with factory() as session:
@@ -420,14 +453,17 @@ class HouseholdRegistry:
             logger.warning("Household unavailable: %s", type(error).__name__)
             raise HouseholdUnavailable("Household is unavailable.") from None
 
-        return OpenHousehold(
+        opened = OpenHousehold(
             id=household_id,
             engine=engine,
             factory=factory,
             _file_identity=file_identity,
             write_lock=threading.Lock(),
+            _retirement=retirement,
             _read_only=True,
         )
+        self._reader_retirements.add(retirement)
+        return opened
 
     def _wait_for_close(self) -> None:
         if self._closing or self._closed:
@@ -534,29 +570,34 @@ class HouseholdRegistry:
     def _guard_household_id(
         engine: Engine,
         household_id: str,
+        path: Path,
+        file_identity: tuple[int, int],
+        retirement: threading.Event,
         expected_revision: str | None = None,
     ) -> None:
         @event.listens_for(engine, "checkout")
         def check_household_id(dbapi_connection, _connection_record, _connection_proxy):
             cursor = dbapi_connection.cursor()
             failed = False
+            revision_rows = None
             try:
+                if retirement.is_set() or HouseholdRegistry._file_identity(path) != file_identity:
+                    raise HouseholdUnavailable("Household is unavailable.")
                 row = cursor.execute("SELECT uid FROM household WHERE id = 1").fetchone()
-                revision = (
-                    cursor.execute("SELECT version_num FROM alembic_version").fetchone()
+                revision_rows = (
+                    cursor.execute("SELECT version_num FROM alembic_version").fetchall()
                     if expected_revision is not None
                     else None
                 )
             except Exception:
                 failed = True
                 row = None
-                revision = None
             finally:
                 cursor.close()
             if (
                 failed
                 or row != (household_id,)
-                or (expected_revision is not None and revision != (expected_revision,))
+                or (expected_revision is not None and revision_rows != [(expected_revision,)])
             ):
                 raise HouseholdUnavailable("Household is unavailable.")
 

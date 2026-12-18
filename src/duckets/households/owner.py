@@ -42,20 +42,28 @@ class OwnerLock:
         except OSError as error:
             raise _clean_os_error(error) from None
 
-        try:
-            if os.name == "nt":
+        if os.name == "nt":
+            try:
                 os.lseek(descriptor, 0, os.SEEK_SET)
+            except OSError as error:
+                os.close(descriptor)
+                raise _clean_os_error(error) from None
+            try:
                 msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-            else:
+            except OSError as error:
+                os.close(descriptor)
+                if isinstance(error, BlockingIOError) or error.errno in _windows_lock_busy_errors():
+                    raise DataFolderBusy() from None
+                raise _clean_os_error(error) from None
+        else:
+            try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(descriptor)
-            raise DataFolderBusy() from None
-        except OSError as error:
-            os.close(descriptor)
-            if os.name == "nt" and error.errno in _windows_lock_busy_errors():
+            except BlockingIOError:
+                os.close(descriptor)
                 raise DataFolderBusy() from None
-            raise _clean_os_error(error) from None
+            except OSError as error:
+                os.close(descriptor)
+                raise _clean_os_error(error) from None
 
         return cls(descriptor, os.getpid())
 
@@ -98,7 +106,8 @@ def synced_folder(path: Path, home: Path | None = None) -> str | None:
         first = relative[0] if relative else ""
         if _same_part(first, "Dropbox"):
             return "Dropbox"
-        if _normal_part(first).startswith(_normal_part("OneDrive")):
+        one_drive = first.casefold()
+        if one_drive == "onedrive" or one_drive.startswith("onedrive - "):
             return "OneDrive"
         if _same_part(first, "Google Drive") or _same_part(first, "My Drive"):
             return "Google Drive"
@@ -108,7 +117,7 @@ def synced_folder(path: Path, home: Path | None = None) -> str | None:
         ):
             return "iCloud Desktop and Documents"
 
-    for ancestor in (resolved_path, *resolved_path.parents):
+    for ancestor in _marker_ancestors(resolved_path, resolved_home):
         if (ancestor / ".stfolder").exists():
             return "Syncthing"
         if (ancestor / ".dropbox").exists():
@@ -150,3 +159,15 @@ def _relative_parts(path: Path, parent: Path) -> tuple[str, ...] | None:
 
 def _starts_with(path: Path, parent: Path) -> bool:
     return _relative_parts(path, parent) is not None
+
+
+def _marker_ancestors(path: Path, home: Path) -> tuple[Path, ...]:
+    stop = home if _relative_parts(path, home) is not None else None
+    ancestors = []
+    for ancestor in (path, *path.parents):
+        if stop is not None and _relative_parts(ancestor, stop) == ():
+            break
+        if ancestor.parent == ancestor:
+            break
+        ancestors.append(ancestor)
+    return tuple(ancestors)
