@@ -28,7 +28,7 @@ def main(argv: list[str]) -> int:
 def _check(bundle: Path) -> int:
     with tempfile.TemporaryDirectory() as data_dir:
         settings = Settings(data_dir=Path(data_dir), quicken_path=bundle, prices_enabled=False)
-        engine = make_engine(settings)
+        engine = make_engine(settings.db_path)
         try:
             migrate(engine)
             factory = session_factory(engine)

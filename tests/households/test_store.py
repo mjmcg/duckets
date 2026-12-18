@@ -1,0 +1,132 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from duckets.households import store as store_module
+from duckets.households.store import HouseholdEntry, HouseholdList, HouseholdListError, valid_id
+
+FIRST = HouseholdEntry(id="0123456789abcdef", file="households/0123456789abcdef.sqlite3")
+SECOND = HouseholdEntry(id="fedcba9876543210", file="households/fedcba9876543210.sqlite3")
+
+
+def test_store_round_trip(settings):
+    store = HouseholdList(settings)
+
+    store.add(FIRST)
+    store.add(SECOND)
+
+    assert store.entries() == [FIRST, SECOND]
+    assert store.get(FIRST.id) == FIRST
+    assert store.get("0000000000000000") is None
+
+
+def test_store_absent_file_is_empty(settings):
+    store = HouseholdList(settings)
+
+    assert store.entries() == []
+    assert store.get(FIRST.id) is None
+
+
+def test_store_writes_atomically(settings, monkeypatch):
+    store = HouseholdList(settings)
+    store.add(FIRST)
+    before = settings.list_path.read_bytes()
+
+    def refuse_replace(_source, _destination):
+        raise OSError("synthetic replace failure")
+
+    monkeypatch.setattr(store_module.os, "replace", refuse_replace)
+    with pytest.raises(OSError, match="^synthetic replace failure$"):
+        store.add(SECOND)
+
+    assert settings.list_path.read_bytes() == before
+    assert list(settings.data_dir.iterdir()) == [settings.list_path]
+
+
+def test_store_holds_ids_and_files_only(settings):
+    HouseholdList(settings).add(FIRST)
+
+    payload = json.loads(settings.list_path.read_text(encoding="utf-8"))
+
+    assert set(payload) == {"version", "households"}
+    assert payload == {
+        "version": 1,
+        "households": [{"id": FIRST.id, "file": FIRST.file}],
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"{not json",
+        b'{"version":2,"households":[]}',
+        b'{"version":true,"households":[]}',
+        b'{"version":1.0,"households":[]}',
+        b'{"version":"1","households":[]}',
+        b"[]",
+        b'{"version":1}',
+        b'{"version":1,"households":[],"extra":1}',
+        b'{"version":2,"version":1,"households":[]}',
+        b'{"version":1,"households":[],"households":[]}',
+        b'{"version":1,"households":{}}',
+        b'{"version":1,"households":[[]]}',
+        b'{"version":1,"households":[{"id":"0123456789abcdef"}]}',
+        b'{"version":1,"households":[{"id":"0123456789abcdef","file":"households/'
+        b'0123456789abcdef.sqlite3","extra":1}]}',
+        b'{"version":1,"households":[{"id":1,"file":"households/0123456789abcdef.sqlite3"}]}',
+        b'{"version":1,"households":[{"id":"0123456789abcdef","file":1}]}',
+        b'{"version":1,"households":[{"id":"../x","file":"households/../x.sqlite3"}]}',
+        b'{"version":1,"households":[{"id":"0123456789abcdef","file":"elsewhere.sqlite3"}]}',
+        (
+            b'{"version":1,"households":[{"id":"0123456789abcdef",'
+            b'"file":"households/0123456789abcdef.sqlite3"},{"id":"0123456789abcdef",'
+            b'"file":"households/0123456789abcdef.sqlite3"}]}'
+        ),
+        b"\xff\xfe",
+        pytest.param(
+            b'{"version":' + (b"1" * 5000) + b',"households":[]}',
+            id="oversized-number",
+        ),
+        pytest.param(
+            b'{"version":1,"households":' + (b"[" * 2000) + b"]" * 2000 + b"}",
+            id="deep-json",
+        ),
+    ],
+)
+def test_unreadable_list_refused(settings, raw):
+    settings.data_dir.mkdir(parents=True)
+    settings.list_path.write_bytes(raw)
+
+    with pytest.raises(HouseholdListError) as exc_info:
+        HouseholdList(settings).entries()
+
+    assert str(exc_info.value) == "The household list can't be read."
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__
+
+
+def test_add_refuses_listed_id(settings):
+    store = HouseholdList(settings)
+    store.add(FIRST)
+
+    with pytest.raises(ValueError, match="already listed"):
+        store.add(FIRST)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("0123456789abcdef", True),
+        ("../x", False),
+        ("0123456789ABCDEF", False),
+        ("0123456789abcde", False),
+        ("0123456789abcdef0", False),
+        ("0123456789abcde\n", False),
+        (123, False),
+        (Path("0123456789abcdef"), False),
+        (None, False),
+    ],
+)
+def test_valid_id(value, expected):
+    assert valid_id(value) is expected

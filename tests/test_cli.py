@@ -60,7 +60,7 @@ def _two_account_bundle(tmp_path) -> Path:
 
 
 def _db_session(settings):
-    engine = make_engine(settings)
+    engine = make_engine(settings.db_path)
     migrate(engine)
     return session_factory(engine)()
 
