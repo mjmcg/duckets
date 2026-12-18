@@ -445,6 +445,118 @@ def test_open_reopens_replaced_file(settings):
         registry.close()
 
 
+def test_reopen_shares_the_write_lock(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Original household")
+    path = settings.households_dir / f"{household_id}.sqlite3"
+    replacement = settings.data_dir / "replacement-household.sqlite3"
+    opened = registry.open(household_id)
+    shutil.copyfile(path, replacement)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold_writer():
+        with opened.writing():
+            holding.set()
+            assert release.wait(2)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            writer = executor.submit(hold_writer)
+            assert holding.wait(1)
+            try:
+                os.replace(replacement, path)
+                reopened = registry.open(household_id)
+
+                assert reopened is not opened
+                with pytest.raises(HouseholdBusy):
+                    with reopened.writing(timeout=0.1):
+                        pass
+            finally:
+                release.set()
+                writer.result(timeout=1)
+    finally:
+        release.set()
+        registry.close()
+
+
+def test_remove_waits_for_writer_after_reopen(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Original household")
+    path = settings.households_dir / f"{household_id}.sqlite3"
+    replacement = settings.data_dir / "replacement-household.sqlite3"
+    opened = registry.open(household_id)
+    shutil.copyfile(path, replacement)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold_writer():
+        with opened.writing():
+            holding.set()
+            assert release.wait(2)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            writer = executor.submit(hold_writer)
+            assert holding.wait(1)
+            try:
+                os.replace(replacement, path)
+                registry.open(household_id)
+                removal = executor.submit(registry.remove, household_id)
+
+                with pytest.raises(TimeoutError):
+                    removal.result(timeout=0.1)
+            finally:
+                release.set()
+                writer.result(timeout=1)
+            removal.result(timeout=1)
+        assert household_id not in registry.ids()
+        assert path.exists()
+    finally:
+        release.set()
+        registry.close()
+
+
+def test_remove_waits_for_writer_after_cache_retirement(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Original household")
+    path = settings.households_dir / f"{household_id}.sqlite3"
+    aside = settings.data_dir / "household.sqlite3.aside"
+    opened = registry.open(household_id)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold_writer():
+        with opened.writing():
+            holding.set()
+            assert release.wait(2)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            writer = executor.submit(hold_writer)
+            assert holding.wait(1)
+            try:
+                path.rename(aside)
+                with pytest.raises(HouseholdUnavailable):
+                    registry.open(household_id)
+                aside.rename(path)
+                removal = executor.submit(registry.remove, household_id)
+
+                with pytest.raises(TimeoutError):
+                    removal.result(timeout=0.1)
+            finally:
+                release.set()
+                writer.result(timeout=1)
+            removal.result(timeout=1)
+        assert household_id not in registry.ids()
+        assert path.exists()
+    finally:
+        release.set()
+        if not path.exists() and aside.exists():
+            aside.rename(path)
+        registry.close()
+
+
 def test_missing_file_is_unavailable_and_not_recreated(settings):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Missing household")

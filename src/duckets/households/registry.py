@@ -16,7 +16,7 @@ from sqlalchemy import Engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
 from duckets.db.engine import make_engine, migrate, open_existing_engine, session_factory
-from duckets.households.store import HouseholdEntry, HouseholdList, valid_id
+from duckets.households.store import HouseholdEntry, HouseholdList, ensure_private_dirs, valid_id
 from duckets.models import Household
 from duckets.settings import Settings
 
@@ -41,7 +41,7 @@ class OpenHousehold:
     engine: Engine
     factory: sessionmaker[Session]
     _file_identity: tuple[int, int] = field(repr=False)
-    write_lock: threading.Lock = field(default_factory=threading.Lock)
+    write_lock: threading.Lock
     _retired: bool = field(default=False, init=False, repr=False)
 
     @contextmanager
@@ -72,6 +72,7 @@ class HouseholdRegistry:
         self._state_changed = threading.Condition(self._lock)
         self._closing = False
         self._open: dict[str, OpenHousehold] = {}
+        self._write_locks: dict[str, threading.Lock] = {}
 
     def create(self, name: str) -> str:
         name = self._valid_name(name)
@@ -81,8 +82,7 @@ class HouseholdRegistry:
             if not valid_id(household_id):
                 raise RuntimeError("household id generator failed")
             listed = {entry.id for entry in self._households.entries()}
-            self.settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            self.settings.households_dir.mkdir(exist_ok=True, mode=0o700)
+            ensure_private_dirs(self.settings)
             while True:
                 if household_id in listed:
                     household_id = secrets.token_hex(8)
@@ -169,6 +169,7 @@ class HouseholdRegistry:
                 raise UnknownHousehold("Unknown household.")
 
             opened = self._open.get(household_id)
+            write_lock = self._write_locks.setdefault(household_id, threading.Lock())
             path = self.settings.data_dir / entry.file
             try:
                 file_identity = self._file_identity(path)
@@ -201,6 +202,7 @@ class HouseholdRegistry:
                     engine=engine,
                     factory=factory,
                     _file_identity=file_identity,
+                    write_lock=write_lock,
                 )
             except Exception as error:
                 if engine is not None:
@@ -224,18 +226,32 @@ class HouseholdRegistry:
         while True:
             with self._state_changed:
                 self._wait_for_close()
+                write_lock = self._write_locks.setdefault(household_id, threading.Lock())
                 opened = self._open.get(household_id)
-                if opened is None:
-                    self._households.remove(household_id)
-                    return
+            if opened is None:
+                if not write_lock.acquire(timeout=30):
+                    raise HouseholdBusy("Household is busy.")
+                try:
+                    with self._state_changed:
+                        self._wait_for_close()
+                        if self._open.get(household_id) is not None:
+                            continue
+                        self._households.remove(household_id)
+                        self._open.pop(household_id, None)
+                        self._write_locks.pop(household_id, None)
+                        return
+                finally:
+                    write_lock.release()
             try:
                 with opened.writing(timeout=30):
                     with self._state_changed:
+                        self._wait_for_close()
                         if self._open.get(household_id) is not opened:
                             continue
                         opened.engine.dispose()
                         self._households.remove(household_id)
                         self._open.pop(household_id)
+                        self._write_locks.pop(household_id, None)
                         opened._retire()
                         return
             except HouseholdUnavailable:
@@ -296,6 +312,8 @@ class HouseholdRegistry:
     def _check_file_household_id(engine: Engine, household_id: str) -> None:
         with engine.connect() as conn:
             driver = conn.connection.driver_connection
+            # Ruling 28 accepts SQLite's own hot-journal recovery here. Query-only mode blocks
+            # Duckets writes; it is not a promise that SQLite cannot perform recovery writes.
             driver.execute("PRAGMA query_only=ON")
             try:
                 row = conn.exec_driver_sql("SELECT uid FROM household WHERE id = 1").one_or_none()

@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +31,16 @@ def test_store_absent_file_is_empty(settings):
     assert store.get(FIRST.id) is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_first_list_write_makes_private_dirs(settings, tmp_path):
+    private_settings = settings.model_copy(update={"data_dir": tmp_path / "new-data"})
+
+    HouseholdList(private_settings).add(FIRST)
+
+    assert stat.S_IMODE(private_settings.data_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(private_settings.households_dir.stat().st_mode) == 0o700
+
+
 def test_store_writes_atomically(settings, monkeypatch):
     store = HouseholdList(settings)
     store.add(FIRST)
@@ -42,7 +54,7 @@ def test_store_writes_atomically(settings, monkeypatch):
         store.add(SECOND)
 
     assert settings.list_path.read_bytes() == before
-    assert list(settings.data_dir.iterdir()) == [settings.list_path]
+    assert set(settings.data_dir.iterdir()) == {settings.list_path, settings.households_dir}
 
 
 def test_store_holds_ids_and_files_only(settings):

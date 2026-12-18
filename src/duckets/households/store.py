@@ -15,6 +15,11 @@ HOUSEHOLD_ID = re.compile(r"[0-9a-f]{16}")
 _LIST_MESSAGE = "The household list can't be read."
 
 
+def ensure_private_dirs(settings: Settings) -> None:
+    settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    settings.households_dir.mkdir(exist_ok=True, mode=0o700)
+
+
 def valid_id(value: object) -> bool:
     return isinstance(value, str) and HOUSEHOLD_ID.fullmatch(value) is not None
 
@@ -124,7 +129,7 @@ class HouseholdList:
         return entries
 
     def _write(self, entries: list[HouseholdEntry]) -> None:
-        self.settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ensure_private_dirs(self.settings)
         fd, name = tempfile.mkstemp(dir=self.settings.data_dir)
         temporary = Path(name)
         try:
