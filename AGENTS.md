@@ -104,7 +104,7 @@ Data steward (below).
   (`git checkout --detach origin/<branch>`). Don't create worktrees anywhere else; the owner
   clears the app's worktrees by archiving finished sessions.
 - **Any other session** creates its worktrees under `~/Code/Worktrees/Duckets/` (on the
-  machine's own disk; `~/Code/Artifacts` is on the owner's network share, where code never goes)
+  machine's own disk; `~/Code/Artifacts` is on the owner's network share, where repository checkouts and build environments never go)
   and removes each one before it finishes, with `git worktree remove <path>`. Never `--force`, never
   `git worktree prune`. If git refuses, leave the worktree and say so in your result.
 - Never remove a worktree another session created, or an app's own, unless the owner asks for
