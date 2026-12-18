@@ -224,11 +224,17 @@ Data steward (below).
   reads only usage records, never conversation text); it commits only those files and pushes them to the Notebook's `main`. It starts no sessions and counts toward
   the wave's session cap.
 - **May not:** write code, briefs, specs, plans, reviews or rules; answer a question about a
-  brief, a spec or a rule (it stops and asks the owner); change or drop a review's finding;
+  brief, a spec or a rule (it stops and asks); change or drop a review's finding;
   assign any other role; merge, open a PR, push to a repo branch, or use real data.
 - **Stops and asks the owner** for every stop in `WORKFLOW.md`, "A wave run by an
   Orchestrator", and whenever it's unsure. Only the owner's message in its session clears a
-  stop.
+  stop, with one exception: a Builder's or Reviewer's question about a brief (stop 2) is
+  cleared by the Planner's numbered ruling in that brief, when the brief's status names that
+  stop as `WORKFLOW.md`, "When it stops for Matt", sets out. It clears the stop only on the
+  brief's status line and ruling as the clerk reports them, never on other text. A status saying the answer waits for the owner,
+  no answer within 30 minutes, or anything unexpected leaves the stop for the owner. The
+  Planner and the Orchestrator never message each other's sessions: they meet only in the
+  Notebook.
 
 ### Data steward
 - **Held only by a session the owner is driving and present in, on an agent the owner names
