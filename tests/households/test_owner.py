@@ -1,8 +1,11 @@
+import errno
+import logging
 import os
 import signal
 import stat
 import sys
 from multiprocessing import get_context
+from types import SimpleNamespace
 
 import pytest
 
@@ -122,12 +125,34 @@ def test_lock_file_is_private(settings):
     assert (settings.data_dir / "duckets.lock").exists()
 
 
+def test_windows_lock_contention_requires_a_busy_errno(settings, monkeypatch):
+    lock_path = settings.data_dir / "duckets.lock"
+
+    def fail_locking(*_args):
+        raise BlockingIOError(errno.EIO, "synthetic locking failure", str(lock_path))
+
+    monkeypatch.setattr(owner_module.os, "name", "nt")
+    monkeypatch.setattr(
+        owner_module,
+        "msvcrt",
+        SimpleNamespace(LK_NBLCK=1, locking=fail_locking),
+        raising=False,
+    )
+
+    with pytest.raises(OSError) as exc_info:
+        OwnerLock.acquire(settings)
+
+    assert not isinstance(exc_info.value, DataFolderBusy)
+    assert str(lock_path) not in str(exc_info.value)
+
+
 @pytest.mark.parametrize(
     ("relative", "expected"),
     [
         ("Library/Mobile Documents/com~apple~CloudDocs/duckets", "iCloud Drive"),
         ("Library/CloudStorage/Dropbox/duckets", "a cloud storage folder"),
         ("Dropbox/duckets", "Dropbox"),
+        ("OneDrive/duckets", "OneDrive"),
         ("OneDrive - Personal/duckets", "OneDrive"),
         ("Google Drive/duckets", "Google Drive"),
         ("My Drive/duckets", "Google Drive"),
@@ -211,6 +236,25 @@ def test_synced_folder_ignores_sync_markers_on_home(tmp_path, marker):
     (home / marker).touch()
 
     assert synced_folder(path, home) is None
+
+
+def test_synced_folder_logs_marker_errors_without_a_path(tmp_path, monkeypatch, caplog):
+    home = tmp_path / "home"
+    path = home / "plain" / "duckets"
+    path.mkdir(parents=True)
+    real_exists = type(path).exists
+
+    def fail_syncthing_check(value):
+        if value.name == ".stfolder":
+            raise PermissionError(errno.EACCES, "synthetic marker failure", str(value))
+        return real_exists(value)
+
+    monkeypatch.setattr(type(path), "exists", fail_syncthing_check)
+    with caplog.at_level(logging.WARNING, logger="duckets"):
+        assert synced_folder(path, home) is None
+
+    assert "PermissionError" in caplog.text
+    assert str(path) not in caplog.text
 
 
 def test_synced_folder_ignores_an_unsynced_path_outside_home(tmp_path):

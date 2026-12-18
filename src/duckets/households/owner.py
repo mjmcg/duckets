@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ else:
     import fcntl
 
 _BUSY_MESSAGE = "Duckets is already running on this data folder."
+logger = logging.getLogger("duckets")
 
 
 class DataFolderBusy(Exception):
@@ -52,7 +54,7 @@ class OwnerLock:
                 msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
             except OSError as error:
                 os.close(descriptor)
-                if isinstance(error, BlockingIOError) or error.errno in _windows_lock_busy_errors():
+                if error.errno in _windows_lock_busy_errors():
                     raise DataFolderBusy() from None
                 raise _clean_os_error(error) from None
         else:
@@ -118,9 +120,9 @@ def synced_folder(path: Path, home: Path | None = None) -> str | None:
             return "iCloud Desktop and Documents"
 
     for ancestor in _marker_ancestors(resolved_path, resolved_home):
-        if (ancestor / ".stfolder").exists():
+        if _entry_exists(ancestor / ".stfolder"):
             return "Syncthing"
-        if (ancestor / ".dropbox").exists():
+        if _entry_exists(ancestor / ".dropbox"):
             return "Dropbox"
     return None
 
@@ -171,3 +173,11 @@ def _marker_ancestors(path: Path, home: Path) -> tuple[Path, ...]:
             break
         ancestors.append(ancestor)
     return tuple(ancestors)
+
+
+def _entry_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError as error:
+        logger.warning("Sync-folder marker check failed: %s", type(error).__name__)
+        return False

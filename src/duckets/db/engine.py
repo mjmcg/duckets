@@ -42,11 +42,7 @@ def open_existing_engine(path: Path) -> Engine:
     return _configured_engine(
         create_engine(
             URL.create("sqlite+pysqlite", database=str(path)),
-            creator=lambda: sqlite3.connect(
-                uri,
-                uri=True,
-                check_same_thread=False,
-            ),
+            creator=lambda: _connect_existing(uri),
             poolclass=NullPool,
         )
     )
@@ -60,15 +56,27 @@ def open_readonly_engine(path: Path) -> Engine:
     return _configured_engine(
         create_engine(
             URL.create("sqlite+pysqlite", database=str(path)),
-            creator=lambda: sqlite3.connect(
-                uri,
-                uri=True,
-                timeout=5,
-                check_same_thread=False,
-            ),
+            creator=lambda: _connect_existing(uri, timeout=5),
             poolclass=NullPool,
         )
     )
+
+
+def _connect_existing(uri: str, *, timeout: float | None = None) -> sqlite3.Connection:
+    kwargs = {
+        "uri": True,
+        "check_same_thread": False,
+    }
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    try:
+        return sqlite3.connect(uri, **kwargs)
+    except sqlite3.OperationalError:
+        pass
+
+    from duckets.households.registry import HouseholdUnavailable  # noqa: PLC0415
+
+    raise HouseholdUnavailable("Household is unavailable.") from None
 
 
 def _check_readonly_file(path: Path) -> None:

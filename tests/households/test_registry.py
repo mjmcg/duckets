@@ -1,4 +1,5 @@
 import errno
+import gc
 import hashlib
 import logging
 import os
@@ -428,6 +429,40 @@ def test_reader_handle_refuses_new_sessions_after_close(settings):
         writer.close()
 
 
+def test_reader_handle_observes_unlisting_on_next_open(settings):
+    writer = HouseholdRegistry(settings)
+    reader = HouseholdRegistry(settings, read_only=True)
+    reader_handle = None
+    try:
+        household_id = writer.create("Current household")
+        reader_handle = reader.open(household_id)
+        writer.remove(household_id)
+
+        assert _row(reader_handle).uid == household_id
+        with pytest.raises(UnknownHousehold):
+            reader.open(household_id)
+    finally:
+        if reader_handle is not None:
+            reader_handle.engine.dispose()
+        reader.close()
+        writer.close()
+
+
+def test_reader_retirement_tracking_does_not_hold_collected_handles(settings):
+    writer = HouseholdRegistry(settings)
+    reader = HouseholdRegistry(settings, read_only=True)
+    try:
+        household_id = writer.create("Current household")
+        for _index in range(3):
+            reader.open(household_id)
+        gc.collect()
+
+        assert len(reader._reader_retirements) == 0
+    finally:
+        reader.close()
+        writer.close()
+
+
 def test_readonly_connections_keep_the_five_second_timeout(settings, monkeypatch):
     writer = HouseholdRegistry(settings)
     reader = None
@@ -631,6 +666,23 @@ def test_remove_failure_keeps_cached_handle(settings, monkeypatch):
         registry.close()
 
 
+def test_remove_retires_handle_before_disposal(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    opened = registry.open(household_id)
+    real_dispose = opened.engine.dispose
+
+    def observe_dispose(*args, **kwargs):
+        assert opened._retirement.is_set()
+        return real_dispose(*args, **kwargs)
+
+    monkeypatch.setattr(opened.engine, "dispose", observe_dispose)
+    try:
+        registry.remove(household_id)
+    finally:
+        registry.close()
+
+
 def test_removed_handle_cannot_write_again(settings):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Example household")
@@ -668,6 +720,90 @@ def test_retired_handle_refuses_new_sessions(settings, retirement):
                 session.get(Household, 1)
     finally:
         registry.close()
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_checkout_stat_error_refuses_only_that_session(settings, monkeypatch, read_only):
+    writer = HouseholdRegistry(settings)
+    owner = None
+    opened = None
+    try:
+        household_id = writer.create("Current household")
+        owner = HouseholdRegistry(settings, read_only=True) if read_only else writer
+        opened = owner.open(household_id)
+        real_identity = HouseholdRegistry._file_identity
+        failed = False
+
+        def fail_once(path):
+            nonlocal failed
+            if not failed:
+                failed = True
+                raise OSError(errno.EIO, "synthetic checkout stat failure", str(path))
+            return real_identity(path)
+
+        monkeypatch.setattr(
+            HouseholdRegistry,
+            "_file_identity",
+            staticmethod(fail_once),
+        )
+
+        with pytest.raises(HouseholdUnavailable):
+            _row(opened)
+
+        assert _row(opened).uid == household_id
+        assert household_id not in owner._gone
+    finally:
+        if opened is not None:
+            opened.engine.dispose()
+        if owner is not None and owner is not writer:
+            owner.close()
+        writer.close()
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_checkout_of_missing_file_is_unavailable(settings, read_only):
+    writer = HouseholdRegistry(settings)
+    owner = None
+    opened = None
+    fresh = None
+    aside = None
+    try:
+        household_id = writer.create("Current household")
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        owner = HouseholdRegistry(settings, read_only=True) if read_only else writer
+        opened = owner.open(household_id)
+        aside = settings.data_dir / "household.sqlite3.aside"
+        path.rename(aside)
+
+        with pytest.raises(HouseholdUnavailable):
+            _row(opened)
+
+        assert not path.exists()
+        assert household_id not in owner._gone
+        aside.rename(path)
+        aside = None
+        if owner is not writer:
+            owner.close()
+        else:
+            owner.close()
+        owner = None
+
+        fresh = (
+            HouseholdRegistry(settings, read_only=True)
+            if read_only
+            else HouseholdRegistry(settings)
+        )
+        assert _row(fresh.open(household_id)).uid == household_id
+    finally:
+        if aside is not None and aside.exists() and not path.exists():
+            aside.rename(path)
+        if opened is not None:
+            opened.engine.dispose()
+        if fresh is not None:
+            fresh.close()
+        if owner is not None:
+            owner.close()
+        writer.close()
 
 
 def test_cached_open_still_requires_a_listed_household(settings):

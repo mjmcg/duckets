@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from weakref import WeakSet
 
 from alembic.script import ScriptDirectory
 from sqlalchemy import Engine, event
@@ -98,7 +99,7 @@ class HouseholdRegistry:
         self._gone: set[str] = set()
         self._open: dict[str, OpenHousehold] = {}
         self._write_locks: dict[str, threading.Lock] = {}
-        self._reader_retirements: set[threading.Event] = set()
+        self._reader_retirements: WeakSet[threading.Event] = WeakSet()
         self._owner: OwnerLock | None = None
         if not read_only:
             owner = OwnerLock.acquire(settings)
@@ -326,12 +327,11 @@ class HouseholdRegistry:
             with self._state_changed:
                 self._wait_for_close()
                 opened = self._open.get(household_id)
-                if opened is not None:
-                    opened.engine.dispose()
                 self._households.remove(household_id)
                 if opened is not None:
                     self._open.pop(household_id, None)
                     opened._retire()
+                    opened.engine.dispose()
                 self._write_locks.pop(household_id, None)
         finally:
             write_lock.release()
@@ -412,6 +412,7 @@ class HouseholdRegistry:
             raise error
 
     def _open_reader(self, path: Path, household_id: str) -> OpenHousehold:
+        """Open a fresh reader; another registry's removal is noticed by the next open."""
         engine = None
         retirement = threading.Event()
         try:
