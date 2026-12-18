@@ -305,6 +305,12 @@ def test_imports_list_shows_quicken_warnings(api_client, api_db):
         ("quicken", "ok", "Not public"),
         ("quicken", "ok", "[]"),
         ("quicken", "ok", "{}"),
+        pytest.param(
+            "quicken",
+            "ok",
+            '{"lot_assignments_dropped": ' + "1" * 5000 + ",}",
+            id="overlong-integer",
+        ),
         ("quicken", "ok", '{"warnings": 1, "lots": [], "lot_assignments_dropped": null}'),
         (
             "quicken",

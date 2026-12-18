@@ -74,7 +74,8 @@ def quicken_read_details(run: ImportRun) -> tuple[list[str], int, int]:
         return [], 0, 0
     try:
         summary = json.loads(run.summary)
-    except json.JSONDecodeError:
+    except ValueError:
+        # The decoder also rejects integers beyond Python's digit limit.
         return [], 0, 0
     if not isinstance(summary, dict):
         return [], 0, 0
