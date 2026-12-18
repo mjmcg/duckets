@@ -10,7 +10,7 @@ from contextlib import contextmanager
 import pytest
 from alembic import command
 from sqlalchemy import select
-from sqlalchemy.pool import QueuePool
+from sqlalchemy.pool import NullPool
 
 from duckets.db import make_engine
 from duckets.db.engine import alembic_config
@@ -210,12 +210,12 @@ def test_ids_keep_list_order(settings, monkeypatch):
         registry.close()
 
 
-def test_cached_engine_uses_a_cross_thread_pool(settings):
+def test_cached_engine_uses_fresh_connections(settings):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Example household")
     opened = registry.open(household_id)
 
-    assert isinstance(opened.engine.pool, QueuePool)
+    assert isinstance(opened.engine.pool, NullPool)
 
     def read_uid(_index):
         with opened.factory() as session:
@@ -385,6 +385,26 @@ def test_cached_open_rechecks_file_identity(settings):
         registry.close()
 
 
+def test_in_place_overwrite_is_refused(settings):
+    registry = HouseholdRegistry(settings)
+    first_id = registry.create("First household")
+    second_id = registry.create("Second household")
+    first_path = settings.households_dir / f"{first_id}.sqlite3"
+    second_path = settings.households_dir / f"{second_id}.sqlite3"
+    opened = registry.open(first_id)
+    assert _row(opened).uid == first_id
+    inode = first_path.stat().st_ino
+    shutil.copyfile(second_path, first_path)
+    assert first_path.stat().st_ino == inode
+
+    try:
+        with pytest.raises(HouseholdUnavailable):
+            with opened.factory() as session:
+                session.get(Household, 1)
+    finally:
+        registry.close()
+
+
 @pytest.mark.parametrize("file_state", ["empty", "another-household", "revision-0008"])
 def test_refused_open_leaves_file_unchanged(settings, file_state):
     registry = HouseholdRegistry(settings)
@@ -533,8 +553,8 @@ def test_reopen_shares_the_write_lock(settings):
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
             writer = executor.submit(hold_writer)
-            assert holding.wait(1)
             try:
+                assert holding.wait(1)
                 os.replace(replacement, path)
                 reopened = registry.open(household_id)
 
@@ -568,8 +588,8 @@ def test_remove_waits_for_writer_after_reopen(settings):
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
             writer = executor.submit(hold_writer)
-            assert holding.wait(1)
             try:
+                assert holding.wait(1)
                 os.replace(replacement, path)
                 registry.open(household_id)
                 removal = executor.submit(registry.remove, household_id)
@@ -604,8 +624,8 @@ def test_remove_waits_for_writer_after_cache_retirement(settings):
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
             writer = executor.submit(hold_writer)
-            assert holding.wait(1)
             try:
+                assert holding.wait(1)
                 path.rename(aside)
                 with pytest.raises(HouseholdUnavailable):
                     registry.open(household_id)
@@ -663,9 +683,9 @@ def test_remove_survives_open_during_wait(settings):
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
             writer = executor.submit(hold_writer)
-            assert holding.wait(1)
-            path.rename(aside)
             try:
+                assert holding.wait(1)
+                path.rename(aside)
                 with pytest.raises(HouseholdUnavailable):
                     registry.open(household_id)
                 assert registry._open.get(household_id) is None
@@ -763,11 +783,13 @@ def test_writing_times_out(settings):
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
             writer = executor.submit(hold_writer)
-            assert holding.wait(1)
-            with pytest.raises(HouseholdBusy):
-                with opened.writing(timeout=0.1):
-                    pass
-            release.set()
+            try:
+                assert holding.wait(1)
+                with pytest.raises(HouseholdBusy):
+                    with opened.writing(timeout=0.1):
+                        pass
+            finally:
+                release.set()
             writer.result(timeout=1)
     finally:
         release.set()
@@ -790,9 +812,9 @@ def test_remove_waits_for_writer(settings):
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
             writer = executor.submit(hold_writer)
-            assert holding.wait(1)
-            removal = executor.submit(registry.remove, household_id)
             try:
+                assert holding.wait(1)
+                removal = executor.submit(registry.remove, household_id)
                 assert not removal.done()
             finally:
                 release.set()
@@ -891,9 +913,9 @@ def test_close_waits_for_writer(settings):
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
             writer = executor.submit(hold_writer)
-            assert holding.wait(1)
-            closing = executor.submit(close_registry)
             try:
+                assert holding.wait(1)
+                closing = executor.submit(close_registry)
                 assert not closed.wait(0.1)
             finally:
                 release.set()
@@ -901,6 +923,42 @@ def test_close_waits_for_writer(settings):
             closing.result(timeout=1)
     finally:
         release.set()
+        registry.close()
+
+
+def test_close_waits_for_writer_on_evicted_handle(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    path = settings.households_dir / f"{household_id}.sqlite3"
+    aside = settings.data_dir / "household.sqlite3.aside"
+    opened = registry.open(household_id)
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold_writer():
+        with opened.writing():
+            holding.set()
+            release.wait()
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            writer = executor.submit(hold_writer)
+            try:
+                assert holding.wait(1)
+                path.rename(aside)
+                with pytest.raises(HouseholdUnavailable):
+                    registry.open(household_id)
+                closing = executor.submit(registry.close)
+                with pytest.raises(TimeoutError):
+                    closing.result(timeout=0.1)
+            finally:
+                release.set()
+            writer.result(timeout=1)
+            closing.result(timeout=1)
+    finally:
+        release.set()
+        if not path.exists() and aside.exists():
+            aside.rename(path)
         registry.close()
 
 
@@ -928,18 +986,18 @@ def test_close_does_not_deadlock_writer_that_opens(settings, monkeypatch):
 
     writer_thread = threading.Thread(target=writer, daemon=True)
     writer_thread.start()
-    assert holding.wait(1)
-
-    @contextmanager
-    def observe_close_wait(timeout=None):
-        close_waiting.set()
-        with original_writing(timeout=timeout):
-            yield
-
-    monkeypatch.setattr(opened, "writing", observe_close_wait)
-    close_thread = threading.Thread(target=registry.close, daemon=True)
-    close_thread.start()
     try:
+        assert holding.wait(1)
+
+        @contextmanager
+        def observe_close_wait(timeout=None):
+            close_waiting.set()
+            with original_writing(timeout=timeout):
+                yield
+
+        monkeypatch.setattr(opened, "writing", observe_close_wait)
+        close_thread = threading.Thread(target=registry.close, daemon=True)
+        close_thread.start()
         assert close_waiting.wait(1)
         release.set()
         writer_thread.join(2)
@@ -950,7 +1008,8 @@ def test_close_does_not_deadlock_writer_that_opens(settings, monkeypatch):
         assert not close_thread.is_alive()
     finally:
         release.set()
-    registry.close()
+        writer_thread.join(2)
+        registry.close()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")

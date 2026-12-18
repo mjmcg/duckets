@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -13,6 +14,7 @@ from duckets.settings import Settings
 
 HOUSEHOLD_ID = re.compile(r"[0-9a-f]{16}")
 _LIST_MESSAGE = "The household list can't be read."
+logger = logging.getLogger("duckets")
 
 
 def ensure_private_dirs(settings: Settings) -> None:
@@ -146,5 +148,17 @@ class HouseholdList:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self.settings.list_path)
+            if os.name != "nt":
+                try:
+                    directory = os.open(self.settings.data_dir, os.O_RDONLY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+                except OSError as error:
+                    logger.warning(
+                        "Household list directory sync failed: %s",
+                        type(error).__name__,
+                    )
         finally:
             temporary.unlink(missing_ok=True)

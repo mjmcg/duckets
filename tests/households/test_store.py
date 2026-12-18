@@ -57,6 +57,41 @@ def test_store_writes_atomically(settings, monkeypatch):
     assert set(settings.data_dir.iterdir()) == {settings.list_path, settings.households_dir}
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory fsync")
+def test_list_write_syncs_its_folder(settings, monkeypatch):
+    real_fsync = store_module.os.fsync
+    synced_directories = []
+
+    def record_fsync(descriptor):
+        synced_directories.append(stat.S_ISDIR(os.fstat(descriptor).st_mode))
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(store_module.os, "fsync", record_fsync)
+
+    HouseholdList(settings).add(FIRST)
+
+    assert synced_directories == [False, True]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory fsync")
+def test_list_folder_sync_failure_preserves_replacement(settings, monkeypatch, caplog):
+    real_fsync = store_module.os.fsync
+
+    def fail_directory_sync(descriptor):
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError("private directory path")
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(store_module.os, "fsync", fail_directory_sync)
+
+    with caplog.at_level("WARNING", logger="duckets"):
+        HouseholdList(settings).add(FIRST)
+
+    assert HouseholdList(settings).entries() == [FIRST]
+    assert "OSError" in caplog.text
+    assert "private directory path" not in caplog.text
+
+
 def test_store_holds_ids_and_files_only(settings):
     HouseholdList(settings).add(FIRST)
 

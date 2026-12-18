@@ -260,6 +260,7 @@ class HouseholdRegistry:
             self._closing = True
             opened = list(self._open.values())
             self._open.clear()
+            write_locks = list(self._write_locks.values())
 
         error = None
         try:
@@ -271,6 +272,9 @@ class HouseholdRegistry:
                 except Exception as caught:
                     if error is None:
                         error = caught
+            for write_lock in write_locks:
+                write_lock.acquire()
+                write_lock.release()
         finally:
             with self._state_changed:
                 self._closing = False

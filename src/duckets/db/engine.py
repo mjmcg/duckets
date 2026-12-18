@@ -13,7 +13,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import URL, Engine, create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import QueuePool
+from sqlalchemy.pool import NullPool
 
 MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
 
@@ -45,7 +45,7 @@ def open_existing_engine(path: Path) -> Engine:
                 uri=True,
                 check_same_thread=False,
             ),
-            poolclass=QueuePool,
+            poolclass=NullPool,
         )
     )
 
