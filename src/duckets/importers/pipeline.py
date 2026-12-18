@@ -144,7 +144,6 @@ def refresh_prices_now(
 
 def summary_lines(session_factory: sessionmaker[Session], result: ReadResult) -> list[str]:
     from duckets.models.portfolio import ImportRun
-    from duckets.text import mask_numbers
 
     def reject_json_constant(_value: str) -> object:
         raise ValueError("invalid JSON constant")
@@ -188,10 +187,15 @@ def summary_lines(session_factory: sessionmaker[Session], result: ReadResult) ->
                     summary = None
                 if isinstance(summary, dict):
                     warnings = summary.get("warnings")
-                    if isinstance(warnings, list) and all(
-                        isinstance(warning, str) for warning in warnings
-                    ):
-                        lines.extend(f"warning: {mask_numbers(warning)}" for warning in warnings)
+                    if isinstance(warnings, list):
+                        for warning in warnings:
+                            if not isinstance(warning, str):
+                                continue
+                            try:
+                                warning.encode("utf-8")
+                            except UnicodeEncodeError:
+                                continue
+                            lines.append(f"warning: {warning}")
                     lots = summary.get("lots")
                     skipped = lots.get("skipped") if isinstance(lots, dict) else None
                     if type(skipped) is int and skipped > 0:

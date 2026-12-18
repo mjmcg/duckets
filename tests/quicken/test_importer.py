@@ -434,7 +434,9 @@ def _specific_engine_lots(session, wanted):
     return sorted(lots)
 
 
-def test_reread_after_reordered_lot_assignments_matches_fresh_read(session, settings, tmp_path):
+def test_reread_after_reordered_lot_assignments_matches_fresh_read(
+    session, engine, settings, tmp_path
+):
     expensive = replace(
         _BUY,
         guid="expensive-buy",
@@ -456,6 +458,20 @@ def test_reread_after_reordered_lot_assignments_matches_fresh_read(session, sett
     )
     _summary(_import(session, tmp_path / "first", initial))
     _summary(_import(session, tmp_path / "second", reordered))
+    deletes = []
+
+    def record_delete(_conn, _cursor, statement, _params, _context, _executemany):
+        if "delete from lot_assignment" in statement.casefold():
+            deletes.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record_delete)
+    try:
+        stable_run = _import(session, tmp_path / "third", reordered)
+    finally:
+        event.remove(engine, "before_cursor_execute", record_delete)
+    assert (stable_run.changed, stable_run.removed) == (0, 0)
+    assert _summary(stable_run)["activities"]["changed"] == 0
+    assert deletes == []
     reread = (
         _assignment_order(session),
         _specific_engine_lots(session, {"buy", "expensive-buy"}),

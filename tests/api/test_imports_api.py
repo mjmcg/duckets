@@ -271,7 +271,10 @@ def test_imports_list(api_client, api_db):
 def test_imports_list_shows_quicken_warnings(api_client, api_db):
     created = datetime(2026, 6, 15, tzinfo=UTC)
     summary = _Summary(
-        warnings=["Transactions with 76543210 skipped (1)", "Lot had no date skipped (1)"],
+        warnings=[
+            "transactions without a date skipped (12345)",
+            "Lot had no date skipped (1)",
+        ],
         lot_assignments_dropped=2,
     )
     summary.lots.skipped = 3
@@ -292,13 +295,42 @@ def test_imports_list_shows_quicken_warnings(api_client, api_db):
     assert response.status_code == 200
     row = response.json()["imports"][0]
     assert row["warnings"] == [
-        "Transactions with …3210 skipped (1)",
+        "transactions without a date skipped (12345)",
         "Lot had no date skipped (1)",
     ]
     assert row["lots_skipped"] == 3
     assert row["lot_assignments_dropped"] == 2
-    assert "76543210" not in response.text
+    assert "…2345" not in response.text
     assert '"lots"' not in response.text
+
+
+def test_imports_list_drops_bad_warnings_one_at_a_time(api_client, api_db):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    summary = json.dumps(
+        {
+            "warnings": ["first warning (1)", "\ud800", 7, "last warning (1)"],
+            "lots": {"skipped": 0},
+            "lot_assignments_dropped": 0,
+        }
+    )
+    api_db.add(
+        ImportRun(
+            source="quicken",
+            started_at=created,
+            finished_at=created,
+            status="ok",
+            summary=summary,
+        )
+    )
+    api_db.commit()
+
+    response = api_client.get("/api/imports")
+
+    assert response.status_code == 200
+    assert response.json()["imports"][0]["warnings"] == [
+        "first warning (1)",
+        "last warning (1)",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -316,6 +348,11 @@ def test_imports_list_shows_quicken_warnings(api_client, api_db):
             '{"warnings": [1], "lots": {"skipped": "3"}, "lot_assignments_dropped": true}',
         ),
         ("quicken", "failed", '{"error": "ValueError"}'),
+        (
+            "quicken",
+            "failed",
+            '{"warnings": ["Not public"], "lots": {"skipped": 3}, "lot_assignments_dropped": 2}',
+        ),
         ("snapshot", "ok", json.dumps(asdict(_Summary(lot_assignments_dropped=2)))),
     ],
 )

@@ -136,8 +136,15 @@ def list_imports(session: DbSession) -> JSONResponse:
             return defaults
 
         warnings = summary.get("warnings")
-        if isinstance(warnings, list) and all(isinstance(warning, str) for warning in warnings):
-            defaults["warnings"] = [mask_numbers(warning) for warning in warnings]
+        if isinstance(warnings, list):
+            for warning in warnings:
+                if not isinstance(warning, str):
+                    continue
+                try:
+                    warning.encode("utf-8")
+                except UnicodeEncodeError:
+                    continue
+                defaults["warnings"].append(warning)
         lots = summary.get("lots")
         if isinstance(lots, dict):
             skipped = lots.get("skipped")

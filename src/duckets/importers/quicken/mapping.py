@@ -38,6 +38,10 @@ _LIABILITIES = {"CREDITCARD", "LIABILITY", "LOAN", "MORTGAGE", "HOMEEQUITY"}
 _HSA = re.compile(r"\bhsa\b", re.IGNORECASE)
 
 
+def _warning_code(code: object) -> str:
+    return str(code) if type(code) is int and 0 <= code <= 999 else "unknown"
+
+
 @dataclass(frozen=True)
 class LineDraft:
     sequence: int
@@ -101,19 +105,20 @@ def _map_activity(
     warnings: Counter[str],
 ) -> ActivityDraft:
     code = txn.ztype
+    warning_code = _warning_code(code)
     units, amount, basis = txn.units, txn.amount, txn.cost_basis
     invalid = False
     if code in _UNITS_REQUIRED and not units:
-        warnings[f"ztype {code}: missing units mapped to other"] += 1
+        warnings[f"ztype {warning_code}: missing units mapped to other"] += 1
         invalid = True
     if code in _BASIS_REQUIRED and basis is None:
-        warnings[f"ztype {code}: missing cost basis mapped to other"] += 1
+        warnings[f"ztype {warning_code}: missing cost basis mapped to other"] += 1
         invalid = True
     if code in _AMOUNT_REQUIRED and amount is None:
-        warnings[f"ztype {code}: missing amount mapped to other"] += 1
+        warnings[f"ztype {warning_code}: missing amount mapped to other"] += 1
         invalid = True
     if code in _INCOME and amount is not None and amount < 0:
-        warnings[f"ztype {code}: negative income mapped to other"] += 1
+        warnings[f"ztype {warning_code}: negative income mapped to other"] += 1
         invalid = True
     if invalid:
         return draft
@@ -141,7 +146,7 @@ def _map_activity(
             return draft
         return replace(draft, activity_type="split", amount=ratio)
     if code not in _UNITS_REQUIRED:
-        warnings[f"ztype {code}: mapped to other"] += 1
+        warnings[f"ztype {warning_code}: mapped to other"] += 1
         return draft
 
     assert units is not None
@@ -266,7 +271,7 @@ def map_transactions(data: QuickenData) -> tuple[list[ActivityDraft], list[str]]
 
     for security in data.securities:
         if security.type_code not in SECURITY_TYPES:
-            warnings[f"security type {security.type_code} mapped to other"] += 1
+            warnings[f"security type {_warning_code(security.type_code)} mapped to other"] += 1
     return drafts, [f"{message} ({count})" for message, count in warnings.items()]
 
 

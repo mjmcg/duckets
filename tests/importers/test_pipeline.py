@@ -318,7 +318,7 @@ def test_summary_lines_show_warnings_and_counts(configured, factory, tmp_path):
 def test_summary_lines_show_stored_quicken_counts_without_engine(factory):
     created = datetime(2026, 6, 15, tzinfo=UTC)
     summary = _Summary(
-        warnings=["Transactions with 76543210 skipped (1)"],
+        warnings=["transactions without a date skipped (12345)"],
         lot_assignments_dropped=2,
     )
     summary.lots.skipped = 3
@@ -337,9 +337,60 @@ def test_summary_lines_show_stored_quicken_counts_without_engine(factory):
 
     assert summary_lines(factory, result) == [
         "Read Quicken: done.",
-        "warning: Transactions with …3210 skipped (1)",
+        "warning: transactions without a date skipped (12345)",
         "lots skipped: 3",
         "lot assignments dropped: 2",
+    ]
+
+
+def test_summary_lines_drop_bad_warnings_one_at_a_time(factory):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    summary = json.dumps(
+        {
+            "warnings": ["first warning (1)", "\ud800", 7, "last warning (1)"],
+            "lots": {"skipped": 0},
+            "lot_assignments_dropped": 0,
+        }
+    )
+    with factory() as session:
+        run = ImportRun(
+            source="quicken",
+            started_at=created,
+            finished_at=created,
+            status="ok",
+            summary=summary,
+        )
+        session.add(run)
+        session.commit()
+        run_id = run.id
+    result = ReadResult(run_id, None, 0, "Read Quicken: done.", True)
+
+    assert summary_lines(factory, result) == [
+        "Read Quicken: done.",
+        "warning: first warning (1)",
+        "warning: last warning (1)",
+    ]
+
+
+def test_summary_lines_omit_zero_counts(factory):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    summary = json.dumps(asdict(_Summary(warnings=["only warning (1)"])))
+    with factory() as session:
+        run = ImportRun(
+            source="quicken",
+            started_at=created,
+            finished_at=created,
+            status="ok",
+            summary=summary,
+        )
+        session.add(run)
+        session.commit()
+        run_id = run.id
+    result = ReadResult(run_id, None, 0, "Read Quicken: done.", True)
+
+    assert summary_lines(factory, result) == [
+        "Read Quicken: done.",
+        "warning: only warning (1)",
     ]
 
 
@@ -358,6 +409,11 @@ def test_summary_lines_show_stored_quicken_counts_without_engine(factory):
             '{"warnings": [1], "lots": {"skipped": "3"}, "lot_assignments_dropped": true}',
         ),
         ("quicken", "failed", '{"error": "ValueError"}'),
+        (
+            "quicken",
+            "failed",
+            '{"warnings": ["Not public"], "lots": {"skipped": 3}, "lot_assignments_dropped": 2}',
+        ),
         ("snapshot", "ok", json.dumps(asdict(_Summary(warnings=["Not public"])))),
     ],
 )
