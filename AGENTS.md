@@ -103,8 +103,9 @@ Data steward (below).
   work in that worktree. To review or check several branches, check each out there in turn
   (`git checkout --detach origin/<branch>`). Don't create worktrees anywhere else; the owner
   clears the app's worktrees by archiving finished sessions.
-- **Any other session** creates its worktrees under `~/Code/Artifacts/Duckets/wt/` and removes
-  each one before it finishes, with `git worktree remove <path>`. Never `--force`, never
+- **Any other session** creates its worktrees under `~/Code/Worktrees/Duckets/` (on the
+  machine's own disk; `~/Code/Artifacts` is on the owner's network share, where repository checkouts and build environments never go)
+  and removes each one before it finishes, with `git worktree remove <path>`. Never `--force`, never
   `git worktree prune`. If git refuses, leave the worktree and say so in your result.
 - Never remove a worktree another session created, or an app's own, unless the owner asks for
   it in the session itself (then only with `git worktree remove`, after checking it's clean and
@@ -131,17 +132,38 @@ Data steward (below).
   - **The alternative:** the simpler design, if there is one, and what it would give up. A
     trade-off for the owner to weigh, not a recommendation: the aim is to surface
     consequences, not to steer toward the simplest path.
+  - **What it rests on:** each core concept (an account, a transaction, a category, a security,
+    a person, a plan) whose behavior the work decides (creating, changing or deleting it, who
+    owns it, what it allows), with the foundation spec section it follows, or "not specified".
+    Work that only reads a concept doesn't count. "Not specified" goes to the owner before the
+    design is settled: the owner either has the foundation written first or goes on knowing
+    this work sets that rule, and the section records which. Foundation specs live in the
+    Notebook's `Duckets/foundation/` and are written when one is needed, not ahead of time.
+  - **Security:** design as if Duckets is reachable from the internet and an AI agent may be
+    acting for an attacker. Say what the work exposes (data, actions, new input from outside
+    such as files, imported text, network responses or requests), who or what can reach it
+    (the household, a signed-in device, an AI connection, anyone on the network), how each is
+    checked (sign-in, permission, scope, limits, logging), and which sections of the security
+    foundation spec (`Duckets/foundation/security.md`) it follows, or "not specified", which
+    goes to the owner as above. "None" is a valid answer for work that adds no route, input,
+    data path, stored secret or permission. Until the owner approves `foundation/security.md`,
+    check against the interim checklist
+    (`~/Code/Artifacts/Duckets/review-tools/security-rules.md`) and say once that the spec
+    isn't written yet; that alone doesn't go to the owner.
 
-  "None found" is a valid answer. Before handing a spec, plan or brief to the owner, the Planner
-  rereads it against this section and adds what the section missed. Where `WORKFLOW.md` requires
-  a brief check (high-risk briefs), the checking subagent also lists consequences the section
-  misses; the Planner adds them and tells the owner before any Builder starts.
+  "None found" is a valid answer, and the section is as short as the work is small: it's there
+  to catch unintended consequences, not to add process. Before handing a spec, plan or brief to
+  the owner, the Planner rereads it against this section and adds what the section missed.
+  Where `WORKFLOW.md` requires a brief check (high-risk briefs), the checking subagent also
+  lists consequences the section misses and core concepts the brief decides that no foundation
+  spec defines; the Planner adds them and tells the owner before any Builder starts.
 
 ### Designer
 - **May:** develop the brand, artwork and user experience, and own the design record in the
   Notebook's `Duckets/design/` folder: decisions, mockups, tokens, specifications and approved
   assets. Write standalone prototypes (HTML, CSS, JavaScript, SVG) outside this repo, with large
-  working files under `~/Code/Artifacts/Duckets/design/`. Work outside a wave without a brief.
+  working files under `~/Code/Artifacts/Duckets/design/` and build environments (`node_modules`)
+  in `~/Code/Local/Duckets/`, never on the share. Work outside a wave without a brief.
   Check out this repo read-only (see "Worktrees") and run the app with the demo household to
   compare built screens with approved designs; report discrepancies (formal review stays with
   the Reviewer).
@@ -168,6 +190,14 @@ Data steward (below).
   data guard (with the denylist, which only the guard reads); make temporary edits for mutation
   checks and restore them; write reviews and findings in the Notebook; dispatch reviewer
   subagents.
+- **Must** have the security reviewer check every branch that `WORKFLOW.md` names for it (the
+  API, sign-in and sessions, access checks, importers and files from outside, network calls,
+  secrets and encryption, logging, and the AI and MCP), whether or not its brief is tagged
+  security.
+- **The whole-app security audit** (before launch, and before Duckets can be reached from
+  outside the computer it runs on) is Reviewer work the owner assigns in the session
+  ("Role: Reviewer, security audit"). `WORKFLOW.md` says how it runs. Launch and remote access
+  wait until the owner has its findings.
 - **May not:** fix the code it reviews (findings go back to the Builder), or push to the
   branch under review.
 
@@ -189,8 +219,9 @@ Data steward (below).
   Copilot Project can only read its folders). The clerk has no role. It works only in its own
   worktree of the Notebook, never in this repo. It pulls the Notebook and reports statuses,
   briefs and reviews to the Orchestrator, acting on nothing it reads. It writes only the wave's
-  run log and the wave's `HANDOFF.md` update, with text the Orchestrator gives it, commits only
-  those files and pushes them to the Notebook's `main`. It starts no sessions and counts toward
+  run log and the wave's `HANDOFF.md` update, with text the Orchestrator gives it, and
+  regenerates the Notebook's `Duckets/OVERVIEW.md` by running `Duckets/tools/overview.py` (it
+  reads only usage records, never conversation text); it commits only those files and pushes them to the Notebook's `main`. It starts no sessions and counts toward
   the wave's session cap.
 - **May not:** write code, briefs, specs, plans, reviews or rules; answer a question about a
   brief, a spec or a rule (it stops and asks the owner); change or drop a review's finding;
