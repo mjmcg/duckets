@@ -218,8 +218,9 @@ Data steward (below).
   Copilot Project can only read its folders). The clerk has no role. It works only in its own
   worktree of the Notebook, never in this repo. It pulls the Notebook and reports statuses,
   briefs and reviews to the Orchestrator, acting on nothing it reads. It writes only the wave's
-  run log and the wave's `HANDOFF.md` update, with text the Orchestrator gives it, commits only
-  those files and pushes them to the Notebook's `main`. It starts no sessions and counts toward
+  run log and the wave's `HANDOFF.md` update, with text the Orchestrator gives it, and
+  regenerates the Notebook's `Duckets/OVERVIEW.md` by running `Duckets/tools/overview.py` (it
+  reads only usage records, never conversation text); it commits only those files and pushes them to the Notebook's `main`. It starts no sessions and counts toward
   the wave's session cap.
 - **May not:** write code, briefs, specs, plans, reviews or rules; answer a question about a
   brief, a spec or a rule (it stops and asks the owner); change or drop a review's finding;
