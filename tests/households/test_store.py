@@ -60,17 +60,31 @@ def test_store_writes_atomically(settings, monkeypatch):
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory fsync")
 def test_list_write_syncs_its_folder(settings, monkeypatch):
     real_fsync = store_module.os.fsync
-    synced_directories = []
+    real_replace = store_module.os.replace
+    events = []
 
     def record_fsync(descriptor):
-        synced_directories.append(stat.S_ISDIR(os.fstat(descriptor).st_mode))
+        descriptor_info = os.fstat(descriptor)
+        kind = "directory" if stat.S_ISDIR(descriptor_info.st_mode) else "file"
+        if kind == "directory":
+            folder_info = settings.data_dir.stat()
+            assert (descriptor_info.st_dev, descriptor_info.st_ino) == (
+                folder_info.st_dev,
+                folder_info.st_ino,
+            )
+        events.append((kind, "sync"))
         real_fsync(descriptor)
 
+    def record_replace(source, destination):
+        events.append(("list", "replace"))
+        real_replace(source, destination)
+
     monkeypatch.setattr(store_module.os, "fsync", record_fsync)
+    monkeypatch.setattr(store_module.os, "replace", record_replace)
 
     HouseholdList(settings).add(FIRST)
 
-    assert synced_directories == [False, True]
+    assert events == [("file", "sync"), ("list", "replace"), ("directory", "sync")]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory fsync")

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 from pathlib import Path
 
 from alembic import command
@@ -16,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool
 
 MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
+_SQLITE_HEADER = b"SQLite format 3\x00"
 
 
 def make_engine(path: Path) -> Engine:
@@ -40,14 +42,50 @@ def open_existing_engine(path: Path) -> Engine:
     return _configured_engine(
         create_engine(
             URL.create("sqlite+pysqlite", database=str(path)),
-            creator=lambda: sqlite3.connect(
-                uri,
-                uri=True,
-                check_same_thread=False,
-            ),
+            creator=lambda: _connect_existing(uri),
             poolclass=NullPool,
         )
     )
+
+
+def open_readonly_engine(path: Path) -> Engine:
+    """Open an existing rollback-journal database without creating files."""
+    path = Path(path).resolve()
+    _check_readonly_file(path)
+    uri = f"{path.as_uri()}?mode=ro"
+    return _configured_engine(
+        create_engine(
+            URL.create("sqlite+pysqlite", database=str(path)),
+            creator=lambda: _connect_existing(uri, timeout=5),
+            poolclass=NullPool,
+        )
+    )
+
+
+def _connect_existing(uri: str, *, timeout: float | None = None) -> sqlite3.Connection:
+    kwargs = {
+        "uri": True,
+        "check_same_thread": False,
+    }
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    try:
+        return sqlite3.connect(uri, **kwargs)
+    except sqlite3.OperationalError:
+        pass
+
+    from duckets.households.errors import HouseholdUnavailable  # noqa: PLC0415
+
+    raise HouseholdUnavailable("Household is unavailable.") from None
+
+
+def _check_readonly_file(path: Path) -> None:
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise sqlite3.OperationalError("Database is unavailable read-only.")
+    with path.open("rb") as database:
+        header = database.read(20)
+    if len(header) == 20 and header[:16] == _SQLITE_HEADER and (header[18] == 2 or header[19] == 2):
+        raise sqlite3.OperationalError("WAL databases are unavailable read-only.")
 
 
 def _configured_engine(engine: Engine) -> Engine:
