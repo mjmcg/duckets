@@ -27,31 +27,18 @@ from duckets.db.engine import (
     open_readonly_engine,
     session_factory,
 )
+from duckets.households.errors import (
+    HouseholdBusy,
+    HouseholdUnavailable,
+    ReadOnlyRegistry,
+    UnknownHousehold,
+)
 from duckets.households.owner import OwnerLock
 from duckets.households.store import HouseholdEntry, HouseholdList, ensure_private_dirs, valid_id
 from duckets.models import Household
 from duckets.settings import Settings
 
 logger = logging.getLogger("duckets")
-
-
-class UnknownHousehold(Exception):
-    """The id is invalid or is not in the install's household list."""
-
-
-class HouseholdUnavailable(Exception):
-    """The listed household database could not be opened."""
-
-
-class HouseholdBusy(Exception):
-    """A household's write lock could not be acquired."""
-
-
-class ReadOnlyRegistry(Exception):
-    """A write was attempted on a read-only registry."""
-
-    def __init__(self) -> None:
-        super().__init__("This Duckets is read-only while another one runs.")
 
 
 @dataclass
@@ -331,8 +318,15 @@ class HouseholdRegistry:
                 if opened is not None:
                     self._open.pop(household_id, None)
                     opened._retire()
-                    opened.engine.dispose()
                 self._write_locks.pop(household_id, None)
+                if opened is not None:
+                    try:
+                        opened.engine.dispose()
+                    except Exception as error:
+                        logger.warning(
+                            "Household disposal failed: %s",
+                            type(error).__name__,
+                        )
         finally:
             write_lock.release()
 

@@ -463,6 +463,50 @@ def test_reader_retirement_tracking_does_not_hold_collected_handles(settings):
         writer.close()
 
 
+def test_household_errors_are_imported_from_a_neutral_module(tmp_path):
+    from duckets.households import (
+        HouseholdBusy,
+        HouseholdUnavailable,
+        ReadOnlyRegistry,
+        UnknownHousehold,
+    )
+    from duckets.households.errors import HouseholdBusy as ErrorsHouseholdBusy
+    from duckets.households.errors import HouseholdUnavailable as ErrorsHouseholdUnavailable
+    from duckets.households.errors import ReadOnlyRegistry as ErrorsReadOnlyRegistry
+    from duckets.households.errors import UnknownHousehold as ErrorsUnknownHousehold
+    from duckets.households.registry import HouseholdBusy as RegistryHouseholdBusy
+    from duckets.households.registry import HouseholdUnavailable as RegistryHouseholdUnavailable
+    from duckets.households.registry import ReadOnlyRegistry as RegistryReadOnlyRegistry
+    from duckets.households.registry import UnknownHousehold as RegistryUnknownHousehold
+
+    assert (
+        ErrorsHouseholdBusy,
+        ErrorsHouseholdUnavailable,
+        ErrorsReadOnlyRegistry,
+        ErrorsUnknownHousehold,
+    ) == (
+        HouseholdBusy,
+        HouseholdUnavailable,
+        ReadOnlyRegistry,
+        UnknownHousehold,
+    )
+    assert (
+        ErrorsHouseholdBusy,
+        ErrorsHouseholdUnavailable,
+        ErrorsReadOnlyRegistry,
+        ErrorsUnknownHousehold,
+    ) == (
+        RegistryHouseholdBusy,
+        RegistryHouseholdUnavailable,
+        RegistryReadOnlyRegistry,
+        RegistryUnknownHousehold,
+    )
+    database = tmp_path / "missing.sqlite3"
+    with pytest.raises(ErrorsHouseholdUnavailable):
+        engine_module._connect_existing(f"{database.as_uri()}?mode=rw")
+    assert not database.exists()
+
+
 def test_readonly_connections_keep_the_five_second_timeout(settings, monkeypatch):
     writer = HouseholdRegistry(settings)
     reader = None
@@ -666,19 +710,34 @@ def test_remove_failure_keeps_cached_handle(settings, monkeypatch):
         registry.close()
 
 
-def test_remove_retires_handle_before_disposal(settings, monkeypatch):
+def test_remove_succeeds_when_dispose_fails(settings, monkeypatch, caplog):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Example household")
     opened = registry.open(household_id)
-    real_dispose = opened.engine.dispose
+    database = settings.households_dir / f"{household_id}.sqlite3"
+    dispose_calls = 0
 
-    def observe_dispose(*args, **kwargs):
+    def fail_dispose(*_args, **_kwargs):
+        nonlocal dispose_calls
+        dispose_calls += 1
         assert opened._retirement.is_set()
-        return real_dispose(*args, **kwargs)
+        assert household_id not in registry._write_locks
+        raise OSError(errno.EIO, "synthetic disposal failure", str(database))
 
-    monkeypatch.setattr(opened.engine, "dispose", observe_dispose)
+    monkeypatch.setattr(opened.engine, "dispose", fail_dispose)
     try:
-        registry.remove(household_id)
+        with caplog.at_level(logging.WARNING, logger="duckets"):
+            registry.remove(household_id)
+
+        assert dispose_calls == 1
+        assert household_id not in registry.ids()
+        assert household_id not in registry._write_locks
+        assert household_id not in registry._open
+        assert caplog.messages == ["Household disposal failed: OSError"]
+        assert str(database) not in caplog.text
+        with pytest.raises(HouseholdUnavailable):
+            with opened.factory() as session:
+                session.get(Household, 1)
     finally:
         registry.close()
 
@@ -782,10 +841,7 @@ def test_checkout_of_missing_file_is_unavailable(settings, read_only):
         assert household_id not in owner._gone
         aside.rename(path)
         aside = None
-        if owner is not writer:
-            owner.close()
-        else:
-            owner.close()
+        owner.close()
         owner = None
 
         fresh = (

@@ -147,6 +147,34 @@ def test_windows_lock_contention_requires_a_busy_errno(settings, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "number",
+    [
+        errno.EACCES,
+        *([errno.EDEADLK] if hasattr(errno, "EDEADLK") else []),
+    ],
+)
+def test_windows_busy_errno_is_data_folder_busy(settings, monkeypatch, number):
+    lock_path = settings.data_dir / "duckets.lock"
+
+    def fail_locking(*_args):
+        raise OSError(number, "synthetic locking contention", str(lock_path))
+
+    monkeypatch.setattr(owner_module.os, "name", "nt")
+    monkeypatch.setattr(
+        owner_module,
+        "msvcrt",
+        SimpleNamespace(LK_NBLCK=1, locking=fail_locking),
+        raising=False,
+    )
+
+    with pytest.raises(
+        DataFolderBusy,
+        match="^Duckets is already running on this data folder\\.$",
+    ):
+        OwnerLock.acquire(settings)
+
+
+@pytest.mark.parametrize(
     ("relative", "expected"),
     [
         ("Library/Mobile Documents/com~apple~CloudDocs/duckets", "iCloud Drive"),

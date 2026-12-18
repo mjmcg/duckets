@@ -74,7 +74,7 @@ def _connect_existing(uri: str, *, timeout: float | None = None) -> sqlite3.Conn
     except sqlite3.OperationalError:
         pass
 
-    from duckets.households.registry import HouseholdUnavailable  # noqa: PLC0415
+    from duckets.households.errors import HouseholdUnavailable  # noqa: PLC0415
 
     raise HouseholdUnavailable("Household is unavailable.") from None
 

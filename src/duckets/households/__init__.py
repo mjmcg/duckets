@@ -1,14 +1,13 @@
 """Per-household storage and database registry."""
 
-from duckets.households.owner import DataFolderBusy, OwnerLock, synced_folder
-from duckets.households.registry import (
+from duckets.households.errors import (
     HouseholdBusy,
-    HouseholdRegistry,
     HouseholdUnavailable,
-    OpenHousehold,
     ReadOnlyRegistry,
     UnknownHousehold,
 )
+from duckets.households.owner import DataFolderBusy, OwnerLock, synced_folder
+from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.store import (
     HOUSEHOLD_ID,
     HouseholdEntry,
