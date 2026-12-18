@@ -53,3 +53,11 @@ class Settings(BaseSettings):
     @property
     def db_path(self) -> Path:
         return self.data_dir / "duckets.sqlite3"
+
+    @property
+    def households_dir(self) -> Path:
+        return self.data_dir / "households"
+
+    @property
+    def list_path(self) -> Path:
+        return self.data_dir / "households.json"

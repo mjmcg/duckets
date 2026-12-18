@@ -91,7 +91,7 @@ def _install_frontend(app: FastAPI, web_dist: Path) -> None:
 
 def create_app(settings: Settings | None = None, web_dist: Path | None = None) -> FastAPI:
     settings = settings or Settings()
-    engine = make_engine(settings)
+    engine = make_engine(settings.db_path)
     migrate(engine)
     factory = session_factory(engine)
 

@@ -133,7 +133,7 @@ def _benchmark(folder: Path, years: int) -> list[str]:
         prices_enabled=False,
         denylist=folder / "unused-denylist.txt",
     )
-    engine = make_engine(settings)
+    engine = make_engine(settings.db_path)
     try:
         migrate(engine)
         factory = session_factory(engine)

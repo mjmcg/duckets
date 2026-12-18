@@ -24,12 +24,19 @@ def _in(column: str, values: tuple[str, ...]) -> str:
 
 class Household(Base):
     __tablename__ = "household"
+    __table_args__ = (CheckConstraint("id = 1", name="single_row"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
     concentration_threshold: Mapped[Decimal] = mapped_column(
         Quantity, default=Decimal("0.10"), server_default=text("'0.10'")
     )
+    uid: Mapped[str] = mapped_column(String(16), default="", server_default=text("''"))
+    time_zone: Mapped[str] = mapped_column(
+        String(64), default="America/New_York", server_default=text("'America/New_York'")
+    )
+    quicken_path: Mapped[str | None] = mapped_column(String(1024))
+    finnhub_api_key: Mapped[str | None] = mapped_column(String(200))
 
 
 class Person(Base):

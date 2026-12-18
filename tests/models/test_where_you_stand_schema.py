@@ -1,8 +1,10 @@
 from datetime import date
 from decimal import Decimal
 
+import pytest
 from alembic import command
 from sqlalchemy import inspect
+from sqlalchemy.exc import IntegrityError
 
 from duckets.db.engine import alembic_config
 from duckets.models import Account, Household, Person
@@ -70,10 +72,10 @@ def test_threshold_defaults_to_0_10(session):
     assert isinstance(threshold, Decimal)
     assert threshold == Decimal("0.10")
 
-    household = Household(name="Second household")
+    household = Household(id=2, name="Second household")
     session.add(household)
-    session.flush()
-    assert household.concentration_threshold == Decimal("0.10")
+    with pytest.raises(IntegrityError):
+        session.flush()
 
 
 def test_access_rule_and_retirement_nullable(session):

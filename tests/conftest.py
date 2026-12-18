@@ -31,7 +31,7 @@ def settings(tmp_path) -> Settings:
 def engine(settings):
     from duckets.db import make_engine, migrate
 
-    eng = make_engine(settings)
+    eng = make_engine(settings.db_path)
     migrate(eng)
     yield eng
     eng.dispose()

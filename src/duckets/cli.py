@@ -124,7 +124,7 @@ def _run_command(args) -> int:
     from duckets.db import make_engine, migrate, session_factory
 
     settings = Settings()
-    engine = make_engine(settings)
+    engine = make_engine(settings.db_path)
     try:
         migrate(engine)
         factory = session_factory(engine)

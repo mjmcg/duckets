@@ -270,7 +270,8 @@ def seed_demo(session: Session, today: date = DEMO_TODAY) -> DemoIds:
 
 
 def _main() -> None:
-    engine = make_engine(Settings())
+    settings = Settings()
+    engine = make_engine(settings.db_path)
     try:
         migrate(engine)
         with session_factory(engine)() as session:
