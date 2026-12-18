@@ -435,6 +435,30 @@ def test_unknown_ztype_warns_once_per_code(tmp_path: Path) -> None:
     ]
 
 
+def test_warning_text_never_carries_file_text(tmp_path: Path) -> None:
+    data = _read(
+        tmp_path,
+        SynthQuicken(
+            accounts=(_ACCOUNT,),
+            securities=(SSecurity("stock", "Synthetic Stock", type_code="Not public 1234"),),
+            transactions=(
+                STxn("file-text", "acct", "Not public 1234", _DAY),
+                STxn("long-int", "acct", 1234567, _DAY),
+                STxn("bounded-int", "acct", 99, _DAY),
+            ),
+        ),
+    )
+
+    _, warnings = _map(data)
+
+    assert "ztype unknown: mapped to other (2)" in warnings
+    assert "security type unknown mapped to other (1)" in warnings
+    assert "ztype 99: mapped to other (1)" in warnings
+    assert "Not public" not in "\n".join(warnings)
+    assert "1234" not in "\n".join(warnings)
+    assert "1234567" not in "\n".join(warnings)
+
+
 @pytest.fixture
 def identifiable_synthetic_data(tmp_path: Path) -> QuickenData:
     return _read(

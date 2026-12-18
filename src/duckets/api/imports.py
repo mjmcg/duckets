@@ -115,6 +115,46 @@ async def upload_snapshot(
 
 @router.get("/imports")
 def list_imports(session: DbSession) -> JSONResponse:
+    import json
+
+    def reject_json_constant(_value: str) -> object:
+        raise ValueError("invalid JSON constant")
+
+    def quicken_summary(run: ImportRun) -> dict[str, list[str] | int]:
+        defaults: dict[str, list[str] | int] = {
+            "warnings": [],
+            "lots_skipped": 0,
+            "lot_assignments_dropped": 0,
+        }
+        if run.source != "quicken" or run.status != "ok" or run.summary is None:
+            return defaults
+        try:
+            summary = json.loads(run.summary, parse_constant=reject_json_constant)
+        except (TypeError, ValueError, RecursionError):
+            return defaults
+        if not isinstance(summary, dict):
+            return defaults
+
+        warnings = summary.get("warnings")
+        if isinstance(warnings, list):
+            for warning in warnings:
+                if not isinstance(warning, str):
+                    continue
+                try:
+                    warning.encode("utf-8")
+                except UnicodeEncodeError:
+                    continue
+                defaults["warnings"].append(warning)
+        lots = summary.get("lots")
+        if isinstance(lots, dict):
+            skipped = lots.get("skipped")
+            if type(skipped) is int and skipped >= 0:
+                defaults["lots_skipped"] = skipped
+        dropped = summary.get("lot_assignments_dropped")
+        if type(dropped) is int and dropped >= 0:
+            defaults["lot_assignments_dropped"] = dropped
+        return defaults
+
     runs = session.scalars(select(ImportRun).order_by(ImportRun.id.desc()).limit(50))
     return respond(
         {
@@ -131,6 +171,7 @@ def list_imports(session: DbSession) -> JSONResponse:
                     "changed": run.changed,
                     "removed": run.removed,
                     "status": run.status,
+                    **quicken_summary(run),
                 }
                 for run in runs
             ]

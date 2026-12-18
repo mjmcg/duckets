@@ -1,7 +1,9 @@
 """The whole Quicken read, end to end, on synthetic bundles."""
 
+import json
 import tempfile
-from datetime import date
+from dataclasses import asdict, replace
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -14,11 +16,13 @@ from duckets.importers import pipeline
 from duckets.importers.pipeline import (
     FILE_LABEL,
     MISSING_FILE,
+    ReadResult,
     read_quicken_now,
     refresh_prices_now,
     summary_lines,
 )
 from duckets.importers.quicken import importer
+from duckets.importers.quicken.importer import _Summary
 from duckets.importers.quicken.reader import QuickenEncrypted, snapshot_copy
 from duckets.models.household import Account
 from duckets.models.portfolio import Activity, HoldingSnapshot, ImportRun, Lot, Price, Security
@@ -28,6 +32,7 @@ from duckets.prices.provider import Quote
 from tests.quicken.synth import (
     SAccount,
     SLot,
+    SLotAssignment,
     SPosition,
     SQuote,
     SSecurity,
@@ -288,6 +293,146 @@ def test_file_label_and_summary_hold_no_path(configured, factory, bundle):
     lines = "\n".join(summary_lines(factory, result))
     assert "Zanzibar" not in lines
     assert str(bundle) not in lines
+
+
+def test_summary_lines_show_warnings_and_counts(configured, factory, tmp_path):
+    missing_date = replace(_BUNDLE.transactions[0], day=None)
+    spec = replace(
+        _BUNDLE,
+        transactions=(missing_date, *_BUNDLE.transactions[1:]),
+        lot_assignments=(SLotAssignment("assignment", "buy", "sell", 4),),
+    )
+    warning_settings = configured.model_copy(
+        update={"quicken_path": build_quicken(tmp_path / "warning", spec)}
+    )
+
+    result = read_quicken_now(warning_settings, factory, today=TODAY)
+
+    assert result.ok is True
+    assert summary_lines(factory, result)[-2:] == [
+        "warning: transactions without a date skipped (1)",
+        "lot assignments dropped: 1",
+    ]
+
+
+def test_summary_lines_show_stored_quicken_counts_without_engine(factory):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    summary = _Summary(
+        warnings=["transactions without a date skipped (12345)"],
+        lot_assignments_dropped=2,
+    )
+    summary.lots.skipped = 3
+    with factory() as session:
+        run = ImportRun(
+            source="quicken",
+            started_at=created,
+            finished_at=created,
+            status="ok",
+            summary=json.dumps(asdict(summary)),
+        )
+        session.add(run)
+        session.commit()
+        run_id = run.id
+    result = ReadResult(run_id, None, 0, "Read Quicken: done.", True)
+
+    assert summary_lines(factory, result) == [
+        "Read Quicken: done.",
+        "warning: transactions without a date skipped (12345)",
+        "lots skipped: 3",
+        "lot assignments dropped: 2",
+    ]
+
+
+def test_summary_lines_drop_bad_warnings_one_at_a_time(factory):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    summary = json.dumps(
+        {
+            "warnings": ["first warning (1)", "\ud800", 7, "last warning (1)"],
+            "lots": {"skipped": 0},
+            "lot_assignments_dropped": 0,
+        }
+    )
+    with factory() as session:
+        run = ImportRun(
+            source="quicken",
+            started_at=created,
+            finished_at=created,
+            status="ok",
+            summary=summary,
+        )
+        session.add(run)
+        session.commit()
+        run_id = run.id
+    result = ReadResult(run_id, None, 0, "Read Quicken: done.", True)
+
+    assert summary_lines(factory, result) == [
+        "Read Quicken: done.",
+        "warning: first warning (1)",
+        "warning: last warning (1)",
+    ]
+
+
+def test_summary_lines_omit_zero_counts(factory):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    summary = json.dumps(asdict(_Summary(warnings=["only warning (1)"])))
+    with factory() as session:
+        run = ImportRun(
+            source="quicken",
+            started_at=created,
+            finished_at=created,
+            status="ok",
+            summary=summary,
+        )
+        session.add(run)
+        session.commit()
+        run_id = run.id
+    result = ReadResult(run_id, None, 0, "Read Quicken: done.", True)
+
+    assert summary_lines(factory, result) == [
+        "Read Quicken: done.",
+        "warning: only warning (1)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "status", "summary"),
+    [
+        ("quicken", "ok", None),
+        ("quicken", "ok", "not json"),
+        ("quicken", "ok", "[]"),
+        ("quicken", "ok", "{}"),
+        ("quicken", "ok", '{"warnings": ["Not public"], "unused": NaN}'),
+        ("quicken", "ok", '{"unused": ' + ("9" * 5000) + "}"),
+        (
+            "quicken",
+            "ok",
+            '{"warnings": [1], "lots": {"skipped": "3"}, "lot_assignments_dropped": true}',
+        ),
+        ("quicken", "failed", '{"error": "ValueError"}'),
+        (
+            "quicken",
+            "failed",
+            '{"warnings": ["Not public"], "lots": {"skipped": 3}, "lot_assignments_dropped": 2}',
+        ),
+        ("snapshot", "ok", json.dumps(asdict(_Summary(warnings=["Not public"])))),
+    ],
+)
+def test_summary_lines_ignore_unavailable_quicken_details(factory, source, status, summary):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    with factory() as session:
+        run = ImportRun(
+            source=source,
+            started_at=created,
+            finished_at=created,
+            status=status,
+            summary=summary,
+        )
+        session.add(run)
+        session.commit()
+        run_id = run.id
+    result = ReadResult(run_id, None, 0, "Read Quicken: done.", True)
+
+    assert summary_lines(factory, result) == ["Read Quicken: done."]
 
 
 def test_refresh_prices_now_disabled_builds_no_registry(settings, factory, monkeypatch):

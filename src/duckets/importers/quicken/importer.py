@@ -370,8 +370,7 @@ def _activities(
     account_ids: dict[str | None, int],
     security_ids: dict[str | None, int],
     category_ids: dict[str, int],
-    counts: _Removals,
-) -> tuple[dict[str, Activity], list[Activity]]:
+) -> tuple[dict[str, Activity], list[Activity], set[str], set[str]]:
     existing = _by_ref(session, Activity)
     activities = {}
     added: set[str] = set()
@@ -404,31 +403,34 @@ def _activities(
         activities[draft.guid] = row
     session.flush()
     changed.update(_activity_metadata(session, drafts, activities, category_ids))
-    counts.added += len(added)
-    counts.changed += len(changed - added)
-    return activities, list(existing.values())
+    return activities, list(existing.values()), added, changed
 
 
 def _activity_links(
     session: Session,
     drafts: list[mapping.ActivityDraft],
     activities: dict[str, Activity],
-) -> int:
-    assignments: dict[int, dict[int, LotAssignment]] = defaultdict(dict)
+) -> tuple[set[str], int]:
+    assignments: dict[int, list[LotAssignment]] = defaultdict(list)
     for row in session.scalars(
         select(LotAssignment)
         .join(Activity, Activity.id == LotAssignment.activity_id)
         .where(Activity.source == _SOURCE)
+        .order_by(LotAssignment.id)
     ):
-        assignments[row.activity_id][row.lot_activity_id] = row
+        assignments[row.activity_id].append(row)
+    changed: set[str] = set()
     dropped = 0
     for draft in drafts:
         row = activities[draft.guid]
         partner = (
             activities.get(draft.transfer_partner) if draft.transfer_partner is not None else None
         )
-        row.transfer_pair_id = partner.id if partner is not None else None
-        existing = assignments.get(row.id, {})
+        pair_id = partner.id if partner is not None else None
+        if row.transfer_pair_id != pair_id:
+            row.transfer_pair_id = pair_id
+            changed.add(draft.guid)
+        existing = assignments.get(row.id, [])
         quantities: dict[int, Decimal] = defaultdict(lambda: _ZERO)
         for guid, units in draft.lot_assignments:
             purchase = activities.get(guid)
@@ -436,17 +438,17 @@ def _activity_links(
                 dropped += 1
             else:
                 quantities[purchase.id] = _add_exact(quantities[purchase.id], units)
-        for purchase_id, units in quantities.items():
-            assignment = existing.pop(purchase_id, None)
-            if assignment is None:
-                session.add(
-                    LotAssignment(activity_id=row.id, lot_activity_id=purchase_id, quantity=units)
-                )
-            else:
-                assignment.quantity = units
-        for assignment in existing.values():
-            session.delete(assignment)
-    return dropped
+        ordered = list(quantities.items())
+        stored = [(assignment.lot_activity_id, assignment.quantity) for assignment in existing]
+        if stored != ordered:
+            if existing:
+                session.execute(delete(LotAssignment).where(LotAssignment.activity_id == row.id))
+            session.add_all(
+                LotAssignment(activity_id=row.id, lot_activity_id=purchase_id, quantity=units)
+                for purchase_id, units in ordered
+            )
+            changed.add(draft.guid)
+    return changed, dropped
 
 
 def _lots(
@@ -556,10 +558,12 @@ def _store(session: Session, data: QuickenData, read_at: datetime, summary: _Sum
 
     drafts, summary.warnings = mapping.map_transactions(data)
     category_ids = _categories(session, data)
-    activities, removed_activities = _activities(
-        session, drafts, account_ids, security_ids, category_ids, summary.activities
+    activities, removed_activities, added_activities, changed_activities = _activities(
+        session, drafts, account_ids, security_ids, category_ids
     )
-    summary.lot_assignments_dropped = _activity_links(session, drafts, activities)
+    link_changes, summary.lot_assignments_dropped = _activity_links(session, drafts, activities)
+    summary.activities.added += len(added_activities)
+    summary.activities.changed += len((changed_activities | link_changes) - added_activities)
     positions = {
         position.pk: (accounts[position.account_pk].id, securities[position.security_pk].id)
         for position in data.positions
