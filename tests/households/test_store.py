@@ -1,4 +1,5 @@
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -54,6 +55,27 @@ def test_store_holds_ids_and_files_only(settings):
         "version": 1,
         "households": [{"id": FIRST.id, "file": FIRST.file}],
     }
+
+
+def test_store_serializes_only_supported_entry_fields(settings):
+    @dataclass(frozen=True)
+    class ExtendedEntry(HouseholdEntry):
+        private_name: str
+
+    store = HouseholdList(settings)
+    store.add(
+        ExtendedEntry(
+            id=FIRST.id,
+            file=FIRST.file,
+            private_name="Example household",
+        )
+    )
+
+    assert json.loads(settings.list_path.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "households": [{"id": FIRST.id, "file": FIRST.file}],
+    }
+    assert store.entries() == [FIRST]
 
 
 @pytest.mark.parametrize(

@@ -10,6 +10,7 @@ import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from sqlalchemy import Engine, event
 from sqlalchemy.orm import Session, sessionmaker
@@ -39,6 +40,7 @@ class OpenHousehold:
     id: str
     engine: Engine
     factory: sessionmaker[Session]
+    _file_identity: tuple[int, int] = field(repr=False)
     write_lock: threading.Lock = field(default_factory=threading.Lock)
     _retired: bool = field(default=False, init=False, repr=False)
 
@@ -75,15 +77,19 @@ class HouseholdRegistry:
         name = self._valid_name(name)
         with self._state_changed:
             self._wait_for_close()
+            household_id = secrets.token_hex(8)
+            if not valid_id(household_id):
+                raise RuntimeError("household id generator failed")
             listed = {entry.id for entry in self._households.entries()}
+            self.settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.settings.households_dir.mkdir(exist_ok=True, mode=0o700)
             while True:
-                household_id = secrets.token_hex(8)
-                if not valid_id(household_id):
-                    raise RuntimeError("household id generator failed")
                 if household_id in listed:
+                    household_id = secrets.token_hex(8)
+                    if not valid_id(household_id):
+                        raise RuntimeError("household id generator failed")
                     continue
                 path = self.settings.households_dir / f"{household_id}.sqlite3"
-                self.settings.households_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
                 try:
                     descriptor: int | None = os.open(
                         path,
@@ -91,6 +97,9 @@ class HouseholdRegistry:
                         0o600,
                     )
                 except FileExistsError:
+                    household_id = secrets.token_hex(8)
+                    if not valid_id(household_id):
+                        raise RuntimeError("household id generator failed") from None
                     continue
                 break
 
@@ -128,11 +137,23 @@ class HouseholdRegistry:
                     failure_type = type(error).__name__
             finally:
                 if descriptor is not None:
-                    os.close(descriptor)
+                    try:
+                        os.close(descriptor)
+                    except Exception as error:
+                        if failure_type is None:
+                            failure_type = type(error).__name__
                 if engine is not None:
-                    engine.dispose()
+                    try:
+                        engine.dispose()
+                    except Exception as error:
+                        if failure_type is None:
+                            failure_type = type(error).__name__
                 if not listed_household:
-                    path.unlink(missing_ok=True)
+                    try:
+                        path.unlink(missing_ok=True)
+                    except Exception as error:
+                        if failure_type is None:
+                            failure_type = type(error).__name__
             if failure_type is not None:
                 logger.warning("Household creation failed: %s", failure_type)
                 raise HouseholdUnavailable("Household is unavailable.") from None
@@ -148,28 +169,48 @@ class HouseholdRegistry:
                 raise UnknownHousehold("Unknown household.")
 
             opened = self._open.get(household_id)
+            path = self.settings.data_dir / entry.file
+            try:
+                file_identity = self._file_identity(path)
+            except OSError as error:
+                if opened is not None:
+                    self._retire_cached(household_id, opened)
+                logger.warning("Household unavailable: %s", type(error).__name__)
+                raise HouseholdUnavailable("Household is unavailable.") from None
             if opened is not None:
-                return opened
+                if opened._file_identity == file_identity:
+                    return opened
+                self._retire_cached(household_id, opened)
 
             engine = None
             try:
-                engine = open_existing_engine(self.settings.data_dir / entry.file)
+                engine = open_existing_engine(path)
+                self._check_file_household_id(engine, household_id)
                 migrate(engine)
                 factory = session_factory(engine)
                 with factory() as session:
                     household = session.get(Household, 1)
                     if household is None or household.uid != household_id:
                         raise HouseholdUnavailable("Household is unavailable.")
+                if self._file_identity(path) != file_identity:
+                    raise HouseholdUnavailable("Household is unavailable.")
                 self._guard_household_id(engine, household_id)
                 engine.dispose()
                 opened = OpenHousehold(
                     id=household_id,
                     engine=engine,
                     factory=factory,
+                    _file_identity=file_identity,
                 )
             except Exception as error:
                 if engine is not None:
-                    engine.dispose()
+                    try:
+                        engine.dispose()
+                    except Exception as disposal_error:
+                        logger.warning(
+                            "Household disposal failed: %s",
+                            type(disposal_error).__name__,
+                        )
                 logger.warning("Household unavailable: %s", type(error).__name__)
                 raise HouseholdUnavailable("Household is unavailable.") from None
 
@@ -233,8 +274,35 @@ class HouseholdRegistry:
             raise error
 
     def _wait_for_close(self) -> None:
-        while self._closing:
-            self._state_changed.wait()
+        if self._closing:
+            raise HouseholdUnavailable("Household is unavailable.")
+
+    def _retire_cached(self, household_id: str, opened: OpenHousehold) -> None:
+        if self._open.get(household_id) is opened:
+            self._open.pop(household_id)
+        opened._retire()
+        try:
+            opened.engine.dispose()
+        except Exception as error:
+            logger.warning("Household disposal failed: %s", type(error).__name__)
+            raise HouseholdUnavailable("Household is unavailable.") from None
+
+    @staticmethod
+    def _file_identity(path: Path) -> tuple[int, int]:
+        info = path.stat()
+        return info.st_dev, info.st_ino
+
+    @staticmethod
+    def _check_file_household_id(engine: Engine, household_id: str) -> None:
+        with engine.connect() as conn:
+            driver = conn.connection.driver_connection
+            driver.execute("PRAGMA query_only=ON")
+            try:
+                row = conn.exec_driver_sql("SELECT uid FROM household WHERE id = 1").one_or_none()
+                if row is None or row[0] != household_id:
+                    raise HouseholdUnavailable("Household is unavailable.")
+            finally:
+                driver.execute("PRAGMA query_only=OFF")
 
     @staticmethod
     def _guard_household_id(engine: Engine, household_id: str) -> None:

@@ -14,6 +14,14 @@ depends_on = None
 
 
 def upgrade() -> None:
+    extra_household = (
+        op.get_bind().exec_driver_sql("SELECT 1 FROM household WHERE id != 1 LIMIT 1").scalar()
+    )
+    if extra_household is not None:
+        raise RuntimeError(
+            "This database has household rows other than id 1; Duckets keeps one household "
+            "per database. Nothing was changed."
+        )
     with op.batch_alter_table("household") as batch:
         batch.add_column(
             sa.Column("uid", sa.String(16), nullable=False, server_default=sa.text("''"))

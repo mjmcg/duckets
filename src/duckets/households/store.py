@@ -6,7 +6,7 @@ import json
 import os
 import re
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 
 from duckets.settings import Settings
@@ -132,7 +132,7 @@ class HouseholdList:
                 json.dump(
                     {
                         "version": 1,
-                        "households": [asdict(entry) for entry in entries],
+                        "households": [{"id": entry.id, "file": entry.file} for entry in entries],
                     },
                     stream,
                     separators=(",", ":"),

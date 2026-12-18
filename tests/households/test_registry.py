@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import os
 import shutil
@@ -7,9 +8,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
+from alembic import command
 from sqlalchemy import select
 from sqlalchemy.pool import QueuePool
 
+from duckets.db import make_engine
+from duckets.db.engine import alembic_config
 from duckets.households import registry as registry_module
 from duckets.households.registry import (
     HouseholdBusy,
@@ -45,6 +49,21 @@ def test_create_makes_a_migrated_file_named_by_id(settings):
         assert all(name not in file.name for file in settings.data_dir.rglob("*"))
     finally:
         registry.close()
+
+
+def test_create_validates_generated_id_before_reading_list(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    monkeypatch.setattr(registry_module.secrets, "token_hex", lambda _size: "not-an-id")
+
+    def fail_read():
+        raise AssertionError("household list was read before id validation")
+
+    monkeypatch.setattr(registry._households, "entries", fail_read)
+
+    with pytest.raises(RuntimeError, match="^household id generator failed$"):
+        registry.create("Example household")
+
+    assert not settings.data_dir.exists()
 
 
 @pytest.mark.parametrize("name", ["", "   ", "x" * 101, "bad\nname", "\u200b"])
@@ -92,6 +111,41 @@ def test_create_file_setup_failure_removes_file(settings, monkeypatch):
     assert list(settings.households_dir.glob("*.sqlite3")) == []
 
 
+def test_create_disposal_failure_still_removes_file(settings, monkeypatch):
+    real_make_engine = registry_module.make_engine
+
+    def make_engine_with_failing_disposal(path):
+        engine = real_make_engine(path)
+
+        def fail_dispose(*_args, **_kwargs):
+            raise OSError("synthetic disposal failure")
+
+        monkeypatch.setattr(engine, "dispose", fail_dispose)
+        return engine
+
+    monkeypatch.setattr(registry_module, "make_engine", make_engine_with_failing_disposal)
+    registry = HouseholdRegistry(settings)
+
+    with pytest.raises(HouseholdUnavailable):
+        registry.create("Example household")
+
+    assert registry.ids() == []
+    assert list(settings.households_dir.glob("*.sqlite3")) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_new_data_dir_is_private(settings, tmp_path):
+    private_settings = settings.model_copy(update={"data_dir": tmp_path / "new-data"})
+    registry = HouseholdRegistry(private_settings)
+    try:
+        registry.create("Example household")
+
+        assert stat.S_IMODE(private_settings.data_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(private_settings.households_dir.stat().st_mode) == 0o700
+    finally:
+        registry.close()
+
+
 def test_registry_opens_each_once(settings, monkeypatch):
     real_open_existing = registry_module.open_existing_engine
     engines = []
@@ -116,6 +170,42 @@ def test_registry_opens_each_once(settings, monkeypatch):
         assert all(item is opened[0] for item in opened)
         assert len(engines) == 1
         assert len({id(item.engine) for item in opened}) == 1
+    finally:
+        registry.close()
+
+
+def test_concurrent_creates_keep_every_listing(settings):
+    registry = HouseholdRegistry(settings)
+    barrier = threading.Barrier(12)
+
+    def create_one(index):
+        barrier.wait()
+        return registry.create(f"Example household {index}")
+
+    try:
+        with ThreadPoolExecutor(max_workers=12) as executor:
+            created = list(executor.map(create_one, range(12)))
+
+        assert len(set(created)) == 12
+        assert set(registry.ids()) == set(created)
+        assert len(list(settings.households_dir.glob("*.sqlite3"))) == 12
+    finally:
+        registry.close()
+
+
+def test_ids_keep_list_order(settings, monkeypatch):
+    household_ids = iter(["fedcba9876543210", "0123456789abcdef"])
+    monkeypatch.setattr(
+        registry_module.secrets,
+        "token_hex",
+        lambda _size: next(household_ids),
+    )
+    registry = HouseholdRegistry(settings)
+    try:
+        first = registry.create("First household")
+        second = registry.create("Second household")
+
+        assert registry.ids() == [first, second]
     finally:
         registry.close()
 
@@ -271,6 +361,86 @@ def test_cached_open_rechecks_file_identity(settings):
         with ThreadPoolExecutor(max_workers=1) as executor:
             with pytest.raises(HouseholdUnavailable):
                 executor.submit(read_from_first).result(timeout=1)
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("file_state", ["empty", "another-household", "revision-0008"])
+def test_refused_open_leaves_file_unchanged(settings, file_state):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Listed household")
+    path = settings.households_dir / f"{household_id}.sqlite3"
+
+    if file_state == "empty":
+        path.write_bytes(b"")
+    elif file_state == "another-household":
+        other_id = registry.create("Other household")
+        shutil.copyfile(settings.households_dir / f"{other_id}.sqlite3", path)
+    else:
+        legacy_path = settings.data_dir / "legacy-0008.sqlite3"
+        engine = make_engine(legacy_path)
+        try:
+            with engine.begin() as conn:
+                cfg = alembic_config()
+                cfg.attributes["connection"] = conn
+                command.upgrade(cfg, "0008")
+        finally:
+            engine.dispose()
+        shutil.copyfile(legacy_path, path)
+
+    before = hashlib.sha256(path.read_bytes()).digest()
+    try:
+        with pytest.raises(HouseholdUnavailable):
+            registry.open(household_id)
+        assert hashlib.sha256(path.read_bytes()).digest() == before
+    finally:
+        registry.close()
+
+
+def test_open_notices_missing_file(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    path = settings.households_dir / f"{household_id}.sqlite3"
+    aside = settings.data_dir / "household.sqlite3.aside"
+    opened = registry.open(household_id)
+    path.rename(aside)
+    try:
+        with pytest.raises(HouseholdUnavailable):
+            registry.open(household_id)
+        with pytest.raises(HouseholdUnavailable):
+            with opened.writing():
+                pass
+
+        aside.rename(path)
+        reopened = registry.open(household_id)
+        assert reopened is not opened
+        assert _row(reopened).uid == household_id
+    finally:
+        if not path.exists() and aside.exists():
+            aside.rename(path)
+        registry.close()
+
+
+def test_open_reopens_replaced_file(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Original household")
+    path = settings.households_dir / f"{household_id}.sqlite3"
+    older = settings.data_dir / "older-household.sqlite3"
+    opened = registry.open(household_id)
+    shutil.copyfile(path, older)
+    with opened.factory() as session:
+        session.get(Household, 1).name = "New value"
+        session.commit()
+    os.replace(older, path)
+
+    try:
+        reopened = registry.open(household_id)
+
+        assert reopened is not opened
+        assert _row(reopened).name == "Original household"
+        with pytest.raises(HouseholdUnavailable):
+            with opened.writing():
+                pass
     finally:
         registry.close()
 
@@ -442,6 +612,55 @@ def test_close_waits_for_writer(settings):
     finally:
         release.set()
         registry.close()
+
+
+def test_close_does_not_deadlock_writer_that_opens(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    first_id = registry.create("First household")
+    second_id = registry.create("Second household")
+    opened = registry.open(first_id)
+    holding = threading.Event()
+    release = threading.Event()
+    close_waiting = threading.Event()
+    errors = []
+
+    original_writing = opened.writing
+
+    def writer():
+        try:
+            with original_writing():
+                holding.set()
+                assert release.wait(2)
+                with pytest.raises(HouseholdUnavailable):
+                    registry.open(second_id)
+        except BaseException as error:
+            errors.append(error)
+
+    writer_thread = threading.Thread(target=writer, daemon=True)
+    writer_thread.start()
+    assert holding.wait(1)
+
+    @contextmanager
+    def observe_close_wait(timeout=None):
+        close_waiting.set()
+        with original_writing(timeout=timeout):
+            yield
+
+    monkeypatch.setattr(opened, "writing", observe_close_wait)
+    close_thread = threading.Thread(target=registry.close, daemon=True)
+    close_thread.start()
+    try:
+        assert close_waiting.wait(1)
+        release.set()
+        writer_thread.join(2)
+        close_thread.join(2)
+
+        assert errors == []
+        assert not writer_thread.is_alive()
+        assert not close_thread.is_alive()
+    finally:
+        release.set()
+    registry.close()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
