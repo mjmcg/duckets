@@ -162,7 +162,8 @@ Data steward (below).
 - **May:** develop the brand, artwork and user experience, and own the design record in the
   Notebook's `Duckets/design/` folder: decisions, mockups, tokens, specifications and approved
   assets. Write standalone prototypes (HTML, CSS, JavaScript, SVG) outside this repo, with large
-  working files under `~/Code/Artifacts/Duckets/design/`. Work outside a wave without a brief.
+  working files under `~/Code/Artifacts/Duckets/design/` and build environments (`node_modules`)
+  in `~/Code/Local/Duckets/`, never on the share. Work outside a wave without a brief.
   Check out this repo read-only (see "Worktrees") and run the app with the demo household to
   compare built screens with approved designs; report discrepancies (formal review stays with
   the Reviewer).
