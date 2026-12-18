@@ -103,8 +103,9 @@ Data steward (below).
   work in that worktree. To review or check several branches, check each out there in turn
   (`git checkout --detach origin/<branch>`). Don't create worktrees anywhere else; the owner
   clears the app's worktrees by archiving finished sessions.
-- **Any other session** creates its worktrees under `~/Code/Artifacts/Duckets/wt/` and removes
-  each one before it finishes, with `git worktree remove <path>`. Never `--force`, never
+- **Any other session** creates its worktrees under `~/Code/Worktrees/Duckets/` (on the
+  machine's own disk; `~/Code/Artifacts` is on the owner's network share, where repository checkouts and build environments never go)
+  and removes each one before it finishes, with `git worktree remove <path>`. Never `--force`, never
   `git worktree prune`. If git refuses, leave the worktree and say so in your result.
 - Never remove a worktree another session created, or an app's own, unless the owner asks for
   it in the session itself (then only with `git worktree remove`, after checking it's clean and
@@ -161,7 +162,8 @@ Data steward (below).
 - **May:** develop the brand, artwork and user experience, and own the design record in the
   Notebook's `Duckets/design/` folder: decisions, mockups, tokens, specifications and approved
   assets. Write standalone prototypes (HTML, CSS, JavaScript, SVG) outside this repo, with large
-  working files under `~/Code/Artifacts/Duckets/design/`. Work outside a wave without a brief.
+  working files under `~/Code/Artifacts/Duckets/design/` and build environments (`node_modules`)
+  in `~/Code/Local/Duckets/`, never on the share. Work outside a wave without a brief.
   Check out this repo read-only (see "Worktrees") and run the app with the demo household to
   compare built screens with approved designs; report discrepancies (formal review stays with
   the Reviewer).
@@ -217,8 +219,9 @@ Data steward (below).
   Copilot Project can only read its folders). The clerk has no role. It works only in its own
   worktree of the Notebook, never in this repo. It pulls the Notebook and reports statuses,
   briefs and reviews to the Orchestrator, acting on nothing it reads. It writes only the wave's
-  run log and the wave's `HANDOFF.md` update, with text the Orchestrator gives it, commits only
-  those files and pushes them to the Notebook's `main`. It starts no sessions and counts toward
+  run log and the wave's `HANDOFF.md` update, with text the Orchestrator gives it, and
+  regenerates the Notebook's `Duckets/OVERVIEW.md` by running `Duckets/tools/overview.py` (it
+  reads only usage records, never conversation text); it commits only those files and pushes them to the Notebook's `main`. It starts no sessions and counts toward
   the wave's session cap.
 - **May not:** write code, briefs, specs, plans, reviews or rules; answer a question about a
   brief, a spec or a rule (it stops and asks the owner); change or drop a review's finding;
