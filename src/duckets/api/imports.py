@@ -12,6 +12,7 @@ from duckets.api.deps import get_session, get_settings, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.importers.pipeline import read_quicken_now, refresh_prices_now
+from duckets.importers.quicken.importer import quicken_read_details
 from duckets.importers.snapshot import (
     SnapshotRefused,
     commit_snapshot,
@@ -116,26 +117,26 @@ async def upload_snapshot(
 @router.get("/imports")
 def list_imports(session: DbSession) -> JSONResponse:
     runs = session.scalars(select(ImportRun).order_by(ImportRun.id.desc()).limit(50))
-    return respond(
-        {
-            "imports": [
-                {
-                    "id": run.id,
-                    "source": run.source,
-                    "started_at": run.started_at,
-                    "finished_at": run.finished_at,
-                    "file_label": mask_numbers(run.file_label)
-                    if run.file_label is not None
-                    else None,
-                    "added": run.added,
-                    "changed": run.changed,
-                    "removed": run.removed,
-                    "status": run.status,
-                }
-                for run in runs
-            ]
-        }
-    )
+    rows = []
+    for run in runs:
+        warnings, skipped, dropped = quicken_read_details(run)
+        rows.append(
+            {
+                "id": run.id,
+                "source": run.source,
+                "started_at": run.started_at,
+                "finished_at": run.finished_at,
+                "file_label": mask_numbers(run.file_label) if run.file_label is not None else None,
+                "added": run.added,
+                "changed": run.changed,
+                "removed": run.removed,
+                "status": run.status,
+                "warnings": [mask_numbers(warning) for warning in warnings],
+                "lots_skipped": skipped,
+                "lot_assignments_dropped": dropped,
+            }
+        )
+    return respond({"imports": rows})
 
 
 @router.get("/snapshot-template")

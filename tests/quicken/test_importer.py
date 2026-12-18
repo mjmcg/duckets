@@ -9,9 +9,10 @@ from decimal import Decimal, localcontext
 from pathlib import Path
 
 import pytest
-from sqlalchemy import String, event, inspect, select, text
+from sqlalchemy import String, delete, event, inspect, select, text
 from sqlalchemy.orm import Session
 
+from duckets.db import make_engine, migrate, session_factory
 from duckets.importers.quicken import importer
 from duckets.importers.quicken.reader import QuickenData, open_readonly, read_quicken, snapshot_copy
 from duckets.models.household import Account, AccountSource, Bucket, Institution
@@ -25,6 +26,7 @@ from duckets.models.portfolio import (
     Price,
     Security,
 )
+from duckets.portfolio.runner import run_engine
 from tests.quicken.synth import (
     SAccount,
     SLot,
@@ -313,6 +315,75 @@ def test_transfer_pair_clears_when_both_legs_remain(session, tmp_path):
     assert (pair["out"].transfer_pair_id, pair["in"].transfer_pair_id) == (None, None)
 
 
+def test_changed_transfer_link_counts_as_changed(session, tmp_path):
+    out2 = replace(_OUT, guid="out2", transfer="in2")
+    in2 = replace(_IN, guid="in2", transfer="out2")
+    spec = replace(_BUNDLE, transactions=(*_BUNDLE.transactions, out2, in2))
+    _summary(_import(session, tmp_path / "first", spec))
+    swapped = replace(
+        spec,
+        transactions=(
+            *_BUNDLE.transactions[:-2],
+            replace(_OUT, transfer="in2"),
+            replace(_IN, transfer="out2"),
+            replace(out2, transfer="in"),
+            replace(in2, transfer="out"),
+        ),
+    )
+    run = _import(session, tmp_path / "second", swapped)
+    assert _summary(run)["activities"]["changed"] == 4
+    assert run.changed == 4
+    pair = _by_ref(session, Activity)
+    assert (pair["out"].transfer_pair_id, pair["in"].transfer_pair_id) == (
+        pair["in2"].id,
+        pair["out2"].id,
+    )
+    assert (pair["out2"].transfer_pair_id, pair["in2"].transfer_pair_id) == (
+        pair["in"].id,
+        pair["out"].id,
+    )
+
+
+def test_transfer_link_cleared_by_undated_counterpart_counts_as_changed(session, tmp_path):
+    _summary(_import(session, tmp_path / "first"))
+    run = _import(
+        session,
+        tmp_path / "second",
+        edit_sql="UPDATE ZTRANSACTION SET ZENTEREDDATE = NULL WHERE ZGUID = 'in'",
+    )
+    assert _summary(run)["activities"] == {"added": 0, "changed": 1, "removed": 1}
+    assert (run.changed, run.removed) == (1, 1)
+    assert _by_ref(session, Activity)["out"].transfer_pair_id is None
+
+
+def test_added_transaction_with_link_is_not_changed(session, tmp_path):
+    _summary(_import(session, tmp_path / "first"))
+    out2 = replace(_OUT, guid="out2", transfer="in2")
+    in2 = replace(_IN, guid="in2", transfer="out2")
+    spec = replace(_BUNDLE, transactions=(*_BUNDLE.transactions, out2, in2))
+    run = _import(session, tmp_path / "second", spec)
+    assert _summary(run)["activities"] == {"added": 2, "changed": 0, "removed": 0}
+    assert (run.added, run.changed) == (2, 0)
+    pair = _by_ref(session, Activity)
+    assert (pair["out2"].transfer_pair_id, pair["in2"].transfer_pair_id) == (
+        pair["in2"].id,
+        pair["out2"].id,
+    )
+
+
+def test_new_transfer_partner_and_row_change_count_once(session, tmp_path):
+    spec = replace(_BUNDLE, transactions=(*_BUNDLE.transactions[:-2], replace(_OUT, transfer=None)))
+    _summary(_import(session, tmp_path / "first", spec))
+    run = _import(session, tmp_path / "second")
+    assert _summary(run)["activities"] == {"added": 1, "changed": 1, "removed": 0}
+    assert (run.added, run.changed) == (1, 1)
+    pair = _by_ref(session, Activity)
+    assert (pair["out"].transfer_pair_id, pair["in"].transfer_pair_id) == (
+        pair["in"].id,
+        pair["out"].id,
+    )
+
+
 def _with_two_purchases() -> SynthQuicken:
     return replace(
         _BUNDLE,
@@ -334,6 +405,18 @@ def _assignment_units(session):
     }
 
 
+def _sale_assignment_order(session):
+    activities = {row.id: ref for ref, row in _by_ref(session, Activity).items()}
+    return [
+        (activities[row.lot_activity_id], row.quantity)
+        for row in session.scalars(
+            select(LotAssignment)
+            .where(LotAssignment.activity_id == _by_ref(session, Activity)["sell"].id)
+            .order_by(LotAssignment.id)
+        )
+    ]
+
+
 def test_lot_assignments_follow_drafts(session, tmp_path):
     spec = _with_two_purchases()
     _summary(_import(session, tmp_path / "first", spec))
@@ -345,6 +428,120 @@ def test_lot_assignments_follow_drafts(session, tmp_path):
     updated = replace(spec, lot_assignments=(replace(spec.lot_assignments[0], units=4),))
     _summary(_import(session, tmp_path / "second", updated))
     assert _assignment_units(session) == {activities["buy"].id: Decimal(4)}
+
+
+def test_reread_after_reordered_lot_assignments_matches_fresh_read(session, settings, tmp_path):
+    buy = replace(_BUY, amount=-80, units=8)
+    second = replace(_BUY, guid="second-buy", amount=-480, units=16)
+    sell = replace(_SELL, day=date(2025, 1, 3), amount=160)
+    first = SLotAssignment("first", "buy", "sell", 4)
+    last = SLotAssignment("last", "second-buy", "sell", 4)
+    spec = replace(
+        _BUNDLE,
+        accounts=(_ACCOUNT,),
+        securities=(_STOCK,),
+        positions=(_POS,),
+        transactions=(buy, second, sell),
+        lots=(),
+        lot_assignments=(first, last),
+        quotes=(),
+    )
+    reordered = replace(spec, lot_assignments=(last, first))
+
+    def engine_lots(db, run):
+        account = _by_ref(db, Account)["acct"]
+        account.cost_basis_method = "specific"
+        db.execute(delete(PositionMethod).where(PositionMethod.account_id == account.id))
+        db.flush()
+        result = run_engine(db, date(2025, 1, 4), "UTC", run)
+        assert result.status == "ok", result.summary
+        activities = {row.id: ref for ref, row in _by_ref(db, Activity).items()}
+        return {
+            activities[int(row.source_ref.rsplit("act", 1)[1])]: (
+                row.quantity,
+                row.open_quantity,
+                row.cost_basis,
+            )
+            for row in db.scalars(select(Lot).where(Lot.origin == "engine").order_by(Lot.id))
+        }
+
+    initial = _import(session, tmp_path / "initial", spec)
+    _summary(initial)
+    assert _sale_assignment_order(session) == [("buy", Decimal(4)), ("second-buy", Decimal(4))]
+    initial_lots = engine_lots(session, initial)
+    assert initial_lots == {
+        "buy": (Decimal(8), Decimal(4), Decimal(40)),
+        "second-buy": (Decimal(16), Decimal(16), Decimal(480)),
+    }
+    assert sum(lot[2] for lot in initial_lots.values()) == Decimal(520)
+
+    reread = _import(session, tmp_path / "reread", reordered)
+    _summary(reread)
+    reread_order = _sale_assignment_order(session)
+    reread_lots = engine_lots(session, reread)
+    fresh_engine = make_engine(settings.model_copy(update={"data_dir": tmp_path / "fresh-db"}))
+    try:
+        migrate(fresh_engine)
+        with session_factory(fresh_engine)() as fresh:
+            fresh_run = _import(fresh, tmp_path / "fresh", reordered)
+            _summary(fresh_run)
+            fresh_order = _sale_assignment_order(fresh)
+            fresh_lots = engine_lots(fresh, fresh_run)
+    finally:
+        fresh_engine.dispose()
+
+    assert fresh_order == [("second-buy", Decimal(4)), ("buy", Decimal(4))]
+    assert fresh_lots == {
+        "buy": (Decimal(8), Decimal(8), Decimal(80)),
+        "second-buy": (Decimal(16), Decimal(12), Decimal(360)),
+    }
+    assert sum(lot[2] for lot in fresh_lots.values()) == Decimal(440)
+    assert (reread_order, reread_lots) == (fresh_order, fresh_lots)
+    assert _summary(reread)["activities"]["changed"] == 1
+    assert reread.changed == 1
+
+
+def test_reread_with_same_assignments_keeps_rows(session, engine, tmp_path):
+    spec = _with_two_purchases()
+    _summary(_import(session, tmp_path / "first", spec))
+    sale = _by_ref(session, Activity)["sell"]
+    assignment = session.scalars(
+        select(LotAssignment).filter_by(activity_id=sale.id).order_by(LotAssignment.id)
+    ).first()
+    assignment.quantity = Decimal("2.0")
+    session.flush()
+    session.expire_all()
+    deletes = []
+
+    def record_delete(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("DELETE FROM LOT_ASSIGNMENT"):
+            deletes.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record_delete)
+    try:
+        run = _import(session, tmp_path / "second", spec)
+    finally:
+        event.remove(engine, "before_cursor_execute", record_delete)
+
+    assert _summary(run)["activities"]["changed"] == 0
+    assert run.changed == 0
+    assert deletes == []
+
+
+def test_repeated_purchase_assignments_keep_first_position(session, tmp_path):
+    spec = replace(
+        _with_two_purchases(),
+        lot_assignments=(
+            SLotAssignment("first", "buy", "sell", 1),
+            SLotAssignment("second", "second-buy", "sell", 2),
+            SLotAssignment("last", "buy", "sell", 3),
+        ),
+    )
+    _summary(_import(session, tmp_path / "first", spec))
+    assert _sale_assignment_order(session) == [("buy", Decimal(4)), ("second-buy", Decimal(2))]
+    run = _import(session, tmp_path / "second", spec)
+    assert _summary(run)["activities"]["changed"] == 0
+    assert _sale_assignment_order(session) == [("buy", Decimal(4)), ("second-buy", Decimal(2))]
 
 
 def test_assignments_for_the_same_sale_and_purchase_are_summed(session, tmp_path):
@@ -365,7 +562,7 @@ def test_deleted_activity_with_assignments_is_removed(session, tmp_path):
     updated = replace(spec, transactions=(replace(_BUY, deleted=True), *spec.transactions[1:]))
     run = _import(session, tmp_path / "second", updated)
     summary = _summary(run)
-    assert summary["activities"] == {"added": 0, "changed": 0, "removed": 1}
+    assert summary["activities"] == {"added": 0, "changed": 1, "removed": 1}
     activities = _by_ref(session, Activity)
     assert "buy" not in activities
     assert _assignment_units(session) == {activities["second-buy"].id: Decimal(2)}
