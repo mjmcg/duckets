@@ -9,9 +9,10 @@ from decimal import Decimal, localcontext
 from pathlib import Path
 
 import pytest
-from sqlalchemy import String, event, inspect, select, text
+from sqlalchemy import String, delete, event, inspect, select, text
 from sqlalchemy.orm import Session
 
+from duckets.db import make_engine, migrate, session_factory
 from duckets.importers.quicken import importer
 from duckets.importers.quicken.reader import QuickenData, open_readonly, read_quicken, snapshot_copy
 from duckets.models.household import Account, AccountSource, Bucket, Institution
@@ -25,6 +26,8 @@ from duckets.models.portfolio import (
     Price,
     Security,
 )
+from duckets.portfolio.runner import run_engine
+from duckets.settings import Settings
 from tests.quicken.synth import (
     SAccount,
     SLot,
@@ -365,7 +368,7 @@ def test_deleted_activity_with_assignments_is_removed(session, tmp_path):
     updated = replace(spec, transactions=(replace(_BUY, deleted=True), *spec.transactions[1:]))
     run = _import(session, tmp_path / "second", updated)
     summary = _summary(run)
-    assert summary["activities"] == {"added": 0, "changed": 0, "removed": 1}
+    assert summary["activities"] == {"added": 0, "changed": 1, "removed": 1}
     activities = _by_ref(session, Activity)
     assert "buy" not in activities
     assert _assignment_units(session) == {activities["second-buy"].id: Decimal(2)}
@@ -418,6 +421,145 @@ def test_removal_clears_inbound_links_and_assignments_on_stale_activities(sessio
     assert session.execute(
         select(LotAssignment.activity_id, LotAssignment.lot_activity_id)
     ).all() == [(manual.id, activities["buy-two"].id)]
+
+
+def _over_assigned(order: tuple[str, ...]) -> SynthQuicken:
+    """A 4-share sale assigned 3 + 3 shares to two purchases at different prices."""
+    return replace(
+        _BUNDLE,
+        transactions=(*_BUNDLE.transactions, replace(_BUY, guid="second-buy", amount=-50)),
+        lot_assignments=tuple(SLotAssignment(f"assign-{ref}", ref, "sell", 3) for ref in order),
+    )
+
+
+def _sale_assignments(session) -> list[tuple[str, Decimal]]:
+    activities = _by_ref(session, Activity)
+    refs = {row.id: ref for ref, row in activities.items()}
+    return [
+        (refs[row.lot_activity_id], row.quantity)
+        for row in session.scalars(
+            select(LotAssignment)
+            .filter_by(activity_id=activities["sell"].id)
+            .order_by(LotAssignment.id)
+        )
+    ]
+
+
+def _engine_lots(session) -> list[tuple[date, Decimal, Decimal, Decimal]]:
+    for account in session.scalars(select(Account).filter_by(source="quicken")):
+        account.cost_basis_method = "specific"
+    session.execute(delete(PositionMethod))
+    session.flush()
+    run_engine(session, date(2025, 1, 3), "UTC")
+    return sorted(
+        (lot.acquired, lot.quantity, lot.cost_basis, lot.open_quantity)
+        for lot in session.scalars(select(Lot).filter_by(origin="engine"))
+    )
+
+
+def test_reread_after_reordered_lot_assignments_matches_fresh_read(session, tmp_path):
+    _summary(_import(session, tmp_path / "first", _over_assigned(("buy", "second-buy"))))
+    assert _sale_assignments(session) == [("buy", Decimal(3)), ("second-buy", Decimal(3))]
+    reordered = _over_assigned(("second-buy", "buy"))
+    _summary(_import(session, tmp_path / "second", reordered))
+
+    settings = Settings(
+        data_dir=tmp_path / "fresh",
+        quicken_path=None,
+        denylist=tmp_path / "fresh-denylist.txt",
+        prices_enabled=False,
+    )
+    fresh_engine = make_engine(settings)
+    try:
+        migrate(fresh_engine)
+        with session_factory(fresh_engine)() as fresh:
+            _summary(_import(fresh, tmp_path / "third", reordered))
+            fresh_order = _sale_assignments(fresh)
+            fresh_lots = _engine_lots(fresh)
+    finally:
+        fresh_engine.dispose()
+
+    assert fresh_order == [("second-buy", Decimal(3)), ("buy", Decimal(3))]
+    assert _engine_lots(session) == fresh_lots
+    assert _sale_assignments(session) == fresh_order
+
+
+def test_reread_with_same_assignments_keeps_rows(session, engine, tmp_path):
+    spec = _over_assigned(("second-buy", "buy"))
+    _summary(_import(session, tmp_path / "first", spec))
+    before = list(session.execute(select(LotAssignment.id, LotAssignment.lot_activity_id)))
+    deletes = []
+
+    def record(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("DELETE FROM LOT_ASSIGNMENT"):
+            deletes.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        run = _import(session, tmp_path / "second", spec)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert _summary(run)["activities"] == {"added": 0, "changed": 0, "removed": 0}
+    assert run.changed == 0
+    assert deletes == []
+    assert list(session.execute(select(LotAssignment.id, LotAssignment.lot_activity_id))) == before
+
+
+def _transfer_pairs(*, swapped: bool = False) -> SynthQuicken:
+    """Two same-amount transfer pairs, optionally with the incoming legs swapped."""
+    partners = ("in-2", "in-1") if swapped else ("in-1", "in-2")
+    return replace(
+        _BUNDLE,
+        transactions=(
+            *_BUNDLE.transactions[:-2],
+            replace(_OUT, guid="out-1", transfer=partners[0]),
+            replace(_OUT, guid="out-2", transfer=partners[1]),
+            replace(_IN, guid="in-1", transfer="out-2" if swapped else "out-1"),
+            replace(_IN, guid="in-2", transfer="out-1" if swapped else "out-2"),
+        ),
+    )
+
+
+def test_changed_transfer_link_counts_as_changed(session, tmp_path):
+    _summary(_import(session, tmp_path / "first", _transfer_pairs()))
+    run = _import(session, tmp_path / "second", _transfer_pairs(swapped=True))
+    assert _summary(run)["activities"] == {"added": 0, "changed": 4, "removed": 0}
+    assert run.changed == 4
+    pair = _by_ref(session, Activity)
+    assert pair["out-1"].transfer_pair_id == pair["in-2"].id
+    assert pair["in-2"].transfer_pair_id == pair["out-1"].id
+
+
+def test_cleared_transfer_link_counts_as_changed(session, tmp_path):
+    first = _transfer_pairs()
+    _summary(_import(session, tmp_path / "first", first))
+    run = _import(
+        session,
+        tmp_path / "second",
+        first,
+        edit_sql="UPDATE ZTRANSACTION SET ZENTEREDDATE = NULL WHERE ZGUID = 'in-1'",
+    )
+    summary = _summary(run)
+    assert summary["activities"] == {"added": 0, "changed": 1, "removed": 1}
+    assert run.changed == 1
+    assert _by_ref(session, Activity)["out-1"].transfer_pair_id is None
+
+
+def test_added_transaction_with_link_is_not_changed(session, tmp_path):
+    _summary(_import(session, tmp_path / "first"))
+    spec = replace(
+        _BUNDLE,
+        transactions=(
+            *_BUNDLE.transactions,
+            replace(_OUT, guid="out-2", transfer="in-2"),
+            replace(_IN, guid="in-2", transfer="out-2"),
+        ),
+    )
+    run = _import(session, tmp_path / "second", spec)
+    assert _summary(run)["activities"] == {"added": 2, "changed": 0, "removed": 0}
+    assert (run.added, run.changed) == (2, 0)
+    pair = _by_ref(session, Activity)
+    assert pair["out-2"].transfer_pair_id == pair["in-2"].id
 
 
 def _holdings(session, day):

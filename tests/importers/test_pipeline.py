@@ -1,6 +1,9 @@
 """The whole Quicken read, end to end, on synthetic bundles."""
 
+import sqlite3
 import tempfile
+from contextlib import closing
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -28,6 +31,7 @@ from duckets.prices.provider import Quote
 from tests.quicken.synth import (
     SAccount,
     SLot,
+    SLotAssignment,
     SPosition,
     SQuote,
     SSecurity,
@@ -237,6 +241,56 @@ def test_failed_engine_run_stores_no_error_text(configured, factory, monkeypatch
     shown = result.message + "".join(summary_lines(factory, result))
     for secret in ("Zanzibar", "987654", "marmoset"):
         assert secret not in shown
+
+
+def _undated_purchase_bundle(tmp_path) -> Path:
+    spec = replace(_BUNDLE, lot_assignments=(SLotAssignment("assign", "buy", "sell", 4),))
+    path = build_quicken(tmp_path / "undated", spec)
+    with closing(sqlite3.connect(path / "data")) as connection, connection:
+        connection.execute("UPDATE ZTRANSACTION SET ZENTEREDDATE = NULL WHERE ZGUID = 'buy'")
+    return path
+
+
+def test_summary_lines_show_warnings_and_counts(settings, factory, tmp_path):
+    settings.denylist.write_text("", encoding="utf-8")
+    configured = settings.model_copy(update={"quicken_path": _undated_purchase_bundle(tmp_path)})
+
+    result = read_quicken_now(configured, factory, today=TODAY)
+
+    lines = summary_lines(factory, result)
+    assert lines[0] == result.message
+    assert lines[-2:] == [
+        "warning: transactions without a date skipped (1)",
+        "lot assignments dropped: 1",
+    ]
+    assert not any(line.startswith("lots skipped") for line in lines)
+
+
+def test_summary_lines_show_warnings_when_the_engine_did_not_run(
+    settings, factory, tmp_path, monkeypatch
+):
+    def boom(facts):
+        raise EngineError("synthetic")
+
+    monkeypatch.setattr(runner.engine, "run", boom)
+    settings.denylist.write_text("", encoding="utf-8")
+    configured = settings.model_copy(update={"quicken_path": _undated_purchase_bundle(tmp_path)})
+
+    result = read_quicken_now(configured, factory, today=TODAY)
+
+    assert summary_lines(factory, result)[-2:] == [
+        "warning: transactions without a date skipped (1)",
+        "lot assignments dropped: 1",
+    ]
+
+
+def test_summary_lines_have_no_extra_lines_without_an_import_run(settings, factory, tmp_path):
+    configured = settings.model_copy(update={"quicken_path": tmp_path / "missing"})
+
+    result = read_quicken_now(configured, factory, today=TODAY)
+
+    assert result.import_run_id is None
+    assert summary_lines(factory, result) == [result.message]
 
 
 def test_unexpected_error_commits_nothing(configured, factory, monkeypatch):

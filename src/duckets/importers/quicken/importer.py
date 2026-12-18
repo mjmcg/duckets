@@ -67,6 +67,34 @@ class _Summary:
     warnings: list[str] = field(default_factory=list)
 
 
+def _count(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def read_notes(run: ImportRun) -> tuple[list[str], int, int]:
+    """The warnings, skipped lots and dropped lot assignments a Quicken read stored.
+
+    Any other run (a snapshot, a failed read, text that isn't a read's summary) has none.
+    """
+    if run.source != _SOURCE or run.status != "ok" or run.summary is None:
+        return [], 0, 0
+    try:
+        summary = json.loads(run.summary)
+    except (ValueError, RecursionError):
+        return [], 0, 0
+    if not isinstance(summary, dict):
+        return [], 0, 0
+    warnings = summary.get("warnings")
+    lots = summary.get("lots")
+    return (
+        warnings
+        if isinstance(warnings, list) and all(isinstance(text, str) for text in warnings)
+        else [],
+        _count(lots.get("skipped")) if isinstance(lots, dict) else 0,
+        _count(summary.get("lot_assignments_dropped")),
+    )
+
+
 def _by_ref[T: Provenance](session: Session, model: type[T]) -> dict[str | None, T]:
     return {
         row.source_ref: row for row in session.scalars(select(model).where(model.source == _SOURCE))
@@ -370,8 +398,7 @@ def _activities(
     account_ids: dict[str | None, int],
     security_ids: dict[str | None, int],
     category_ids: dict[str, int],
-    counts: _Removals,
-) -> tuple[dict[str, Activity], list[Activity]]:
+) -> tuple[dict[str, Activity], list[Activity], set[str], set[str]]:
     existing = _by_ref(session, Activity)
     activities = {}
     added: set[str] = set()
@@ -404,31 +431,35 @@ def _activities(
         activities[draft.guid] = row
     session.flush()
     changed.update(_activity_metadata(session, drafts, activities, category_ids))
-    counts.added += len(added)
-    counts.changed += len(changed - added)
-    return activities, list(existing.values())
+    return activities, list(existing.values()), added, changed
 
 
 def _activity_links(
     session: Session,
     drafts: list[mapping.ActivityDraft],
     activities: dict[str, Activity],
-) -> int:
-    assignments: dict[int, dict[int, LotAssignment]] = defaultdict(dict)
+) -> tuple[int, set[str]]:
+    stored: dict[int, list[LotAssignment]] = defaultdict(list)
     for row in session.scalars(
         select(LotAssignment)
         .join(Activity, Activity.id == LotAssignment.activity_id)
         .where(Activity.source == _SOURCE)
+        .order_by(LotAssignment.id)
     ):
-        assignments[row.activity_id][row.lot_activity_id] = row
+        stored[row.activity_id].append(row)
     dropped = 0
+    changed: set[str] = set()
     for draft in drafts:
         row = activities[draft.guid]
         partner = (
             activities.get(draft.transfer_partner) if draft.transfer_partner is not None else None
         )
-        row.transfer_pair_id = partner.id if partner is not None else None
-        existing = assignments.get(row.id, {})
+        pair_id = partner.id if partner is not None else None
+        if row.transfer_pair_id != pair_id:
+            row.transfer_pair_id = pair_id
+            changed.add(draft.guid)
+
+        # Repeated purchases merge at the first one's place; the cost basis follows this order.
         quantities: dict[int, Decimal] = defaultdict(lambda: _ZERO)
         for guid, units in draft.lot_assignments:
             purchase = activities.get(guid)
@@ -436,17 +467,15 @@ def _activity_links(
                 dropped += 1
             else:
                 quantities[purchase.id] = _add_exact(quantities[purchase.id], units)
-        for purchase_id, units in quantities.items():
-            assignment = existing.pop(purchase_id, None)
-            if assignment is None:
-                session.add(
-                    LotAssignment(activity_id=row.id, lot_activity_id=purchase_id, quantity=units)
-                )
-            else:
-                assignment.quantity = units
-        for assignment in existing.values():
-            session.delete(assignment)
-    return dropped
+        wanted = list(quantities.items())
+        if wanted != [(item.lot_activity_id, item.quantity) for item in stored.get(row.id, [])]:
+            session.execute(delete(LotAssignment).where(LotAssignment.activity_id == row.id))
+            session.add_all(
+                LotAssignment(activity_id=row.id, lot_activity_id=purchase_id, quantity=units)
+                for purchase_id, units in wanted
+            )
+            changed.add(draft.guid)
+    return dropped, changed
 
 
 def _lots(
@@ -556,10 +585,12 @@ def _store(session: Session, data: QuickenData, read_at: datetime, summary: _Sum
 
     drafts, summary.warnings = mapping.map_transactions(data)
     category_ids = _categories(session, data)
-    activities, removed_activities = _activities(
-        session, drafts, account_ids, security_ids, category_ids, summary.activities
+    activities, removed_activities, added, changed = _activities(
+        session, drafts, account_ids, security_ids, category_ids
     )
-    summary.lot_assignments_dropped = _activity_links(session, drafts, activities)
+    summary.lot_assignments_dropped, linked = _activity_links(session, drafts, activities)
+    summary.activities.added = len(added)
+    summary.activities.changed = len((changed | linked) - added)
     positions = {
         position.pk: (accounts[position.account_pk].id, securities[position.security_pk].id)
         for position in data.positions

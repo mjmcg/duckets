@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from duckets.importers.quicken.importer import import_quicken
+from duckets.importers.quicken.importer import import_quicken, read_notes
 from duckets.importers.quicken.reader import (
     QuickenError,
     QuickenNotFound,
@@ -27,6 +27,7 @@ from duckets.importers.quicken.reader import (
     read_quicken,
     snapshot_copy,
 )
+from duckets.models.portfolio import ImportRun
 from duckets.models.results import EngineDiagnostic, EngineRun, ReconciliationRow
 from duckets.portfolio.numbers import reconcile
 from duckets.portfolio.runner import run_engine
@@ -35,6 +36,7 @@ from duckets.prices.registry import ProviderRegistry
 from duckets.prices.service import PriceRefresh, refresh_prices
 from duckets.prices.yahoo import YahooProvider
 from duckets.settings import Settings
+from duckets.text import mask_numbers
 
 FILE_LABEL = "Quicken file"
 MISSING_FILE = "Quicken file not found. Check DUCKETS_QUICKEN_PATH or --file."
@@ -144,25 +146,40 @@ def refresh_prices_now(
 
 def summary_lines(session_factory: sessionmaker[Session], result: ReadResult) -> list[str]:
     lines = [result.message]
-    if result.engine_run_id is None:
-        return lines
     with session_factory() as session:
-        engine_run = session.get(EngineRun, result.engine_run_id)
-        if engine_run is None:
-            return lines
-        lines.append(f"engine: {engine_run.status}")
-        statuses = Counter(
-            session.scalars(
-                select(ReconciliationRow.status).where(
-                    ReconciliationRow.engine_run_id == engine_run.id
+        engine_run = (
+            session.get(EngineRun, result.engine_run_id)
+            if result.engine_run_id is not None
+            else None
+        )
+        if engine_run is not None:
+            lines.append(f"engine: {engine_run.status}")
+            statuses = Counter(
+                session.scalars(
+                    select(ReconciliationRow.status).where(
+                        ReconciliationRow.engine_run_id == engine_run.id
+                    )
                 )
             )
-        )
-        lines.extend(f"{status}: {n}" for status, n in sorted(statuses.items()))
-        codes = Counter(
-            session.scalars(
-                select(EngineDiagnostic.code).where(EngineDiagnostic.engine_run_id == engine_run.id)
+            lines.extend(f"{status}: {n}" for status, n in sorted(statuses.items()))
+            codes = Counter(
+                session.scalars(
+                    select(EngineDiagnostic.code).where(
+                        EngineDiagnostic.engine_run_id == engine_run.id
+                    )
+                )
             )
+            lines.extend(f"{code}: {n}" for code, n in sorted(codes.items()))
+        import_run = (
+            session.get(ImportRun, result.import_run_id)
+            if result.import_run_id is not None
+            else None
         )
-        lines.extend(f"{code}: {n}" for code, n in sorted(codes.items()))
+        if import_run is not None:
+            warnings, lots_skipped, assignments_dropped = read_notes(import_run)
+            lines.extend(f"warning: {mask_numbers(warning)}" for warning in warnings)
+            if lots_skipped:
+                lines.append(f"lots skipped: {lots_skipped}")
+            if assignments_dropped:
+                lines.append(f"lot assignments dropped: {assignments_dropped}")
     return lines

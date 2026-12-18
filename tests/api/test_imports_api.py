@@ -1,5 +1,7 @@
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
@@ -12,6 +14,7 @@ from duckets.app import create_app
 from duckets.dev.demo import DEMO_TODAY
 from duckets.importers import pipeline
 from duckets.importers.pipeline import ReadResult
+from duckets.importers.quicken.importer import _Lots, _Summary
 from duckets.importers.snapshot import TEMPLATE_HEADER, SnapshotError, SnapshotFile, template_csv
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, ImportRun
@@ -258,8 +261,67 @@ def test_imports_list(api_client, api_db):
         "changed": 0,
         "removed": 0,
         "status": "ok",
+        "warnings": [],
+        "lots_skipped": 0,
+        "lot_assignments_dropped": 0,
     }
     assert "Not public" not in response.text
+
+
+def _quicken_run(id_, status, summary):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    return ImportRun(
+        id=id_,
+        source="quicken",
+        started_at=created,
+        finished_at=created,
+        file_label="Test.quicken",
+        status=status,
+        summary=summary,
+    )
+
+
+def test_imports_list_shows_quicken_warnings(api_client, api_db):
+    summary = _Summary(
+        warnings=["transactions without a date skipped (1)", "odd account 76543210"],
+        lots=_Lots(skipped=3),
+        lot_assignments_dropped=2,
+    )
+    api_db.add(_quicken_run(1, "ok", json.dumps(asdict(summary))))
+    api_db.commit()
+
+    response = api_client.get("/api/imports")
+    assert response.status_code == 200
+    row = response.json()["imports"][0]
+    assert row["warnings"] == ["transactions without a date skipped (1)", "odd account …3210"]
+    assert (row["lots_skipped"], row["lot_assignments_dropped"]) == (3, 2)
+    assert "76543210" not in response.text
+    assert "denylist_added" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("status", "summary"),
+    [
+        ("ok", None),
+        ("ok", "not json"),
+        ("ok", "[1, 2]"),
+        ("ok", "{}"),
+        ("ok", '{"warnings": "text", "lots": 5, "lot_assignments_dropped": "2"}'),
+        ("ok", '{"warnings": [1, "mixed"], "lots": {"skipped": "3"}}'),
+        ("failed", '{"error": "OSError"}'),
+        ("failed", '{"warnings": ["x"], "lots": {"skipped": 3}, "lot_assignments_dropped": 2}'),
+    ],
+)
+def test_imports_list_ignores_summaries_that_are_not_a_quicken_read(
+    api_client, api_db, status, summary
+):
+    api_db.add(_quicken_run(1, status, summary))
+    api_db.commit()
+
+    response = api_client.get("/api/imports")
+    assert response.status_code == 200
+    row = response.json()["imports"][0]
+    assert (row["warnings"], row["lots_skipped"], row["lot_assignments_dropped"]) == ([], 0, 0)
 
 
 def test_snapshot_template(api_client):
