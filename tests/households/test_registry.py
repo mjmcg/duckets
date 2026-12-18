@@ -196,6 +196,19 @@ def test_second_writer_registry_is_refused(settings):
     second.close()
 
 
+def test_writer_init_releases_owner_after_interrupt(settings, monkeypatch):
+    def interrupt(_registry):
+        raise KeyboardInterrupt("synthetic setup interrupt")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(HouseholdRegistry, "_check_households_dir", interrupt)
+        with pytest.raises(KeyboardInterrupt, match="^synthetic setup interrupt$"):
+            HouseholdRegistry(settings)
+
+    recovered = HouseholdRegistry(settings)
+    recovered.close()
+
+
 def test_reader_works_beside_a_writer(settings, monkeypatch):
     writer = HouseholdRegistry(settings)
     first_reader_handle = None
@@ -1824,6 +1837,62 @@ def test_open_refuses_database_symlink_outside_households_dir(settings, tmp_path
         registry.close()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
+@pytest.mark.parametrize("read_only", [False, True])
+def test_open_refuses_database_entry_symlink_inside_households_dir(settings, read_only):
+    writer = HouseholdRegistry(settings)
+    owner = None
+    try:
+        household_id = writer.create("Example household")
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        backup = settings.households_dir / "backup.sqlite3"
+        path.rename(backup)
+        path.symlink_to(backup.name)
+        before = _digest(backup)
+        owner = HouseholdRegistry(settings, read_only=True) if read_only else writer
+
+        with pytest.raises(HouseholdUnavailable):
+            owner.open(household_id)
+
+        assert _digest(backup) == before
+    finally:
+        if owner is not None and owner is not writer:
+            owner.close()
+        writer.close()
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_open_refuses_reparse_point_database_entry(settings, monkeypatch, read_only):
+    writer = HouseholdRegistry(settings)
+    owner = None
+    try:
+        household_id = writer.create("Example household")
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        info = path.lstat()
+        real_lstat = type(path).lstat
+
+        def reparse_lstat(value):
+            if value == path:
+                return SimpleNamespace(
+                    st_mode=info.st_mode,
+                    st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                )
+            return real_lstat(value)
+
+        monkeypatch.setattr(type(path), "lstat", reparse_lstat)
+        before = _digest(path)
+        owner = HouseholdRegistry(settings, read_only=True) if read_only else writer
+
+        with pytest.raises(HouseholdUnavailable):
+            owner.open(household_id)
+
+        assert _digest(path) == before
+    finally:
+        if owner is not None and owner is not writer:
+            owner.close()
+        writer.close()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
 def test_writer_tightens_wide_modes(settings):
     settings.data_dir.mkdir(parents=True)
@@ -1846,6 +1915,24 @@ def test_writer_tightens_wide_modes(settings):
         assert stat.S_IMODE(database.stat().st_mode) == 0o600
     finally:
         registry.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize(
+    ("initial", "expected"),
+    [
+        (0o440, 0o400),
+        (0o550, 0o500),
+    ],
+)
+def test_tighten_mode_preserves_owner_bits(tmp_path, initial, expected):
+    path = tmp_path / "made-up-mode"
+    path.touch(mode=initial)
+    path.chmod(initial)
+
+    HouseholdRegistry._tighten_mode(path)
+
+    assert stat.S_IMODE(path.stat().st_mode) == expected
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")

@@ -114,6 +114,19 @@ def test_owner_released_when_its_process_dies(settings):
         connection.close()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process lock")
+def test_owner_acquire_releases_after_post_lock_interrupt(settings, monkeypatch):
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt("synthetic post-lock interrupt")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner_module.os, "getpid", interrupt)
+        with pytest.raises(KeyboardInterrupt, match="^synthetic post-lock interrupt$"):
+            OwnerLock.acquire(settings)
+
+    OwnerLock.acquire(settings).release()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
 def test_lock_file_is_private(settings):
     lock = OwnerLock.acquire(settings)

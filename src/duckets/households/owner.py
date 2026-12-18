@@ -44,30 +44,37 @@ class OwnerLock:
         except OSError as error:
             raise _clean_os_error(error) from None
 
-        if os.name == "nt":
-            try:
-                os.lseek(descriptor, 0, os.SEEK_SET)
-            except OSError as error:
-                os.close(descriptor)
-                raise _clean_os_error(error) from None
-            try:
-                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-            except OSError as error:
-                os.close(descriptor)
-                if error.errno in _windows_lock_busy_errors():
+        lock_taken = False
+        try:
+            if os.name == "nt":
+                try:
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                except OSError as error:
+                    raise _clean_os_error(error) from None
+                lock_taken = True
+                try:
+                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                except OSError as error:
+                    if error.errno in _windows_lock_busy_errors():
+                        lock_taken = False
+                        raise DataFolderBusy() from None
+                    raise _clean_os_error(error) from None
+            else:
+                lock_taken = True
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    lock_taken = False
                     raise DataFolderBusy() from None
-                raise _clean_os_error(error) from None
-        else:
+                except OSError as error:
+                    raise _clean_os_error(error) from None
+            return cls(descriptor, os.getpid())
+        except BaseException:
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                os.close(descriptor)
-                raise DataFolderBusy() from None
-            except OSError as error:
-                os.close(descriptor)
-                raise _clean_os_error(error) from None
-
-        return cls(descriptor, os.getpid())
+                _close_acquired_descriptor(descriptor, lock_taken=lock_taken)
+            except BaseException as error:
+                logger.warning("Owner lock cleanup failed: %s", type(error).__name__)
+            raise
 
     def release(self) -> None:
         descriptor = self._descriptor
@@ -92,6 +99,26 @@ class OwnerLock:
                 error = caught
         if error is not None:
             raise error
+
+
+def _close_acquired_descriptor(descriptor: int, *, lock_taken: bool) -> None:
+    error: BaseException | None = None
+    if lock_taken:
+        try:
+            if os.name == "nt":
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        except BaseException as caught:
+            error = caught
+    try:
+        os.close(descriptor)
+    except BaseException as caught:
+        if error is None:
+            error = caught
+    if error is not None:
+        raise error
 
 
 def synced_folder(path: Path, home: Path | None = None) -> str | None:

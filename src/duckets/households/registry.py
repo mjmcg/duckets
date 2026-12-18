@@ -93,14 +93,16 @@ class HouseholdRegistry:
             try:
                 self._check_households_dir()
                 self._tighten_writer_folder_modes()
-            except HouseholdUnavailable:
-                owner.release()
-                raise
-            except OSError as error:
-                owner.release()
-                raise _clean_os_error(error) from None
-            except BaseException:
-                owner.release()
+            except BaseException as error:
+                try:
+                    owner.release()
+                except BaseException as release_error:
+                    logger.warning(
+                        "Owner lock cleanup failed: %s",
+                        type(release_error).__name__,
+                    )
+                if isinstance(error, OSError):
+                    raise _clean_os_error(error) from None
                 raise
             self._owner = owner
 
@@ -131,7 +133,7 @@ class HouseholdRegistry:
                         raise RuntimeError("household id generator failed")
                     continue
                 path = self.settings.households_dir / f"{household_id}.sqlite3"
-                self._check_database_path(path)
+                self._check_database_path(path, allow_missing=True)
                 try:
                     descriptor: int | None = os.open(
                         path,
@@ -237,7 +239,7 @@ class HouseholdRegistry:
                 logger.warning("Household unavailable: %s", type(error).__name__)
                 raise HouseholdUnavailable("Household is unavailable.") from None
             try:
-                self._tighten_mode(path, 0o600)
+                self._tighten_mode(path)
             except Exception as error:
                 logger.warning("Household unavailable: %s", type(error).__name__)
                 raise HouseholdUnavailable("Household is unavailable.") from None
@@ -487,8 +489,19 @@ class HouseholdRegistry:
         if stat.S_ISLNK(info.st_mode) or reparse_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise HouseholdUnavailable("Household is unavailable.")
 
-    def _check_database_path(self, path: Path) -> None:
+    def _check_database_path(self, path: Path, *, allow_missing: bool = False) -> None:
         self._check_households_dir()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if not allow_missing:
+                raise HouseholdUnavailable("Household is unavailable.") from None
+        else:
+            reparse_attributes = getattr(info, "st_file_attributes", 0)
+            if stat.S_ISLNK(info.st_mode) or (
+                reparse_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise HouseholdUnavailable("Household is unavailable.")
         try:
             households_dir = self.settings.households_dir.resolve()
             database = path.resolve()
@@ -500,20 +513,21 @@ class HouseholdRegistry:
     def _tighten_writer_folder_modes(self) -> None:
         if os.name == "nt":
             return
-        self._tighten_mode(self.settings.data_dir, 0o700)
-        self._tighten_mode(self.settings.households_dir, 0o700)
-        self._tighten_mode(self.settings.data_dir / "duckets.lock", 0o600)
+        self._tighten_mode(self.settings.data_dir)
+        self._tighten_mode(self.settings.households_dir)
+        self._tighten_mode(self.settings.data_dir / "duckets.lock")
 
     @staticmethod
-    def _tighten_mode(path: Path, mode: int) -> None:
+    def _tighten_mode(path: Path) -> None:
         if os.name == "nt":
             return
         try:
             current = stat.S_IMODE(path.stat().st_mode)
         except FileNotFoundError:
             return
-        if current & 0o077:
-            os.chmod(path, mode)
+        tightened = current & ~0o077
+        if tightened != current:
+            os.chmod(path, tightened)
 
     @staticmethod
     def _warn_if_wide_modes(*paths: Path) -> None:
