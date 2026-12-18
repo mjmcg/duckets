@@ -1,5 +1,7 @@
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
@@ -12,6 +14,7 @@ from duckets.app import create_app
 from duckets.dev.demo import DEMO_TODAY
 from duckets.importers import pipeline
 from duckets.importers.pipeline import ReadResult
+from duckets.importers.quicken.importer import _Summary
 from duckets.importers.snapshot import TEMPLATE_HEADER, SnapshotError, SnapshotFile, template_csv
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, ImportRun
@@ -258,8 +261,84 @@ def test_imports_list(api_client, api_db):
         "changed": 0,
         "removed": 0,
         "status": "ok",
+        "warnings": [],
+        "lots_skipped": 0,
+        "lot_assignments_dropped": 0,
     }
     assert "Not public" not in response.text
+
+
+def test_imports_list_shows_quicken_warnings(api_client, api_db):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    summary = _Summary(
+        warnings=["Transactions with 76543210 skipped (1)", "Lot had no date skipped (1)"],
+        lot_assignments_dropped=2,
+    )
+    summary.lots.skipped = 3
+    api_db.add(
+        ImportRun(
+            source="quicken",
+            started_at=created,
+            finished_at=created,
+            file_label="Quicken file",
+            status="ok",
+            summary=json.dumps(asdict(summary)),
+        )
+    )
+    api_db.commit()
+
+    response = api_client.get("/api/imports")
+
+    assert response.status_code == 200
+    row = response.json()["imports"][0]
+    assert row["warnings"] == [
+        "Transactions with …3210 skipped (1)",
+        "Lot had no date skipped (1)",
+    ]
+    assert row["lots_skipped"] == 3
+    assert row["lot_assignments_dropped"] == 2
+    assert "76543210" not in response.text
+    assert '"lots"' not in response.text
+
+
+@pytest.mark.parametrize(
+    ("source", "status", "summary"),
+    [
+        ("quicken", "ok", None),
+        ("quicken", "ok", "not json"),
+        ("quicken", "ok", "[]"),
+        ("quicken", "ok", "{}"),
+        ("quicken", "ok", '{"warnings": ["Not public"], "unused": NaN}'),
+        ("quicken", "ok", '{"unused": ' + ("9" * 5000) + "}"),
+        (
+            "quicken",
+            "ok",
+            '{"warnings": [1], "lots": {"skipped": "3"}, "lot_assignments_dropped": true}',
+        ),
+        ("quicken", "failed", '{"error": "ValueError"}'),
+        ("snapshot", "ok", json.dumps(asdict(_Summary(lot_assignments_dropped=2)))),
+    ],
+)
+def test_imports_list_defaults_unavailable_quicken_details(
+    api_client, api_db, source, status, summary
+):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    api_db.add(
+        ImportRun(
+            source=source,
+            started_at=created,
+            finished_at=created,
+            status=status,
+            summary=summary,
+        )
+    )
+    api_db.commit()
+
+    row = api_client.get("/api/imports").json()["imports"][0]
+
+    assert row["warnings"] == []
+    assert row["lots_skipped"] == 0
+    assert row["lot_assignments_dropped"] == 0
 
 
 def test_snapshot_template(api_client):

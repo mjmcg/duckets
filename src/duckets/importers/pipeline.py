@@ -143,26 +143,60 @@ def refresh_prices_now(
 
 
 def summary_lines(session_factory: sessionmaker[Session], result: ReadResult) -> list[str]:
+    from duckets.models.portfolio import ImportRun
+    from duckets.text import mask_numbers
+
+    def reject_json_constant(_value: str) -> object:
+        raise ValueError("invalid JSON constant")
+
     lines = [result.message]
-    if result.engine_run_id is None:
+    if result.import_run_id is None and result.engine_run_id is None:
         return lines
     with session_factory() as session:
-        engine_run = session.get(EngineRun, result.engine_run_id)
-        if engine_run is None:
-            return lines
-        lines.append(f"engine: {engine_run.status}")
-        statuses = Counter(
-            session.scalars(
-                select(ReconciliationRow.status).where(
-                    ReconciliationRow.engine_run_id == engine_run.id
+        if result.engine_run_id is not None:
+            engine_run = session.get(EngineRun, result.engine_run_id)
+            if engine_run is not None:
+                lines.append(f"engine: {engine_run.status}")
+                statuses = Counter(
+                    session.scalars(
+                        select(ReconciliationRow.status).where(
+                            ReconciliationRow.engine_run_id == engine_run.id
+                        )
+                    )
                 )
-            )
-        )
-        lines.extend(f"{status}: {n}" for status, n in sorted(statuses.items()))
-        codes = Counter(
-            session.scalars(
-                select(EngineDiagnostic.code).where(EngineDiagnostic.engine_run_id == engine_run.id)
-            )
-        )
-        lines.extend(f"{code}: {n}" for code, n in sorted(codes.items()))
+                lines.extend(f"{status}: {n}" for status, n in sorted(statuses.items()))
+                codes = Counter(
+                    session.scalars(
+                        select(EngineDiagnostic.code).where(
+                            EngineDiagnostic.engine_run_id == engine_run.id
+                        )
+                    )
+                )
+                lines.extend(f"{code}: {n}" for code, n in sorted(codes.items()))
+
+        if result.import_run_id is not None:
+            import_run = session.get(ImportRun, result.import_run_id)
+            if (
+                import_run is not None
+                and import_run.source == "quicken"
+                and import_run.status == "ok"
+                and import_run.summary is not None
+            ):
+                try:
+                    summary = json.loads(import_run.summary, parse_constant=reject_json_constant)
+                except (TypeError, ValueError, RecursionError):
+                    summary = None
+                if isinstance(summary, dict):
+                    warnings = summary.get("warnings")
+                    if isinstance(warnings, list) and all(
+                        isinstance(warning, str) for warning in warnings
+                    ):
+                        lines.extend(f"warning: {mask_numbers(warning)}" for warning in warnings)
+                    lots = summary.get("lots")
+                    skipped = lots.get("skipped") if isinstance(lots, dict) else None
+                    if type(skipped) is int and skipped > 0:
+                        lines.append(f"lots skipped: {skipped}")
+                    dropped = summary.get("lot_assignments_dropped")
+                    if type(dropped) is int and dropped > 0:
+                        lines.append(f"lot assignments dropped: {dropped}")
     return lines
