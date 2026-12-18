@@ -9,9 +9,10 @@ from decimal import Decimal, localcontext
 from pathlib import Path
 
 import pytest
-from sqlalchemy import String, event, inspect, select, text
+from sqlalchemy import String, delete, event, inspect, select, text
 from sqlalchemy.orm import Session
 
+from duckets.db import make_engine, migrate
 from duckets.importers.quicken import importer
 from duckets.importers.quicken.reader import QuickenData, open_readonly, read_quicken, snapshot_copy
 from duckets.models.household import Account, AccountSource, Bucket, Institution
@@ -25,6 +26,7 @@ from duckets.models.portfolio import (
     Price,
     Security,
 )
+from duckets.portfolio.runner import run_engine
 from tests.quicken.synth import (
     SAccount,
     SLot,
@@ -313,6 +315,62 @@ def test_transfer_pair_clears_when_both_legs_remain(session, tmp_path):
     assert (pair["out"].transfer_pair_id, pair["in"].transfer_pair_id) == (None, None)
 
 
+@pytest.mark.parametrize("row_edited", [False, True], ids=["links-only", "row-and-link"])
+def test_changed_transfer_link_counts_as_changed(session, tmp_path, row_edited):
+    other_out = replace(_OUT, guid="out-two", transfer="in-two")
+    other_in = replace(_IN, guid="in-two", transfer="out-two")
+    _summary(
+        _import(
+            session,
+            tmp_path / "first",
+            replace(_BUNDLE, transactions=(*_BUNDLE.transactions, other_out, other_in)),
+        )
+    )
+    swapped = replace(
+        _BUNDLE,
+        transactions=(
+            *_BUNDLE.transactions[:-2],
+            replace(_OUT, transfer="in-two", payee="Test Payee" if row_edited else None),
+            replace(_IN, transfer="out-two"),
+            replace(other_out, transfer="in"),
+            replace(other_in, transfer="out"),
+        ),
+    )
+    run = _import(session, tmp_path / "second", swapped)
+    assert (run.changed, _summary(run)["activities"]["changed"]) == (4, 4)
+    rows = _by_ref(session, Activity)
+    assert rows["out"].transfer_pair_id == rows["in-two"].id
+    assert rows["in-two"].transfer_pair_id == rows["out"].id
+    assert rows["out-two"].transfer_pair_id == rows["in"].id
+    assert rows["in"].transfer_pair_id == rows["out-two"].id
+
+
+@pytest.mark.parametrize("loses_date", [True, False], ids=["cleared", "new-partner"])
+def test_existing_transfer_counts_when_counterpart_date_changes(session, tmp_path, loses_date):
+    undated = "UPDATE ZTRANSACTION SET ZENTEREDDATE = NULL WHERE ZGUID = 'in'"
+    _summary(_import(session, tmp_path / "first", edit_sql="" if loses_date else undated))
+    run = _import(session, tmp_path / "second", edit_sql=undated if loses_date else "")
+    assert (run.changed, _summary(run)["activities"]["changed"]) == (1, 1)
+    rows = _by_ref(session, Activity)
+    if loses_date:
+        assert (run.added, run.removed, rows["out"].transfer_pair_id) == (0, 1, None)
+    else:
+        assert (run.added, run.removed, rows["out"].transfer_pair_id) == (1, 0, rows["in"].id)
+
+
+def test_added_transaction_with_link_is_not_changed(session, tmp_path):
+    without_pair = replace(_BUNDLE, transactions=_BUNDLE.transactions[:-2])
+    _summary(_import(session, tmp_path / "first", without_pair))
+
+    run = _import(session, tmp_path / "second")
+
+    assert (run.added, run.changed) == (2, 0)
+    assert _summary(run)["activities"] == {"added": 2, "changed": 0, "removed": 0}
+    rows = _by_ref(session, Activity)
+    assert rows["out"].transfer_pair_id == rows["in"].id
+    assert rows["in"].transfer_pair_id == rows["out"].id
+
+
 def _with_two_purchases() -> SynthQuicken:
     return replace(
         _BUNDLE,
@@ -332,6 +390,95 @@ def _assignment_units(session):
             select(LotAssignment).filter_by(activity_id=activities["sell"].id)
         )
     }
+
+
+def _ordered_assignments(session):
+    sale_id = _by_ref(session, Activity)["sell"].id
+    return [
+        (row.lot_activity_id, row.quantity)
+        for row in session.scalars(
+            select(LotAssignment).filter_by(activity_id=sale_id).order_by(LotAssignment.id)
+        )
+    ]
+
+
+def _specific_engine_lots(session):
+    account = _by_ref(session, Account)["acct"]
+    account.cost_basis_method = "specific"
+    session.execute(delete(PositionMethod).where(PositionMethod.account_id == account.id))
+    assert run_engine(session, _DAY + timedelta(days=2), "UTC").status == "ok"
+    return [
+        (row.open_quantity, row.cost_basis)
+        for row in session.scalars(select(Lot).filter_by(origin="engine").order_by(Lot.acquired))
+    ]
+
+
+def test_reread_after_reordered_lot_assignments_matches_fresh_read(session, settings, tmp_path):
+    spec = SynthQuicken(
+        accounts=(_ACCOUNT,),
+        securities=(_STOCK,),
+        positions=(_POS,),
+        transactions=(
+            _BUY,
+            replace(_BUY, guid="second-buy", day=_DAY + timedelta(days=1), amount=-200),
+            replace(_SELL, day=_DAY + timedelta(days=2)),
+        ),
+        lot_assignments=(
+            SLotAssignment("assign1", "buy", "sell", 4),
+            SLotAssignment("assign2", "second-buy", "sell", 1),
+            SLotAssignment("assign3", "second-buy", "sell", 2),
+        ),
+    )
+    _summary(_import(session, tmp_path / "first", spec))
+    assert _specific_engine_lots(session) == [
+        (Decimal(6), Decimal(60)),
+        (Decimal(10), Decimal(200)),
+    ]
+
+    buy, second_buy, repeated = spec.lot_assignments
+    reordered = replace(spec, lot_assignments=(second_buy, buy, repeated))
+    run = _import(session, tmp_path / "second", reordered)
+    reread = _ordered_assignments(session), _specific_engine_lots(session)
+
+    fresh_engine = make_engine(settings.model_copy(update={"data_dir": tmp_path / "fresh-db"}))
+    try:
+        migrate(fresh_engine)
+        with Session(fresh_engine) as fresh_session:
+            _summary(_import(fresh_session, tmp_path / "fresh", reordered))
+            fresh = _ordered_assignments(fresh_session), _specific_engine_lots(fresh_session)
+            activities = _by_ref(fresh_session, Activity)
+            assert (
+                reread
+                == fresh
+                == (
+                    [(activities["second-buy"].id, Decimal(3)), (activities["buy"].id, Decimal(4))],
+                    [(Decimal(9), Decimal(90)), (Decimal(7), Decimal(140))],
+                )
+            )
+    finally:
+        fresh_engine.dispose()
+    assert (run.changed, _summary(run)["activities"]["changed"]) == (1, 1)
+
+
+def test_reread_with_same_assignments_keeps_rows(session, engine, tmp_path):
+    spec = _with_two_purchases()
+    _summary(_import(session, tmp_path / "first", spec))
+    before = _ordered_assignments(session)
+    deletes = []
+
+    def record_delete(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("DELETE FROM LOT_ASSIGNMENT"):
+            deletes.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record_delete)
+    try:
+        run = _import(session, tmp_path / "second", spec)
+    finally:
+        event.remove(engine, "before_cursor_execute", record_delete)
+
+    assert not deletes
+    assert _ordered_assignments(session) == before
+    assert (run.changed, _summary(run)["activities"]["changed"]) == (0, 0)
 
 
 def test_lot_assignments_follow_drafts(session, tmp_path):
@@ -365,7 +512,7 @@ def test_deleted_activity_with_assignments_is_removed(session, tmp_path):
     updated = replace(spec, transactions=(replace(_BUY, deleted=True), *spec.transactions[1:]))
     run = _import(session, tmp_path / "second", updated)
     summary = _summary(run)
-    assert summary["activities"] == {"added": 0, "changed": 0, "removed": 1}
+    assert summary["activities"] == {"added": 0, "changed": 1, "removed": 1}
     activities = _by_ref(session, Activity)
     assert "buy" not in activities
     assert _assignment_units(session) == {activities["second-buy"].id: Decimal(2)}

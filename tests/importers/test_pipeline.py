@@ -1,6 +1,10 @@
 """The whole Quicken read, end to end, on synthetic bundles."""
 
+import json
+import sqlite3
 import tempfile
+from contextlib import closing
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -28,6 +32,7 @@ from duckets.prices.provider import Quote
 from tests.quicken.synth import (
     SAccount,
     SLot,
+    SLotAssignment,
     SPosition,
     SQuote,
     SSecurity,
@@ -145,6 +150,43 @@ def test_second_read_changes_nothing(configured, factory):
             session.scalar(select(func.count()).select_from(Activity)),
             session.scalar(select(func.count()).select_from(Lot)),
         ) == before
+
+
+@pytest.mark.parametrize("with_engine", [True, False], ids=["with-engine", "without-engine"])
+def test_summary_lines_show_warnings_and_counts(configured, factory, tmp_path, with_engine):
+    spec = replace(_BUNDLE, lot_assignments=(SLotAssignment("assignment", "buy", "sell", 4),))
+    bundle = build_quicken(tmp_path / "warning-bundle", spec)
+    with closing(sqlite3.connect(bundle / "data")) as source, source:
+        source.executescript(
+            "UPDATE ZTRANSACTION SET ZENTEREDDATE = NULL WHERE ZGUID = 'buy';"
+            "UPDATE ZLOT SET ZLATESTUNITS = NULL WHERE ZGUID = 'lot';"
+        )
+    result = read_quicken_now(
+        configured.model_copy(update={"quicken_path": bundle}), factory, today=TODAY
+    )
+    expected = [
+        "warning: transactions without a date skipped (1)",
+        "lots skipped: 1",
+        "lot assignments dropped: 1",
+    ]
+    if not with_engine:
+        result = replace(result, engine_run_id=None)
+        with factory() as session:
+            run = session.get(ImportRun, result.import_run_id)
+            details = json.loads(run.summary)
+            details["warnings"].append("Test warning 76543210")
+            run.summary = json.dumps(details)
+            session.commit()
+        expected.insert(1, "warning: Test warning …3210")
+
+    lines = summary_lines(factory, result)
+
+    assert lines[-len(expected) :] == expected
+    assert lines[0] == result.message
+    if with_engine:
+        assert lines[1] == "engine: ok"
+    else:
+        assert lines == [result.message, *expected]
 
 
 def test_encrypted_file_message(configured, factory, bundle, tmp_path):

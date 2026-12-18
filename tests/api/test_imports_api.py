@@ -1,5 +1,7 @@
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
@@ -12,6 +14,7 @@ from duckets.app import create_app
 from duckets.dev.demo import DEMO_TODAY
 from duckets.importers import pipeline
 from duckets.importers.pipeline import ReadResult
+from duckets.importers.quicken.importer import _Summary
 from duckets.importers.snapshot import TEMPLATE_HEADER, SnapshotError, SnapshotFile, template_csv
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, ImportRun
@@ -258,7 +261,76 @@ def test_imports_list(api_client, api_db):
         "changed": 0,
         "removed": 0,
         "status": "ok",
+        "warnings": [],
+        "lots_skipped": 0,
+        "lot_assignments_dropped": 0,
     }
+    assert "Not public" not in response.text
+
+
+def test_imports_list_shows_quicken_warnings(api_client, api_db):
+    details = _Summary(
+        warnings=["Test warning 76543210", "Second test warning"],
+        lot_assignments_dropped=2,
+    )
+    details.lots.skipped = 3
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    api_db.add(
+        ImportRun(
+            source="quicken",
+            started_at=created,
+            finished_at=created,
+            status="ok",
+            summary=json.dumps(asdict(details)),
+        )
+    )
+    api_db.commit()
+
+    response = api_client.get("/api/imports")
+
+    assert response.status_code == 200
+    row = response.json()["imports"][0]
+    assert row["warnings"] == ["Test warning …3210", "Second test warning"]
+    assert row["lots_skipped"] == 3
+    assert row["lot_assignments_dropped"] == 2
+    assert "76543210" not in response.text
+    assert "summary" not in row
+    assert "denylist_added" not in row
+
+
+@pytest.mark.parametrize(
+    ("source", "status", "summary"),
+    [
+        ("quicken", "ok", None),
+        ("quicken", "ok", "Not public"),
+        ("quicken", "ok", "[]"),
+        ("quicken", "ok", "{}"),
+        ("quicken", "ok", '{"warnings": 1, "lots": [], "lot_assignments_dropped": null}'),
+        (
+            "quicken",
+            "ok",
+            '{"warnings": [1], "lots": {"skipped": true}, "lot_assignments_dropped": "2"}',
+        ),
+        ("quicken", "failed", '{"warnings": ["Not public"], "lots": {"skipped": 3}}'),
+        ("snapshot", "ok", '{"warnings": ["Not public"], "lots": {"skipped": 3}}'),
+    ],
+)
+def test_imports_list_omits_non_quicken_or_malformed_details(
+    api_client, api_db, source, status, summary
+):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    api_db.add(
+        ImportRun(
+            source=source, status=status, started_at=created, finished_at=created, summary=summary
+        )
+    )
+    api_db.commit()
+
+    response = api_client.get("/api/imports")
+
+    assert response.status_code == 200
+    row = response.json()["imports"][0]
+    assert (row["warnings"], row["lots_skipped"], row["lot_assignments_dropped"]) == ([], 0, 0)
     assert "Not public" not in response.text
 
 

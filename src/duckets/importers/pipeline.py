@@ -143,26 +143,43 @@ def refresh_prices_now(
 
 
 def summary_lines(session_factory: sessionmaker[Session], result: ReadResult) -> list[str]:
+    from duckets.importers.quicken.importer import quicken_read_details
+    from duckets.models.portfolio import ImportRun
+
     lines = [result.message]
-    if result.engine_run_id is None:
+    if result.engine_run_id is None and result.import_run_id is None:
         return lines
     with session_factory() as session:
-        engine_run = session.get(EngineRun, result.engine_run_id)
-        if engine_run is None:
-            return lines
-        lines.append(f"engine: {engine_run.status}")
-        statuses = Counter(
-            session.scalars(
-                select(ReconciliationRow.status).where(
-                    ReconciliationRow.engine_run_id == engine_run.id
+        engine_run = (
+            session.get(EngineRun, result.engine_run_id)
+            if result.engine_run_id is not None
+            else None
+        )
+        if engine_run is not None:
+            lines.append(f"engine: {engine_run.status}")
+            statuses = Counter(
+                session.scalars(
+                    select(ReconciliationRow.status).where(
+                        ReconciliationRow.engine_run_id == engine_run.id
+                    )
                 )
             )
-        )
-        lines.extend(f"{status}: {n}" for status, n in sorted(statuses.items()))
-        codes = Counter(
-            session.scalars(
-                select(EngineDiagnostic.code).where(EngineDiagnostic.engine_run_id == engine_run.id)
+            lines.extend(f"{status}: {n}" for status, n in sorted(statuses.items()))
+            codes = Counter(
+                session.scalars(
+                    select(EngineDiagnostic.code).where(
+                        EngineDiagnostic.engine_run_id == engine_run.id
+                    )
+                )
             )
-        )
-        lines.extend(f"{code}: {n}" for code, n in sorted(codes.items()))
+            lines.extend(f"{code}: {n}" for code, n in sorted(codes.items()))
+        if result.import_run_id is not None:
+            run = session.get(ImportRun, result.import_run_id)
+            if run is not None:
+                warnings, skipped, dropped = quicken_read_details(run)
+                lines.extend(f"warning: {warning}" for warning in warnings)
+                if skipped:
+                    lines.append(f"lots skipped: {skipped}")
+                if dropped:
+                    lines.append(f"lot assignments dropped: {dropped}")
     return lines

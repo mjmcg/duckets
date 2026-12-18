@@ -115,27 +115,29 @@ async def upload_snapshot(
 
 @router.get("/imports")
 def list_imports(session: DbSession) -> JSONResponse:
+    from duckets.importers.quicken.importer import quicken_read_details
+
     runs = session.scalars(select(ImportRun).order_by(ImportRun.id.desc()).limit(50))
-    return respond(
-        {
-            "imports": [
-                {
-                    "id": run.id,
-                    "source": run.source,
-                    "started_at": run.started_at,
-                    "finished_at": run.finished_at,
-                    "file_label": mask_numbers(run.file_label)
-                    if run.file_label is not None
-                    else None,
-                    "added": run.added,
-                    "changed": run.changed,
-                    "removed": run.removed,
-                    "status": run.status,
-                }
-                for run in runs
-            ]
-        }
-    )
+    imports = []
+    for run in runs:
+        warnings, skipped, dropped = quicken_read_details(run)
+        imports.append(
+            {
+                "id": run.id,
+                "source": run.source,
+                "started_at": run.started_at,
+                "finished_at": run.finished_at,
+                "file_label": mask_numbers(run.file_label) if run.file_label is not None else None,
+                "added": run.added,
+                "changed": run.changed,
+                "removed": run.removed,
+                "status": run.status,
+                "warnings": warnings,
+                "lots_skipped": skipped,
+                "lot_assignments_dropped": dropped,
+            }
+        )
+    return respond({"imports": imports})
 
 
 @router.get("/snapshot-template")
