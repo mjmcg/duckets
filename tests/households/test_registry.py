@@ -4,9 +4,11 @@ import shutil
 import stat
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.pool import QueuePool
 
 from duckets.households import registry as registry_module
 from duckets.households.registry import (
@@ -15,6 +17,7 @@ from duckets.households.registry import (
     HouseholdUnavailable,
     UnknownHousehold,
 )
+from duckets.households.store import HouseholdList
 from duckets.models import Household
 
 
@@ -55,15 +58,20 @@ def test_create_refuses_bad_names(settings, name):
 
 
 def test_create_failure_lists_nothing(settings, monkeypatch):
+    name = "Private Example Household"
+
     def fail(_engine):
-        raise RuntimeError("synthetic migration failure")
+        raise RuntimeError(f"synthetic migration failure for {name}")
 
     monkeypatch.setattr(registry_module, "migrate", fail)
     registry = HouseholdRegistry(settings)
 
-    with pytest.raises(RuntimeError, match="^synthetic migration failure$"):
-        registry.create("Example household")
+    with pytest.raises(HouseholdUnavailable) as exc_info:
+        registry.create(name)
 
+    assert name not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
     assert registry.ids() == []
     assert not settings.list_path.exists()
     assert list(settings.households_dir.glob("*.sqlite3")) == []
@@ -112,6 +120,38 @@ def test_registry_opens_each_once(settings, monkeypatch):
         registry.close()
 
 
+def test_cached_engine_uses_a_cross_thread_pool(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    opened = registry.open(household_id)
+
+    assert isinstance(opened.engine.pool, QueuePool)
+
+    def read_uid(_index):
+        with opened.factory() as session:
+            return session.get(Household, 1).uid
+
+    try:
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            assert list(executor.map(read_uid, range(24))) == [household_id] * 24
+    finally:
+        registry.close()
+
+
+def test_create_uses_literal_question_mark_in_database_path(settings, tmp_path):
+    literal_settings = settings.model_copy(update={"data_dir": tmp_path / "data?household"})
+    registry = HouseholdRegistry(literal_settings)
+    try:
+        household_id = registry.create("Example household")
+        path = literal_settings.households_dir / f"{household_id}.sqlite3"
+
+        assert path.exists()
+        assert _row(registry.open(household_id)).uid == household_id
+        assert not (tmp_path / "data").exists()
+    finally:
+        registry.close()
+
+
 @pytest.mark.parametrize(
     "household_id",
     [
@@ -150,6 +190,53 @@ def test_remove_keeps_the_file(settings):
         registry.close()
 
 
+def test_remove_failure_keeps_cached_handle(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    opened = registry.open(household_id)
+
+    def fail_remove(_household_id):
+        raise OSError("synthetic list failure")
+
+    monkeypatch.setattr(registry._households, "remove", fail_remove)
+    try:
+        with pytest.raises(OSError, match="^synthetic list failure$"):
+            registry.remove(household_id)
+
+        assert registry.open(household_id) is opened
+        with opened.writing():
+            assert _row(opened).uid == household_id
+    finally:
+        registry.close()
+
+
+def test_removed_handle_cannot_write_again(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    opened = registry.open(household_id)
+    try:
+        registry.remove(household_id)
+
+        with pytest.raises(HouseholdUnavailable):
+            with opened.writing():
+                pass
+    finally:
+        registry.close()
+
+
+def test_cached_open_still_requires_a_listed_household(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    opened = registry.open(household_id)
+    HouseholdList(settings).remove(household_id)
+    try:
+        with pytest.raises(UnknownHousehold):
+            registry.open(household_id)
+        assert opened.id == household_id
+    finally:
+        registry.close()
+
+
 def test_failed_migration_stops_only_that_household(settings):
     registry = HouseholdRegistry(settings)
     broken_id = registry.create("Broken household")
@@ -163,6 +250,27 @@ def test_failed_migration_stops_only_that_household(settings):
             registry.open(broken_id)
 
         assert _row(registry.open(good_id)).uid == good_id
+    finally:
+        registry.close()
+
+
+def test_cached_open_rechecks_file_identity(settings):
+    registry = HouseholdRegistry(settings)
+    first_id = registry.create("First household")
+    second_id = registry.create("Second household")
+    first = registry.open(first_id)
+    first_path = settings.households_dir / f"{first_id}.sqlite3"
+    second_path = settings.households_dir / f"{second_id}.sqlite3"
+    shutil.copyfile(second_path, first_path)
+
+    def read_from_first():
+        with first.factory() as session:
+            return session.get(Household, 1).uid
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with pytest.raises(HouseholdUnavailable):
+                executor.submit(read_from_first).result(timeout=1)
     finally:
         registry.close()
 
@@ -262,6 +370,80 @@ def test_remove_waits_for_writer(settings):
         registry.close()
 
 
+def test_remove_does_not_hold_registry_lock_while_waiting(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    opened = registry.open(household_id)
+    holding = threading.Event()
+    waiting = threading.Event()
+    release = threading.Event()
+
+    def hold_writer():
+        with opened.writing():
+            holding.set()
+            release.wait()
+
+    original_writing = opened.writing
+
+    @contextmanager
+    def observe_wait(timeout=None):
+        waiting.set()
+        with original_writing(timeout=timeout):
+            yield
+
+    try:
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            writer = executor.submit(hold_writer)
+            assert holding.wait(1)
+            monkeypatch.setattr(opened, "writing", observe_wait)
+            removal = executor.submit(registry.remove, household_id)
+            assert waiting.wait(1)
+            listed = executor.submit(registry.ids)
+            try:
+                assert listed.result(timeout=0.5) == [household_id]
+            finally:
+                release.set()
+            writer.result(timeout=1)
+            removal.result(timeout=1)
+            listed.result(timeout=1)
+    finally:
+        release.set()
+        registry.close()
+
+
+def test_close_waits_for_writer(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    opened = registry.open(household_id)
+    holding = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+
+    def hold_writer():
+        with opened.writing():
+            holding.set()
+            release.wait()
+
+    def close_registry():
+        registry.close()
+        closed.set()
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            writer = executor.submit(hold_writer)
+            assert holding.wait(1)
+            closing = executor.submit(close_registry)
+            try:
+                assert not closed.wait(0.1)
+            finally:
+                release.set()
+            writer.result(timeout=1)
+            closing.result(timeout=1)
+    finally:
+        release.set()
+        registry.close()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
 def test_file_modes(settings):
     registry = HouseholdRegistry(settings)
@@ -311,6 +493,9 @@ def test_close_allows_household_to_reopen(settings):
 
     registry.close()
 
+    with pytest.raises(HouseholdUnavailable):
+        with first.writing():
+            pass
     second = registry.open(household_id)
     assert second is not first
     assert _row(second).uid == household_id

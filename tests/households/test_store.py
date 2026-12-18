@@ -103,6 +103,7 @@ def test_unreadable_list_refused(settings, raw):
 
     assert str(exc_info.value) == "The household list can't be read."
     assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
     assert exc_info.value.__suppress_context__
 
 
@@ -123,6 +124,7 @@ def test_add_refuses_listed_id(settings):
         ("0123456789abcde", False),
         ("0123456789abcdef0", False),
         ("0123456789abcde\n", False),
+        ("0123456789abcdef\n", False),
         (123, False),
         (Path("0123456789abcdef"), False),
         (None, False),

@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
 from duckets.db.engine import make_engine, migrate, open_existing_engine, session_factory
@@ -40,6 +40,7 @@ class OpenHousehold:
     engine: Engine
     factory: sessionmaker[Session]
     write_lock: threading.Lock = field(default_factory=threading.Lock)
+    _retired: bool = field(default=False, init=False, repr=False)
 
     @contextmanager
     def writing(self, timeout: float | None = None) -> Iterator[None]:
@@ -51,9 +52,14 @@ class OpenHousehold:
         if not acquired:
             raise HouseholdBusy("Household is busy.")
         try:
+            if self._retired:
+                raise HouseholdUnavailable("Household is unavailable.")
             yield
         finally:
             self.write_lock.release()
+
+    def _retire(self) -> None:
+        self._retired = True
 
 
 class HouseholdRegistry:
@@ -61,11 +67,14 @@ class HouseholdRegistry:
         self.settings = settings
         self._households = HouseholdList(settings)
         self._lock = threading.Lock()
+        self._state_changed = threading.Condition(self._lock)
+        self._closing = False
         self._open: dict[str, OpenHousehold] = {}
 
     def create(self, name: str) -> str:
         name = self._valid_name(name)
-        with self._lock:
+        with self._state_changed:
+            self._wait_for_close()
             listed = {entry.id for entry in self._households.entries()}
             while True:
                 household_id = secrets.token_hex(8)
@@ -87,32 +96,36 @@ class HouseholdRegistry:
 
             engine = None
             listed_household = False
+            failure_type = None
             try:
                 file_descriptor = descriptor
                 descriptor = None
                 os.close(file_descriptor)
                 if os.name != "nt":
                     path.chmod(0o600)
-                engine = make_engine(path)
-                migrate(engine)
-                factory = session_factory(engine)
-                with factory() as session:
-                    household = session.get(Household, 1)
-                    if household is None:
-                        raise RuntimeError("household migration did not create its row")
-                    household.name = name
-                    household.uid = household_id
-                    session.commit()
-                engine.dispose()
-                engine = None
-                self._households.add(
-                    HouseholdEntry(
-                        id=household_id,
-                        file=f"households/{household_id}.sqlite3",
+                try:
+                    engine = make_engine(path)
+                    migrate(engine)
+                    factory = session_factory(engine)
+                    with factory() as session:
+                        household = session.get(Household, 1)
+                        if household is None:
+                            raise RuntimeError("household migration did not create its row")
+                        household.name = name
+                        household.uid = household_id
+                        session.commit()
+                    engine.dispose()
+                    engine = None
+                    self._households.add(
+                        HouseholdEntry(
+                            id=household_id,
+                            file=f"households/{household_id}.sqlite3",
+                        )
                     )
-                )
-                listed_household = True
-                return household_id
+                    listed_household = True
+                    return household_id
+                except Exception as error:
+                    failure_type = type(error).__name__
             finally:
                 if descriptor is not None:
                     os.close(descriptor)
@@ -120,19 +133,23 @@ class HouseholdRegistry:
                     engine.dispose()
                 if not listed_household:
                     path.unlink(missing_ok=True)
+            if failure_type is not None:
+                logger.warning("Household creation failed: %s", failure_type)
+                raise HouseholdUnavailable("Household is unavailable.") from None
 
     def open(self, household_id: str) -> OpenHousehold:
         if not valid_id(household_id):
             raise UnknownHousehold("Unknown household.")
 
-        with self._lock:
-            opened = self._open.get(household_id)
-            if opened is not None:
-                return opened
-
+        with self._state_changed:
+            self._wait_for_close()
             entry = self._households.get(household_id)
             if entry is None:
                 raise UnknownHousehold("Unknown household.")
+
+            opened = self._open.get(household_id)
+            if opened is not None:
+                return opened
 
             engine = None
             try:
@@ -143,6 +160,8 @@ class HouseholdRegistry:
                     household = session.get(Household, 1)
                     if household is None or household.uid != household_id:
                         raise HouseholdUnavailable("Household is unavailable.")
+                self._guard_household_id(engine, household_id)
+                engine.dispose()
                 opened = OpenHousehold(
                     id=household_id,
                     engine=engine,
@@ -161,15 +180,25 @@ class HouseholdRegistry:
         if not valid_id(household_id):
             raise UnknownHousehold("Unknown household.")
 
-        with self._lock:
-            opened = self._open.get(household_id)
-            if opened is None:
-                self._households.remove(household_id)
-                return
-            with opened.writing(timeout=30):
-                opened.engine.dispose()
-                self._open.pop(household_id)
-                self._households.remove(household_id)
+        while True:
+            with self._state_changed:
+                self._wait_for_close()
+                opened = self._open.get(household_id)
+                if opened is None:
+                    self._households.remove(household_id)
+                    return
+            try:
+                with opened.writing(timeout=30):
+                    with self._state_changed:
+                        if self._open.get(household_id) is not opened:
+                            continue
+                        opened.engine.dispose()
+                        self._households.remove(household_id)
+                        self._open.pop(household_id)
+                        opened._retire()
+                        return
+            except HouseholdUnavailable:
+                continue
 
     def ids(self) -> list[str]:
         with self._lock:
@@ -179,11 +208,49 @@ class HouseholdRegistry:
         return True
 
     def close(self) -> None:
-        with self._lock:
+        with self._state_changed:
+            while self._closing:
+                self._state_changed.wait()
+            self._closing = True
             opened = list(self._open.values())
             self._open.clear()
+
+        error = None
+        try:
             for household in opened:
-                household.engine.dispose()
+                try:
+                    with household.writing():
+                        household._retire()
+                        household.engine.dispose()
+                except Exception as caught:
+                    if error is None:
+                        error = caught
+        finally:
+            with self._state_changed:
+                self._closing = False
+                self._state_changed.notify_all()
+        if error is not None:
+            raise error
+
+    def _wait_for_close(self) -> None:
+        while self._closing:
+            self._state_changed.wait()
+
+    @staticmethod
+    def _guard_household_id(engine: Engine, household_id: str) -> None:
+        @event.listens_for(engine, "checkout")
+        def check_household_id(dbapi_connection, _connection_record, _connection_proxy):
+            cursor = dbapi_connection.cursor()
+            failed = False
+            try:
+                row = cursor.execute("SELECT uid FROM household WHERE id = 1").fetchone()
+            except Exception:
+                failed = True
+                row = None
+            finally:
+                cursor.close()
+            if failed or row != (household_id,):
+                raise HouseholdUnavailable("Household is unavailable.")
 
     @staticmethod
     def _valid_name(value: str) -> str:

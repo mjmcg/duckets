@@ -11,8 +11,9 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import URL, Engine, create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import QueuePool
 
 MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
 
@@ -29,14 +30,23 @@ def make_engine(path: Path) -> Engine:
         os.close(descriptor)
         if os.name != "nt":
             path.chmod(0o600)
-    return _configured_engine(create_engine(f"sqlite:///{path}"))
+    return _configured_engine(create_engine(URL.create("sqlite+pysqlite", database=str(path))))
 
 
 def open_existing_engine(path: Path) -> Engine:
     """Open an existing database read/write without letting SQLite create it."""
-    uri = f"{Path(path).resolve().as_uri()}?mode=rw"
+    path = Path(path).resolve()
+    uri = f"{path.as_uri()}?mode=rw"
     return _configured_engine(
-        create_engine("sqlite://", creator=lambda: sqlite3.connect(uri, uri=True))
+        create_engine(
+            URL.create("sqlite+pysqlite", database=str(path)),
+            creator=lambda: sqlite3.connect(
+                uri,
+                uri=True,
+                check_same_thread=False,
+            ),
+            poolclass=QueuePool,
+        )
     )
 
 

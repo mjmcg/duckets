@@ -52,11 +52,15 @@ class HouseholdList:
         except FileNotFoundError:
             return []
         except (OSError, UnicodeError):
+            raw = None
+        if raw is None:
             raise HouseholdListError(_LIST_MESSAGE) from None
 
         try:
             payload = json.loads(raw, object_pairs_hook=_unique_object)
         except (ValueError, RecursionError):
+            payload = None
+        if payload is None:
             raise HouseholdListError(_LIST_MESSAGE) from None
 
         return self._parse(payload)
