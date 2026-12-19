@@ -41,12 +41,17 @@ Some work needs a skill: a packaged set of instructions your tool loads by name.
 or a brief lists its **Required skills** with the repository each comes from. The owner would
 rather a task wait than run without them.
 
-- **Before you start (or claim a task),** check that your tool can load every required skill by
-  name. If it can't, or you can't tell, don't start: set the task's status to
+- **A skill is its repository and its folder there, not one spelling of its name.** Tools load
+  the same skill under different names: Claude Code adds its plugin's name
+  (`mattpocock-skills:code-review`), Copilot uses the folder alone (`code-review`). Whatever name
+  a brief writes, look for that folder from that repository in your tool's skill list. A skill of
+  the same name from another repository (Claude Code's built-in `/code-review`, say) isn't it.
+- **Before you start (or claim a task),** check that your tool can load every required skill. If
+  it can't, or you can't tell, don't start: set the task's status to
   `blocked: skill <name> not available (<repository>)`, push the Notebook, and tell the owner.
 - **No stand-ins.** Don't work from memory of a skill, paste its text into the session, or
-  follow a similar skill of another name. Installing the named skill in your tool, from its
-  repository, is fine; then start.
+  follow a different skill (another folder or another repository). Installing the named skill in
+  your tool, from its repository, is fine; then start.
 - A required skill that turns out not to fit the task is a finding: report it in the Result;
   don't skip it silently.
 - Skills a plan or brief lists add to the role's list below.
