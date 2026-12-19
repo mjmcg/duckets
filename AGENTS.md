@@ -141,7 +141,9 @@ Data steward (below).
     Work that only reads a concept doesn't count. "Not specified" goes to the owner before the
     design is settled: the owner either has the foundation written first or goes on knowing
     this work sets that rule, and the section records which. Foundation specs live in the
-    Notebook's `Duckets/foundation/` and are written when one is needed, not ahead of time.
+    Notebook's `Duckets/foundation/` and are written **a phase ahead** (the owner, 2026-12-19):
+    before a phase starts, foundation specs cover the core concepts it builds on. They may be
+    added to or tuned during the phase.
   - **Security:** design as if Duckets is reachable from the internet and an AI agent may be
     acting for an attacker. Say what the work exposes (data, actions, new input from outside
     such as files, imported text, network responses or requests), who or what can reach it
