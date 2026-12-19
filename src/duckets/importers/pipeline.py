@@ -21,7 +21,12 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from duckets.households.errors import HouseholdBusy
 from duckets.households.registry import OpenHousehold
-from duckets.households.settings import household_today, household_today_in_zone, read_settings
+from duckets.households.settings import (
+    household_today,
+    household_today_in_zone,
+    read_settings,
+    set_time_zone,
+)
 from duckets.importers.quicken.importer import import_quicken
 from duckets.importers.quicken.reader import (
     QuickenError,
@@ -30,6 +35,7 @@ from duckets.importers.quicken.reader import (
     read_quicken,
     snapshot_copy,
 )
+from duckets.models.portfolio import ImportRun
 from duckets.models.results import EngineDiagnostic, EngineRun, ReconciliationRow
 from duckets.portfolio.numbers import reconcile
 from duckets.portfolio.runner import run_engine
@@ -37,6 +43,7 @@ from duckets.prices.finnhub import FinnhubProvider
 from duckets.prices.registry import ProviderRegistry
 from duckets.prices.service import PriceRefresh, refresh_prices
 from duckets.prices.yahoo import YahooProvider
+from duckets.services.valuation import latest_engine_run
 from duckets.settings import Settings
 
 FILE_LABEL = "Quicken file"
@@ -54,6 +61,27 @@ class ReadResult:
 
 class QuickenPathNotSet(ValueError):
     """The household has no Quicken file configured."""
+
+
+def change_time_zone(session: Session, value: str) -> None:
+    previous = read_settings(session).time_zone
+    set_time_zone(session, value)
+    if value == previous:
+        return
+
+    latest = latest_engine_run(session)
+    if latest is None:
+        return
+    today = household_today(session)
+    if latest.as_of == today:
+        return
+
+    imported = session.get(ImportRun, latest.import_run_id) if latest.import_run_id else None
+    rerun = run_engine(session, today, value, imported)
+    if rerun.status == "ok":
+        reconcile(session, rerun)
+    else:
+        rerun.summary = json.dumps({"error": "EngineError"})
 
 
 def _read_bundle(bundle: Path):
@@ -183,8 +211,6 @@ def refresh_prices_now(
 
 
 def summary_lines(household: OpenHousehold, result: ReadResult) -> list[str]:
-    from duckets.models.portfolio import ImportRun
-
     def reject_json_constant(_value: str) -> object:
         raise ValueError("invalid JSON constant")
 

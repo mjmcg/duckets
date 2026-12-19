@@ -37,7 +37,7 @@ def valid_name(value: object) -> bool:
 
 
 def household_name_key(value: str) -> str:
-    return unicodedata.normalize("NFC", value).casefold()
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", value).casefold())
 
 
 @dataclass(frozen=True)

@@ -430,7 +430,3 @@ def test_create_app_failure_releases_data_folder(settings, tmp_path, monkeypatch
 def test_data_dir_inside_repo_refused():
     with pytest.raises(ValueError):
         Settings(data_dir=Path(__file__).parent / "data")
-
-
-def test_db_path_is_in_data_dir(settings):
-    assert settings.db_path == settings.data_dir / "duckets.sqlite3"

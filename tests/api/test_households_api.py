@@ -9,6 +9,7 @@ from typing import Annotated
 
 import pytest
 from fastapi import Depends
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from duckets import app as app_module
@@ -18,13 +19,15 @@ from duckets.dev.demo import DEMO_TODAY
 from duckets.households.errors import HouseholdUnavailable
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import (
+    household_today_in_zone,
     read_settings,
     set_finnhub_api_key,
     set_quicken_path,
+    set_time_zone,
 )
 from duckets.households.store import HouseholdListError
 from duckets.importers import pipeline
-from duckets.models import Household
+from duckets.models import Account, EngineRun, HoldingSnapshot, Household, ReconciliationRow
 from duckets.prices.provider import Quote
 from duckets.prices.registry import ProviderRegistry
 from duckets.prices.service import PriceRefresh
@@ -310,6 +313,59 @@ def test_put_time_zone(api_app, api_client, hh, household_id):
         ).status_code
         == 422
     )
+
+
+def test_time_zone_change_reruns_engine(api_app, api_client, api_db, demo_ids, hh, household_id):
+    from duckets.services.valuation import latest_engine_run
+
+    old_zone = "Etc/GMT+12"
+    new_zone = "Etc/GMT-14"
+    old_today = household_today_in_zone(old_zone)
+    new_today = household_today_in_zone(new_zone)
+    assert old_today != new_today
+
+    household = api_app.state.households.open(household_id)
+    with household.writing():
+        set_time_zone(api_db, old_zone)
+        old_run = latest_engine_run(api_db)
+        assert old_run is not None
+        old_id = old_run.id
+        old_run.as_of = old_today
+        api_db.get(Account, demo_ids.joint_brokerage).tracking_mode = "transactions"
+        api_db.add(
+            HoldingSnapshot(
+                account_id=demo_ids.joint_brokerage,
+                date=old_today,
+                quantity=Decimal("5000"),
+                origin="quicken",
+            )
+        )
+        api_db.commit()
+
+    changed = api_client.put(f"{hh}/settings/household", json={"time_zone": new_zone})
+
+    assert changed.status_code == 200
+    assert changed.json()["time_zone"] == new_zone
+    api_db.expire_all()
+    current = latest_engine_run(api_db)
+    assert current is not None
+    assert current.id != old_id
+    assert current.as_of == new_today
+    assert current.import_run_id == api_db.get(EngineRun, old_id).import_run_id
+    assert (
+        api_db.scalar(
+            select(func.count())
+            .select_from(ReconciliationRow)
+            .where(ReconciliationRow.engine_run_id == current.id)
+        )
+        > 0
+    )
+
+    run_count = api_db.scalar(select(func.count()).select_from(EngineRun))
+    unchanged = api_client.put(f"{hh}/settings/household", json={"time_zone": new_zone})
+    assert unchanged.status_code == 200
+    api_db.expire_all()
+    assert api_db.scalar(select(func.count()).select_from(EngineRun)) == run_count
 
 
 def test_household_settings_schema_is_non_nullable(api_app):

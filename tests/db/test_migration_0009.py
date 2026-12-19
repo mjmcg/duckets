@@ -8,7 +8,7 @@ from duckets.db.engine import alembic_config
 
 
 def test_migration_0009_round_trip(settings):
-    engine = make_engine(settings.db_path)
+    engine = make_engine(settings.data_dir / "test.sqlite3")
     cfg = alembic_config()
     try:
         with engine.connect() as conn:
@@ -78,7 +78,7 @@ def test_migration_0009_round_trip(settings):
 
 
 def test_0009_refuses_extra_household_rows(settings):
-    engine = make_engine(settings.db_path)
+    engine = make_engine(settings.data_dir / "test.sqlite3")
     cfg = alembic_config()
     message = (
         "This database has household rows other than id 1; Duckets keeps one household "

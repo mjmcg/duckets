@@ -1,6 +1,7 @@
 # DUCKETS-SYNTHETIC-DATA (made-up facts)
 """Seed the made-up household used to develop and test Where You Stand."""
 
+import sys
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -8,7 +9,10 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from duckets.db import make_engine, migrate, session_factory
+from duckets.households.errors import HouseholdNameTaken, HouseholdUnavailable
+from duckets.households.owner import DataFolderBusy
+from duckets.households.registry import HouseholdRegistry
+from duckets.households.store import HouseholdListError
 from duckets.models import (
     Account,
     AccountOwner,
@@ -30,6 +34,8 @@ from duckets.portfolio.runner import run_engine
 from duckets.settings import Settings
 
 DEMO_TODAY = date(2026, 6, 15)
+DEMO_NAME = "Demo household"
+DATA_FOLDER_BUSY = "Duckets is already running on this data folder. Stop it, then try again."
 
 
 @dataclass(frozen=True)
@@ -269,18 +275,50 @@ def seed_demo(session: Session, today: date = DEMO_TODAY) -> DemoIds:
     )
 
 
-def _main() -> None:
-    settings = Settings()
-    engine = make_engine(settings.db_path)
+def _main() -> int:
+    registry = None
     try:
-        migrate(engine)
-        with session_factory(engine)() as session:
-            seed_demo(session)
-            session.commit()
+        registry = HouseholdRegistry(Settings())
+        try:
+            household_id = registry.create(DEMO_NAME)
+        except HouseholdNameTaken:
+            print(
+                'A household named "Demo household" already exists. Remove it first '
+                "(duckets households remove ID --yes).",
+                file=sys.stderr,
+            )
+            return 1
+        except HouseholdUnavailable:
+            print("The household couldn't be created.", file=sys.stderr)
+            return 1
+        try:
+            household = registry.open(household_id)
+            with household.writing(), household.factory() as session:
+                seed_demo(session)
+                session.commit()
+        except Exception as error:
+            try:
+                registry.remove(household_id)
+            except Exception as cleanup:
+                print(f"Unexpected error: {type(cleanup).__name__}", file=sys.stderr)
+                return 1
+            print(f"Unexpected error: {type(error).__name__}", file=sys.stderr)
+            return 1
+        print(f"Demo household seeded: {household_id}")
+        return 0
+    except DataFolderBusy:
+        print(DATA_FOLDER_BUSY, file=sys.stderr)
+        return 2
+    except HouseholdListError:
+        print("The household list can't be read.", file=sys.stderr)
+        return 1
+    except Exception as error:
+        print(f"Unexpected error: {type(error).__name__}", file=sys.stderr)
+        return 1
     finally:
-        engine.dispose()
-    print("Demo household seeded.")
+        if registry is not None:
+            registry.close()
 
 
 if __name__ == "__main__":
-    _main()
+    sys.exit(_main())

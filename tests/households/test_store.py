@@ -7,7 +7,15 @@ from pathlib import Path
 import pytest
 
 from duckets.households import store as store_module
-from duckets.households.store import HouseholdEntry, HouseholdList, HouseholdListError, valid_id
+from duckets.households.errors import HouseholdNameTaken
+from duckets.households.registry import HouseholdRegistry
+from duckets.households.store import (
+    HouseholdEntry,
+    HouseholdList,
+    HouseholdListError,
+    household_name_key,
+    valid_id,
+)
 
 FIRST = HouseholdEntry(
     id="0123456789abcdef", file="households/0123456789abcdef.sqlite3", name="First household"
@@ -33,6 +41,20 @@ def test_store_absent_file_is_empty(settings):
 
     assert store.entries() == []
     assert store.get(FIRST.id) is None
+
+
+def test_name_key_survives_case_folding(settings):
+    first = "Μαΐου"
+    second = first.upper()
+
+    assert household_name_key(first) == household_name_key(second)
+    registry = HouseholdRegistry(settings)
+    try:
+        registry.create(first)
+        with pytest.raises(HouseholdNameTaken):
+            registry.create(second)
+    finally:
+        registry.close()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")

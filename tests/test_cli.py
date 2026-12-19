@@ -1,3 +1,6 @@
+import io
+import sys
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
@@ -5,7 +8,8 @@ import pytest
 from sqlalchemy import func, select
 
 from duckets.cli import main, mask_numbers
-from duckets.db import make_engine, migrate, session_factory
+from duckets.households.registry import HouseholdRegistry
+from duckets.households.settings import read_settings
 from duckets.importers import pipeline
 from duckets.importers.snapshot import parse_snapshot
 from duckets.models.household import Account
@@ -23,12 +27,34 @@ FIXTURES = Path(__file__).parent / "fixtures" / "synthetic"
 
 
 @pytest.fixture
-def cli_env(monkeypatch, settings, tmp_path):
+def cli_env_empty(monkeypatch, settings):
     monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
     monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
     monkeypatch.setenv("DUCKETS_PRICES_ENABLED", "false")
     settings.denylist.write_text("", encoding="utf-8")
     return settings
+
+
+@pytest.fixture
+def cli_env(cli_env_empty):
+    _create_household(cli_env_empty, "Existing household")
+    return cli_env_empty
+
+
+def _create_household(settings, name):
+    registry = HouseholdRegistry(settings)
+    try:
+        return registry.create(name)
+    finally:
+        registry.close()
+
+
+def _household_ids(settings):
+    registry = HouseholdRegistry(settings, read_only=True)
+    try:
+        return registry.ids()
+    finally:
+        registry.close()
 
 
 def _distinctive_bundle(tmp_path) -> Path:
@@ -59,10 +85,327 @@ def _two_account_bundle(tmp_path) -> Path:
     return build_quicken(tmp_path / "bundle", spec)
 
 
+@contextmanager
 def _db_session(settings):
-    engine = make_engine(settings.db_path)
-    migrate(engine)
-    return session_factory(engine)()
+    registry = HouseholdRegistry(settings, read_only=True)
+    household = registry.open(registry.ids()[0])
+    try:
+        with household.factory() as session:
+            yield session
+    finally:
+        household.engine.dispose()
+        registry.close()
+
+
+@contextmanager
+def _db_write_session(settings):
+    registry = HouseholdRegistry(settings)
+    household = registry.open(registry.ids()[0])
+    try:
+        with household.writing(), household.factory() as session:
+            yield session
+    finally:
+        registry.close()
+
+
+def _one_household_id(settings):
+    ids = _household_ids(settings)
+    assert len(ids) == 1
+    return ids[0]
+
+
+def test_households_create_list_remove(cli_env_empty, capsys):
+    assert main(["households", "create", "First 123456"]) == 0
+    first = capsys.readouterr().out.strip()
+    assert main(["households", "create", "Second"]) == 0
+    second = capsys.readouterr().out.strip()
+
+    assert main(["households"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"{first}  First …3456",
+        f"{second}  Second",
+    ]
+
+    first_file = cli_env_empty.data_dir / "households" / f"{first}.sqlite3"
+    assert main(["households", "remove", first]) == 2
+    out = capsys.readouterr()
+    assert out.err == (
+        "This removes the household from the list. Its file is kept, but Duckets can't "
+        "add it back until restore arrives (Plan 8). Run again with --yes.\n"
+    )
+    assert first_file.is_file()
+    assert _household_ids(cli_env_empty) == [first, second]
+
+    assert main(["households", "remove", first, "--yes"]) == 0
+    assert capsys.readouterr().out == "Removed from the list; the file is kept.\n"
+    assert first_file.is_file()
+    assert _household_ids(cli_env_empty) == [second]
+
+
+def test_household_option_needed_with_two(cli_env_empty, capsys):
+    first = _create_household(cli_env_empty, "First")
+    _create_household(cli_env_empty, "Second")
+
+    assert main(["accounts"]) == 2
+    assert capsys.readouterr().err == (
+        "Name a household with --household (see: duckets households).\n"
+    )
+
+    assert main(["accounts", "--household", first]) == 0
+    assert capsys.readouterr().out == "0 accounts to confirm.\n"
+
+
+def test_household_option_optional_with_one(cli_env, capsys):
+    registry = HouseholdRegistry(cli_env)
+    try:
+        household = registry.open(registry.ids()[0])
+        with household.writing(), household.factory() as session:
+            session.add(
+                Account(
+                    name="Registry account",
+                    account_type="BROKERAGE",
+                    tracking_mode="transactions",
+                    source="manual",
+                )
+            )
+            session.commit()
+    finally:
+        registry.close()
+
+    assert main(["accounts"]) == 0
+    output = capsys.readouterr().out
+    assert "Registry account" in output
+    assert output.endswith("1 accounts to confirm.\n")
+
+
+@pytest.mark.parametrize("bad_id", ["../x", "ABCDEF0123456789", "0000000000000000"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["read-quicken"],
+        ["import-snapshot", "synthetic.csv"],
+        ["refresh-prices"],
+        ["accounts"],
+    ],
+)
+def test_cli_bad_household_id_fixed_message(cli_env, capsys, monkeypatch, bad_id, command):
+    monkeypatch.setenv("DUCKETS_PRICES_ENABLED", "true")
+
+    assert main([*command, "--household", bad_id]) == 2
+
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == "No such household.\n"
+    assert bad_id not in out.out + out.err
+
+
+def test_set_price_key_reads_stdin_only(cli_env, capsys, monkeypatch):
+    household_id = _one_household_id(cli_env)
+    key = "synthetic-price-key"
+
+    with pytest.raises(SystemExit) as stop:
+        main(["households", "set", household_id, "--price-key", key])
+    assert stop.value.code == 2
+    assert key not in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{key}\n"))
+    assert main(["households", "set", household_id, "--price-key-stdin"]) == 0
+    assert capsys.readouterr().out == "Price key set.\n"
+    with _db_session(cli_env) as session:
+        assert read_settings(session).finnhub_api_key == key
+
+    assert main(["households", "set", household_id, "--no-price-key"]) == 0
+    assert capsys.readouterr().out == "Price key cleared.\n"
+    with _db_session(cli_env) as session:
+        assert read_settings(session).finnhub_api_key is None
+
+
+def test_set_price_key_refuses_empty_stdin(cli_env, capsys, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\n"))
+
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                _one_household_id(cli_env),
+                "--price-key-stdin",
+            ]
+        )
+        == 2
+    )
+    assert capsys.readouterr().err == "No key on standard input.\n"
+    with _db_session(cli_env) as session:
+        assert read_settings(session).finnhub_api_key is None
+
+
+def test_set_quicken_file_never_echoed(cli_env, tmp_path, capsys):
+    path = tmp_path / "Marmoset Family" / "Private.quicken"
+    household_id = _one_household_id(cli_env)
+
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                household_id,
+                "--quicken-file",
+                str(path),
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr()
+    assert out.out == "Quicken file set.\n"
+    assert str(path) not in out.out + out.err
+    assert "Marmoset" not in out.out + out.err
+    with _db_session(cli_env) as session:
+        assert read_settings(session).quicken_path == path
+
+    assert main(["households", "set", household_id, "--no-quicken-file"]) == 0
+    assert capsys.readouterr().out == "Quicken file cleared.\n"
+    with _db_session(cli_env) as session:
+        assert read_settings(session).quicken_path is None
+
+
+def test_set_quicken_file_expanduser_failure_is_fixed(cli_env, capsys):
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                _one_household_id(cli_env),
+                "--quicken-file",
+                "~nosuchuser/Private.quicken",
+            ]
+        )
+        == 2
+    )
+    assert capsys.readouterr().err == "The Quicken file path can't be used.\n"
+    with _db_session(cli_env) as session:
+        assert read_settings(session).quicken_path is None
+
+
+def test_set_time_zone_bad_value_saves_nothing(cli_env, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("synthetic-key\n"))
+    path = tmp_path / "Private.quicken"
+
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                _one_household_id(cli_env),
+                "--time-zone",
+                "Mars/Base",
+                "--quicken-file",
+                str(path),
+                "--price-key-stdin",
+            ]
+        )
+        == 2
+    )
+    out = capsys.readouterr()
+    assert out.err == "unknown time zone\n"
+    assert str(path) not in out.out + out.err
+    assert "synthetic-key" not in out.out + out.err
+    with _db_session(cli_env) as session:
+        stored = read_settings(session)
+        assert stored.time_zone == "America/New_York"
+        assert stored.quicken_path is None
+        assert stored.finnhub_api_key is None
+
+
+def test_household_set_rejects_missing_and_conflicting_options(cli_env, capsys):
+    household_id = _one_household_id(cli_env)
+
+    with pytest.raises(SystemExit) as stop:
+        main(["households", "set", household_id])
+    assert stop.value.code == 2
+    assert capsys.readouterr().err.endswith("error: name at least one setting to change\n")
+
+    with pytest.raises(SystemExit) as stop:
+        main(
+            [
+                "households",
+                "set",
+                household_id,
+                "--quicken-file",
+                "synthetic",
+                "--no-quicken-file",
+            ]
+        )
+    assert stop.value.code == 2
+    assert capsys.readouterr().err.endswith(
+        "error: use only one of --quicken-file and --no-quicken-file\n"
+    )
+
+
+def test_commands_refuse_while_served(cli_env, capsys):
+    from duckets.dev.demo import _main as demo_main
+
+    registry = HouseholdRegistry(cli_env)
+    try:
+        household_id = registry.ids()[0]
+        commands = [
+            ["read-quicken", "--household", household_id],
+            ["import-snapshot", "synthetic.csv", "--household", household_id],
+            ["refresh-prices"],
+            ["accounts", "--household", household_id],
+            ["households", "create", "Private household"],
+            ["households", "remove", household_id, "--yes"],
+            ["households", "set", household_id, "--no-price-key"],
+            ["serve"],
+        ]
+        for argv in commands:
+            assert main(argv) == 2
+            out = capsys.readouterr()
+            assert out.out == ""
+            assert out.err == (
+                "Duckets is already running on this data folder. Stop it, then try again.\n"
+            )
+
+        assert demo_main() == 2
+        assert capsys.readouterr().err == (
+            "Duckets is already running on this data folder. Stop it, then try again.\n"
+        )
+
+        assert main(["households"]) == 0
+        assert capsys.readouterr().out == f"{household_id}  Existing household\n"
+    finally:
+        registry.close()
+
+
+def test_serve_on_an_owned_folder_prints_a_message(cli_env, capsys):
+    registry = HouseholdRegistry(cli_env)
+    try:
+        assert main(["serve"]) == 2
+    finally:
+        registry.close()
+
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == ("Duckets is already running on this data folder. Stop it, then try again.\n")
+    assert "Traceback" not in out.err
+
+
+def test_serve_invalid_settings_print_a_fixed_message(cli_env, monkeypatch, capsys):
+    monkeypatch.setenv("DUCKETS_PORT", "not-a-port")
+
+    assert main(["serve"]) == 2
+    assert capsys.readouterr().err == ("The settings are invalid; check the DUCKETS_ variables.\n")
+
+
+def test_cli_refuses_abbreviated_new_options(cli_env, capsys):
+    household_id = _one_household_id(cli_env)
+    assert main(["accounts", "--household", household_id]) == 0
+    assert capsys.readouterr().out == "0 accounts to confirm.\n"
+
+    with pytest.raises(SystemExit) as stop:
+        main(["accounts", "--house", household_id])
+
+    assert stop.value.code == 2
+    assert capsys.readouterr().err.endswith("error: unrecognized arguments\n")
 
 
 def test_serve_refuses_network_bind(capsys):
@@ -189,14 +532,14 @@ def test_cli_ambiguous_serve_option_never_echoes_it(capsys, tmp_path):
 
     assert stop.value.code == 2
     err = capsys.readouterr().err
-    assert err.endswith("error: invalid arguments\n")
+    assert err.endswith("error: unrecognized arguments\n")
     for private in (crafted, "Marmoset", "Zanzibar"):
         assert private not in err
 
 
 def test_cli_opening_mode_accepts_any_int64_id(cli_env, capsys):
     big = 10**18
-    with _db_session(cli_env) as session:
+    with _db_write_session(cli_env) as session:
         session.add(
             Account(
                 id=big,
@@ -319,7 +662,7 @@ def test_cli_masks_long_numbers(cli_env, tmp_path, capsys):
 
 
 def test_cli_opening_mode(cli_env, capsys):
-    with _db_session(cli_env) as session:
+    with _db_write_session(cli_env) as session:
         ledger = Account(
             name="Test Ledger",
             account_type="brokerage",
@@ -358,7 +701,7 @@ def test_cli_import_snapshot_masks_account_names(cli_env, tmp_path, capsys):
         f"{_SNAPSHOT_HEADER}\nTest Plan 000000700010,abc,10,100,12.5,2026-06-30,,,\n",
         encoding="utf-8",
     )
-    with _db_session(cli_env) as session:
+    with _db_write_session(cli_env) as session:
         session.add(
             Account(
                 name="Test Plan 000000700010",

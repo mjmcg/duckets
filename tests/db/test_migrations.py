@@ -54,6 +54,32 @@ def test_expression_indexes_exist(engine):
     assert sql is not None and "coalesce(security_id, 0)" in sql and "UNIQUE" in sql
 
 
+def test_alembic_env_needs_a_db_argument(tmp_path, monkeypatch, capfd):
+    from alembic.config import Config
+    from alembic.config import main as alembic_main
+
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(tmp_path / "unexpected-app-data"))
+
+    with pytest.raises(SystemExit) as stop:
+        alembic_main(["upgrade", "head"])
+    assert stop.value.code == 2
+    assert capfd.readouterr().err == (
+        "Pass -x db=PATH (a scratch database, never a household's).\n"
+    )
+
+    scratch = tmp_path / "scratch.sqlite3"
+    alembic_main(["-x", f"db={scratch}", "upgrade", "head"])
+    capfd.readouterr()
+    messages = []
+    monkeypatch.setattr(
+        Config,
+        "print_stdout",
+        lambda _self, text, *args: messages.append(text % args if args else str(text)),
+    )
+    alembic_main(["-x", f"db={scratch}", "current"])
+    assert messages[-1].startswith("0009")
+
+
 def test_upgrade_with_rows_present(settings):
     """Batch migrations rebuild tables; they must work on a database that holds real rows."""
     from alembic import command
@@ -61,7 +87,7 @@ def test_upgrade_with_rows_present(settings):
     from duckets.db import make_engine
     from duckets.db.engine import alembic_config
 
-    eng = make_engine(settings.db_path)
+    eng = make_engine(settings.data_dir / "test.sqlite3")
     cfg = alembic_config()
     with eng.begin() as conn:
         cfg.attributes["connection"] = conn
@@ -143,7 +169,7 @@ def test_0007_copies_names(settings):
     from duckets.db import make_engine
     from duckets.db.engine import alembic_config
 
-    engine = make_engine(settings.db_path)
+    engine = make_engine(settings.data_dir / "test.sqlite3")
     cfg = alembic_config()
     names = {
         "account": ["Example Brokerage", "Example Long Brokerage Account"],
@@ -210,7 +236,7 @@ def test_0008_up_and_down(settings):
     from duckets.db import make_engine
     from duckets.db.engine import alembic_config
 
-    engine = make_engine(settings.db_path)
+    engine = make_engine(settings.data_dir / "test.sqlite3")
     cfg = alembic_config()
     try:
         with engine.begin() as conn:

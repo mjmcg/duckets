@@ -104,7 +104,7 @@ def test_migrate_runs_with_foreign_keys_off(settings, monkeypatch):
         upgrade(cfg, revision)
 
     monkeypatch.setattr(command, "upgrade", record_foreign_keys)
-    engine = make_engine(settings.db_path)
+    engine = make_engine(settings.data_dir / "test.sqlite3")
     try:
         migrate(engine)
         assert foreign_keys == [0]
@@ -124,7 +124,7 @@ def test_migrate_restores_foreign_keys_after_failed_upgrade(settings, monkeypatc
         raise RuntimeError("synthetic migration failure")
 
     monkeypatch.setattr(command, "upgrade", fail_after_upgrade)
-    engine = make_engine(settings.db_path)
+    engine = make_engine(settings.data_dir / "test.sqlite3")
     try:
         with pytest.raises(RuntimeError, match="^synthetic migration failure$"):
             migrate(engine)

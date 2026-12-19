@@ -477,9 +477,7 @@ def test_reread_after_reordered_lot_assignments_matches_fresh_read(
         _specific_engine_lots(session, {"buy", "expensive-buy"}),
     )
 
-    fresh_engine = make_engine(
-        settings.model_copy(update={"data_dir": tmp_path / "fresh-database"}).db_path
-    )
+    fresh_engine = make_engine(tmp_path / "fresh-database" / "test.sqlite3")
     migrate(fresh_engine)
     try:
         with session_factory(fresh_engine)() as fresh_session:
