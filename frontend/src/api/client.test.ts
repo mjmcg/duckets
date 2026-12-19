@@ -55,3 +55,64 @@ test("throws ApiError with an HTTP fallback for a non-JSON response", async () =
   await expect(result).rejects.toBeInstanceOf(ApiError);
   await expect(result).rejects.toMatchObject({ status: 503, code: "http_503" });
 });
+
+test("api.household prefixes the household path", async () => {
+  const fetch = vi.fn(
+    async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json({ a: 1 }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  const household = api.household("a/b c");
+
+  await household.get("/probe");
+  await household.send("POST", "/items", { value: 1 });
+
+  expect(fetch.mock.calls[0]?.[0]).toBe("/api/households/a%2Fb%20c/probe");
+  expect(fetch.mock.calls[1]?.[0]).toBe("/api/households/a%2Fb%20c/items");
+  expect(fetch.mock.calls[1]?.[1]).toEqual({
+    method: "POST",
+    headers: { "X-Duckets-Request": "1", "Content-Type": "application/json" },
+    body: '{"value":1}',
+  });
+});
+
+test("api.household refuses a path without a leading slash before fetching", () => {
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  const household = api.household("known");
+
+  expect(() => household.get("probe")).toThrow();
+  expect(() => household.send("POST", "items", {})).toThrow();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test.each([
+  "/../b/accounts",
+  "/./accounts",
+  "/accounts/../details",
+  "/accounts\\details",
+  "/%2e%2e/accounts",
+  "/%2E%2E/accounts",
+  "/accounts/%2fdetails",
+  "/accounts/%2Fdetails",
+  "/accounts/%5cdetails",
+  "/accounts/%5Cdetails",
+])("api.household refuses an unsafe path segment in %s before fetching", (path) => {
+  const fetch = vi.fn(async () => Response.json(null));
+  vi.stubGlobal("fetch", fetch);
+  const household = api.household("a");
+
+  expect(() => household.get(path)).toThrow();
+  expect(() => household.send("POST", path, {})).toThrow();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test("api.household refuses ids that encode as path segments without a name", () => {
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+
+  for (const id of ["", ".", ".."]) {
+    expect(() => api.household(id)).toThrow();
+  }
+  expect(fetch).not.toHaveBeenCalled();
+});

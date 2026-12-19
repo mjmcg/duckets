@@ -39,6 +39,21 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json();
 }
 
+function checkHouseholdId(id: string): void {
+  if (!id || id === "." || id === "..") {
+    throw new Error("Household id must name one path segment");
+  }
+}
+
+function checkHouseholdPath(path: string): void {
+  if (!path.startsWith("/")) throw new Error("Household paths must start with /");
+  const pathname = path.split(/[?#]/, 1)[0];
+  const unsafeSegment = pathname.split("/").some((segment) => segment === "." || segment === "..");
+  if (unsafeSegment || path.includes("\\") || /%(?:2e|2f|5c)/i.test(path)) {
+    throw new Error("Household paths cannot contain traversal or encoded separators");
+  }
+}
+
 export const api = {
   get<T>(path: string): Promise<T> {
     return request<T>(path);
@@ -50,5 +65,22 @@ export const api = {
       headers: { "X-Duckets-Request": "1", "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
+  },
+
+  household(id: string) {
+    checkHouseholdId(id);
+    const prefix = `/api/households/${encodeURIComponent(id)}`;
+
+    return {
+      get<T>(path: string): Promise<T> {
+        checkHouseholdPath(path);
+        return request<T>(`${prefix}${path}`);
+      },
+
+      send<T>(method: MutationMethod, path: string, body?: unknown): Promise<T> {
+        checkHouseholdPath(path);
+        return api.send<T>(method, `${prefix}${path}`, body);
+      },
+    };
   },
 };
