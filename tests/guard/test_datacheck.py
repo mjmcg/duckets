@@ -411,3 +411,29 @@ def test_gitleaks_finding_path_is_masked(repo, env):
     assert r.returncode != 0
     assert "Zelda" not in out
     assert "data guard: [gitleaks] " in out
+
+
+def test_gitleaks_finding_path_hides_a_token_in_the_file_name(repo, env):
+    r = _commit(repo, env, f"{FAKE_TOKEN}.txt", f"token = {FAKE_TOKEN}\n")
+    out = r.stdout + r.stderr
+    assert r.returncode != 0
+    assert "data guard: [gitleaks] *****.txt:1: rule github-pat" in out
+    assert FAKE_TOKEN[4:] not in out
+
+
+def test_gitleaks_failure_without_a_report_still_explains(tmp_path, monkeypatch, capsys):
+    fake = tmp_path / "gitleaks"
+    fake.write_text("#!/bin/sh\nexit 3\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(datacheck.shutil, "which", lambda name: str(fake))
+    assert datacheck.gitleaks("git", "--pre-commit", "--staged") == 3
+    assert "data guard: [gitleaks] refused (exit 3); details unavailable" in capsys.readouterr().err
+
+
+def test_gitleaks_clean_run_prints_nothing(tmp_path, monkeypatch, capsys):
+    fake = tmp_path / "gitleaks"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(datacheck.shutil, "which", lambda name: str(fake))
+    assert datacheck.gitleaks("git", "--pre-commit", "--staged") == 0
+    assert capsys.readouterr().err == ""

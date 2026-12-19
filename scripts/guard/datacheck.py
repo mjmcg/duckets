@@ -358,6 +358,21 @@ def check_refs(refs: Mapping[str, str], entries: Sequence[str] | None) -> list[F
     return check_denylist(texts, entries)
 
 
+_TOKEN_RUN = re.compile(r"[A-Za-z0-9_+=-]{16,}")
+
+
+def _hide_tokens(path: str) -> str:
+    """gitleaks redacts the secret but not the path: hide any long letter-and-digit run in it."""
+
+    def hide(m: re.Match[str]) -> str:
+        run = m.group(0)
+        has_letter = any(c.isalpha() for c in run)
+        has_digit = any(c.isdigit() for c in run)
+        return "*****" if has_letter and has_digit else run
+
+    return _TOKEN_RUN.sub(hide, path)
+
+
 def gitleaks(*args: str, entries: Sequence[str] | None = None) -> int:
     """Run gitleaks with the secret redacted, then name each finding's commit, file, line and rule.
 
@@ -378,17 +393,21 @@ def gitleaks(*args: str, entries: Sequence[str] | None = None) -> int:
             leaks = []
     if not isinstance(leaks, list):
         leaks = []
+    named = 0
     for leak in leaks:
         if not isinstance(leak, dict):
             continue
         commit = str(leak.get("Commit") or "")[:12]
         where = f"{commit}: " if commit else ""
-        path = str(leak.get("File") or "?")
+        path = _hide_tokens(str(leak.get("File") or "?"))
         if entries:
             path = mask(path, entries)
         line = leak.get("StartLine", "?")
         rule = leak.get("RuleID", "?")
         print(f"data guard: [gitleaks] {where}{path}:{line}: rule {rule}", file=sys.stderr)
+        named += 1
+    if code != 0 and not named:
+        print(f"data guard: [gitleaks] refused (exit {code}); details unavailable", file=sys.stderr)
     return code
 
 
