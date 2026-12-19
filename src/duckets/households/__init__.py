@@ -2,6 +2,7 @@
 
 from duckets.households.errors import (
     HouseholdBusy,
+    HouseholdNameTaken,
     HouseholdUnavailable,
     ReadOnlyRegistry,
     UnknownHousehold,
@@ -23,6 +24,7 @@ __all__ = [
     "HouseholdEntry",
     "HouseholdList",
     "HouseholdListError",
+    "HouseholdNameTaken",
     "HouseholdRegistry",
     "HouseholdUnavailable",
     "OpenHousehold",

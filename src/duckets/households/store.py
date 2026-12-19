@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import tempfile
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,10 +27,24 @@ def valid_id(value: object) -> bool:
     return isinstance(value, str) and HOUSEHOLD_ID.fullmatch(value) is not None
 
 
+def valid_name(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value == value.strip()
+        and 1 <= len(value) <= 100
+        and not any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in value)
+    )
+
+
+def household_name_key(value: str) -> str:
+    return unicodedata.normalize("NFC", value).casefold()
+
+
 @dataclass(frozen=True)
 class HouseholdEntry:
     id: str
     file: str
+    name: str
 
 
 class HouseholdListError(Exception):
@@ -82,6 +97,9 @@ class HouseholdList:
         entries = self.entries()
         if any(existing.id == entry.id for existing in entries):
             raise ValueError("household is already listed")
+        key = household_name_key(entry.name)
+        if any(household_name_key(existing.name) == key for existing in entries):
+            raise ValueError("household name is already listed")
         self._write([*entries, entry])
 
     def remove(self, household_id: str) -> None:
@@ -98,6 +116,7 @@ class HouseholdList:
             not isinstance(entry, HouseholdEntry)
             or not valid_id(entry.id)
             or entry.file != f"households/{entry.id}.sqlite3"
+            or not valid_name(entry.name)
         ):
             raise ValueError("invalid household entry")
 
@@ -114,20 +133,26 @@ class HouseholdList:
 
         entries = []
         seen = set()
+        seen_names = set()
         for value in payload["households"]:
             if (
                 not isinstance(value, dict)
-                or set(value) != {"id", "file"}
+                or set(value) != {"id", "file", "name"}
                 or not isinstance(value["id"], str)
                 or not isinstance(value["file"], str)
+                or not valid_name(value["name"])
                 or not valid_id(value["id"])
                 or value["file"] != f"households/{value['id']}.sqlite3"
                 or value["id"] in seen
             ):
                 raise HouseholdListError(_LIST_MESSAGE) from None
-            entry = HouseholdEntry(id=value["id"], file=value["file"])
+            key = household_name_key(value["name"])
+            if key in seen_names:
+                raise HouseholdListError(_LIST_MESSAGE) from None
+            entry = HouseholdEntry(id=value["id"], file=value["file"], name=value["name"])
             entries.append(entry)
             seen.add(entry.id)
+            seen_names.add(key)
         return entries
 
     def _write(self, entries: list[HouseholdEntry]) -> None:
@@ -140,7 +165,10 @@ class HouseholdList:
                 json.dump(
                     {
                         "version": 1,
-                        "households": [{"id": entry.id, "file": entry.file} for entry in entries],
+                        "households": [
+                            {"id": entry.id, "file": entry.file, "name": entry.name}
+                            for entry in entries
+                        ],
                     },
                     stream,
                     separators=(",", ":"),

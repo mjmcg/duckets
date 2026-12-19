@@ -14,8 +14,8 @@ def detail_today(monkeypatch):
     monkeypatch.setattr(details_api, "today", lambda settings: DEMO_TODAY)
 
 
-def test_account_detail_shape(api_client, demo_ids):
-    response = api_client.get(f"/api/accounts/{demo_ids.alex_401k}/detail")
+def test_account_detail_shape(api_client, demo_ids, hh):
+    response = api_client.get(f"{hh}/accounts/{demo_ids.alex_401k}/detail")
 
     assert response.status_code == 200
     body = response.json()
@@ -25,9 +25,9 @@ def test_account_detail_shape(api_client, demo_ids):
     assert body["sources"][0]["source_note"] == "demo"
 
 
-def test_bucket_detail_shape(api_client, demo_ids):
-    household = api_client.get("/api/buckets/taxable")
-    person = api_client.get("/api/buckets/taxable", params={"person": demo_ids.alex})
+def test_bucket_detail_shape(api_client, demo_ids, hh):
+    household = api_client.get(f"{hh}/buckets/taxable")
+    person = api_client.get(f"{hh}/buckets/taxable", params={"person": demo_ids.alex})
 
     for response, expected in ((household, 8000), (person, 5500)):
         assert response.status_code == 200
@@ -35,18 +35,18 @@ def test_bucket_detail_shape(api_client, demo_ids):
         assert isinstance(gain, str) and Decimal(gain) == expected
 
 
-def test_security_detail_shape(api_client, api_db, demo_ids):
+def test_security_detail_shape(api_client, api_db, demo_ids, hh):
     vti = api_db.scalars(select(Security.id).where(Security.symbol == "VTI")).one()
 
-    response = api_client.get(f"/api/securities/{vti}")
+    response = api_client.get(f"{hh}/securities/{vti}")
 
     assert response.status_code == 200
     assert response.json()["price"]["value"] == "250"
 
 
-def test_history_shape(api_client, demo_ids):
-    household = api_client.get("/api/history")
-    person = api_client.get("/api/history", params={"person": demo_ids.alex})
+def test_history_shape(api_client, demo_ids, hh):
+    household = api_client.get(f"{hh}/history")
+    person = api_client.get(f"{hh}/history", params={"person": demo_ids.alex})
 
     for response, total in ((household, 116000), (person, 77000)):
         assert response.status_code == 200
@@ -58,20 +58,20 @@ def test_history_shape(api_client, demo_ids):
 
 
 @pytest.mark.parametrize("bad_id", [999, 9223372036854775808])
-def test_detail_unknown_ids_404(api_client, demo_ids, bad_id):
+def test_detail_unknown_ids_404(api_client, demo_ids, bad_id, hh):
     for path, message in (
-        (f"/api/accounts/{bad_id}/detail", "Account not found."),
-        ("/api/buckets/nope", "Bucket not found."),
-        (f"/api/securities/{bad_id}", "Security not found."),
-        (f"/api/buckets/taxable?person={bad_id}", "Person not found."),
-        (f"/api/history?person={bad_id}", "Person not found."),
+        (f"{hh}/accounts/{bad_id}/detail", "Account not found."),
+        (f"{hh}/buckets/nope", "Bucket not found."),
+        (f"{hh}/securities/{bad_id}", "Security not found."),
+        (f"{hh}/buckets/taxable?person={bad_id}", "Person not found."),
+        (f"{hh}/history?person={bad_id}", "Person not found."),
     ):
         response = api_client.get(path)
         assert response.status_code == 404
         assert response.json() == {"error": {"code": "not_found", "message": message}}
 
 
-def test_new_detail_routes_shape(api_client, demo_ids):
+def test_new_detail_routes_shape(api_client, demo_ids, hh):
     for path, row_id, id_key, value_key, amount, message in (
         ("awards", demo_ids.sar, "award_id", "strike", 50, "Award"),
         (
@@ -84,7 +84,7 @@ def test_new_detail_routes_shape(api_client, demo_ids):
         ),
         ("real-estate", demo_ids.home, "real_estate_id", "mortgage_balance", -300000, "Property"),
     ):
-        response = api_client.get(f"/api/{path}/{row_id}/detail")
+        response = api_client.get(f"{hh}/{path}/{row_id}/detail")
         assert response.status_code == 200
         body = response.json()
         assert body[id_key] == row_id
@@ -92,15 +92,15 @@ def test_new_detail_routes_shape(api_client, demo_ids):
         assert isinstance(value, str) and Decimal(value) == amount
         assert isinstance(body["item"]["value"], str)
         for bad_id in (999, 9223372036854775808):
-            unknown = api_client.get(f"/api/{path}/{bad_id}/detail")
+            unknown = api_client.get(f"{hh}/{path}/{bad_id}/detail")
             assert unknown.status_code == 404
             assert unknown.json() == {
                 "error": {"code": "not_found", "message": f"{message} not found."}
             }
 
 
-def test_history_summary_shape(api_client, demo_ids):
-    response = api_client.get("/api/history")
+def test_history_summary_shape(api_client, demo_ids, hh):
+    response = api_client.get(f"{hh}/history")
 
     assert response.status_code == 200
     body = response.json()

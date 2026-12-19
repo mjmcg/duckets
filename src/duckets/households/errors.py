@@ -13,6 +13,13 @@ class HouseholdBusy(Exception):
     """A household's write lock could not be acquired."""
 
 
+class HouseholdNameTaken(Exception):
+    """A household name is already present in the install."""
+
+    def __init__(self) -> None:
+        super().__init__("A household with that name already exists.")
+
+
 class ReadOnlyRegistry(Exception):
     """A write was attempted on a read-only registry."""
 

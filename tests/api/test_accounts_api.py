@@ -11,14 +11,14 @@ from duckets.models.results import EngineRun
 from duckets.services import accounts
 
 BUCKETS = ["taxable", "tax_deferred", "tax_free", "employer", "real_estate"]
-HOUSEHOLD_URL = "/api/settings/household"
+HOUSEHOLD_PATH = "/settings/household"
 
 
 def _owner_pairs(account):
     return sorted((owner.person_id, owner.share) for owner in account.owners)
 
 
-def test_accounts_list_masks_numbers(api_client, api_db, demo_ids):
+def test_accounts_list_masks_numbers(api_client, api_db, demo_ids, hh):
     account = api_db.get(Account, demo_ids.checking)
     account.name = "Checking 123456789"
     bank = Institution(name="Bank 987654321", source="manual")
@@ -27,7 +27,7 @@ def test_accounts_list_masks_numbers(api_client, api_db, demo_ids):
     account.institution_id = bank.id
     api_db.commit()
 
-    response = api_client.get("/api/accounts")
+    response = api_client.get(f"{hh}/accounts")
     assert response.status_code == 200
     row = next(row for row in response.json()["accounts"] if row["id"] == account.id)
     assert row["name"] == "Checking …6789"
@@ -36,8 +36,8 @@ def test_accounts_list_masks_numbers(api_client, api_db, demo_ids):
     assert "987654321" not in response.text
 
 
-def test_accounts_list_shape(api_client, api_db, demo_ids):
-    response = api_client.get("/api/accounts")
+def test_accounts_list_shape(api_client, api_db, demo_ids, hh):
+    response = api_client.get(f"{hh}/accounts")
     assert response.status_code == 200
     rows = response.json()["accounts"]
     ids = [row["id"] for row in rows]
@@ -75,9 +75,9 @@ def test_accounts_list_shape(api_client, api_db, demo_ids):
     }
 
 
-def test_patch_owners_must_total_one(api_client, api_db, demo_ids):
+def test_patch_owners_must_total_one(api_client, api_db, demo_ids, hh):
     response = api_client.patch(
-        f"/api/accounts/{demo_ids.joint_brokerage}",
+        f"{hh}/accounts/{demo_ids.joint_brokerage}",
         json={
             "is_included": False,
             "owners": [
@@ -112,9 +112,9 @@ def test_refused_patch_leaves_session_clean(api_db, demo_ids):
     ]
 
 
-def test_patch_owners_replaced(api_client, api_db, demo_ids):
+def test_patch_owners_replaced(api_client, api_db, demo_ids, hh):
     response = api_client.patch(
-        f"/api/accounts/{demo_ids.joint_brokerage}",
+        f"{hh}/accounts/{demo_ids.joint_brokerage}",
         json={"owners": [{"person_id": demo_ids.alex, "share": "1"}]},
     )
     assert response.status_code == 200
@@ -125,9 +125,9 @@ def test_patch_owners_replaced(api_client, api_db, demo_ids):
     ]
 
 
-def test_patch_share_as_number_refused(api_client, api_db, demo_ids):
+def test_patch_share_as_number_refused(api_client, api_db, demo_ids, hh):
     response = api_client.patch(
-        f"/api/accounts/{demo_ids.joint_brokerage}",
+        f"{hh}/accounts/{demo_ids.joint_brokerage}",
         json={
             "owners": [
                 {"person_id": demo_ids.alex, "share": 0.5},
@@ -144,9 +144,9 @@ def test_patch_share_as_number_refused(api_client, api_db, demo_ids):
 
 
 @pytest.mark.parametrize("shares", [("1.5", "-0.5"), ("1", "0")])
-def test_patch_refuses_non_ownership_shares(api_client, api_db, demo_ids, shares):
+def test_patch_refuses_non_ownership_shares(api_client, api_db, demo_ids, shares, hh):
     response = api_client.patch(
-        f"/api/accounts/{demo_ids.joint_brokerage}",
+        f"{hh}/accounts/{demo_ids.joint_brokerage}",
         json={
             "owners": [
                 {"person_id": demo_ids.alex, "share": shares[0]},
@@ -162,14 +162,14 @@ def test_patch_refuses_non_ownership_shares(api_client, api_db, demo_ids, shares
     ]
 
 
-def test_patch_bucket_single_source_only(api_client, api_db, demo_ids):
-    checking_url = f"/api/accounts/{demo_ids.checking}"
+def test_patch_bucket_single_source_only(api_client, api_db, demo_ids, hh):
+    checking_url = f"{hh}/accounts/{demo_ids.checking}"
     response = api_client.patch(checking_url, json={"bucket_key": "tax_free"})
     assert response.status_code == 200
     assert response.json()["sources"][0]["bucket_key"] == "tax_free"
 
     response = api_client.patch(
-        f"/api/accounts/{demo_ids.alex_401k}", json={"bucket_key": "tax_free"}
+        f"{hh}/accounts/{demo_ids.alex_401k}", json={"bucket_key": "tax_free"}
     )
     assert response.status_code == 422
     assert response.json() == {
@@ -189,9 +189,9 @@ def test_patch_bucket_single_source_only(api_client, api_db, demo_ids):
     }
 
 
-def test_holdings_account_refuses_quicken_lots(api_client, api_db, demo_ids):
+def test_holdings_account_refuses_quicken_lots(api_client, api_db, demo_ids, hh):
     response = api_client.patch(
-        f"/api/accounts/{demo_ids.checking}", json={"opening_mode": "quicken_lots"}
+        f"{hh}/accounts/{demo_ids.checking}", json={"opening_mode": "quicken_lots"}
     )
     assert response.status_code == 422
     assert response.json() == {
@@ -203,14 +203,14 @@ def test_holdings_account_refuses_quicken_lots(api_client, api_db, demo_ids):
     assert api_db.get(Account, demo_ids.checking).opening_mode == "full_history"
 
 
-def test_transactions_account_persists_quicken_lots(api_client, api_db, demo_ids):
+def test_transactions_account_persists_quicken_lots(api_client, api_db, demo_ids, hh):
     account = api_db.get(Account, demo_ids.checking)
     assert account.opening_mode == "full_history"
     account.tracking_mode = "transactions"
     api_db.commit()
 
     response = api_client.patch(
-        f"/api/accounts/{demo_ids.checking}", json={"opening_mode": "quicken_lots"}
+        f"{hh}/accounts/{demo_ids.checking}", json={"opening_mode": "quicken_lots"}
     )
     assert response.status_code == 200
     api_db.expire_all()
@@ -218,8 +218,8 @@ def test_transactions_account_persists_quicken_lots(api_client, api_db, demo_ids
     assert response.json()["opening_mode"] == "quicken_lots"
 
 
-def test_patch_unknown_account_404(api_client):
-    response = api_client.patch("/api/accounts/404", json={"is_included": False})
+def test_patch_unknown_account_404(api_client, hh):
+    response = api_client.patch(f"{hh}/accounts/404", json={"is_included": False})
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "not_found"
 
@@ -241,17 +241,17 @@ def test_patch_unknown_account_404(api_client):
         {"owners": [{"person_id": 1, "share": "0.5"}, {"person_id": 1, "share": "0.5"}]},
     ],
 )
-def test_patch_unknown_field_refused(api_client, api_db, demo_ids, fields):
+def test_patch_unknown_field_refused(api_client, api_db, demo_ids, fields, hh):
     response = api_client.patch(
-        f"/api/accounts/{demo_ids.checking}", json={"notes": "Not saved", **fields}
+        f"{hh}/accounts/{demo_ids.checking}", json={"notes": "Not saved", **fields}
     )
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "invalid"
     assert api_db.get(Account, demo_ids.checking).notes is None
 
 
-def test_patch_mapping_fields(api_client, api_db, demo_ids):
-    url = f"/api/accounts/{demo_ids.checking}"
+def test_patch_mapping_fields(api_client, api_db, demo_ids, hh):
+    url = f"{hh}/accounts/{demo_ids.checking}"
     rule = "Available at retirement"
     response = api_client.patch(
         url,
@@ -283,30 +283,30 @@ def test_patch_mapping_fields(api_client, api_db, demo_ids):
     assert account.notes is None
 
 
-def test_confirm_sets_flag(api_client, api_db, demo_ids):
+def test_confirm_sets_flag(api_client, api_db, demo_ids, hh):
     accounts = [api_db.get(Account, id_) for id_ in (demo_ids.checking, demo_ids.joint_brokerage)]
     for account in accounts:
         account.mapping_confirmed = False
     ids = [account.id for account in accounts]
     api_db.commit()
 
-    refused = api_client.post("/api/accounts/confirm", json={"account_ids": [*ids, 404]})
+    refused = api_client.post(f"{hh}/accounts/confirm", json={"account_ids": [*ids, 404]})
     assert refused.status_code == 422
     assert refused.json()["error"]["code"] == "invalid"
     api_db.expire_all()
     assert all(not account.mapping_confirmed for account in accounts)
     api_db.rollback()
 
-    response = api_client.post("/api/accounts/confirm", json={"account_ids": ids})
+    response = api_client.post(f"{hh}/accounts/confirm", json={"account_ids": ids})
     assert response.status_code == 200
     assert response.json() == {"confirmed": 2}
     api_db.expire_all()
     assert all(account.mapping_confirmed for account in accounts)
 
 
-def test_bucket_order(api_client, api_db):
+def test_bucket_order(api_client, api_db, hh):
     ordered = list(reversed(BUCKETS))
-    response = api_client.put("/api/buckets/order", json={"keys": ordered})
+    response = api_client.put(f"{hh}/buckets/order", json={"keys": ordered})
     assert response.status_code == 200
     assert response.json() == {"keys": [*ordered, "liabilities"]}
     api_db.expire_all()
@@ -315,26 +315,32 @@ def test_bucket_order(api_client, api_db):
         "liabilities",
     ]
     api_db.rollback()
-    assert api_client.put("/api/buckets/order", json={"keys": BUCKETS[:-1]}).status_code == 422
+    assert api_client.put(f"{hh}/buckets/order", json={"keys": BUCKETS[:-1]}).status_code == 422
 
 
-def test_threshold_bounds(api_client, api_db):
-    assert api_client.get(HOUSEHOLD_URL).json() == {"concentration_threshold": "0.10"}
+def test_threshold_bounds(api_client, api_db, hh):
+    expected = {
+        "concentration_threshold": "0.10",
+        "time_zone": "America/New_York",
+        "quicken_path_set": False,
+        "finnhub_api_key_set": False,
+    }
+    assert api_client.get(f"{hh}{HOUSEHOLD_PATH}").json() == expected
     for value in ("0.2", "1"):
-        response = api_client.put(HOUSEHOLD_URL, json={"concentration_threshold": value})
+        response = api_client.put(f"{hh}{HOUSEHOLD_PATH}", json={"concentration_threshold": value})
         assert response.status_code == 200
-        assert response.json() == {"concentration_threshold": value}
+        assert response.json() == expected | {"concentration_threshold": value}
     for value in ("0", "1.01", "-0.1", "NaN", "Infinity", "abc", 0.2):
-        response = api_client.put(HOUSEHOLD_URL, json={"concentration_threshold": value})
+        response = api_client.put(f"{hh}{HOUSEHOLD_PATH}", json={"concentration_threshold": value})
         assert response.status_code == 422
         assert response.json()["error"]["code"] == "invalid"
     assert api_db.get(Household, 1).concentration_threshold == Decimal(1)
 
 
-def test_mutations_need_header(api_app, api_db, demo_ids):
+def test_mutations_need_header(api_app, api_db, demo_ids, hh):
     client = TestClient(api_app, base_url="http://127.0.0.1:8423")
     try:
-        response = client.patch(f"/api/accounts/{demo_ids.checking}", json={"is_included": False})
+        response = client.patch(f"{hh}/accounts/{demo_ids.checking}", json={"is_included": False})
     finally:
         client.close()
     assert response.status_code == 403
@@ -352,13 +358,13 @@ def test_account_service_leaves_commit_to_caller(api_db, demo_ids):
     assert api_db.get(Household, 1).concentration_threshold == Decimal("0.10")
 
 
-def test_rename_and_revert_account(api_client, api_db, demo_ids):
+def test_rename_and_revert_account(api_client, api_db, demo_ids, hh):
     account = api_db.get(Account, demo_ids.joint_brokerage)
     imported = "Example Joint Brokerage Account"
     account.name = imported
     account.imported_name = imported
     api_db.commit()
-    url = f"/api/accounts/{account.id}"
+    url = f"{hh}/accounts/{account.id}"
 
     response = api_client.patch(url, json={"name": "  Joint  "})
     assert response.status_code == 200
@@ -375,14 +381,14 @@ def test_rename_and_revert_account(api_client, api_db, demo_ids):
 
 
 @pytest.mark.parametrize("resource", ["accounts", "securities"])
-def test_rename_limits(api_client, api_db, demo_ids, resource):
+def test_rename_limits(api_client, api_db, demo_ids, resource, hh):
     from duckets.models import Security
 
     security = Security(name="Example Stock", security_type="stock", source="manual")
     api_db.add(security)
     api_db.commit()
     record_id = demo_ids.checking if resource == "accounts" else security.id
-    url = f"/api/{resource}/{record_id}"
+    url = f"{hh}/{resource}/{record_id}"
     for name in ("", "   ", "a" * 26):
         response = api_client.patch(url, json={"name": name})
         assert response.status_code == 422
@@ -393,7 +399,7 @@ def test_rename_limits(api_client, api_db, demo_ids, resource):
     assert response.json()["name"] == "a" * 25
 
 
-def test_rename_and_revert_security(api_client, api_db):
+def test_rename_and_revert_security(api_client, api_db, hh):
     from duckets.models import Security
 
     security = Security(
@@ -404,7 +410,7 @@ def test_rename_and_revert_security(api_client, api_db):
     )
     api_db.add(security)
     api_db.commit()
-    url = f"/api/securities/{security.id}"
+    url = f"{hh}/securities/{security.id}"
     response = api_client.patch(url, json={"name": "  Fund 987654321  "})
     assert response.status_code == 200
     expected = {
@@ -416,7 +422,7 @@ def test_rename_and_revert_security(api_client, api_db):
         "security_type": "collective_fund",
     }
     assert response.json() == expected
-    assert api_client.get("/api/securities").json() == {"securities": [expected]}
+    assert api_client.get(f"{hh}/securities").json() == {"securities": [expected]}
     api_db.refresh(security)
     assert security.name == "Fund 987654321"
     api_db.rollback()
@@ -426,26 +432,26 @@ def test_rename_and_revert_security(api_client, api_db):
         "name": expected["imported_name"],
         "name_set_by_user": False,
     }
-    missing = api_client.patch("/api/securities/404", json={"name": "Unknown"})
+    missing = api_client.patch(f"{hh}/securities/404", json={"name": "Unknown"})
     assert missing.status_code == 404
     assert missing.json()["error"]["message"] == "Security not found."
     assert api_client.patch(url, json={"symbol": "X"}).status_code == 422
 
 
-def test_account_names_masked_after_rename(api_client, api_db, demo_ids):
+def test_account_names_masked_after_rename(api_client, api_db, demo_ids, hh):
     account = api_db.get(Account, demo_ids.checking)
     account.imported_name = "Example Checking 123456789"
     api_db.commit()
-    response = api_client.patch(f"/api/accounts/{account.id}", json={"name": "Cash 987654321"})
+    response = api_client.patch(f"{hh}/accounts/{account.id}", json={"name": "Cash 987654321"})
     assert response.status_code == 200
-    for payload in (response, api_client.get("/api/accounts")):
+    for payload in (response, api_client.get(f"{hh}/accounts")):
         assert "Cash …4321" in payload.text
         assert "Example Checking …6789" in payload.text
         assert "987654321" not in payload.text
         assert "123456789" not in payload.text
 
 
-def test_securities_sort_by_casefolded_name_then_id(api_client, api_db):
+def test_securities_sort_by_casefolded_name_then_id(api_client, api_db, hh):
     from duckets.models import Security
 
     rows = [
@@ -454,18 +460,18 @@ def test_securities_sort_by_casefolded_name_then_id(api_client, api_db):
     ]
     api_db.add_all(rows)
     api_db.commit()
-    result = api_client.get("/api/securities")
+    result = api_client.get(f"{hh}/securities")
     assert result.status_code == 200
     assert [row["id"] for row in result.json()["securities"]] == [rows[i].id for i in (1, 2, 0)]
 
 
-def test_accounts_list_values(api_client, api_db, demo_ids, monkeypatch):
+def test_accounts_list_values(api_client, api_db, demo_ids, monkeypatch, hh):
     monkeypatch.setattr("duckets.api.accounts.today", lambda settings: DEMO_TODAY, raising=False)
     api_db.get_one(Account, demo_ids.checking).is_closed = True
     api_db.get_one(Account, demo_ids.alex_brokerage).is_included = False
     api_db.commit()
 
-    response = api_client.get("/api/accounts")
+    response = api_client.get(f"{hh}/accounts")
     assert response.status_code == 200
     rows = response.json()["accounts"]
     assert all(isinstance(row["value"], str) for row in rows)
@@ -481,7 +487,7 @@ def test_accounts_list_values(api_client, api_db, demo_ids, monkeypatch):
     assert {row["source_label"] for row in rows} == {"Snapshot"}
 
 
-def test_accounts_list_value_is_not_rounded(api_client, api_db, demo_ids):
+def test_accounts_list_value_is_not_rounded(api_client, api_db, demo_ids, hh):
     cash = api_db.scalars(
         select(HoldingSnapshot).where(
             HoldingSnapshot.account_id == demo_ids.checking,
@@ -491,18 +497,18 @@ def test_accounts_list_value_is_not_rounded(api_client, api_db, demo_ids):
     cash.quantity = Decimal("10000.123456")
     api_db.commit()
 
-    response = api_client.get("/api/accounts")
+    response = api_client.get(f"{hh}/accounts")
     assert response.status_code == 200
     row = next(row for row in response.json()["accounts"] if row["id"] == demo_ids.checking)
     assert row["value"] == "10000.123456"
 
 
-def test_accounts_list_without_engine_run(api_client, api_db, demo_ids):
+def test_accounts_list_without_engine_run(api_client, api_db, demo_ids, hh):
     for run in api_db.scalars(select(EngineRun)):
         run.status = "failed"
     api_db.commit()
 
-    response = api_client.get("/api/accounts")
+    response = api_client.get(f"{hh}/accounts")
     assert response.status_code == 200
     rows = response.json()["accounts"]
     assert len(rows) == 7
@@ -543,9 +549,9 @@ def test_account_source_labels(api_db):
     )
 
 
-def test_patch_returns_value_and_source(api_client, demo_ids, monkeypatch):
+def test_patch_returns_value_and_source(api_client, demo_ids, monkeypatch, hh):
     monkeypatch.setattr("duckets.api.accounts.today", lambda settings: DEMO_TODAY, raising=False)
-    response = api_client.patch(f"/api/accounts/{demo_ids.joint_brokerage}", json={"notes": "x"})
+    response = api_client.patch(f"{hh}/accounts/{demo_ids.joint_brokerage}", json={"notes": "x"})
     assert response.status_code == 200
     body = response.json()
     assert isinstance(body["value"], str)

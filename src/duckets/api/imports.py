@@ -8,11 +8,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from duckets.api.deps import get_session, get_settings, today
+from duckets.api import deps
+from duckets.api.deps import get_household, get_session, get_settings, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
-from duckets.households.settings import read_settings
-from duckets.importers.pipeline import read_quicken_now, refresh_prices_now
+from duckets.households.registry import OpenHousehold
+from duckets.importers.pipeline import QuickenPathNotSet, read_quicken_now, refresh_prices_now
 from duckets.importers.snapshot import (
     SnapshotRefused,
     commit_snapshot,
@@ -28,15 +29,16 @@ from duckets.text import mask_numbers
 router = APIRouter()
 DbSession = Annotated[Session, Depends(get_session)]
 AppSettings = Annotated[Settings, Depends(get_settings)]
+OpenedHousehold = Annotated[OpenHousehold, Depends(get_household)]
 _SNAPSHOT_LIMIT = 1_048_576
 
 
 @router.post("/imports/quicken")
-def read_quicken(request: Request, settings: AppSettings) -> JSONResponse:
-    with request.app.state.household.factory() as session:
-        if read_settings(session).quicken_path is None:
-            return error_response(409, "no_quicken_path", "No Quicken file is set.")
-    result = read_quicken_now(request.app.state.household, settings)
+def read_quicken(household: OpenedHousehold, settings: AppSettings) -> JSONResponse:
+    try:
+        result = read_quicken_now(household, settings)
+    except QuickenPathNotSet:
+        return error_response(409, "no_quicken_path", "No Quicken file is set.")
     return respond(
         {
             "ok": result.ok,
@@ -48,8 +50,8 @@ def read_quicken(request: Request, settings: AppSettings) -> JSONResponse:
 
 
 @router.post("/prices/refresh")
-def refresh_prices(request: Request, settings: AppSettings) -> JSONResponse:
-    result = refresh_prices_now(request.app.state.household, settings)
+def refresh_prices(household: OpenedHousehold, settings: AppSettings) -> JSONResponse:
+    result = refresh_prices_now(household, settings, wait=deps.WRITE_WAIT_SECONDS)
     return respond(
         {
             "fetched": result.fetched,

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
@@ -51,6 +52,10 @@ class ReadResult:
     ok: bool
 
 
+class QuickenPathNotSet(ValueError):
+    """The household has no Quicken file configured."""
+
+
 def _read_bundle(bundle: Path):
     with tempfile.TemporaryDirectory() as tmp:
         copy = snapshot_copy(bundle, Path(tmp) / "copy")
@@ -71,7 +76,7 @@ def read_quicken_now(
                 household_settings = read_settings(session)
             selected_bundle = bundle or household_settings.quicken_path
             if selected_bundle is None:
-                raise ValueError("quicken_path is not set")
+                raise QuickenPathNotSet("quicken_path is not set")
             return _read_quicken_locked(
                 selected_bundle,
                 household_settings.time_zone,
@@ -145,6 +150,8 @@ def refresh_prices_now(
     *,
     today: date | None = None,
     registry: ProviderRegistry | None = None,
+    wait: float | None = None,
+    stop: threading.Event | None = None,
 ) -> PriceRefresh:
     if not settings.prices_enabled:
         with household.factory() as session:
@@ -154,10 +161,12 @@ def refresh_prices_now(
                 today or date.today(),
                 enabled=False,
             )
-    with household.writing():
+    with household.writing(timeout=wait):
         with household.factory() as session:
             household_settings = read_settings(session)
             current_today = today or household_today(session)
+            if stop is not None and stop.is_set():
+                return refresh_prices(session, None, current_today, enabled=False)
         with household.factory() as session:
             result = refresh_prices(
                 session,

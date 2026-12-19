@@ -9,8 +9,12 @@ import pytest
 from duckets.households import store as store_module
 from duckets.households.store import HouseholdEntry, HouseholdList, HouseholdListError, valid_id
 
-FIRST = HouseholdEntry(id="0123456789abcdef", file="households/0123456789abcdef.sqlite3")
-SECOND = HouseholdEntry(id="fedcba9876543210", file="households/fedcba9876543210.sqlite3")
+FIRST = HouseholdEntry(
+    id="0123456789abcdef", file="households/0123456789abcdef.sqlite3", name="First household"
+)
+SECOND = HouseholdEntry(
+    id="fedcba9876543210", file="households/fedcba9876543210.sqlite3", name="Second household"
+)
 
 
 def test_store_round_trip(settings):
@@ -106,7 +110,7 @@ def test_list_folder_sync_failure_preserves_replacement(settings, monkeypatch, c
     assert "private directory path" not in caplog.text
 
 
-def test_store_holds_ids_and_files_only(settings):
+def test_list_holds_names(settings):
     HouseholdList(settings).add(FIRST)
 
     payload = json.loads(settings.list_path.read_text(encoding="utf-8"))
@@ -114,7 +118,7 @@ def test_store_holds_ids_and_files_only(settings):
     assert set(payload) == {"version", "households"}
     assert payload == {
         "version": 1,
-        "households": [{"id": FIRST.id, "file": FIRST.file}],
+        "households": [{"id": FIRST.id, "file": FIRST.file, "name": FIRST.name}],
     }
 
 
@@ -128,13 +132,14 @@ def test_store_serializes_only_supported_entry_fields(settings):
         ExtendedEntry(
             id=FIRST.id,
             file=FIRST.file,
+            name=FIRST.name,
             private_name="Example household",
         )
     )
 
     assert json.loads(settings.list_path.read_text(encoding="utf-8")) == {
         "version": 1,
-        "households": [{"id": FIRST.id, "file": FIRST.file}],
+        "households": [{"id": FIRST.id, "file": FIRST.file, "name": FIRST.name}],
     }
     assert store.entries() == [FIRST]
 
@@ -154,17 +159,20 @@ def test_store_serializes_only_supported_entry_fields(settings):
         b'{"version":1,"households":[],"households":[]}',
         b'{"version":1,"households":{}}',
         b'{"version":1,"households":[[]]}',
-        b'{"version":1,"households":[{"id":"0123456789abcdef"}]}',
+        b'{"version":1,"households":[{"id":"0123456789abcdef","name":"Missing file"}]}',
         b'{"version":1,"households":[{"id":"0123456789abcdef","file":"households/'
-        b'0123456789abcdef.sqlite3","extra":1}]}',
-        b'{"version":1,"households":[{"id":1,"file":"households/0123456789abcdef.sqlite3"}]}',
-        b'{"version":1,"households":[{"id":"0123456789abcdef","file":1}]}',
-        b'{"version":1,"households":[{"id":"../x","file":"households/../x.sqlite3"}]}',
-        b'{"version":1,"households":[{"id":"0123456789abcdef","file":"elsewhere.sqlite3"}]}',
+        b'0123456789abcdef.sqlite3","name":"Extra field","extra":1}]}',
+        b'{"version":1,"households":[{"id":1,"file":"households/0123456789abcdef.sqlite3",'
+        b'"name":"Bad id type"}]}',
+        b'{"version":1,"households":[{"id":"0123456789abcdef","file":1,"name":"Bad file type"}]}',
+        b'{"version":1,"households":[{"id":"../x","file":"households/../x.sqlite3",'
+        b'"name":"Bad id"}]}',
+        b'{"version":1,"households":[{"id":"0123456789abcdef","file":"elsewhere.sqlite3",'
+        b'"name":"Bad file"}]}',
         (
             b'{"version":1,"households":[{"id":"0123456789abcdef",'
-            b'"file":"households/0123456789abcdef.sqlite3"},{"id":"0123456789abcdef",'
-            b'"file":"households/0123456789abcdef.sqlite3"}]}'
+            b'"file":"households/0123456789abcdef.sqlite3","name":"First"},{"id":'
+            b'"0123456789abcdef","file":"households/0123456789abcdef.sqlite3","name":"Second"}]}'
         ),
         b"\xff\xfe",
         pytest.param(
@@ -188,6 +196,45 @@ def test_unreadable_list_refused(settings, raw):
     assert exc_info.value.__cause__ is None
     assert exc_info.value.__context__ is None
     assert exc_info.value.__suppress_context__
+
+
+@pytest.mark.parametrize(
+    ("name_a", "name_b"),
+    [
+        (None, None),
+        ("", "Valid household"),
+        ("   ", "Valid household"),
+        (" surrounded ", "Valid household"),
+        ("x" * 101, "Valid household"),
+        ("bad\nname", "Valid household"),
+        ("\u200b", "Valid household"),
+        ("Smith", " smith "),
+        ("Smith", "SMITH"),
+        ("caf\u00e9", "cafe\u0301"),
+        ("\ud800", "Valid household"),
+        (123, "Valid household"),
+    ],
+)
+def test_list_refuses_bad_names(settings, name_a, name_b):
+    settings.data_dir.mkdir(parents=True)
+    entries = [
+        {
+            "id": FIRST.id,
+            "file": FIRST.file,
+            **({"name": name_a} if name_a is not None else {}),
+        },
+        {
+            "id": SECOND.id,
+            "file": SECOND.file,
+            **({"name": name_b} if name_b is not None else {}),
+        },
+    ]
+    settings.list_path.write_text(
+        json.dumps({"version": 1, "households": entries}), encoding="utf-8"
+    )
+
+    with pytest.raises(HouseholdListError, match="^The household list can't be read\\.$"):
+        HouseholdList(settings).entries()
 
 
 def test_add_refuses_listed_id(settings):

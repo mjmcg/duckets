@@ -9,7 +9,7 @@ from duckets.dev.demo import seed_demo
 def api_app(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     yield app
-    app.state.engine.dispose()
+    app.state.households.close()
 
 
 @pytest.fixture
@@ -22,8 +22,19 @@ def api_client(api_app):
 
 
 @pytest.fixture
-def api_db(api_app):
-    with api_app.state.session_factory() as session:
+def household_id(api_app):
+    return api_app.state.households.create("Example household")
+
+
+@pytest.fixture
+def hh(household_id):
+    return f"/api/households/{household_id}"
+
+
+@pytest.fixture
+def api_db(api_app, household_id):
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
         yield session
 
 

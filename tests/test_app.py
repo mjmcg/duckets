@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from duckets import app as app_module
 from duckets.app import create_app
+from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import set_quicken_path
 from duckets.importers.pipeline import ReadResult
 from duckets.prices.service import PriceRefresh
@@ -56,11 +57,17 @@ def _install(monkeypatch, recorder, *, open_market=False, interval=0.01):
     monkeypatch.setattr(app_module, "PRICE_INTERVAL_SECONDS", interval)
 
 
+def _household(app, name="Example household"):
+    household_id = app.state.households.create(name)
+    return app.state.households.open(household_id)
+
+
 def test_lifespan_reads_when_configured(settings, tmp_path, monkeypatch):
     recorder = Recorder()
     _install(monkeypatch, recorder)
     app = create_app(settings)
-    with app.state.household.writing(), app.state.household.factory() as session:
+    household = _household(app)
+    with household.writing(), household.factory() as session:
         set_quicken_path(session, tmp_path / "Absent.quicken")
         session.commit()
 
@@ -76,7 +83,9 @@ def test_lifespan_skips_read_when_not_configured(settings, monkeypatch):
     recorder = Recorder()
     _install(monkeypatch, recorder)
 
-    with TestClient(create_app(settings)):
+    app = create_app(settings)
+    _household(app)
+    with TestClient(app):
         assert recorder.prices.wait(5)
 
     assert "read" not in recorder.calls
@@ -86,14 +95,18 @@ def test_lifespan_skips_read_when_not_configured(settings, monkeypatch):
 def test_lifespan_refreshes_prices_only_while_open(settings, monkeypatch):
     closed = Recorder()
     _install(monkeypatch, closed, open_market=False)
-    with TestClient(create_app(settings)):
+    first_app = create_app(settings)
+    _household(first_app, "Closed market household")
+    with TestClient(first_app):
         assert closed.prices.wait(5)
         threading.Event().wait(0.2)
     assert closed.calls.count("prices") == 1
 
     opened = Recorder(want=3)
     _install(monkeypatch, opened, open_market=True)
-    with TestClient(create_app(settings)):
+    second_app = create_app(settings)
+    _household(second_app, "Open market household")
+    with TestClient(second_app):
         assert opened.prices.wait(5)
     assert opened.calls.count("prices") >= 3
 
@@ -102,7 +115,8 @@ def test_lifespan_logs_error_class_only(settings, tmp_path, monkeypatch, caplog)
     recorder = Recorder(read_error=RuntimeError("Zanzibar"))
     _install(monkeypatch, recorder)
     app = create_app(settings)
-    with app.state.household.writing(), app.state.household.factory() as session:
+    household = _household(app)
+    with household.writing(), household.factory() as session:
         set_quicken_path(session, tmp_path / "Absent.quicken")
         session.commit()
 
@@ -133,8 +147,26 @@ def test_scrub_removes_duckets_variables_of_any_case(monkeypatch):
 
 
 def test_health(settings):
-    r = TestClient(create_app(settings), base_url="http://127.0.0.1:8423").get("/api/health")
-    assert r.json() == {"status": "ok", "version": "0.1.0"}
+    app = create_app(settings)
+    client = TestClient(app, base_url="http://127.0.0.1:8423")
+    try:
+        response = client.get("/api/health")
+        assert response.json() == {"status": "ok", "version": "0.1.0"}
+    finally:
+        client.close()
+        app.state.households.close()
+
+
+def test_create_app_failure_releases_data_folder(settings, tmp_path, monkeypatch):
+    def fail(_app, _web_dist):
+        raise RuntimeError("synthetic frontend failure")
+
+    monkeypatch.setattr(app_module, "_install_frontend", fail)
+    with pytest.raises(RuntimeError, match="^synthetic frontend failure$"):
+        create_app(settings, web_dist=tmp_path / "dist")
+
+    recovered = HouseholdRegistry(settings)
+    recovered.close()
 
 
 def test_data_dir_inside_repo_refused():
