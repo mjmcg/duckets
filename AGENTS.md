@@ -275,6 +275,21 @@ Data steward (below).
 - Don't refactor, rename or "improve" anything the brief doesn't ask for. Note it in your result
   instead.
 
+## Agent skills
+
+### Issue tracker
+
+Work is tracked as task briefs in the Notebook (`~/Code/Notebook/Duckets/tasks/`), not GitHub
+Issues. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage roles, each string equal to its name. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context, kept in the Notebook (`~/Code/Notebook/Duckets/`). See `docs/agents/domain.md`.
+
 ## Where things are
 
 | What | Where |
