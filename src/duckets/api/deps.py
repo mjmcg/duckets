@@ -20,4 +20,5 @@ def get_session(request: Request) -> Iterator[Session]:
 
 
 def today(session: Session) -> date:
-    return household_today(session)
+    with Session(session.get_bind()) as settings_session:
+        return household_today(settings_session)

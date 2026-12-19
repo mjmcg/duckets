@@ -110,6 +110,15 @@ def test_float_refused():
         respond({"v": 1.23})
 
 
+def test_today_leaves_the_request_session_idle(app):
+    from duckets.api.deps import today
+
+    with app.state.session_factory() as session:
+        assert not session.in_transaction()
+        today(session)
+        assert not session.in_transaction()
+
+
 @pytest.mark.parametrize("fail", [False, True])
 def test_request_dependencies_use_settings_and_close_session(settings, web_dist, monkeypatch, fail):
     from duckets.api import deps
