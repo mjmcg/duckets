@@ -83,6 +83,7 @@ def _import(
     spec: SynthQuicken = _BUNDLE,
     *,
     read_at: datetime = _READ_AT,
+    today: date | None = None,
     denylist: Path | None = None,
     edit_sql: str = "",
 ) -> ImportRun:
@@ -91,6 +92,7 @@ def _import(
         _read(path, spec, edit_sql=edit_sql),
         file_label="Test.quicken",
         read_at=read_at,
+        today=today,
         denylist=denylist,
     )
 
@@ -727,6 +729,255 @@ def test_cash_excludes_undated_transaction_amounts(session, tmp_path):
         edit_sql="UPDATE ZTRANSACTION SET ZENTEREDDATE = NULL WHERE ZGUID = 'undated'",
     )
     assert _summary(run)["warnings"] == ["transactions without a date skipped (1)"]
+    assert _holdings(session, _READ_AT.date()) == {None: (Decimal(100), None, None)}
+
+
+def test_a_non_usd_account_is_left_out_with_one_warning(session, tmp_path):
+    dollar = replace(_ACCOUNT, account_number="700001")
+    foreign = SAccount(
+        "gbp",
+        "Synthetic GBP Checking",
+        type_name="CHECKING",
+        currency="GBP",
+        account_number="700002",
+    )
+    spec = SynthQuicken(
+        accounts=(dollar, foreign),
+        transactions=(
+            STxn("dollar-cash", "acct", 1, _DAY, 100),
+            STxn("foreign-cash", "gbp", 1, _DAY, 250),
+        ),
+    )
+    denylist = _denylist(tmp_path / "denylist.txt")
+
+    run = _import(session, tmp_path / "bundle", spec, denylist=denylist)
+
+    warning = (
+        "1 account in another currency was left out; Duckets supports US dollars only for now."
+    )
+    summary = _summary(run)
+    assert summary["warnings"] == [warning]
+    assert set(_by_ref(session, Account)) == {"acct"}
+    assert set(_by_ref(session, Activity)) == {"dollar-cash"}
+    assert _holdings(session, _READ_AT.date()) == {None: (Decimal(100), None, None)}
+    denylist_text = denylist.read_text(encoding="utf-8")
+    assert "700001" in denylist_text.splitlines()
+    assert "700002" in denylist_text.splitlines()
+    assert "Synthetic GBP Checking" not in json.dumps(summary)
+    assert "700002" not in json.dumps(summary)
+
+
+def test_multiple_non_usd_accounts_use_the_plural_warning(session, tmp_path):
+    spec = SynthQuicken(
+        accounts=(
+            SAccount("gbp", "Synthetic GBP Checking", type_name="CHECKING", currency="GBP"),
+            SAccount("cad", "Synthetic CAD Checking", type_name="CHECKING", currency="CAD"),
+        )
+    )
+
+    run = _import(session, tmp_path, spec)
+
+    assert _summary(run)["warnings"] == [
+        "2 accounts in another currency were left out; Duckets supports US dollars only for now."
+    ]
+    assert session.scalars(select(Account)).first() is None
+
+
+def test_a_transfer_to_a_non_usd_account_imports_the_dollar_side(session, tmp_path):
+    spec = SynthQuicken(
+        accounts=(
+            _ACCOUNT,
+            SAccount("gbp", "Synthetic GBP Checking", type_name="CHECKING", currency="GBP"),
+        ),
+        transactions=(
+            STxn("dollar-out", "acct", 1, _DAY, -20, transfer="foreign-in"),
+            STxn("foreign-in", "gbp", 1, _DAY, 20, transfer="dollar-out"),
+        ),
+    )
+
+    run = _import(session, tmp_path, spec)
+
+    assert _summary(run)["warnings"] == [
+        "transfers without a partner kept as deposits or withdrawals (1)",
+        ("1 account in another currency was left out; Duckets supports US dollars only for now."),
+    ]
+    activity = _by_ref(session, Activity)["dollar-out"]
+    assert (activity.activity_type, activity.amount, activity.transfer_pair_id) == (
+        "withdrawal",
+        Decimal(20),
+        None,
+    )
+    assert set(_by_ref(session, Account)) == {"acct"}
+    assert set(_by_ref(session, Activity)) == {"dollar-out"}
+
+
+def test_a_lot_assignment_to_a_dropped_transaction_is_left_out(session, tmp_path):
+    spec = SynthQuicken(
+        accounts=(
+            _ACCOUNT,
+            SAccount("gbp", "Synthetic GBP Brokerage", currency="GBP"),
+        ),
+        securities=(_STOCK,),
+        positions=(
+            SPosition("dollar-pos", "acct", "stock"),
+            SPosition("foreign-pos", "gbp", "stock"),
+        ),
+        transactions=(
+            STxn("foreign-buy", "gbp", 3, _DAY, -20, 2, "foreign-pos"),
+            STxn("dollar-sell", "acct", 19, _DAY, 20, -2, "dollar-pos"),
+        ),
+        lot_assignments=(SLotAssignment("assignment", "foreign-buy", "dollar-sell", 2),),
+    )
+
+    run = _import(session, tmp_path, spec)
+
+    _summary(run)
+    assert set(_by_ref(session, Activity)) == {"dollar-sell"}
+    assert session.scalars(select(LotAssignment)).first() is None
+
+
+def test_null_or_lowercase_usd_currency_is_imported(session, tmp_path):
+    spec = SynthQuicken(
+        accounts=(
+            replace(_ACCOUNT, currency=" usd "),
+            SAccount("empty", "Synthetic Empty Currency", type_name="CHECKING", currency=None),
+            SAccount("gbp", "Synthetic GBP Checking", type_name="CHECKING", currency="GBP"),
+        ),
+        transactions=(
+            STxn("lowercase", "acct", 1, _DAY, 10),
+            STxn("empty", "empty", 1, _DAY, 20),
+            STxn("foreign", "gbp", 1, _DAY, 30),
+        ),
+    )
+
+    run = _import(session, tmp_path, spec)
+
+    assert _summary(run)["warnings"] == [
+        ("1 account in another currency was left out; Duckets supports US dollars only for now.")
+    ]
+    assert set(_by_ref(session, Account)) == {"acct", "empty"}
+    assert set(_by_ref(session, Activity)) == {"lowercase", "empty"}
+
+
+def test_snapshot_cash_ignores_transactions_after_the_snapshot_day(session, tmp_path):
+    spec = SynthQuicken(
+        accounts=(_ACCOUNT,),
+        transactions=(
+            STxn("before", "acct", 1, _DAY, 40),
+            STxn("on-day", "acct", 1, _READ_AT.date(), 60),
+            STxn("after", "acct", 1, _READ_AT.date() + timedelta(days=1), 500),
+        ),
+    )
+
+    _summary(_import(session, tmp_path, spec))
+
+    assert _holdings(session, _READ_AT.date()) == {None: (Decimal(100), None, None)}
+
+
+@pytest.mark.parametrize("units", (None, 0))
+def test_position_linked_cash_without_units_follows_the_snapshot_day(session, tmp_path, units):
+    today = _DAY
+    tomorrow = today + timedelta(days=1)
+    spec = SynthQuicken(
+        accounts=(_ACCOUNT,),
+        securities=(_STOCK,),
+        positions=(_POS,),
+        transactions=(
+            STxn("deposit", "acct", 1, today, 100),
+            STxn("buy", "acct", 3, today, -50, 5, "pos"),
+            STxn("future-dividend", "acct", 10, tomorrow, 10, units, "pos"),
+        ),
+        lots=(SLot("lot", "pos", today, 5, 50, 5, 50),),
+    )
+
+    _summary(_import(session, tmp_path, spec, today=today))
+
+    assert _holdings(session, today) == {
+        "abc": (Decimal(5), Decimal(50), None),
+        None: (Decimal(50), None, None),
+    }
+
+
+def test_backward_read_removes_later_quicken_snapshots(session, tmp_path):
+    early_day = date(2025, 2, 1)
+    late_day = date(2025, 2, 2)
+    spec = SynthQuicken(
+        accounts=(_ACCOUNT,),
+        transactions=(STxn("cash", "acct", 1, early_day, 100),),
+    )
+    _summary(_import(session, tmp_path / "late", spec, today=late_day))
+
+    updated = replace(
+        spec,
+        transactions=(STxn("cash", "acct", 1, early_day, 200),),
+    )
+    _summary(_import(session, tmp_path / "early", updated, today=early_day))
+
+    account_id = _by_ref(session, Account)["acct"].id
+    snapshots = session.scalars(
+        select(HoldingSnapshot).filter_by(
+            account_id=account_id,
+            origin="quicken",
+        )
+    )
+    assert {(row.date, row.quantity) for row in snapshots} == {(early_day, Decimal(200))}
+
+
+def test_future_buy_counts_cash_and_shares_on_the_snapshot_day(session, tmp_path):
+    today = _DAY
+    tomorrow = today + timedelta(days=1)
+    spec = SynthQuicken(
+        accounts=(_ACCOUNT,),
+        securities=(_STOCK,),
+        positions=(_POS,),
+        transactions=(
+            STxn("deposit", "acct", 1, today, 100),
+            STxn("future-buy", "acct", 3, tomorrow, -100, 10, "pos"),
+        ),
+        lots=(SLot("future-lot", "pos", tomorrow, 10, 100, 10, 100),),
+    )
+    read_at = datetime(today.year, today.month, today.day, 12, tzinfo=UTC)
+
+    _summary(_import(session, tmp_path, spec, read_at=read_at))
+
+    assert _holdings(session, today) == {
+        "abc": (Decimal("10"), Decimal("100"), None),
+        None: (Decimal("0"), None, None),
+    }
+
+
+def test_an_account_already_imported_that_turns_non_usd_stops_the_read_and_changes_nothing(
+    session, tmp_path
+):
+    initial = SynthQuicken(
+        accounts=(_ACCOUNT,),
+        transactions=(STxn("cash", "acct", 1, _DAY, 100),),
+    )
+    _summary(_import(session, tmp_path / "first", initial))
+    before = {
+        model: set(session.execute(select(model.id)).scalars())
+        for model in (Account, AccountSource, Activity, HoldingSnapshot)
+    }
+
+    changed = replace(
+        initial,
+        accounts=(replace(_ACCOUNT, currency="GBP"),),
+        transactions=(STxn("cash", "acct", 1, _DAY, 900),),
+    )
+    run = _import(session, tmp_path / "second", changed)
+
+    assert run.status == "failed"
+    assert json.loads(run.summary) == {
+        "error": (
+            "An account already in Duckets is now in another currency; "
+            "the read stopped and nothing changed."
+        )
+    }
+    assert {
+        model: set(session.execute(select(model.id)).scalars())
+        for model in (Account, AccountSource, Activity, HoldingSnapshot)
+    } == before
+    assert _by_ref(session, Activity)["cash"].amount == Decimal(100)
     assert _holdings(session, _READ_AT.date()) == {None: (Decimal(100), None, None)}
 
 

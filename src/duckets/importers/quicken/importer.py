@@ -2,7 +2,7 @@
 
 import json
 from collections import defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal
 from itertools import batched
@@ -36,6 +36,17 @@ _SOURCE = "quicken"
 _NON_CASH_TYPES = {2, 13, 14, 15, 16, 17, 23}
 _ZERO = Decimal(0)
 _BATCH_SIZE = 400
+EXISTING_ACCOUNT_CURRENCY_MESSAGE = (
+    "An account already in Duckets is now in another currency; "
+    "the read stopped and nothing changed."
+)
+
+
+class ExistingAccountCurrencyChanged(ValueError):
+    """A Quicken account previously stored in Duckets is no longer in US dollars."""
+
+    def __init__(self) -> None:
+        super().__init__(EXISTING_ACCOUNT_CURRENCY_MESSAGE)
 
 
 @dataclass
@@ -65,6 +76,62 @@ class _Summary:
     snapshots: int = 0
     denylist_added: int = 0
     warnings: list[str] = field(default_factory=list)
+
+
+def _filter_non_usd_accounts(session: Session, data: QuickenData) -> tuple[QuickenData, int]:
+    kept_accounts = [
+        account
+        for account in data.accounts
+        if (account.currency or "").strip().upper() in {"", "USD"}
+    ]
+    omitted_accounts = [account for account in data.accounts if account not in kept_accounts]
+    if not omitted_accounts:
+        return data, 0
+
+    omitted_refs = {account.guid for account in omitted_accounts}
+    with session.no_autoflush:
+        existing_refs = set(
+            session.scalars(
+                select(Account.source_ref).where(
+                    Account.source == _SOURCE,
+                    Account.source_ref.in_(omitted_refs),
+                )
+            )
+        )
+    existing_refs.update(
+        row.source_ref for row in session.new if isinstance(row, Account) and row.source == _SOURCE
+    )
+    if existing_refs & omitted_refs:
+        raise ExistingAccountCurrencyChanged
+
+    kept_account_pks = {account.pk for account in kept_accounts}
+    positions = tuple(
+        position for position in data.positions if position.account_pk in kept_account_pks
+    )
+    kept_position_pks = {position.pk for position in positions}
+    transactions = tuple(
+        transaction
+        for transaction in data.transactions
+        if transaction.account_pk in kept_account_pks
+    )
+    kept_transaction_pks = {transaction.pk for transaction in transactions}
+    return (
+        replace(
+            data,
+            accounts=tuple(kept_accounts),
+            positions=positions,
+            transactions=transactions,
+            lots=tuple(lot for lot in data.lots if lot.position_pk in kept_position_pks),
+            lot_assignments=tuple(
+                assignment
+                for assignment in data.lot_assignments
+                if assignment.source_txn_pk in kept_transaction_pks
+                and assignment.dest_txn_pk in kept_transaction_pks
+            ),
+            entries=tuple(entry for entry in data.entries if entry.txn_pk in kept_transaction_pks),
+        ),
+        len(omitted_accounts),
+    )
 
 
 def _by_ref[T: Provenance](session: Session, model: type[T]) -> dict[str | None, T]:
@@ -521,12 +588,17 @@ def _snapshots(
             delete(HoldingSnapshot).where(
                 HoldingSnapshot.account_id.in_(ids),
                 HoldingSnapshot.origin == _SOURCE,
-                HoldingSnapshot.date == day,
+                HoldingSnapshot.date >= day,
             )
         )
     cash: dict[int, Decimal] = defaultdict(lambda: _ZERO)
     for txn in data.transactions:
-        if txn.day is not None and txn.amount is not None and txn.ztype not in _NON_CASH_TYPES:
+        if (
+            txn.day is not None
+            and ((txn.units is not None and txn.units != 0) or txn.day <= day)
+            and txn.amount is not None
+            and txn.ztype not in _NON_CASH_TYPES
+        ):
             cash[txn.account_pk] = _add_exact(cash[txn.account_pk], txn.amount)
     rows = [
         HoldingSnapshot(
@@ -548,7 +620,13 @@ def _snapshots(
     return len(rows)
 
 
-def _store(session: Session, data: QuickenData, read_at: datetime, summary: _Summary) -> None:
+def _store(
+    session: Session,
+    data: QuickenData,
+    read_at: datetime,
+    today: date,
+    summary: _Summary,
+) -> None:
     accounts, proposals = _accounts(session, data, summary.accounts)
     securities = _securities(session, data, accounts, summary.securities)
     account_ids = {row.source_ref: row.id for row in accounts.values()}
@@ -576,7 +654,7 @@ def _store(session: Session, data: QuickenData, read_at: datetime, summary: _Sum
         session.delete(lot)
     summary.activities.removed = len(removed_activities)
     summary.lots.removed = len(removed_lots)
-    summary.snapshots = _snapshots(session, data, accounts, holdings, read_at.date())
+    summary.snapshots = _snapshots(session, data, accounts, holdings, today)
 
 
 def import_quicken(
@@ -586,6 +664,7 @@ def import_quicken(
     file_label: str,
     read_at: datetime,
     denylist: Path | None,
+    today: date | None = None,
 ) -> ImportRun:
     """Import within a savepoint and leave commit or rollback to the caller.
 
@@ -610,8 +689,16 @@ def import_quicken(
     try:
         if denylist_error is not None:
             raise denylist_error
+        data, omitted_accounts = _filter_non_usd_accounts(session, data)
         with session.begin_nested():
-            _store(session, data, read_at, summary)
+            _store(session, data, read_at, today or read_at.date(), summary)
+            if omitted_accounts:
+                noun = "account" if omitted_accounts == 1 else "accounts"
+                verb = "was" if omitted_accounts == 1 else "were"
+                summary.warnings.append(
+                    f"{omitted_accounts} {noun} in another currency {verb} left out; "
+                    "Duckets supports US dollars only for now."
+                )
             run = ImportRun(
                 source=_SOURCE,
                 file_label=file_label,
@@ -627,6 +714,11 @@ def import_quicken(
             session.flush()
     except Exception as exc:
         error = denylist_error if denylist_error is not None else exc
+        error_text = (
+            str(error)
+            if isinstance(error, ExistingAccountCurrencyChanged)
+            else type(error).__name__
+        )
         run = ImportRun(
             source=_SOURCE,
             file_label=file_label,
@@ -636,7 +728,7 @@ def import_quicken(
             added=0,
             changed=0,
             removed=0,
-            summary=json.dumps({"error": type(error).__name__}),
+            summary=json.dumps({"error": error_text}),
         )
         session.add(run)
         session.flush()

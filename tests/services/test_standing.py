@@ -201,6 +201,19 @@ def test_employer_shown_not_counted_demo(session, demo):
     ]
 
 
+def test_an_unvested_award_shows_its_value_but_isnt_counted_in_net_worth(session, demo):
+    result = where_you_stand(session, DEMO_TODAY)
+    unvested = next(
+        item
+        for item in _items(result)
+        if item.kind == "award" and item.ref_id == demo.rsu and item.label.endswith(" · unvested")
+    )
+
+    assert (unvested.value, unvested.counted) == (Decimal("16000"), False)
+    assert _group(result, "employer").shown_not_counted == Decimal("31000")
+    assert result.net_worth == Decimal("439000")
+
+
 def test_award_with_nothing_left_not_listed(session, demo):
     for tranche in session.get_one(EquityAward, demo.rsu).tranches:
         tranche.status = "released"

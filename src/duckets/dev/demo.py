@@ -275,7 +275,7 @@ def seed_demo(session: Session, today: date = DEMO_TODAY) -> DemoIds:
     )
 
 
-def _main() -> int:
+def _run_demo() -> int:
     registry = None
     try:
         registry = HouseholdRegistry(Settings())
@@ -325,6 +325,14 @@ def _main() -> int:
     finally:
         if registry is not None:
             registry.close()
+
+
+def _main() -> int:
+    try:
+        return _run_demo()
+    except KeyboardInterrupt:
+        print("Stopped.", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

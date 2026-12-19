@@ -9,6 +9,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from duckets.db.types import utcnow
+from duckets.models.employer import Employer, EquityAward
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, Price, Security
 from duckets.prices.calendar import is_trading_day, last_trading_day
@@ -47,7 +48,7 @@ def current_price(session: Session, security_id: int, today: date) -> PricePoint
     )
     price = session.scalar(
         select(Price)
-        .where(Price.security_id == security_id)
+        .where(Price.security_id == security_id, Price.date <= today)
         .order_by(Price.date.desc(), precedence, Price.provider)
         .limit(1)
     )
@@ -87,7 +88,18 @@ def _held_symbols(session: Session) -> dict[int, str]:
         # Quantity is stored as text, so a scaled zero must be compared as a Decimal.
         if requested and holding.quantity:
             symbols[security_id] = requested
-    return symbols
+    award_rows = session.execute(
+        select(Security.id, Security.quote_symbol, Security.symbol)
+        .join(Employer, Employer.security_id == Security.id)
+        .join(EquityAward, EquityAward.employer_id == Employer.id)
+        .distinct()
+        .order_by(Security.id)
+    )
+    for security_id, quote_symbol, symbol in award_rows:
+        requested = quote_symbol or symbol
+        if requested:
+            symbols[security_id] = requested
+    return dict(sorted(symbols.items()))
 
 
 def _history_gap(priced_days: set[date], start: date, end: date) -> tuple[date, date] | None:

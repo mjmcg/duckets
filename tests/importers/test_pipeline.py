@@ -4,7 +4,7 @@ import json
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -304,6 +304,10 @@ def test_read_quicken_date_follows_the_bundle_read(settings, bundle, household, 
 
     assert result.ok is True
     assert engine_dates == [date(2026, 1, 2)]
+    with household.factory() as session:
+        assert set(
+            session.scalars(select(HoldingSnapshot.date).where(HoldingSnapshot.origin == "quicken"))
+        ) == {date(2026, 1, 2)}
 
 
 def test_second_read_changes_nothing(configured, factory, household):
@@ -383,6 +387,46 @@ def test_failed_import_keeps_only_its_run(configured, factory, household, monkey
         assert session.scalars(select(ImportRun.status)).all() == ["failed"]
         assert session.scalar(select(func.count()).select_from(EngineRun)) == 0
         assert session.scalar(select(func.count()).select_from(Account)) == 0
+
+
+def test_an_existing_account_that_turns_non_usd_stops_the_read(
+    configured, factory, household, tmp_path
+):
+    first = read_quicken_now(household, configured, today=TODAY)
+    assert first.ok is True
+    with factory() as session:
+        before = {
+            model: session.scalar(select(func.count()).select_from(model))
+            for model in (Account, Activity, Lot, HoldingSnapshot, EngineRun)
+        }
+    foreign = build_quicken(
+        tmp_path / "foreign",
+        replace(
+            _BUNDLE,
+            accounts=(
+                replace(_BUNDLE.accounts[0], currency="GBP"),
+                _BUNDLE.accounts[1],
+            ),
+        ),
+    )
+
+    stopped = read_quicken_now(household, configured, bundle=foreign, today=TODAY)
+
+    message = (
+        "An account already in Duckets is now in another currency; "
+        "the read stopped and nothing changed."
+    )
+    assert stopped.ok is False
+    assert stopped.message == message
+    assert stopped.engine_run_id is None
+    with factory() as session:
+        assert {
+            model: session.scalar(select(func.count()).select_from(model))
+            for model in (Account, Activity, Lot, HoldingSnapshot, EngineRun)
+        } == before
+        failed = session.get(ImportRun, stopped.import_run_id)
+        assert failed.status == "failed"
+        assert json.loads(failed.summary) == {"error": message}
 
 
 def test_failed_engine_run_keeps_the_import(configured, factory, household, monkeypatch):
@@ -645,6 +689,179 @@ def test_refresh_prices_now_commits(configured, factory, household):
     assert result.fetched >= 1
     with factory() as session:
         assert Decimal("13") in session.scalars(select(Price.close)).all()
+
+
+def test_change_time_zone_reruns_when_the_same_instant_has_a_different_day(factory):
+    from duckets.dev.demo import seed_demo
+    from duckets.households.settings import household_today_in_zone, set_time_zone
+
+    instant = datetime(2026, 1, 2, 12, tzinfo=UTC)
+    with factory() as session:
+        seed_demo(session)
+        set_time_zone(session, "Etc/GMT+12")
+        assert household_today_in_zone("Etc/GMT+12", instant) != household_today_in_zone(
+            "Etc/GMT-14", instant
+        )
+
+        assert pipeline.change_time_zone(session, "Etc/GMT-14", now=instant) is True
+        session.commit()
+
+    with factory() as session:
+        runs = session.scalars(select(EngineRun).order_by(EngineRun.id)).all()
+        assert len(runs) == 2
+        assert runs[-1].as_of == household_today_in_zone("Etc/GMT-14", instant)
+
+
+def test_change_time_zone_does_not_rerun_for_a_stale_run_on_the_same_day(factory):
+    from duckets.dev.demo import seed_demo
+    from duckets.households.settings import set_time_zone
+
+    instant = datetime(2026, 6, 15, 12, tzinfo=UTC)
+    with factory() as session:
+        seed_demo(session)
+        set_time_zone(session, "UTC")
+        latest = session.scalars(select(EngineRun)).one()
+        latest.as_of -= timedelta(days=1)
+        latest_id = latest.id
+
+        assert pipeline.change_time_zone(session, "America/New_York", now=instant) is True
+        session.commit()
+
+    with factory() as session:
+        assert session.scalars(select(EngineRun.id)).all() == [latest_id]
+
+
+def test_change_time_zone_reruns_when_the_newest_engine_run_failed(factory):
+    from duckets.dev.demo import seed_demo
+    from duckets.households.settings import set_time_zone
+
+    instant = datetime(2026, 6, 15, 12, tzinfo=UTC)
+    with factory() as session:
+        seed_demo(session)
+        set_time_zone(session, "UTC")
+        session.add(
+            EngineRun(
+                started_at=instant,
+                finished_at=instant,
+                as_of=date(2026, 6, 15),
+                status="failed",
+                summary='{"error": "EngineError"}',
+            )
+        )
+        session.flush()
+
+        assert pipeline.change_time_zone(session, "America/New_York", now=instant) is True
+        session.commit()
+
+    with factory() as session:
+        runs = session.scalars(select(EngineRun).order_by(EngineRun.id)).all()
+        assert len(runs) == 3
+        assert runs[-1].status == "ok"
+        assert runs[-1].as_of == date(2026, 6, 15)
+
+
+def test_change_time_zone_does_not_rerun_without_an_engine_run(factory):
+    from duckets.households.settings import read_settings
+
+    instant = datetime(2026, 1, 2, 12, tzinfo=UTC)
+    with factory() as session:
+        assert pipeline.change_time_zone(session, "Etc/GMT-14", now=instant) is True
+        session.commit()
+
+    with factory() as session:
+        assert read_settings(session).time_zone == "Etc/GMT-14"
+        assert session.scalars(select(EngineRun)).first() is None
+
+
+def test_committing_a_snapshot_runs_the_engine(factory, monkeypatch):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+    from duckets.services.standing import where_you_stand
+
+    file, errors = parse_snapshot(f"{TEMPLATE_HEADER}\nSnapshot only,CASH,125,,,2025-01-10,,,\n")
+    assert not errors
+    monkeypatch.setattr(pipeline, "household_today", lambda _session: TODAY)
+
+    with factory() as session:
+        result = pipeline.commit_snapshot_now(session, file, file_label="snapshot.csv")
+        session.commit()
+
+    with factory() as session:
+        standing = where_you_stand(session, TODAY)
+        assert standing.net_worth == Decimal("125")
+        assert session.get(ImportRun, result.import_run_id).status == "ok"
+        assert session.get(EngineRun, result.engine_run_id).status == "ok"
+    assert result == pipeline.SnapshotResult(
+        result.import_run_id,
+        result.engine_run_id,
+        1,
+        0,
+        0,
+        True,
+    )
+
+
+def test_snapshot_commit_reconciles_only_when_the_quicken_day_matches(
+    configured, factory, household, monkeypatch
+):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+
+    next_day = TODAY + timedelta(days=1)
+    assert read_quicken_now(household, configured, today=TODAY).ok
+    file, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\nSnapshot only,CASH,125,,,{next_day.isoformat()},,,\n"
+    )
+    assert not errors
+    monkeypatch.setattr(pipeline, "household_today", lambda _session: next_day)
+
+    with factory() as session:
+        stale = pipeline.commit_snapshot_now(session, file, file_label="stale.csv")
+        stale_rows = session.scalar(
+            select(func.count())
+            .select_from(ReconciliationRow)
+            .where(ReconciliationRow.engine_run_id == stale.engine_run_id)
+        )
+        assert stale_rows == 0
+        session.commit()
+
+    assert read_quicken_now(household, configured, today=next_day).ok
+
+    with factory() as session:
+        matching = pipeline.commit_snapshot_now(session, file, file_label="matching.csv")
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == matching.engine_run_id)
+            )
+            > 0
+        )
+
+
+def test_a_failed_snapshot_engine_run_keeps_the_snapshot_and_stores_a_fixed_error(
+    factory, monkeypatch
+):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+
+    file, errors = parse_snapshot(f"{TEMPLATE_HEADER}\nSnapshot only,CASH,125,,,2025-01-10,,,\n")
+    assert not errors
+    monkeypatch.setattr(pipeline, "household_today", lambda _session: TODAY)
+
+    def boom(_facts):
+        raise EngineError("Synthetic private failure")
+
+    monkeypatch.setattr(runner.engine, "run", boom)
+    with factory() as session:
+        result = pipeline.commit_snapshot_now(session, file, file_label="snapshot.csv")
+        session.commit()
+
+    assert result.recalculated is False
+    with factory() as session:
+        assert session.scalars(select(HoldingSnapshot.quantity)).all() == [Decimal("125")]
+        assert session.get(ImportRun, result.import_run_id).status == "ok"
+        failed = session.get(EngineRun, result.engine_run_id)
+        assert failed.status == "failed"
+        assert failed.summary == '{"error": "EngineError"}'
+        assert session.scalar(select(func.count()).select_from(ReconciliationRow)) == 0
 
 
 def test_read_with_unexpected_engine_error_stores_no_text(

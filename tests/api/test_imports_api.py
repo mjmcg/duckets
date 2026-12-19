@@ -21,6 +21,7 @@ from duckets.importers.snapshot import TEMPLATE_HEADER, SnapshotError, SnapshotF
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, ImportRun
 from duckets.models.results import EngineRun
+from duckets.portfolio import runner
 from duckets.prices.service import PriceRefresh
 
 LOCAL_URL = "http://127.0.0.1:8423"
@@ -155,7 +156,12 @@ def test_snapshot_commit(api_client, api_db, demo_ids, hh):
     )
     assert response.status_code == 200
     run_id = response.json()["import_run_id"]
-    assert response.json() == {"import_run_id": run_id, "added": 0, "changed": 1}
+    assert response.json() == {
+        "import_run_id": run_id,
+        "added": 0,
+        "changed": 1,
+        "recalculated": True,
+    }
     assert filename not in response.text
     assert filename not in api_client.get(f"{hh}/imports").text
     assert api_db.get(ImportRun, run_id).file_label == "Uploaded snapshot"
@@ -167,7 +173,28 @@ def test_snapshot_commit(api_client, api_db, demo_ids, hh):
         )
     ).one()
     assert position.quantity == Decimal(120)
-    assert _count(api_db, EngineRun) == engine_runs
+    assert _count(api_db, EngineRun) == engine_runs + 1
+
+
+def test_snapshot_commit_reports_an_engine_failure_and_keeps_the_snapshot(
+    api_client, api_db, demo_ids, hh, monkeypatch
+):
+    from duckets.engine.errors import EngineError
+
+    def boom(_facts):
+        raise EngineError("Synthetic private failure")
+
+    monkeypatch.setattr(runner.engine, "run", boom)
+    response = api_client.post(f"{hh}{SNAPSHOT}", params={"commit": "true"}, content=_snapshot())
+
+    assert response.status_code == 200
+    assert response.json()["recalculated"] is False
+    run = api_db.get(ImportRun, response.json()["import_run_id"])
+    assert run.status == "ok"
+    assert _count(api_db, HoldingSnapshot) > 0
+    failed = api_db.scalars(select(EngineRun).order_by(EngineRun.id.desc())).first()
+    assert failed.status == "failed"
+    assert failed.summary == '{"error": "EngineError"}'
 
 
 def test_snapshot_errors_list_lines(api_client, api_db, demo_ids, hh):

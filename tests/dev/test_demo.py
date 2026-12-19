@@ -264,6 +264,24 @@ def test_demo_failure_removes_list_entry_and_keeps_file(settings, monkeypatch, c
     assert list((settings.data_dir / "households").glob("*.sqlite3"))
 
 
+def test_demo_interruption_before_create_prints_stopped(settings, monkeypatch, capsys):
+    from duckets.dev import demo
+    from duckets.households.registry import HouseholdRegistry
+
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
+
+    def interrupt(_self, _name):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(HouseholdRegistry, "create", interrupt)
+
+    assert demo._main() == 130
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == "Stopped.\n"
+
+
 def test_demo_interruption_removes_list_entry_and_keeps_file(settings, monkeypatch, capsys):
     from duckets.dev import demo
 
@@ -275,10 +293,10 @@ def test_demo_interruption_removes_list_entry_and_keeps_file(settings, monkeypat
 
     monkeypatch.setattr(demo, "seed_demo", interrupt)
 
-    with pytest.raises(KeyboardInterrupt):
-        demo._main()
+    assert demo._main() == 130
     out = capsys.readouterr()
-    assert out.out == out.err == ""
+    assert out.out == ""
+    assert out.err == "Stopped.\n"
     registry = HouseholdRegistry(settings, read_only=True)
     try:
         assert registry.households() == []

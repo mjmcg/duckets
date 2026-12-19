@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import date
 from decimal import Decimal as D
 
@@ -350,6 +351,27 @@ def test_unexpected_error_marks_run_failed(session, records, monkeypatch, caplog
         ValueError(_PRIVATE_ERROR_TEXT),
     )
     assert failed.summary == '{"error": "ValueError"}'
+
+
+def test_engine_error_log_contains_only_the_error_type(session, records, monkeypatch, caplog):
+    from duckets.engine.errors import EngineError
+
+    def fail(*_args):
+        raise EngineError(_PRIVATE_ERROR_TEXT)
+
+    monkeypatch.setattr("duckets.portfolio.runner.engine.run", fail)
+    with caplog.at_level(logging.WARNING, logger="duckets.portfolio.runner"):
+        failed = _run(session)
+
+    (warning,) = [
+        record
+        for record in caplog.records
+        if record.name == "duckets.portfolio.runner" and record.levelno == logging.WARNING
+    ]
+    assert warning.getMessage() == f"Engine run {failed.id} failed (EngineError)."
+    assert json.loads(failed.summary) == {"error": _PRIVATE_ERROR_TEXT}
+    for private in ("Zanzibar", "000000987654", "marmoset"):
+        assert private not in caplog.text
 
 
 def test_unexpected_error_in_facts_marks_run_failed(session, records, monkeypatch, caplog):

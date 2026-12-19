@@ -349,6 +349,13 @@ def test_time_zone_change_reruns_engine(api_app, api_client, api_db, demo_ids, h
         )
         api_db.add(imported)
         api_db.flush()
+        failed_import = ImportRun(
+            source="quicken",
+            started_at=created + timedelta(seconds=1),
+            finished_at=created + timedelta(seconds=1),
+            status="failed",
+        )
+        api_db.add(failed_import)
         failed = EngineRun(
             started_at=created,
             finished_at=created,

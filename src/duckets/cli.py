@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from duckets.households.errors import (
+    HouseholdBusy,
     HouseholdNameTaken,
     HouseholdUnavailable,
     UnknownHousehold,
@@ -57,10 +58,10 @@ def _read_quicken(args, settings, household) -> int:
     return 0 if result.ok else 1
 
 
-def _import_snapshot(args, settings, factory) -> int:
+def _import_snapshot(args, household: OpenHousehold) -> int:
+    from duckets.importers import pipeline
     from duckets.importers.snapshot import (
         SnapshotRefused,
-        commit_snapshot,
         parse_snapshot,
         preview_snapshot,
     )
@@ -71,21 +72,30 @@ def _import_snapshot(args, settings, factory) -> int:
         for error in errors:
             print(f"line {error.line}: {error.message}")
         return 1
-    with factory() as session:
-        try:
-            if not args.commit:
+    try:
+        if not args.commit:
+            with household.factory() as session:
                 preview = preview_snapshot(session, file)
                 for name, state in preview.accounts:
                     print(f"  {mask_numbers(name)} ({state})")
                 print(f"{preview.added} holdings added, {preview.changed} changed.")
                 print("Nothing was saved. Run again with --commit to save.")
                 return 0
-            run = commit_snapshot(session, file, file_label=Path(args.file).name)
+        with household.writing(), household.factory() as session:
+            result = pipeline.commit_snapshot_now(session, file, file_label=Path(args.file).name)
             session.commit()
-        except SnapshotRefused as refused:
-            print(mask_numbers(str(refused)), file=sys.stderr)
-            return 1
-    print(f"Saved: {run.added} holdings added, {run.changed} changed.")
+    except HouseholdBusy:
+        print("The household is busy; try again.", file=sys.stderr)
+        return 1
+    except SnapshotRefused as refused:
+        print(mask_numbers(str(refused)), file=sys.stderr)
+        return 1
+    print(f"Saved: {result.added} holdings added, {result.changed} changed.")
+    if not result.recalculated:
+        print(
+            "The numbers couldn't be recalculated; "
+            "they will be on the next Quicken read or snapshot."
+        )
     return 0
 
 
@@ -162,16 +172,13 @@ def _listed_id(registry: HouseholdRegistry, requested: str) -> str | None:
 def _run_command(args, settings: Settings) -> int:
     registry = HouseholdRegistry(settings)
     try:
-        if args.command == "refresh-prices" and not settings.prices_enabled:
-            print("Prices are turned off (DUCKETS_PRICES_ENABLED=false).")
-            return 0
         household = _open_household(registry, args.household)
         if household is None:
             return 2
         if args.command == "read-quicken":
             return _read_quicken(args, settings, household)
         if args.command == "import-snapshot":
-            return _import_snapshot(args, settings, household.factory)
+            return _import_snapshot(args, household)
         if args.command == "refresh-prices":
             return _refresh_prices(settings, household)
         return _accounts(args, household.factory)

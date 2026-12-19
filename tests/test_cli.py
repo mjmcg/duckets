@@ -9,7 +9,8 @@ import pytest
 from sqlalchemy import func, select
 
 from duckets.cli import main, mask_numbers
-from duckets.households.registry import HouseholdRegistry
+from duckets.households.errors import HouseholdBusy
+from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import read_settings
 from duckets.importers import pipeline
 from duckets.importers.snapshot import parse_snapshot
@@ -792,6 +793,53 @@ def test_cli_import_snapshot_preview_then_commit(cli_env, capsys):
         assert session.scalar(select(func.count()).select_from(HoldingSnapshot)) > 0
 
 
+def test_a_snapshot_commit_while_the_household_is_busy_prints_the_busy_message(
+    cli_env, capsys, monkeypatch
+):
+    csv = str(FIXTURES / "snapshot-basic.csv")
+    real_writing = OpenHousehold.writing
+    busy = True
+
+    @contextmanager
+    def busy_once(self, timeout=None):
+        nonlocal busy
+        if busy:
+            busy = False
+            raise HouseholdBusy
+        with real_writing(self, timeout) as value:
+            yield value
+
+    monkeypatch.setattr(OpenHousehold, "writing", busy_once)
+
+    assert main(["import-snapshot", csv, "--commit"]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == "The household is busy; try again.\n"
+    with _db_session(cli_env) as session:
+        assert session.scalar(select(func.count()).select_from(ImportRun)) == 0
+
+
+def test_cli_snapshot_commit_reports_a_failed_recalculation_but_saves(cli_env, capsys, monkeypatch):
+    from duckets.engine.errors import EngineError
+    from duckets.portfolio import runner
+
+    csv = str(FIXTURES / "snapshot-basic.csv")
+
+    def boom(_facts):
+        raise EngineError("Synthetic private failure")
+
+    monkeypatch.setattr(runner.engine, "run", boom)
+
+    assert main(["import-snapshot", csv, "--commit"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Saved: 3 holdings added, 0 changed.",
+        "The numbers couldn't be recalculated; they will be on the next Quicken read or snapshot.",
+    ]
+    with _db_session(cli_env) as session:
+        assert session.scalar(select(func.count()).select_from(ImportRun)) == 1
+        assert session.scalar(select(func.count()).select_from(HoldingSnapshot)) == 3
+
+
 def test_cli_import_snapshot_refuses_commit_with_errors(cli_env, capsys):
     path = FIXTURES / "snapshot-errors.csv"
     problems = len(parse_snapshot(path.read_text(encoding="utf-8-sig"))[1])
@@ -814,6 +862,13 @@ def test_cli_refresh_prices_disabled(cli_env, capsys, monkeypatch):
 
     assert main(["refresh-prices"]) == 0
     assert capsys.readouterr().out == "Prices are turned off (DUCKETS_PRICES_ENABLED=false).\n"
+
+
+def test_refresh_prices_with_prices_off_still_rejects_an_unknown_household(cli_env, capsys):
+    assert main(["refresh-prices", "--household", "missing"]) == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == "No such household.\n"
 
 
 def test_cli_accounts_lists_then_confirms(cli_env, tmp_path, capsys):

@@ -45,11 +45,12 @@ def run_engine(
         facts = build_facts(session, as_of, timezone)
         result = engine.run(facts)
     except Exception as error:
+        error_type = type(error).__name__
         if isinstance(error, EngineError):
             detail = str(error)
         else:
-            detail = type(error).__name__
-            log.warning("Engine run %s failed (%s).", current.id, detail)
+            detail = error_type
+        log.warning("Engine run %s failed (%s).", current.id, error_type)
         current.status = "failed"
         current.finished_at = utcnow()
         current.summary = json.dumps({"error": detail})

@@ -66,6 +66,25 @@ def test_concentration_flags_acme_demo(session, demo):
     assert item.link == f"/securities/{_security_id(session, 'ACME')}"
 
 
+def test_deferred_comp_without_a_ticker_gets_the_concentration_warning(session, demo):
+    employer = session.get_one(Employer, demo.acme)
+    employer.security_id = None
+    session.get_one(DeferredCompPlan, demo.deferred_comp).balance = D("90000")
+    set_concentration_threshold(session, D("0.10"))
+    standing = replace(where_you_stand(session, DEMO_TODAY), net_worth=D("100000"))
+    key = f"concentration:employer:{employer.id}"
+
+    warnings = [
+        item for item in insights(session, DEMO_TODAY, standing) if item.kind == "concentration"
+    ]
+
+    assert len(warnings) == 1
+    item = warnings[0]
+    assert item.key == key
+    assert (item.amount, item.fraction, item.link) == (D("90000"), D("0.9"), None)
+    assert item.detail == ("$90,000 across Acme Corp deferred comp. Your threshold is 10%.")
+
+
 def test_concentration_detail_names_parts(session, demo):
     session.get_one(DeferredCompPlan, demo.deferred_comp).balance = D("0")
     set_concentration_threshold(session, D("0.05"))
