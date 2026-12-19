@@ -1,7 +1,9 @@
 """Tests for the data guard. Only made-up words and numbers appear here."""
 
+import hashlib
 import importlib.util
 import os
+import string
 import subprocess
 import sys
 from pathlib import Path
@@ -367,3 +369,71 @@ def test_short_numbers_and_amounts_keep_exact_forms():
 
 def test_mask_hides_separated_account_number():
     assert mask("acct 9876-543-210 x", ["9876543210"]) == "acct ************ x"
+
+
+def _fake_token() -> str:
+    """A made-up GitHub-style token, built at run time so this file holds no secret-shaped text."""
+    alphabet = string.ascii_letters + string.digits
+    n = int(hashlib.sha256(b"duckets-made-up").hexdigest(), 16)
+    chars = ""
+    while len(chars) < 36:
+        n, r = divmod(n, 62)
+        chars += alphabet[r]
+    return "ghp" + "_" + chars
+
+
+FAKE_TOKEN = _fake_token()
+
+
+def test_gitleaks_finding_names_file_line_and_rule(repo, env):
+    r = _commit(repo, env, "settings.txt", f"one\ntoken = {FAKE_TOKEN}\n")
+    out = r.stdout + r.stderr
+    assert r.returncode != 0
+    assert "data guard: [gitleaks] settings.txt:2: rule github-pat" in out
+    assert FAKE_TOKEN not in out
+    assert FAKE_TOKEN[4:] not in out
+
+
+def test_gitleaks_finding_at_push_names_commit(repo, env, bare_remote):
+    r = _commit(repo, env, "settings.txt", f"token = {FAKE_TOKEN}\n", verify=False)
+    assert r.returncode == 0
+    sha = _git(repo, "rev-parse", "HEAD", env=env).stdout.strip()
+    r = _git(repo, "push", "origin", "main", check=False, env=env)
+    out = r.stdout + r.stderr
+    assert r.returncode != 0
+    assert f"data guard: [gitleaks] {sha[:12]}: settings.txt:1: rule github-pat" in out
+    assert FAKE_TOKEN[4:] not in out
+
+
+def test_gitleaks_finding_path_is_masked(repo, env):
+    r = _commit(repo, env, "Zelda.txt", f"token = {FAKE_TOKEN}\n")
+    out = r.stdout + r.stderr
+    assert r.returncode != 0
+    assert "Zelda" not in out
+    assert "data guard: [gitleaks] " in out
+
+
+def test_gitleaks_finding_path_hides_a_token_in_the_file_name(repo, env):
+    r = _commit(repo, env, f"{FAKE_TOKEN}.txt", f"token = {FAKE_TOKEN}\n")
+    out = r.stdout + r.stderr
+    assert r.returncode != 0
+    assert "data guard: [gitleaks] *****.txt:1: rule github-pat" in out
+    assert FAKE_TOKEN[4:] not in out
+
+
+def test_gitleaks_failure_without_a_report_still_explains(tmp_path, monkeypatch, capsys):
+    fake = tmp_path / "gitleaks"
+    fake.write_text("#!/bin/sh\nexit 3\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(datacheck.shutil, "which", lambda name: str(fake))
+    assert datacheck.gitleaks("git", "--pre-commit", "--staged") == 3
+    assert "data guard: [gitleaks] refused (exit 3); details unavailable" in capsys.readouterr().err
+
+
+def test_gitleaks_clean_run_prints_nothing(tmp_path, monkeypatch, capsys):
+    fake = tmp_path / "gitleaks"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(datacheck.shutil, "which", lambda name: str(fake))
+    assert datacheck.gitleaks("git", "--pre-commit", "--staged") == 0
+    assert capsys.readouterr().err == ""
