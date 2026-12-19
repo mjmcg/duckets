@@ -83,6 +83,7 @@ def _import(
     spec: SynthQuicken = _BUNDLE,
     *,
     read_at: datetime = _READ_AT,
+    today: date | None = None,
     denylist: Path | None = None,
     edit_sql: str = "",
 ) -> ImportRun:
@@ -91,6 +92,7 @@ def _import(
         _read(path, spec, edit_sql=edit_sql),
         file_label="Test.quicken",
         read_at=read_at,
+        today=today,
         denylist=denylist,
     )
 
@@ -870,6 +872,55 @@ def test_snapshot_cash_ignores_transactions_after_the_snapshot_day(session, tmp_
     _summary(_import(session, tmp_path, spec))
 
     assert _holdings(session, _READ_AT.date()) == {None: (Decimal(100), None, None)}
+
+
+@pytest.mark.parametrize("units", (None, 0))
+def test_position_linked_cash_without_units_follows_the_snapshot_day(session, tmp_path, units):
+    today = _DAY
+    tomorrow = today + timedelta(days=1)
+    spec = SynthQuicken(
+        accounts=(_ACCOUNT,),
+        securities=(_STOCK,),
+        positions=(_POS,),
+        transactions=(
+            STxn("deposit", "acct", 1, today, 100),
+            STxn("buy", "acct", 3, today, -50, 5, "pos"),
+            STxn("future-dividend", "acct", 10, tomorrow, 10, units, "pos"),
+        ),
+        lots=(SLot("lot", "pos", today, 5, 50, 5, 50),),
+    )
+
+    _summary(_import(session, tmp_path, spec, today=today))
+
+    assert _holdings(session, today) == {
+        "abc": (Decimal(5), Decimal(50), None),
+        None: (Decimal(50), None, None),
+    }
+
+
+def test_backward_read_removes_later_quicken_snapshots(session, tmp_path):
+    early_day = date(2025, 2, 1)
+    late_day = date(2025, 2, 2)
+    spec = SynthQuicken(
+        accounts=(_ACCOUNT,),
+        transactions=(STxn("cash", "acct", 1, early_day, 100),),
+    )
+    _summary(_import(session, tmp_path / "late", spec, today=late_day))
+
+    updated = replace(
+        spec,
+        transactions=(STxn("cash", "acct", 1, early_day, 200),),
+    )
+    _summary(_import(session, tmp_path / "early", updated, today=early_day))
+
+    account_id = _by_ref(session, Account)["acct"].id
+    snapshots = session.scalars(
+        select(HoldingSnapshot).filter_by(
+            account_id=account_id,
+            origin="quicken",
+        )
+    )
+    assert {(row.date, row.quantity) for row in snapshots} == {(early_day, Decimal(200))}
 
 
 def test_future_buy_counts_cash_and_shares_on_the_snapshot_day(session, tmp_path):

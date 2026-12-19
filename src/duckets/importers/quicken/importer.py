@@ -588,14 +588,14 @@ def _snapshots(
             delete(HoldingSnapshot).where(
                 HoldingSnapshot.account_id.in_(ids),
                 HoldingSnapshot.origin == _SOURCE,
-                HoldingSnapshot.date == day,
+                HoldingSnapshot.date >= day,
             )
         )
     cash: dict[int, Decimal] = defaultdict(lambda: _ZERO)
     for txn in data.transactions:
         if (
             txn.day is not None
-            and (txn.position_pk is not None or txn.day <= day)
+            and ((txn.units is not None and txn.units != 0) or txn.day <= day)
             and txn.amount is not None
             and txn.ztype not in _NON_CASH_TYPES
         ):
