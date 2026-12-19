@@ -296,6 +296,13 @@ def _main() -> int:
             with household.writing(), household.factory() as session:
                 seed_demo(session)
                 session.commit()
+        except KeyboardInterrupt:
+            try:
+                registry.remove(household_id)
+            except Exception as cleanup:
+                print(f"Unexpected error: {type(cleanup).__name__}", file=sys.stderr)
+                return 1
+            raise
         except Exception as error:
             try:
                 registry.remove(household_id)

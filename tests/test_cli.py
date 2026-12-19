@@ -1,5 +1,6 @@
 import io
 import sys
+import warnings
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
@@ -86,9 +87,9 @@ def _two_account_bundle(tmp_path) -> Path:
 
 
 @contextmanager
-def _db_session(settings):
+def _db_session(settings, household_id=None):
     registry = HouseholdRegistry(settings, read_only=True)
-    household = registry.open(registry.ids()[0])
+    household = registry.open(household_id or registry.ids()[0])
     try:
         with household.factory() as session:
             yield session
@@ -98,9 +99,9 @@ def _db_session(settings):
 
 
 @contextmanager
-def _db_write_session(settings):
+def _db_write_session(settings, household_id=None):
     registry = HouseholdRegistry(settings)
-    household = registry.open(registry.ids()[0])
+    household = registry.open(household_id or registry.ids()[0])
     try:
         with household.writing(), household.factory() as session:
             yield session
@@ -112,6 +113,21 @@ def _one_household_id(settings):
     ids = _household_ids(settings)
     assert len(ids) == 1
     return ids[0]
+
+
+def _seed_demo_run_for_zone(settings, time_zone):
+    from duckets.dev.demo import seed_demo
+    from duckets.households.settings import household_today_in_zone, set_time_zone
+    from duckets.services.valuation import latest_engine_run
+
+    with _db_write_session(settings) as session:
+        seed_demo(session)
+        set_time_zone(session, time_zone)
+        run = latest_engine_run(session)
+        assert run is not None
+        run.as_of = household_today_in_zone(time_zone)
+        session.commit()
+        return run.id, run.as_of
 
 
 def test_households_create_list_remove(cli_env_empty, capsys):
@@ -178,6 +194,59 @@ def test_household_option_optional_with_one(cli_env, capsys):
     assert output.endswith("1 accounts to confirm.\n")
 
 
+def test_household_option_write_targets_second_of_two(cli_env_empty, capsys):
+    first = _create_household(cli_env_empty, "First")
+    second = _create_household(cli_env_empty, "Second")
+    registry = HouseholdRegistry(cli_env_empty)
+    try:
+        for household_id, name in ((first, "First account"), (second, "Second account")):
+            household = registry.open(household_id)
+            with household.writing(), household.factory() as session:
+                session.add(
+                    Account(
+                        name=name,
+                        account_type="BROKERAGE",
+                        tracking_mode="transactions",
+                        source="manual",
+                    )
+                )
+                session.commit()
+    finally:
+        registry.close()
+
+    assert main(["accounts", "--household", second, "--confirm-all"]) == 0
+    assert capsys.readouterr().out.endswith("Confirmed 1 accounts.\n")
+
+    with _db_session(cli_env_empty, first) as session:
+        assert session.scalars(select(Account.mapping_confirmed)).one() is False
+    with _db_session(cli_env_empty, second) as session:
+        assert session.scalars(select(Account.mapping_confirmed)).one() is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["households", "remove", "{id}", "--yes"],
+        ["households", "set", "{id}", "--no-price-key"],
+    ],
+)
+def test_household_writes_reject_unlisted_valid_id(cli_env_empty, capsys, command):
+    household_id = _create_household(cli_env_empty, "Removed")
+    registry = HouseholdRegistry(cli_env_empty)
+    try:
+        registry.remove(household_id)
+    finally:
+        registry.close()
+
+    argv = [part.format(id=household_id) for part in command]
+    assert main(argv) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == "No such household.\n"
+    assert household_id not in out.out + out.err
+    assert _household_ids(cli_env_empty) == []
+
+
 @pytest.mark.parametrize("bad_id", ["../x", "ABCDEF0123456789", "0000000000000000"])
 @pytest.mark.parametrize(
     "command",
@@ -237,6 +306,45 @@ def test_set_price_key_refuses_empty_stdin(cli_env, capsys, monkeypatch):
     assert capsys.readouterr().err == "No key on standard input.\n"
     with _db_session(cli_env) as session:
         assert read_settings(session).finnhub_api_key is None
+
+
+def test_set_price_key_fails_closed_when_tty_input_cannot_be_hidden(cli_env, capsys, monkeypatch):
+    from getpass import GetPassWarning
+
+    class TtyInput(io.StringIO):
+        def isatty(self):
+            return True
+
+    key = "synthetic-private-key"
+
+    def warn_then_echo(_prompt):
+        warnings.warn("terminal echo could not be disabled", GetPassWarning, stacklevel=2)
+        return key
+
+    monkeypatch.setattr(sys, "stdin", TtyInput())
+    monkeypatch.setattr("duckets.cli.getpass.getpass", warn_then_echo)
+
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                _one_household_id(cli_env),
+                "--time-zone",
+                "UTC",
+                "--price-key-stdin",
+            ]
+        )
+        == 2
+    )
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == "The key can't be typed here without showing it. Pipe it in instead.\n"
+    assert key not in out.out + out.err
+    with _db_session(cli_env) as session:
+        stored = read_settings(session)
+        assert stored.time_zone == "America/New_York"
+        assert stored.finnhub_api_key is None
 
 
 def test_set_quicken_file_never_echoed(cli_env, tmp_path, capsys):
@@ -314,6 +422,85 @@ def test_set_time_zone_bad_value_saves_nothing(cli_env, tmp_path, capsys, monkey
         assert stored.time_zone == "America/New_York"
         assert stored.quicken_path is None
         assert stored.finnhub_api_key is None
+
+
+def test_set_time_zone_reruns_engine_across_dates(cli_env, capsys):
+    from duckets.households.settings import household_today_in_zone
+    from duckets.models.results import EngineRun
+    from duckets.services.valuation import latest_engine_run
+
+    old_zone = "Etc/GMT+12"
+    new_zone = "Etc/GMT-14"
+    old_id, old_today = _seed_demo_run_for_zone(cli_env, old_zone)
+    assert old_today != household_today_in_zone(new_zone)
+
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                _one_household_id(cli_env),
+                "--time-zone",
+                new_zone,
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().out == "Time zone set.\n"
+
+    with _db_session(cli_env) as session:
+        runs = session.scalars(select(EngineRun).order_by(EngineRun.id)).all()
+        current = latest_engine_run(session)
+        assert len(runs) == 2
+        assert current is not None
+        assert current.id != old_id
+        assert current.as_of == household_today_in_zone(new_zone)
+
+
+def test_set_time_zone_reports_failed_rerun_and_keeps_its_summary_safe(
+    cli_env, capsys, monkeypatch
+):
+    from duckets.engine.errors import EngineError
+    from duckets.models.results import EngineRun
+    from duckets.portfolio import runner
+    from duckets.services.valuation import latest_engine_run
+
+    old_zone = "Etc/GMT+12"
+    new_zone = "Etc/GMT-14"
+    old_id, _ = _seed_demo_run_for_zone(cli_env, old_zone)
+    private = "Zanzibar 987654 /Users/marmoset/Family.quicken"
+
+    def fail(_facts):
+        raise EngineError(private)
+
+    monkeypatch.setattr(runner.engine, "run", fail)
+
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                _one_household_id(cli_env),
+                "--time-zone",
+                new_zone,
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr()
+    assert out.out == (
+        "Time zone set. The numbers couldn't be recalculated; they will be on the next "
+        "Quicken read.\n"
+    )
+    assert private not in out.out + out.err
+
+    with _db_session(cli_env) as session:
+        runs = session.scalars(select(EngineRun).order_by(EngineRun.id)).all()
+        assert read_settings(session).time_zone == new_zone
+        assert latest_engine_run(session).id == old_id
+        assert runs[-1].status == "failed"
+        assert runs[-1].summary == '{"error": "EngineError"}'
+        assert all(fragment not in runs[-1].summary for fragment in ("Zanzibar", "987654"))
 
 
 def test_household_set_rejects_missing_and_conflicting_options(cli_env, capsys):

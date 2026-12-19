@@ -7,6 +7,7 @@ import getpass
 import ipaddress
 import re
 import sys
+import warnings
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -226,7 +227,9 @@ def _remove_household(args, registry: HouseholdRegistry) -> int:
 
 def _read_price_key() -> str | None:
     if sys.stdin.isatty():
-        value = getpass.getpass("Price key: ")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            value = getpass.getpass("Price key: ")
     else:
         value = sys.stdin.readline()
     value = value.strip()
@@ -239,7 +242,14 @@ def _set_household(args, registry: HouseholdRegistry) -> int:
         return 2
     price_key = None
     if args.price_key_stdin:
-        price_key = _read_price_key()
+        try:
+            price_key = _read_price_key()
+        except getpass.GetPassWarning:
+            print(
+                "The key can't be typed here without showing it. Pipe it in instead.",
+                file=sys.stderr,
+            )
+            return 2
         if price_key is None:
             print("No key on standard input.", file=sys.stderr)
             return 2
@@ -251,8 +261,13 @@ def _set_household(args, registry: HouseholdRegistry) -> int:
             if args.time_zone is not None:
                 from duckets.importers.pipeline import change_time_zone
 
-                change_time_zone(session, args.time_zone)
-                output.append("Time zone set.")
+                if change_time_zone(session, args.time_zone):
+                    output.append("Time zone set.")
+                else:
+                    output.append(
+                        "Time zone set. The numbers couldn't be recalculated; "
+                        "they will be on the next Quicken read."
+                    )
             if args.quicken_file is not None:
                 try:
                     set_quicken_path(session, Path(args.quicken_file))

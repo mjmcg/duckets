@@ -63,25 +63,29 @@ class QuickenPathNotSet(ValueError):
     """The household has no Quicken file configured."""
 
 
-def change_time_zone(session: Session, value: str) -> None:
+def change_time_zone(session: Session, value: str) -> bool:
     previous = read_settings(session).time_zone
     set_time_zone(session, value)
     if value == previous:
-        return
+        return True
 
     latest = latest_engine_run(session)
     if latest is None:
-        return
+        return True
     today = household_today(session)
     if latest.as_of == today:
-        return
+        return True
 
-    imported = session.get(ImportRun, latest.import_run_id) if latest.import_run_id else None
+    imported = session.scalar(
+        select(ImportRun).where(ImportRun.status == "ok").order_by(ImportRun.id.desc()).limit(1)
+    )
     rerun = run_engine(session, today, value, imported)
     if rerun.status == "ok":
         reconcile(session, rerun)
+        return True
     else:
         rerun.summary = json.dumps({"error": "EngineError"})
+        return False
 
 
 def _read_bundle(bundle: Path):

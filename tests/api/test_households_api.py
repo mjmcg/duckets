@@ -3,6 +3,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
@@ -27,7 +28,14 @@ from duckets.households.settings import (
 )
 from duckets.households.store import HouseholdListError
 from duckets.importers import pipeline
-from duckets.models import Account, EngineRun, HoldingSnapshot, Household, ReconciliationRow
+from duckets.models import (
+    Account,
+    EngineRun,
+    HoldingSnapshot,
+    Household,
+    ImportRun,
+    ReconciliationRow,
+)
 from duckets.prices.provider import Quote
 from duckets.prices.registry import ProviderRegistry
 from duckets.prices.service import PriceRefresh
@@ -332,6 +340,24 @@ def test_time_zone_change_reruns_engine(api_app, api_client, api_db, demo_ids, h
         old_id = old_run.id
         old_run.as_of = old_today
         api_db.get(Account, demo_ids.joint_brokerage).tracking_mode = "transactions"
+        created = datetime(2026, 6, 16, tzinfo=UTC)
+        imported = ImportRun(
+            source="quicken",
+            started_at=created,
+            finished_at=created,
+            status="ok",
+        )
+        api_db.add(imported)
+        api_db.flush()
+        failed = EngineRun(
+            started_at=created,
+            finished_at=created,
+            as_of=old_today,
+            status="failed",
+            import_run_id=imported.id,
+            summary='{"error": "EngineError"}',
+        )
+        api_db.add(failed)
         api_db.add(
             HoldingSnapshot(
                 account_id=demo_ids.joint_brokerage,
@@ -351,7 +377,7 @@ def test_time_zone_change_reruns_engine(api_app, api_client, api_db, demo_ids, h
     assert current is not None
     assert current.id != old_id
     assert current.as_of == new_today
-    assert current.import_run_id == api_db.get(EngineRun, old_id).import_run_id
+    assert current.import_run_id == imported.id
     assert (
         api_db.scalar(
             select(func.count())
@@ -366,6 +392,94 @@ def test_time_zone_change_reruns_engine(api_app, api_client, api_db, demo_ids, h
     assert unchanged.status_code == 200
     api_db.expire_all()
     assert api_db.scalar(select(func.count()).select_from(EngineRun)) == run_count
+
+
+def test_time_zone_same_zone_skips_rerun_for_stale_engine(
+    api_app, api_client, api_db, demo_ids, hh, household_id
+):
+    from duckets.services.valuation import latest_engine_run
+
+    time_zone = "Etc/GMT+12"
+    household = api_app.state.households.open(household_id)
+    with household.writing():
+        set_time_zone(api_db, time_zone)
+        run = latest_engine_run(api_db)
+        assert run is not None
+        run.as_of = household_today_in_zone(time_zone) - timedelta(days=1)
+        old_id = run.id
+        api_db.commit()
+
+    response = api_client.put(f"{hh}/settings/household", json={"time_zone": time_zone})
+
+    assert response.status_code == 200
+    api_db.expire_all()
+    assert latest_engine_run(api_db).id == old_id
+    assert api_db.scalar(select(func.count()).select_from(EngineRun)) == 1
+
+
+def test_time_zone_change_same_date_skips_rerun(
+    api_app, api_client, api_db, demo_ids, hh, household_id
+):
+    from duckets.services.valuation import latest_engine_run
+
+    old_zone = "UTC"
+    new_zone = "Etc/UTC"
+    today = household_today_in_zone(old_zone)
+    assert today == household_today_in_zone(new_zone)
+    household = api_app.state.households.open(household_id)
+    with household.writing():
+        set_time_zone(api_db, old_zone)
+        run = latest_engine_run(api_db)
+        assert run is not None
+        run.as_of = today
+        old_id = run.id
+        api_db.commit()
+
+    response = api_client.put(f"{hh}/settings/household", json={"time_zone": new_zone})
+
+    assert response.status_code == 200
+    assert response.json()["time_zone"] == new_zone
+    api_db.expire_all()
+    assert latest_engine_run(api_db).id == old_id
+    assert api_db.scalar(select(func.count()).select_from(EngineRun)) == 1
+
+
+def test_failed_time_zone_rerun_stores_sanitized_summary(
+    api_app, api_client, api_db, demo_ids, hh, household_id, monkeypatch
+):
+    from duckets.engine.errors import EngineError
+    from duckets.portfolio import runner
+    from duckets.services.valuation import latest_engine_run
+
+    old_zone = "Etc/GMT+12"
+    new_zone = "Etc/GMT-14"
+    household = api_app.state.households.open(household_id)
+    with household.writing():
+        set_time_zone(api_db, old_zone)
+        old_run = latest_engine_run(api_db)
+        assert old_run is not None
+        old_id = old_run.id
+        old_run.as_of = household_today_in_zone(old_zone)
+        api_db.commit()
+    private = "Zanzibar 987654 /Users/marmoset/Family.quicken"
+
+    def fail(_facts):
+        raise EngineError(private)
+
+    monkeypatch.setattr(runner.engine, "run", fail)
+
+    response = api_client.put(f"{hh}/settings/household", json={"time_zone": new_zone})
+
+    assert response.status_code == 200
+    assert response.json()["time_zone"] == new_zone
+    assert private not in response.text
+    api_db.expire_all()
+    latest_run = api_db.scalars(select(EngineRun).order_by(EngineRun.id.desc())).first()
+    assert latest_run is not None
+    assert latest_run.id != old_id
+    assert latest_run.status == "failed"
+    assert latest_run.summary == '{"error": "EngineError"}'
+    assert latest_engine_run(api_db).id == old_id
 
 
 def test_household_settings_schema_is_non_nullable(api_app):

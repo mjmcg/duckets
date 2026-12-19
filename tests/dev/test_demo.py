@@ -262,3 +262,26 @@ def test_demo_failure_removes_list_entry_and_keeps_file(settings, monkeypatch, c
     finally:
         registry.close()
     assert list((settings.data_dir / "households").glob("*.sqlite3"))
+
+
+def test_demo_interruption_removes_list_entry_and_keeps_file(settings, monkeypatch, capsys):
+    from duckets.dev import demo
+
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
+
+    def interrupt(_session):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(demo, "seed_demo", interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        demo._main()
+    out = capsys.readouterr()
+    assert out.out == out.err == ""
+    registry = HouseholdRegistry(settings, read_only=True)
+    try:
+        assert registry.households() == []
+    finally:
+        registry.close()
+    assert list((settings.data_dir / "households").glob("*.sqlite3"))
