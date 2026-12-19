@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import func, select
 
+from duckets.households.registry import HouseholdRegistry
 from duckets.models import (
     Account,
     AccountSource,
@@ -172,7 +173,7 @@ def test_demo_marker_on_line_1():
         assert source.readline().rstrip("\n") == "# DUCKETS-SYNTHETIC-DATA (made-up facts)"
 
 
-def test_demo_cli_commits_and_prints_one_line(session, settings, monkeypatch):
+def test_demo_cli_commits_and_prints_one_line(settings, monkeypatch):
     monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
     monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
     result = subprocess.run(
@@ -182,6 +183,105 @@ def test_demo_cli_commits_and_prints_one_line(session, settings, monkeypatch):
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "Demo household seeded.\n"
+    registry = HouseholdRegistry(settings, read_only=True)
+    try:
+        entries = registry.households()
+        assert len(entries) == 1
+        household = registry.open(entries[0].id)
+        try:
+            with household.factory() as session:
+                assert session.scalar(select(func.count()).select_from(Account)) == 7
+        finally:
+            household.engine.dispose()
+    finally:
+        registry.close()
+    assert result.stdout == f"Demo household seeded: {entries[0].id}\n"
     assert result.stderr == ""
-    assert session.scalar(select(func.count()).select_from(Account)) == 7
+
+
+def test_demo_creates_its_own_household(settings, monkeypatch, capsys):
+    from duckets.dev.demo import _main
+
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
+
+    assert _main() == 0
+    output = capsys.readouterr()
+    registry = HouseholdRegistry(settings, read_only=True)
+    try:
+        entries = registry.households()
+    finally:
+        registry.close()
+
+    assert len(entries) == 1
+    assert entries[0].name == "Demo household"
+    assert output.out == f"Demo household seeded: {entries[0].id}\n"
+    assert output.err == ""
+
+
+def test_demo_twice_refuses(settings, monkeypatch):
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
+    command = [sys.executable, "-m", "duckets.dev.demo"]
+
+    first = subprocess.run(command, capture_output=True, text=True, check=False)
+    second = subprocess.run(command, capture_output=True, text=True, check=False)
+
+    assert first.returncode == 0, first.stderr
+    assert second.returncode == 1
+    assert second.stdout == ""
+    assert second.stderr == (
+        'A household named "Demo household" already exists. Remove it first '
+        "(duckets households remove ID --yes).\n"
+    )
+    registry = HouseholdRegistry(settings, read_only=True)
+    try:
+        assert [entry.name for entry in registry.households()] == ["Demo household"]
+    finally:
+        registry.close()
+
+
+def test_demo_failure_removes_list_entry_and_keeps_file(settings, monkeypatch, capsys):
+    from duckets.dev import demo
+
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
+
+    def fail(_session):
+        raise RuntimeError("Synthetic private failure")
+
+    monkeypatch.setattr(demo, "seed_demo", fail)
+
+    assert demo._main() == 1
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == "Unexpected error: RuntimeError\n"
+    registry = HouseholdRegistry(settings, read_only=True)
+    try:
+        assert registry.households() == []
+    finally:
+        registry.close()
+    assert list((settings.data_dir / "households").glob("*.sqlite3"))
+
+
+def test_demo_interruption_removes_list_entry_and_keeps_file(settings, monkeypatch, capsys):
+    from duckets.dev import demo
+
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
+
+    def interrupt(_session):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(demo, "seed_demo", interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        demo._main()
+    out = capsys.readouterr()
+    assert out.out == out.err == ""
+    registry = HouseholdRegistry(settings, read_only=True)
+    try:
+        assert registry.households() == []
+    finally:
+        registry.close()
+    assert list((settings.data_dir / "households").glob("*.sqlite3"))

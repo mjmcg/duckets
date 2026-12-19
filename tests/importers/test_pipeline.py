@@ -11,10 +11,9 @@ from pathlib import Path
 import pytest
 from sqlalchemy import func, select, text
 
-from duckets.db import session_factory
 from duckets.engine.errors import EngineError
 from duckets.households import settings as household_settings
-from duckets.households.registry import HouseholdRegistry, stopgap_household
+from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import set_quicken_path
 from duckets.importers import pipeline
 from duckets.importers.pipeline import (
@@ -70,18 +69,23 @@ _BUNDLE = SynthQuicken(
 
 
 @pytest.fixture
-def factory(engine):
-    return session_factory(engine)
-
-
-@pytest.fixture
 def bundle(tmp_path) -> Path:
     return build_quicken(tmp_path / "Zanzibar Quokka", _BUNDLE)
 
 
 @pytest.fixture
-def household(engine, factory):
-    return stopgap_household(engine, factory)
+def household(settings):
+    registry = HouseholdRegistry(settings)
+    try:
+        opened = registry.open(registry.create("Pipeline household"))
+        yield opened
+    finally:
+        registry.close()
+
+
+@pytest.fixture
+def factory(household):
+    return household.factory
 
 
 @pytest.fixture

@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 from duckets.api.deps import get_session, today
 from duckets.api.encode import respond
 from duckets.api.inputs import DecimalText
-from duckets.households.settings import read_settings, set_time_zone
+from duckets.households.settings import read_settings
+from duckets.importers.pipeline import change_time_zone
 from duckets.models.household import reorder_buckets
 from duckets.services import accounts
 
@@ -119,7 +120,7 @@ def set_household_settings(settings: _HouseholdSettings, session: DbSession) -> 
     if "concentration_threshold" in settings.model_fields_set:
         accounts.set_concentration_threshold(session, settings.concentration_threshold)
     if "time_zone" in settings.model_fields_set:
-        set_time_zone(session, settings.time_zone)
+        change_time_zone(session, settings.time_zone)
     session.commit()
     return respond(_household_settings_response(session))
 
