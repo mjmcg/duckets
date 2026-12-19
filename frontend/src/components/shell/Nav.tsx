@@ -7,13 +7,8 @@ import {
   Wallet,
 } from "lucide-react";
 import { NavLink } from "react-router";
+import { householdPath, useHouseholdId } from "../../households/HouseholdContext";
 import { Separator } from "../ui/separator";
-
-const links = [
-  { label: "Where You Stand", to: "/", icon: Compass },
-  { label: "Accounts & Imports", to: "/accounts", icon: Wallet },
-  { label: "Settings", to: "/settings", icon: Settings },
-];
 
 const later = [
   { label: "Portfolio", icon: ChartNoAxesCombined },
@@ -24,8 +19,19 @@ const later = [
 const item = "flex items-center gap-3 rounded-md px-3 py-2 text-left text-sm";
 
 export function Nav() {
+  const householdId = useHouseholdId();
+  const links = [
+    { label: "Where You Stand", to: householdPath(householdId), icon: Compass },
+    {
+      label: "Accounts & Imports",
+      to: householdPath(householdId, "/accounts"),
+      icon: Wallet,
+    },
+    { label: "Settings", to: householdPath(householdId, "/settings"), icon: Settings },
+  ];
+
   return (
-    <nav aria-label="Main" className="border-b border-border bg-surface lg:w-56 lg:border-r lg:border-b-0">
+    <nav aria-label="Main">
       <p className="px-5 py-5 text-lg font-semibold">Duckets</p>
       <Separator />
       <div className="flex flex-wrap gap-1 p-3 lg:flex-col">
@@ -33,7 +39,7 @@ export function Nav() {
           <NavLink
             key={to}
             to={to}
-            end={to === "/"}
+            end={to === householdPath(householdId)}
             className={({ isActive }) =>
               `${item} ${isActive ? "bg-subtle font-semibold text-ink" : "text-muted hover:bg-subtle"}`
             }

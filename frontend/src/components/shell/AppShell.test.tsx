@@ -1,8 +1,9 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { AppShell } from "./AppShell";
 import { usePanel, type PanelSection } from "./PanelContext";
 
@@ -13,28 +14,45 @@ function Page() {
 }
 
 function renderShell(page = <Page />) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
   render(
-    <MemoryRouter>
-      <Routes>
-        <Route element={<AppShell />}>
-          <Route index element={page} />
-          <Route path="accounts" element={<h1>Accounts &amp; Imports</h1>} />
-        </Route>
-      </Routes>
-    </MemoryRouter>,
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/h/known"]}>
+        <Routes>
+          <Route path="/h/:householdId" element={<AppShell />}>
+            <Route index element={page} />
+            <Route path="accounts" element={<h1>Accounts &amp; Imports</h1>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
   );
 }
 
-beforeEach(() => localStorage.clear());
+beforeEach(() => {
+  localStorage.clear();
+  vi.stubGlobal("fetch", vi.fn(async () =>
+    Response.json({ households: [{ id: "known", name: "Known household" }] }),
+  ));
+});
+
+afterEach(() => vi.unstubAllGlobals());
 
 test("links to the three available screens and disables later screens", () => {
   renderShell();
   const nav = within(screen.getByRole("navigation"));
 
   expect(nav.getAllByRole("link")).toHaveLength(3);
-  expect(nav.getByRole("link", { name: "Where You Stand" }).getAttribute("href")).toBe("/");
-  expect(nav.getByRole("link", { name: "Accounts & Imports" }).getAttribute("href")).toBe("/accounts");
-  expect(nav.getByRole("link", { name: "Settings" }).getAttribute("href")).toBe("/settings");
+  expect(nav.getByRole("link", { name: "Where You Stand" }).getAttribute("href")).toBe("/h/known");
+  expect(nav.getByRole("link", { name: "Accounts & Imports" }).getAttribute("href")).toBe(
+    "/h/known/accounts",
+  );
+  expect(nav.getByRole("link", { name: "Settings" }).getAttribute("href")).toBe(
+    "/h/known/settings",
+  );
   for (const name of ["Portfolio", "Plan", "Reports"]) {
     const item = nav.getByRole("button", { name });
     expect(item).toHaveProperty("disabled", true);
