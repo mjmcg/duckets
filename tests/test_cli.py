@@ -601,6 +601,26 @@ def test_serve_refuses_network_bind(capsys):
     assert "needs a password" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
+def test_serve_prints_localhost(host, monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    application = object()
+    monkeypatch.setattr(app_module, "create_app", lambda settings: application)
+    calls = []
+    monkeypatch.setattr(
+        uvicorn,
+        "run",
+        lambda app, **kwargs: calls.append((app, kwargs)),
+    )
+
+    assert main(["serve", "--host", host, "--port", "9123"]) == 0
+    assert capsys.readouterr().out == ("Duckets is running at http://localhost:9123\n")
+    assert calls == [(application, {"host": host, "port": 9123, "access_log": False})]
+
+
 def test_cli_read_quicken_prints_counts_only(cli_env, tmp_path, capsys):
     bundle = _distinctive_bundle(tmp_path)
 

@@ -1,0 +1,41 @@
+import sqlite3
+
+import pytest
+
+
+def test_common_and_short_passwords_refused(settings):
+    from duckets.auth.passwords import WeakPassword, check_new_password
+
+    with pytest.raises(WeakPassword) as short:
+        check_new_password("shorter")
+    assert short.value.code == "too_short"
+
+    with pytest.raises(WeakPassword) as common:
+        check_new_password("PASSWORD1234")
+    assert common.value.code == "too_common"
+
+    with pytest.raises(WeakPassword) as long:
+        check_new_password("x" * 1025)
+    assert long.value.code == "too_long"
+
+
+def test_password_hashes_are_argon2id_and_verifiable(settings):
+    from duckets.auth.directory import UserDirectory
+
+    directory = UserDirectory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        password = "A-very-uncommon-secret-57391!"
+        directory.set_password(user_id, password)
+
+        assert directory.verify_password(user_id, password)
+        assert not directory.verify_password(user_id, "not-the-password")
+
+        with sqlite3.connect(settings.install_db_path) as database:
+            stored = database.execute(
+                "SELECT password_hash FROM user WHERE id = ?", (user_id,)
+            ).fetchone()[0]
+        assert stored.startswith("$argon2id$")
+        assert password.encode() not in settings.install_db_path.read_bytes()
+    finally:
+        directory.close()

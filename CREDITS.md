@@ -9,6 +9,7 @@ original copyright notice and names its source file and commit.
 | [Wealthfolio](https://github.com/afadil/wealthfolio) at `b756a98` | AGPL-3.0 | Market data (`crates/market-data`): price providers and registry, ported to Python | see below |
 | [Wealthfolio](https://github.com/afadil/wealthfolio) at `b756a98` | AGPL-3.0 | UI separator (`packages/ui/src/components/ui/separator.tsx`), adapted to a native divider | `frontend/src/components/ui/separator.tsx` |
 | [hardkoded/quicken-skills](https://github.com/hardkoded/quicken-skills) at `2d14295` | MIT | Empty Quicken for Mac 9.x schema, for test fixtures | `tests/quicken/quicken-schema.sql` |
+| [SecLists](https://github.com/danielmiessler/SecLists) at `f0ab72480bfda61feaa9131f6ef2f08a0dea78d6` | MIT | `Passwords/Common-Credentials/10-million-password-list-top-100000.txt`, filtered to passwords of 12–1024 characters and case-folded | `src/duckets/auth/data/common-passwords.txt` |
 
 ### Wealthfolio portfolio engine
 

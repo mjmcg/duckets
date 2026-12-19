@@ -378,6 +378,33 @@ def test_lifespan_logs_error_class_only(settings, tmp_path, monkeypatch, caplog)
     assert recorder.calls[:2] == ["read", "prices"]
 
 
+def test_setup_code_never_in_a_response_or_log(settings, tmp_path, caplog, capsys):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with TestClient(app, base_url="https://localhost") as client:
+        code = app.state.setup_code.code
+        formatted = app.state.setup_code.formatted
+        responses = [
+            client.get("/api/auth/state"),
+            client.post(
+                "/api/auth/setup",
+                json={
+                    "code": f"wrong-{code}",
+                    "email": "test@example.test",
+                    "display_name": "Test User",
+                    "password": "A-very-uncommon-secret-57391!",
+                },
+            ),
+        ]
+
+        for response in responses:
+            assert code not in response.text
+            assert code not in str(response.headers).casefold()
+        assert code not in caplog.text
+
+    printed = capsys.readouterr().err
+    assert printed.count(formatted) == 1
+
+
 def test_settings_ignore_the_shell():
     assert Settings().denylist == Path.home() / ".config/duckets/denylist.txt"
     assert not [name for name in os.environ if name.upper().startswith("DUCKETS_")]

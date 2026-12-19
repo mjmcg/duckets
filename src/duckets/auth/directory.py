@@ -1,0 +1,322 @@
+"""The install user directory and its private SQLite database."""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import stat
+import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Connection, Engine
+
+from duckets.auth.passwords import hash_password, verify_password_hash
+from duckets.db.engine import make_engine
+from duckets.households.store import valid_id, valid_name
+from duckets.settings import Settings
+
+INSTALL_MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations_install"
+_USER_ID = re.compile(r"[0-9a-f]{16}")
+
+
+class EmailTaken(Exception):
+    code = "email_taken"
+
+
+class InvalidEmail(Exception):
+    code = "invalid_email"
+
+
+class InvalidDisplayName(Exception):
+    code = "invalid_display_name"
+
+
+class LastAdmin(Exception):
+    code = "last_admin"
+
+
+class SetupComplete(Exception):
+    code = "setup_complete"
+
+
+class UnknownUser(Exception):
+    code = "unknown_user"
+
+
+@dataclass(frozen=True)
+class User:
+    id: str
+    email: str
+    display_name: str
+    has_password: bool
+    is_admin: bool
+
+
+class UserDirectory:
+    def __init__(self, settings: Settings) -> None:
+        self._engine: Engine | None = None
+        self._open_path(settings.install_db_path)
+        engine = make_engine(settings.install_db_path)
+        try:
+            self._migrate(engine)
+        except BaseException:
+            engine.dispose()
+            raise
+        self._engine = engine
+
+    @staticmethod
+    def _open_path(path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        flags = os.O_RDWR | os.O_CREAT
+        flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise OSError("install database path is not a regular file")
+            if os.name != "nt":
+                os.fchmod(descriptor, 0o600)
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def _migrate(engine: Engine) -> None:
+        config = Config()
+        config.set_main_option("script_location", str(INSTALL_MIGRATIONS))
+        with engine.connect() as connection:
+            driver = connection.connection.driver_connection
+            driver.execute("PRAGMA foreign_keys=OFF")
+            try:
+                with connection.begin():
+                    config.attributes["connection"] = connection
+                    command.upgrade(config, "head")
+                    broken = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+                    if broken:
+                        raise RuntimeError(
+                            f"install migration left {len(broken)} row(s) pointing at missing rows"
+                        )
+            finally:
+                driver.execute("PRAGMA foreign_keys=ON")
+
+    def close(self) -> None:
+        engine = self._engine
+        self._engine = None
+        if engine is not None:
+            engine.dispose()
+
+    def has_users(self) -> bool:
+        with self._read() as connection:
+            return bool(
+                connection.exec_driver_sql("SELECT EXISTS (SELECT 1 FROM user)").scalar_one()
+            )
+
+    def create_user(self, email: str, display_name: str) -> str:
+        email = _email_key(email)
+        display_name = _display_name(display_name)
+        with self._transaction() as connection:
+            if (
+                connection.exec_driver_sql("SELECT 1 FROM user WHERE email = ?", (email,)).scalar()
+                is not None
+            ):
+                raise EmailTaken()
+            user_id = _new_user_id(connection)
+            first = not bool(
+                connection.exec_driver_sql("SELECT EXISTS (SELECT 1 FROM user)").scalar_one()
+            )
+            now = _timestamp()
+            connection.exec_driver_sql(
+                """
+                INSERT INTO user
+                    (id, email, display_name, password_hash, is_admin, created_at, updated_at)
+                VALUES (?, ?, ?, NULL, ?, ?, ?)
+                """,
+                (user_id, email, display_name, int(first), now, now),
+            )
+            return user_id
+
+    def create_first_user(self, email: str, display_name: str, password: str) -> str:
+        email = _email_key(email)
+        display_name = _display_name(display_name)
+        password_hash = hash_password(password)
+        with self._transaction() as connection:
+            if connection.exec_driver_sql("SELECT EXISTS (SELECT 1 FROM user)").scalar_one():
+                raise SetupComplete()
+            user_id = _new_user_id(connection)
+            now = _timestamp()
+            connection.exec_driver_sql(
+                """
+                INSERT INTO user
+                    (id, email, display_name, password_hash, is_admin, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?, ?)
+                """,
+                (user_id, email, display_name, password_hash, now, now),
+            )
+            return user_id
+
+    def find(self, email: str) -> User | None:
+        try:
+            key = _email_key(email)
+        except InvalidEmail:
+            return None
+        with self._read() as connection:
+            row = (
+                connection.exec_driver_sql("SELECT * FROM user WHERE email = ?", (key,))
+                .mappings()
+                .first()
+            )
+        return _user(row) if row is not None else None
+
+    def get(self, user_id: str) -> User | None:
+        with self._read() as connection:
+            row = (
+                connection.exec_driver_sql("SELECT * FROM user WHERE id = ?", (user_id,))
+                .mappings()
+                .first()
+            )
+        return _user(row) if row is not None else None
+
+    def set_password(self, user_id: str, password: str) -> None:
+        password_hash = hash_password(password)
+        with self._transaction() as connection:
+            result = connection.exec_driver_sql(
+                "UPDATE user SET password_hash = ?, updated_at = ? WHERE id = ?",
+                (password_hash, _timestamp(), user_id),
+            )
+            if result.rowcount != 1:
+                raise UnknownUser()
+
+    def verify_password(self, user_id: str | None, password: str) -> bool:
+        stored = None
+        if user_id is not None:
+            with self._read() as connection:
+                stored = connection.exec_driver_sql(
+                    "SELECT password_hash FROM user WHERE id = ?", (user_id,)
+                ).scalar_one_or_none()
+        return verify_password_hash(stored, password)
+
+    def set_admin(self, user_id: str, value: bool) -> None:
+        with self._transaction() as connection:
+            row = connection.exec_driver_sql(
+                "SELECT is_admin FROM user WHERE id = ?", (user_id,)
+            ).first()
+            if row is None:
+                raise UnknownUser()
+            if not value and bool(row[0]):
+                admins = connection.exec_driver_sql(
+                    "SELECT COUNT(*) FROM user WHERE is_admin = 1"
+                ).scalar_one()
+                if admins <= 1:
+                    raise LastAdmin()
+            connection.exec_driver_sql(
+                "UPDATE user SET is_admin = ?, updated_at = ? WHERE id = ?",
+                (int(value), _timestamp(), user_id),
+            )
+
+    def add_household(self, user_id: str, household_id: str) -> None:
+        if not valid_id(household_id):
+            raise InvalidEmail()
+        with self._transaction() as connection:
+            if (
+                connection.exec_driver_sql("SELECT 1 FROM user WHERE id = ?", (user_id,)).scalar()
+                is None
+            ):
+                raise UnknownUser()
+            connection.exec_driver_sql(
+                "INSERT OR IGNORE INTO user_household (user_id, household_id) VALUES (?, ?)",
+                (user_id, household_id),
+            )
+
+    def remove_household(self, user_id: str, household_id: str) -> None:
+        if not valid_id(household_id):
+            raise InvalidEmail()
+        with self._transaction() as connection:
+            connection.exec_driver_sql(
+                "DELETE FROM user_household WHERE user_id = ? AND household_id = ?",
+                (user_id, household_id),
+            )
+
+    def household_ids(self, user_id: str) -> list[str]:
+        with self._read() as connection:
+            rows = connection.exec_driver_sql(
+                """
+                SELECT household_id
+                FROM user_household
+                WHERE user_id = ?
+                ORDER BY household_id
+                """,
+                (user_id,),
+            ).all()
+        return [row[0] for row in rows]
+
+    @contextmanager
+    def transaction(self) -> Iterator[Connection]:
+        with self._transaction() as connection:
+            yield connection
+
+    @contextmanager
+    def _transaction(self) -> Iterator[Connection]:
+        engine = self._engine
+        if engine is None:
+            raise RuntimeError("user directory is closed")
+        with engine.begin() as connection:
+            yield connection
+
+    @contextmanager
+    def _read(self) -> Iterator[Connection]:
+        engine = self._engine
+        if engine is None:
+            raise RuntimeError("user directory is closed")
+        with engine.connect() as connection:
+            yield connection
+
+
+def _email_key(value: object) -> str:
+    if not isinstance(value, str):
+        raise InvalidEmail()
+    key = value.strip().casefold()
+    if (
+        len(key) > 254
+        or key.count("@") != 1
+        or not all(key.split("@"))
+        or any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in key)
+    ):
+        raise InvalidEmail()
+    return key
+
+
+def _display_name(value: object) -> str:
+    if not valid_name(value):
+        raise InvalidDisplayName()
+    return value
+
+
+def _new_user_id(connection: Connection) -> str:
+    for _attempt in range(20):
+        value = secrets.token_hex(8)
+        if (
+            _USER_ID.fullmatch(value)
+            and connection.exec_driver_sql("SELECT 1 FROM user WHERE id = ?", (value,)).scalar()
+            is None
+        ):
+            return value
+    raise RuntimeError("user id generator failed")
+
+
+def _timestamp() -> str:
+    return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+def _user(row) -> User:
+    return User(
+        id=row["id"],
+        email=row["email"],
+        display_name=row["display_name"],
+        has_password=row["password_hash"] is not None,
+        is_admin=bool(row["is_admin"]),
+    )

@@ -405,7 +405,13 @@ def _serve(args) -> int:
     except OSError as error:
         print(f"The data folder can't be used ({error.strerror}).", file=sys.stderr)
         return 2
-    uvicorn.run(app, host=settings.host, port=settings.port)
+    print(f"Duckets is running at http://localhost:{settings.port}", flush=True)
+    uvicorn.run(
+        app,
+        host=settings.host,
+        port=settings.port,
+        access_log=False,
+    )
     return 0
 
 

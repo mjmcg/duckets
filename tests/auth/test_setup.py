@@ -1,0 +1,11 @@
+def test_setup_code_rotates_after_five_wrong_tries(monkeypatch, capsys):
+    from duckets.auth import setup
+
+    choices = iter("A" * 12 + "B" * 12)
+    monkeypatch.setattr(setup.secrets, "choice", lambda _alphabet: next(choices))
+    code = setup.SetupCode()
+
+    for _attempt in range(5):
+        assert code.check("not-the-code") is False
+    assert code.code == "BBBBBBBBBBBB"
+    assert capsys.readouterr().err == ("Duckets setup code: BBBB-BBBB-BBBB (first sign-up only)\n")
