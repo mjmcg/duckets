@@ -110,9 +110,19 @@ def test_float_refused():
         respond({"v": 1.23})
 
 
+def test_today_leaves_the_request_session_idle(app):
+    from duckets.api.deps import today
+
+    with app.state.session_factory() as session:
+        assert not session.in_transaction()
+        today(session)
+        assert not session.in_transaction()
+
+
 @pytest.mark.parametrize("fail", [False, True])
 def test_request_dependencies_use_settings_and_close_session(settings, web_dist, monkeypatch, fail):
     from duckets.api import deps
+    from duckets.households import settings as household_settings
 
     class FixedDatetime(datetime):
         @classmethod
@@ -120,9 +130,11 @@ def test_request_dependencies_use_settings_and_close_session(settings, web_dist,
             instant = datetime(2026, 1, 2, 6, tzinfo=UTC)
             return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
 
-    monkeypatch.setattr(deps, "datetime", FixedDatetime)
-    settings = settings.model_copy(update={"timezone": "America/Los_Angeles"})
+    monkeypatch.setattr(household_settings, "datetime", FixedDatetime)
     app = create_app(settings, web_dist=web_dist)
+    with app.state.household.writing(), app.state.household.factory() as session:
+        household_settings.set_time_zone(session, "America/Los_Angeles")
+        session.commit()
     engine = app.state.engine
     sessions = []
     with engine.begin() as connection:
@@ -137,7 +149,7 @@ def test_request_dependencies_use_settings_and_close_session(settings, web_dist,
         session.execute(text("INSERT INTO dependency_test VALUES (1)"))
         if fail:
             raise ValueError("Synthetic request failed.")
-        return {"day": deps.today(configured).isoformat()}
+        return {"day": deps.today(session).isoformat()}
 
     response = TestClient(app, base_url=LOCAL_URL).get("/api/test/dependencies")
     if fail:

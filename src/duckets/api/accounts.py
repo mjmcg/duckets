@@ -7,16 +7,14 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
-from duckets.api.deps import get_session, get_settings, today
+from duckets.api.deps import get_session, today
 from duckets.api.encode import respond
 from duckets.api.inputs import DecimalText
 from duckets.models.household import reorder_buckets
 from duckets.services import accounts
-from duckets.settings import Settings
 
 router = APIRouter()
 DbSession = Annotated[Session, Depends(get_session)]
-AppSettings = Annotated[Settings, Depends(get_settings)]
 
 
 class _Input(BaseModel):
@@ -56,14 +54,12 @@ class _HouseholdSettings(_Input):
 
 
 @router.get("/accounts")
-def list_accounts(session: DbSession, settings: AppSettings) -> JSONResponse:
-    return respond({"accounts": accounts.list_accounts(session, today(settings))})
+def list_accounts(session: DbSession) -> JSONResponse:
+    return respond({"accounts": accounts.list_accounts(session, today(session))})
 
 
 @router.patch("/accounts/{account_id}")
-def update_account(
-    account_id: int, patch: _AccountPatch, session: DbSession, settings: AppSettings
-) -> JSONResponse:
+def update_account(account_id: int, patch: _AccountPatch, session: DbSession) -> JSONResponse:
     changes = patch.model_dump(exclude_unset=True, exclude={"name", "owners"})
     if "name" in patch.model_fields_set:
         changes["name"] = patch.name
@@ -74,7 +70,7 @@ def update_account(
             else None
         )
     try:
-        row = accounts.update_account(session, account_id, changes, today(settings))
+        row = accounts.update_account(session, account_id, changes, today(session))
     except LookupError as error:
         raise HTTPException(404, "Account not found.") from error
     session.commit()

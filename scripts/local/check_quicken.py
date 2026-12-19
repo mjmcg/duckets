@@ -9,7 +9,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from duckets.db import make_engine, migrate, session_factory
+from duckets.households.registry import HouseholdRegistry
+from duckets.households.settings import set_quicken_path
 from duckets.importers.pipeline import read_quicken_now, summary_lines
 from duckets.settings import Settings
 
@@ -19,7 +20,7 @@ def main(argv: list[str]) -> int:
         print("Usage: check_quicken.py <bundle>", file=sys.stderr)
         return 2
     try:
-        return _check(Path(argv[0]))
+        return _check(Path(argv[0]).expanduser().resolve())
     except Exception as error:
         print(f"Unexpected error: {type(error).__name__}", file=sys.stderr)
         return 1
@@ -27,16 +28,18 @@ def main(argv: list[str]) -> int:
 
 def _check(bundle: Path) -> int:
     with tempfile.TemporaryDirectory() as data_dir:
-        settings = Settings(data_dir=Path(data_dir), quicken_path=bundle, prices_enabled=False)
-        engine = make_engine(settings.db_path)
+        settings = Settings(data_dir=Path(data_dir), prices_enabled=False)
+        registry = HouseholdRegistry(settings)
         try:
-            migrate(engine)
-            factory = session_factory(engine)
-            result = read_quicken_now(settings, factory)
-            for line in summary_lines(factory, result):
+            household = registry.open(registry.create("Local Quicken check"))
+            with household.writing(), household.factory() as session:
+                set_quicken_path(session, bundle)
+                session.commit()
+            result = read_quicken_now(household, settings)
+            for line in summary_lines(household, result):
                 print(line)
         finally:
-            engine.dispose()
+            registry.close()
     return 0 if result.ok else 1
 
 

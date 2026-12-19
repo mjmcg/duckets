@@ -86,7 +86,7 @@ def test_cli_read_quicken_prints_counts_only(cli_env, tmp_path, capsys):
 
 def test_cli_read_quicken_without_a_path(cli_env, capsys):
     assert main(["read-quicken"]) == 2
-    assert "No Quicken file is set. Use --file or DUCKETS_QUICKEN_PATH." in capsys.readouterr().err
+    assert "No Quicken file is set. Use --file." in capsys.readouterr().err
 
 
 def test_cli_read_quicken_expands_home_in_file(cli_env, tmp_path, monkeypatch, capsys):
@@ -277,7 +277,7 @@ def test_cli_import_snapshot_refuses_commit_with_errors(cli_env, capsys):
 
 
 def test_cli_refresh_prices_disabled(cli_env, capsys, monkeypatch):
-    def fail(settings):
+    def fail(finnhub_api_key):
         pytest.fail("a registry was built")
 
     monkeypatch.setattr(pipeline, "build_registry", fail)

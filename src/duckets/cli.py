@@ -10,6 +10,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 
+from duckets.households.settings import read_settings
 from duckets.models.household import OPENING_MODES
 from duckets.settings import Settings
 from duckets.text import _LONG_NUMBER as _LONG_NUMBER
@@ -24,16 +25,17 @@ _KNOWN_USAGE_MESSAGE = re.compile(
 )
 
 
-def _read_quicken(args, settings, factory) -> int:
+def _read_quicken(args, settings, household) -> int:
     from duckets.importers import pipeline
 
-    if args.file is not None:
-        settings = settings.model_copy(update={"quicken_path": Path(args.file).expanduser()})
-    if settings.quicken_path is None:
-        print("No Quicken file is set. Use --file or DUCKETS_QUICKEN_PATH.", file=sys.stderr)
-        return 2
-    result = pipeline.read_quicken_now(settings, factory)
-    for line in pipeline.summary_lines(factory, result):
+    bundle = Path(args.file).expanduser() if args.file is not None else None
+    if bundle is None:
+        with household.factory() as session:
+            if read_settings(session).quicken_path is None:
+                print("No Quicken file is set. Use --file.", file=sys.stderr)
+                return 2
+    result = pipeline.read_quicken_now(household, settings, bundle=bundle)
+    for line in pipeline.summary_lines(household, result):
         print(line)
     return 0 if result.ok else 1
 
@@ -70,13 +72,13 @@ def _import_snapshot(args, settings, factory) -> int:
     return 0
 
 
-def _refresh_prices(settings, factory) -> int:
+def _refresh_prices(settings, household) -> int:
     from duckets.importers import pipeline
 
     if not settings.prices_enabled:
         print("Prices are turned off (DUCKETS_PRICES_ENABLED=false).")
         return 0
-    result = pipeline.refresh_prices_now(settings, factory)
+    result = pipeline.refresh_prices_now(household, settings)
     print(f"Prices: {result.fetched} fetched, {len(result.failed)} failed.")
     return 0
 
@@ -122,18 +124,20 @@ def _accounts(args, factory) -> int:
 
 def _run_command(args) -> int:
     from duckets.db import make_engine, migrate, session_factory
+    from duckets.households.registry import stopgap_household
 
     settings = Settings()
     engine = make_engine(settings.db_path)
     try:
         migrate(engine)
         factory = session_factory(engine)
+        household = stopgap_household(engine, factory)
         if args.command == "read-quicken":
-            return _read_quicken(args, settings, factory)
+            return _read_quicken(args, settings, household)
         if args.command == "import-snapshot":
             return _import_snapshot(args, settings, factory)
         if args.command == "refresh-prices":
-            return _refresh_prices(settings, factory)
+            return _refresh_prices(settings, household)
         return _accounts(args, factory)
     finally:
         engine.dispose()

@@ -21,6 +21,8 @@ from duckets.api import build_router, errors
 from duckets.api.encode import respond
 from duckets.api.security import LocalOnlyMiddleware, allowed_hosts
 from duckets.db import make_engine, migrate, session_factory
+from duckets.households.registry import stopgap_household
+from duckets.households.settings import read_settings
 from duckets.importers.pipeline import read_quicken_now, refresh_prices_now
 from duckets.prices.calendar import market_open
 from duckets.settings import Settings
@@ -39,13 +41,18 @@ async def _step(func, *args, **kwargs):
         return None
 
 
-async def _background(settings: Settings, factory) -> None:
-    if settings.quicken_path is not None:
-        result = await _step(read_quicken_now, settings, factory)
+def _quicken_configured(household) -> bool:
+    with household.factory() as session:
+        return read_settings(session).quicken_path is not None
+
+
+async def _background(settings: Settings, household) -> None:
+    if await _step(_quicken_configured, household):
+        result = await _step(read_quicken_now, household, settings)
         if result is not None:
             logger.info(result.message)
     while True:
-        refresh = await _step(refresh_prices_now, settings, factory)
+        refresh = await _step(refresh_prices_now, household, settings)
         if refresh is not None:
             logger.info("Prices: %d fetched, %d failed.", refresh.fetched, len(refresh.failed))
         while True:
@@ -94,10 +101,11 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
     engine = make_engine(settings.db_path)
     migrate(engine)
     factory = session_factory(engine)
+    household = stopgap_household(engine, factory)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        task = asyncio.create_task(_background(settings, factory))
+        task = asyncio.create_task(_background(settings, household))
         try:
             yield
         finally:
@@ -109,6 +117,7 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
     app.state.settings = settings
     app.state.engine = engine
     app.state.session_factory = factory
+    app.state.household = household
     app.add_middleware(LocalOnlyMiddleware, hosts=allowed_hosts(settings))
     errors.install(app)
     app.include_router(build_router())

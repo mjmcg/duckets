@@ -1,24 +1,26 @@
 """One whole Quicken read, and the price refresh, behind two functions the CLI and app share.
 
 No message, log line or stored text here may hold the bundle's path, a name, an amount or an
-account number: a failure keeps only fixed texts and class names.
+account number, except the household's own Quicken path setting: a failure keeps only fixed texts
+and class names.
 """
 
 from __future__ import annotations
 
 import json
 import tempfile
-import threading
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from duckets.households.errors import HouseholdBusy
+from duckets.households.registry import OpenHousehold
+from duckets.households.settings import household_today, household_today_in_zone, read_settings
 from duckets.importers.quicken.importer import import_quicken
 from duckets.importers.quicken.reader import (
     QuickenError,
@@ -37,8 +39,7 @@ from duckets.prices.yahoo import YahooProvider
 from duckets.settings import Settings
 
 FILE_LABEL = "Quicken file"
-MISSING_FILE = "Quicken file not found. Check DUCKETS_QUICKEN_PATH or --file."
-READ_LOCK = threading.Lock()
+MISSING_FILE = "Quicken file not found. Check the Quicken file setting or --file."
 
 
 @dataclass(frozen=True)
@@ -50,10 +51,6 @@ class ReadResult:
     ok: bool
 
 
-def _today(settings: Settings) -> date:
-    return datetime.now(ZoneInfo(settings.timezone)).date()
-
-
 def _read_bundle(bundle: Path):
     with tempfile.TemporaryDirectory() as tmp:
         copy = snapshot_copy(bundle, Path(tmp) / "copy")
@@ -62,21 +59,37 @@ def _read_bundle(bundle: Path):
 
 
 def read_quicken_now(
-    settings: Settings, session_factory: sessionmaker[Session], *, today: date | None = None
+    household: OpenHousehold,
+    settings: Settings,
+    *,
+    bundle: Path | None = None,
+    today: date | None = None,
 ) -> ReadResult:
-    bundle = settings.quicken_path
-    if bundle is None:
-        raise ValueError("quicken_path is not set")
-    if not READ_LOCK.acquire(blocking=False):
-        return ReadResult(None, None, 0, "A Quicken read is already running.", False)
     try:
-        return _read_quicken_locked(bundle, settings, session_factory, today=today)
-    finally:
-        READ_LOCK.release()
+        with household.writing(timeout=0):
+            with household.factory() as session:
+                household_settings = read_settings(session)
+            selected_bundle = bundle or household_settings.quicken_path
+            if selected_bundle is None:
+                raise ValueError("quicken_path is not set")
+            return _read_quicken_locked(
+                selected_bundle,
+                household_settings.time_zone,
+                settings,
+                household.factory,
+                today=today,
+            )
+    except HouseholdBusy:
+        return ReadResult(None, None, 0, "The household is busy. Try again.", False)
 
 
 def _read_quicken_locked(
-    bundle: Path, settings: Settings, session_factory: sessionmaker[Session], *, today: date | None
+    bundle: Path,
+    time_zone: str,
+    settings: Settings,
+    session_factory: sessionmaker[Session],
+    *,
+    today: date | None,
 ) -> ReadResult:
     try:
         data = _read_bundle(bundle)
@@ -85,7 +98,7 @@ def _read_quicken_locked(
     except QuickenError as error:
         return ReadResult(None, None, 0, str(error), False)
 
-    today = today or _today(settings)
+    current_today = today or household_today_in_zone(time_zone)
     read_at = datetime.now(UTC)
     with session_factory() as session:
         run = import_quicken(
@@ -98,7 +111,7 @@ def _read_quicken_locked(
                 run.id, None, 0, f"The import failed ({error}); nothing was imported.", False
             )
         counts = f"{run.added} added, {run.changed} changed, {run.removed} removed"
-        engine_run = run_engine(session, today, settings.timezone, run)
+        engine_run = run_engine(session, current_today, time_zone, run)
         if engine_run.status != "ok":
             # The runner stores str(error), which can carry private values; keep a fixed code.
             engine_run.summary = json.dumps({"error": "EngineError"})
@@ -119,30 +132,44 @@ def _read_quicken_locked(
         return result
 
 
-def build_registry(settings: Settings) -> ProviderRegistry:
+def build_registry(finnhub_api_key: str | None) -> ProviderRegistry:
     providers: list = [YahooProvider()]
-    if settings.finnhub_api_key:
-        providers.append(FinnhubProvider(settings.finnhub_api_key))
+    if finnhub_api_key:
+        providers.append(FinnhubProvider(finnhub_api_key))
     return ProviderRegistry(providers)
 
 
 def refresh_prices_now(
+    household: OpenHousehold,
     settings: Settings,
-    session_factory: sessionmaker[Session],
     *,
     today: date | None = None,
     registry: ProviderRegistry | None = None,
 ) -> PriceRefresh:
-    today = today or _today(settings)
-    with session_factory() as session:
-        if not settings.prices_enabled:
-            return refresh_prices(session, None, today, enabled=False)
-        result = refresh_prices(session, registry or build_registry(settings), today, enabled=True)
-        session.commit()
-        return result
+    if not settings.prices_enabled:
+        with household.factory() as session:
+            return refresh_prices(
+                session,
+                None,
+                today or date.today(),
+                enabled=False,
+            )
+    with household.writing():
+        with household.factory() as session:
+            household_settings = read_settings(session)
+            current_today = today or household_today(session)
+        with household.factory() as session:
+            result = refresh_prices(
+                session,
+                registry or build_registry(household_settings.finnhub_api_key),
+                current_today,
+                enabled=True,
+            )
+            session.commit()
+            return result
 
 
-def summary_lines(session_factory: sessionmaker[Session], result: ReadResult) -> list[str]:
+def summary_lines(household: OpenHousehold, result: ReadResult) -> list[str]:
     from duckets.models.portfolio import ImportRun
 
     def reject_json_constant(_value: str) -> object:
@@ -151,7 +178,7 @@ def summary_lines(session_factory: sessionmaker[Session], result: ReadResult) ->
     lines = [result.message]
     if result.import_run_id is None and result.engine_run_id is None:
         return lines
-    with session_factory() as session:
+    with household.factory() as session:
         if result.engine_run_id is not None:
             engine_run = session.get(EngineRun, result.engine_run_id)
             if engine_run is not None:

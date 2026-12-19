@@ -1,10 +1,10 @@
 import pytest
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from duckets.db import make_engine, migrate
-from duckets.db.engine import command
+from duckets.db.engine import command, open_existing_engine, open_readonly_engine
 from duckets.models import AccountSource, Bucket, Institution
 
 
@@ -41,6 +41,39 @@ def test_commit_after_a_released_savepoint_keeps_the_row(session, engine):
 def test_driver_leaves_transactions_to_sqlalchemy(engine):
     with engine.connect() as conn:
         assert conn.connection.driver_connection.isolation_level is None
+
+
+@pytest.mark.parametrize(
+    "constructor",
+    [
+        pytest.param(make_engine, id="make-engine"),
+        pytest.param(open_existing_engine, id="open-existing-engine"),
+        pytest.param(open_readonly_engine, id="open-readonly-engine"),
+    ],
+)
+def test_sql_errors_hide_parameters(tmp_path, constructor):
+    secret = "vti-secret-value"
+    path = tmp_path / "diagnostic.db"
+    setup_engine = make_engine(path)
+    try:
+        with setup_engine.begin() as connection:
+            connection.exec_driver_sql("CREATE TABLE diagnostic_test (value TEXT UNIQUE)")
+            connection.exec_driver_sql("INSERT INTO diagnostic_test (value) VALUES (?)", (secret,))
+    finally:
+        setup_engine.dispose()
+
+    engine = constructor(path)
+    try:
+        with engine.begin() as connection:
+            with pytest.raises(DBAPIError) as raised:
+                connection.exec_driver_sql(
+                    "INSERT INTO diagnostic_test (value) VALUES (?)",
+                    (secret,),
+                )
+    finally:
+        engine.dispose()
+
+    assert secret not in str(raised.value)
 
 
 def test_foreign_keys_enforced_in_every_transaction(session, engine):
