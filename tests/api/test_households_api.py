@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import threading
 import time
@@ -385,13 +386,14 @@ def test_time_zone_change_reruns_engine(api_app, api_client, api_db, demo_ids, h
     assert current.id != old_id
     assert current.as_of == new_today
     assert current.import_run_id == imported.id
+    assert json.loads(current.summary)["reconcile"] == "unavailable"
     assert (
         api_db.scalar(
             select(func.count())
             .select_from(ReconciliationRow)
             .where(ReconciliationRow.engine_run_id == current.id)
         )
-        > 0
+        == 0
     )
 
     run_count = api_db.scalar(select(func.count()).select_from(EngineRun))

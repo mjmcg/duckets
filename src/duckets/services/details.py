@@ -30,7 +30,7 @@ from duckets.models import (
     Security,
 )
 from duckets.models.portfolio import LOT_ORIGINS
-from duckets.portfolio.numbers import UNITS_TOLERANCE
+from duckets.portfolio.numbers import UNITS_TOLERANCE, reconciliation_unavailable
 from duckets.prices.service import PROVIDER_PRECEDENCE, PricePoint, current_price
 from duckets.services.accounts import _sqlite_id
 from duckets.services.common import NO_ENGINE_RUN, NO_GAIN, UNCONFIRMED, Note, Origin
@@ -516,6 +516,13 @@ def account_detail(session: Session, account_id: int, today: date) -> AccountDet
         if missing:
             subject = "1 holding has" if missing == 1 else f"{missing} holdings have"
             notes += (Note(NO_GAIN, f"Total gain not shown: {subject} no price or cost."),)
+    if run is not None and reconciliation_unavailable(run):
+        notes += (
+            Note(
+                "RECONCILIATION_UNAVAILABLE",
+                "Reconciliation is unavailable until the next Quicken read.",
+            ),
+        )
 
     return AccountDetail(
         account_id=account.id,

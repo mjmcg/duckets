@@ -1,5 +1,6 @@
 """Select displayed holdings and compare engine snapshots with Quicken."""
 
+import json
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, localcontext
@@ -73,7 +74,11 @@ def reconcile(session: Session, engine_run: EngineRun) -> list[ReconciliationRow
     latest_quicken = (
         select(HoldingSnapshot.account_id, func.max(HoldingSnapshot.date).label("latest_date"))
         .join(Account, Account.id == HoldingSnapshot.account_id)
-        .where(Account.tracking_mode == "transactions", HoldingSnapshot.origin == "quicken")
+        .where(
+            Account.is_included.is_(True),
+            Account.tracking_mode == "transactions",
+            HoldingSnapshot.origin == "quicken",
+        )
         .group_by(HoldingSnapshot.account_id)
         .subquery()
     )
@@ -119,6 +124,11 @@ def reconcile(session: Session, engine_run: EngineRun) -> list[ReconciliationRow
     session.add_all(rows)
     session.flush()
     return rows
+
+
+def reconciliation_unavailable(engine_run: EngineRun) -> bool:
+    summary = json.loads(engine_run.summary or "{}")
+    return isinstance(summary, dict) and summary.get("reconcile") == "unavailable"
 
 
 def differences(session: Session, engine_run: EngineRun) -> list[ReconciliationRow]:

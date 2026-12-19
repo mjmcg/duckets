@@ -347,6 +347,34 @@ def test_mutations_need_header(api_app, api_db, demo_ids, hh):
     assert api_db.get(Account, demo_ids.checking).is_included is True
 
 
+def test_remove_snapshot_route_reruns_the_engine(api_client, api_db, demo_ids, hh, monkeypatch):
+    monkeypatch.setattr("duckets.importers.pipeline.household_today", lambda _session: DEMO_TODAY)
+    url = f"{hh}/accounts/{demo_ids.checking}/snapshots/{DEMO_TODAY.isoformat()}"
+
+    response = api_client.delete(url)
+
+    assert response.status_code == 200
+    assert response.json() == {"removed": 0, "recalculated": True}
+    api_db.expire_all()
+    assert (
+        api_db.scalars(
+            select(HoldingSnapshot).where(
+                HoldingSnapshot.account_id == demo_ids.checking,
+                HoldingSnapshot.date == DEMO_TODAY,
+                HoldingSnapshot.origin == "snapshot",
+            )
+        ).first()
+        is None
+    )
+
+
+def test_removing_a_day_with_no_snapshot_is_404(api_client, demo_ids, hh):
+    response = api_client.delete(f"{hh}/accounts/{demo_ids.checking}/snapshots/2000-01-01")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "nothing_to_remove"
+
+
 def test_account_service_leaves_commit_to_caller(api_db, demo_ids):
     from duckets.services.accounts import set_concentration_threshold, update_account
 

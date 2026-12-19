@@ -6,9 +6,10 @@ from decimal import Decimal
 from typing import Protocol
 
 from sqlalchemy import case, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from duckets.db.types import utcnow
+from duckets.households.settings import household_today
 from duckets.models.employer import Employer, EquityAward
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, Price, Security
@@ -88,14 +89,21 @@ def _held_symbols(session: Session) -> dict[int, str]:
         # Quantity is stored as text, so a scaled zero must be compared as a Decimal.
         if requested and holding.quantity:
             symbols[security_id] = requested
+    today = household_today(session)
     award_rows = session.execute(
-        select(Security.id, Security.quote_symbol, Security.symbol)
+        select(EquityAward, Security.id, Security.quote_symbol, Security.symbol)
         .join(Employer, Employer.security_id == Security.id)
         .join(EquityAward, EquityAward.employer_id == Employer.id)
-        .distinct()
+        .options(selectinload(EquityAward.tranches))
         .order_by(Security.id)
     )
-    for security_id, quote_symbol, symbol in award_rows:
+    for award, security_id, quote_symbol, symbol in award_rows:
+        if award.expires is not None and award.expires < today:
+            continue
+        scheduled = sum((tranche.units for tranche in award.tranches), Decimal(0))
+        has_unreleased = any(tranche.status in ("unvested", "vested") for tranche in award.tranches)
+        if not has_unreleased and award.units <= scheduled:
+            continue
         requested = quote_symbol or symbol
         if requested:
             symbols[security_id] = requested

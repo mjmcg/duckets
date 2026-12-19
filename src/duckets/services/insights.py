@@ -24,7 +24,7 @@ from duckets.models import (
     Person,
     RealEstate,
 )
-from duckets.portfolio.numbers import differences
+from duckets.portfolio.numbers import differences, reconciliation_unavailable
 from duckets.services.accounts import concentration_threshold
 from duckets.services.common import STALE_PRICE, whole_money_text
 from duckets.services.standing import Standing, _sum_exact, award_label
@@ -333,6 +333,19 @@ def _reconciliation(context: InsightContext) -> list[Insight]:
     run = context.run
     if run is None:
         return []
+    if reconciliation_unavailable(run):
+        return [
+            Insight(
+                "reconciliation",
+                "reconcile:unavailable",
+                "warn",
+                "Reconciliation is unavailable until the next Quicken read.",
+                "",
+                None,
+                None,
+                None,
+            )
+        ]
     counts = Counter(row.account_id for row in differences(context.session, run))
     if not counts:
         return []

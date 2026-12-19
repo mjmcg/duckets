@@ -60,6 +60,7 @@ class SnapshotPreview:
     accounts: list[tuple[str, str]]
     added: int
     changed: int
+    removed: int
 
 
 class SnapshotRefused(Exception):
@@ -325,7 +326,7 @@ def _prepare(
     return changes, _prepare_lots(session, changes)
 
 
-def _preview(changes: list[_HoldingChange]) -> SnapshotPreview:
+def _preview(changes: list[_HoldingChange], removed: int) -> SnapshotPreview:
     accounts = dict.fromkeys(change.account for change in changes)
     return SnapshotPreview(
         [
@@ -334,14 +335,15 @@ def _preview(changes: list[_HoldingChange]) -> SnapshotPreview:
         ],
         added=sum(change.existing is None for change in changes),
         changed=sum(change.changed for change in changes),
+        removed=removed,
     )
 
 
 def preview_snapshot(session: Session, file: SnapshotFile) -> SnapshotPreview:
     """Compare snapshot holdings without flushing or staging any writes."""
     with session.no_autoflush:
-        changes, _ = _prepare(session, file)
-        return _preview(changes)
+        changes, lots = _prepare(session, file)
+        return _preview(changes, len(_replaced_lots(session, changes, lots)))
 
 
 def _prepare_lots(
@@ -373,17 +375,17 @@ def _prepare_lots(
     return lots
 
 
-def _remove_replaced_lots(
+def _replaced_lots(
     session: Session,
     changes: list[_HoldingChange],
     lots: list[tuple[Account, Security, SnapshotLot, Lot]],
-) -> int:
+) -> list[Lot]:
     written_lots = {lot for *_, lot in lots}
     candidates_by_holding: dict[tuple[int, int], list[Lot]] = {}
-    removed = 0
+    removed: list[Lot] = []
     for change in changes:
         row, account, security = change.row, change.account, change.security
-        if security is None:
+        if security is None or account.id is None or security.id is None:
             continue
         key = (account.id, security.id)
         if key not in candidates_by_holding:
@@ -397,8 +399,7 @@ def _remove_replaced_lots(
         for lot in candidates_by_holding[key]:
             parts = lot.source_ref.rsplit("|", 2) if lot.source_ref is not None else ()
             if len(parts) == 3 and parts[-2] == str(row.as_of) and lot not in written_lots:
-                session.delete(lot)
-                removed += 1
+                removed.append(lot)
     return removed
 
 
@@ -407,7 +408,6 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
     started_at = utcnow()
     with session.no_autoflush:
         changes, lots = _prepare(session, file)
-        preview = _preview(changes)
         new_accounts = dict.fromkeys(
             change.account for change in changes if inspect(change.account).transient
         )
@@ -431,7 +431,11 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
             )
         )
     session.flush()
-    removed = _remove_replaced_lots(session, changes, lots)
+    replaced_lots = _replaced_lots(session, changes, lots)
+    preview = _preview(changes, len(replaced_lots))
+    for lot in replaced_lots:
+        session.delete(lot)
+    removed = len(replaced_lots)
 
     prices: dict[tuple[int, date], Price] = {}
     with session.no_autoflush:
@@ -497,3 +501,29 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
     session.add(run)
     session.flush()
     return run
+
+
+def remove_snapshot(session: Session, account_id: int, day: date) -> int:
+    """Remove one snapshot day and return the number of snapshot lots removed."""
+    holdings = session.scalars(
+        select(HoldingSnapshot).where(
+            HoldingSnapshot.account_id == account_id,
+            HoldingSnapshot.date == day,
+            HoldingSnapshot.origin == "snapshot",
+        )
+    ).all()
+    if not holdings:
+        raise LookupError("snapshot not found")
+
+    lots = []
+    for lot in session.scalars(
+        select(Lot).where(Lot.account_id == account_id, Lot.source == "snapshot")
+    ):
+        parts = lot.source_ref.rsplit("|", 2) if lot.source_ref is not None else ()
+        if len(parts) == 3 and parts[-2] == day.isoformat():
+            lots.append(lot)
+
+    for row in (*holdings, *lots):
+        session.delete(row)
+    session.flush()
+    return len(lots)

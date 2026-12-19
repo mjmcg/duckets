@@ -196,7 +196,7 @@ def test_preview_writes_nothing(session, basic_text):
 
     file, _ = parse_snapshot(basic_text)
     expected = SnapshotPreview(
-        [("Example Workplace Plan", "new"), ("Example Annuity", "new")], 3, 0
+        [("Example Workplace Plan", "new"), ("Example Annuity", "new")], 3, 0, 0
     )
     assert preview_snapshot(session, file) == expected
     assert not session.new
@@ -303,15 +303,20 @@ def test_commit_is_idempotent(session, basic_text):
     models = (Account, AccountSource, Security, HoldingSnapshot, Lot, Price)
     before = {model: set(session.scalars(select(model.id))) for model in models}
     assert preview_snapshot(session, file) == SnapshotPreview(
-        [("Example Workplace Plan", "existing"), ("Example Annuity", "existing")], 0, 0
+        [("Example Workplace Plan", "existing"), ("Example Annuity", "existing")], 0, 0, 0
     )
     run = commit_snapshot(session, file, file_label="second.csv")
     assert (run.added, run.changed) == (0, 0)
     assert {model: set(session.scalars(select(model.id))) for model in models} == before
 
 
-def test_a_corrected_snapshot_with_fewer_lots_removes_the_rest(session, basic_text):
-    from duckets.importers.snapshot import commit_snapshot, parse_snapshot
+def test_a_correction_that_only_removes_lots_previews_its_removals(session, basic_text):
+    from duckets.importers.snapshot import (
+        SnapshotPreview,
+        commit_snapshot,
+        parse_snapshot,
+        preview_snapshot,
+    )
 
     first, errors = parse_snapshot(basic_text)
     assert not errors
@@ -327,6 +332,15 @@ def test_a_corrected_snapshot_with_fewer_lots_removes_the_rest(session, basic_te
     )
     assert not errors
 
+    assert preview_snapshot(session, corrected) == SnapshotPreview(
+        [
+            ("Example Workplace Plan", "existing"),
+            ("Example Annuity", "existing"),
+        ],
+        0,
+        0,
+        1,
+    )
     run = commit_snapshot(session, corrected, file_label="corrected.csv")
 
     lots = session.scalars(select(Lot).order_by(Lot.id)).all()
@@ -338,6 +352,74 @@ def test_a_corrected_snapshot_with_fewer_lots_removes_the_rest(session, basic_te
             Decimal("100"),
         )
     ]
+
+
+def test_remove_snapshot_leaves_quicken_rows_and_other_days_alone(session, basic_text):
+    from duckets.importers.snapshot import commit_snapshot, parse_snapshot, remove_snapshot
+
+    file, errors = parse_snapshot(basic_text)
+    assert not errors
+    commit_snapshot(session, file, file_label="first.csv")
+    account = session.scalars(select(Account).where(Account.name == "Example Workplace Plan")).one()
+    security = session.scalars(select(Security).where(Security.symbol == "ABC")).one()
+    other_day = AS_OF - timedelta(days=1)
+    session.add_all(
+        (
+            HoldingSnapshot(
+                account_id=account.id,
+                security_id=security.id,
+                date=AS_OF,
+                quantity=Decimal("11"),
+                origin="quicken",
+            ),
+            HoldingSnapshot(
+                account_id=account.id,
+                security_id=security.id,
+                date=other_day,
+                quantity=Decimal("9"),
+                origin="snapshot",
+            ),
+            Lot(
+                account_id=account.id,
+                security_id=security.id,
+                acquired=date(2025, 1, 2),
+                quantity=Decimal("9"),
+                open_quantity=Decimal("9"),
+                cost_basis=Decimal("90"),
+                origin="snapshot",
+                source="snapshot",
+                source_ref=(f"Example Workplace Plan|abc|{other_day.isoformat()}|1"),
+            ),
+            Lot(
+                account_id=account.id,
+                security_id=security.id,
+                acquired=date(2025, 1, 2),
+                quantity=Decimal("11"),
+                open_quantity=Decimal("11"),
+                cost_basis=Decimal("110"),
+                origin="quicken",
+                source="quicken",
+                source_ref=f"quicken|{AS_OF.isoformat()}",
+            ),
+        )
+    )
+    session.flush()
+
+    assert remove_snapshot(session, account.id, AS_OF) == 2
+
+    assert set(
+        session.execute(
+            select(HoldingSnapshot.origin, HoldingSnapshot.date).where(
+                HoldingSnapshot.account_id == account.id,
+                HoldingSnapshot.security_id == security.id,
+            )
+        )
+    ) == {("quicken", AS_OF), ("snapshot", other_day)}
+    assert set(session.scalars(select(Lot.source))) == {"snapshot", "quicken"}
+    assert (
+        session.scalars(select(Lot.source_ref).where(Lot.source == "snapshot")).one()
+        == f"Example Workplace Plan|abc|{other_day.isoformat()}|1"
+    )
 
 
 def test_a_row_now_without_lots_removes_its_lots(session, basic_text):
@@ -527,7 +609,7 @@ def test_preview_and_commit_agree_on_changed_holdings(session, basic_text):
     )
     assert not errors
     assert preview_snapshot(session, revised) == SnapshotPreview(
-        [("Example Workplace Plan", "existing")], 0, 1
+        [("Example Workplace Plan", "existing")], 0, 1, 0
     )
     run = commit_snapshot(session, revised, file_label="second.csv")
     assert (run.added, run.changed, run.removed) == (0, 1, 0)
@@ -641,7 +723,9 @@ def test_padded_account_and_security_match_existing_records(session):
 
     file, errors = parse_snapshot(f"{TEMPLATE_HEADER}\n Example Plan ,  VTI ,1,,,2026-06-30,,,\n")
     assert not errors
-    assert preview_snapshot(session, file) == SnapshotPreview([("Example Plan", "existing")], 1, 0)
+    assert preview_snapshot(session, file) == SnapshotPreview(
+        [("Example Plan", "existing")], 1, 0, 0
+    )
     commit_snapshot(session, file, file_label="padded.csv")
     holding = session.scalars(select(HoldingSnapshot)).one()
     assert (holding.account_id, holding.security_id) == (account.id, security.id)

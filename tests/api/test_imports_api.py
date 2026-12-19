@@ -130,6 +130,7 @@ def test_snapshot_preview_saves_nothing(api_client, api_db, demo_ids, hh):
         "accounts": [{"name": "Joint brokerage", "state": "existing"}],
         "added": 0,
         "changed": 1,
+        "removed": 0,
     }
     assert (_count(api_db, HoldingSnapshot), _count(api_db, ImportRun)) == before
 
@@ -141,6 +142,7 @@ def test_snapshot_preview_masks_name(api_client, demo_ids, hh):
         "accounts": [{"name": "Fund …2109", "state": "new"}],
         "added": 1,
         "changed": 0,
+        "removed": 0,
     }
 
 
@@ -160,6 +162,7 @@ def test_snapshot_commit(api_client, api_db, demo_ids, hh):
         "import_run_id": run_id,
         "added": 0,
         "changed": 1,
+        "removed": 0,
         "recalculated": True,
     }
     assert filename not in response.text
@@ -265,7 +268,7 @@ def test_snapshot_too_large(api_app, api_client, hh):
     header = f"{TEMPLATE_HEADER}\n#".encode()
     response = api_client.post(f"{hh}{SNAPSHOT}", content=header + b"x" * (LIMIT - len(header)))
     assert response.status_code == 200
-    assert response.json() == {"accounts": [], "added": 0, "changed": 0}
+    assert response.json() == {"accounts": [], "added": 0, "changed": 0, "removed": 0}
 
 
 def test_snapshot_not_utf8(api_client, hh):

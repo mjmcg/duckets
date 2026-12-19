@@ -99,6 +99,7 @@ def _snapshot_response(session: Session, body: bytearray, commit: bool) -> JSONR
                     "import_run_id": result.import_run_id,
                     "added": result.added,
                     "changed": result.changed,
+                    "removed": result.removed,
                     "recalculated": result.recalculated,
                 }
             )
@@ -112,6 +113,7 @@ def _snapshot_response(session: Session, body: bytearray, commit: bool) -> JSONR
             ],
             "added": preview.added,
             "changed": preview.changed,
+            "removed": preview.removed,
         }
     )
 
