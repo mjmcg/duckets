@@ -78,7 +78,6 @@ def test_quicken_speed_times_named_calls_separately(quicken_speed, tmp_path, mon
         monkeypatch.setattr(target, name, observed)
 
     monkeypatch.setattr(quicken_speed, "perf_counter", clock)
-    record(quicken_speed, "migrate")
     record(quicken_speed, "import_quicken")
     record(quicken_speed, "run_engine")
     record(quicken_speed.pipeline, "_read_bundle")
@@ -87,7 +86,6 @@ def test_quicken_speed_times_named_calls_separately(quicken_speed, tmp_path, mon
     quicken_speed._benchmark(tmp_path, 1)
 
     assert events == [
-        "migrate",
         "clock",
         "_read_bundle",
         "clock",

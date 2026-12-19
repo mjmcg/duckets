@@ -127,6 +127,24 @@ def test_owner_acquire_releases_after_post_lock_interrupt(settings, monkeypatch)
     OwnerLock.acquire(settings).release()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file lock")
+def test_release_closes_after_interrupted_unlock(settings, monkeypatch):
+    owner = OwnerLock.acquire(settings)
+    real_flock = owner_module.fcntl.flock
+
+    def interrupt(descriptor, operation):
+        if operation == owner_module.fcntl.LOCK_UN:
+            raise KeyboardInterrupt("synthetic unlock interrupt")
+        return real_flock(descriptor, operation)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner_module.fcntl, "flock", interrupt)
+        with pytest.raises(KeyboardInterrupt, match="^synthetic unlock interrupt$"):
+            owner.release()
+
+    OwnerLock.acquire(settings).release()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
 def test_lock_file_is_private(settings):
     lock = OwnerLock.acquire(settings)

@@ -82,21 +82,22 @@ class OwnerLock:
             return
         self._descriptor = None
 
-        error: OSError | None = None
-        if os.getpid() == self._process_id:
-            try:
+        error: BaseException | None = None
+        try:
+            if os.getpid() == self._process_id:
                 if os.name == "nt":
                     os.lseek(descriptor, 0, os.SEEK_SET)
                     msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
                 else:
                     fcntl.flock(descriptor, fcntl.LOCK_UN)
-            except OSError as caught:
-                error = caught
-        try:
-            os.close(descriptor)
-        except OSError as caught:
-            if error is None:
-                error = caught
+        except BaseException as caught:
+            error = caught
+        finally:
+            try:
+                os.close(descriptor)
+            except BaseException as caught:
+                if error is None:
+                    error = caught
         if error is not None:
             raise error
 

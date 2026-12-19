@@ -74,6 +74,18 @@ class OpenHousehold:
         self._retirement.set()
 
 
+def stopgap_household(engine: Engine, factory: sessionmaker[Session]) -> OpenHousehold:
+    """For the single database file until Plan 6 Tasks 3 and 4; Task 4 removes it."""
+    return OpenHousehold(
+        id="0" * 16,
+        engine=engine,
+        factory=factory,
+        _file_identity=(0, 0),
+        write_lock=threading.Lock(),
+        _retirement=threading.Event(),
+    )
+
+
 class HouseholdRegistry:
     def __init__(self, settings: Settings, *, read_only: bool = False):
         self.settings = settings

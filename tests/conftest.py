@@ -21,7 +21,6 @@ def _no_duckets_environment(monkeypatch):
 def settings(tmp_path) -> Settings:
     return Settings(
         data_dir=tmp_path / "data",
-        quicken_path=None,
         denylist=tmp_path / "denylist.txt",
         prices_enabled=False,
     )

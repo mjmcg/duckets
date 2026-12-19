@@ -274,12 +274,9 @@ def test_no_registry_fails_every_symbol(session, held_security):
 
 
 def test_settings_defaults_and_env(monkeypatch, tmp_path):
-    for name in ("DUCKETS_PRICES_ENABLED", "DUCKETS_FINNHUB_API_KEY", "DUCKETS_TIMEZONE"):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("DUCKETS_PRICES_ENABLED", raising=False)
     defaults = Settings(data_dir=tmp_path)
     assert defaults.prices_enabled is True
-    assert defaults.finnhub_api_key is None
-    assert defaults.timezone == "America/New_York"
 
     monkeypatch.setenv("DUCKETS_PRICES_ENABLED", "false")
     assert Settings(data_dir=tmp_path).prices_enabled is False

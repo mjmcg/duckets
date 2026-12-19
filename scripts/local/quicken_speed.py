@@ -14,7 +14,8 @@ from pathlib import Path
 from time import perf_counter
 from zoneinfo import ZoneInfo
 
-from duckets.db import make_engine, migrate, session_factory
+from duckets.households.registry import HouseholdRegistry
+from duckets.households.settings import read_settings, set_quicken_path
 from duckets.importers import pipeline
 from duckets.importers.quicken.importer import import_quicken
 from duckets.portfolio.runner import run_engine
@@ -129,21 +130,24 @@ def _benchmark(folder: Path, years: int) -> list[str]:
     bundle = synth.build_quicken(folder, _history(years))
     settings = Settings(
         data_dir=folder,
-        quicken_path=bundle,
         prices_enabled=False,
         denylist=folder / "unused-denylist.txt",
     )
-    engine = make_engine(settings.db_path)
+    registry = HouseholdRegistry(settings)
     try:
-        migrate(engine)
-        factory = session_factory(engine)
+        household = registry.open(registry.create("Quicken speed"))
+        with household.writing(), household.factory() as session:
+            set_quicken_path(session, bundle)
+            session.commit()
         started = perf_counter()
         data = pipeline._read_bundle(bundle)
         read_seconds = perf_counter() - started
 
         read_at = datetime.now(UTC)
-        today = read_at.astimezone(ZoneInfo(settings.timezone)).date()
-        with factory() as session:
+        with household.factory() as session:
+            time_zone = read_settings(session).time_zone
+        today = read_at.astimezone(ZoneInfo(time_zone)).date()
+        with household.writing(), household.factory() as session:
             started = perf_counter()
             imported = import_quicken(
                 session, data, file_label=pipeline.FILE_LABEL, read_at=read_at, denylist=None
@@ -154,19 +158,19 @@ def _benchmark(folder: Path, years: int) -> list[str]:
             session.commit()
 
             started = perf_counter()
-            calculated = run_engine(session, today, settings.timezone, imported)
+            calculated = run_engine(session, today, time_zone, imported)
             engine_seconds = perf_counter() - started
             if calculated.status != "ok":
                 raise RuntimeError("Synthetic engine run failed")
             session.commit()
 
         started = perf_counter()
-        second = pipeline.read_quicken_now(settings, factory, today=today)
+        second = pipeline.read_quicken_now(household, settings, today=today)
         second_seconds = perf_counter() - started
         if not second.ok:
             raise RuntimeError(f"Synthetic second read failed: {second.message}")
     finally:
-        engine.dispose()
+        registry.close()
 
     return [
         f"read: {read_seconds:.1f} s",

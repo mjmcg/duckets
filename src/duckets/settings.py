@@ -26,17 +26,14 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8423
     prices_enabled: bool = True
-    finnhub_api_key: str | None = None
-    timezone: str = "America/New_York"
-    quicken_path: Path | None = None
     denylist: Path = Field(
         default_factory=lambda: Path.home() / ".config" / "duckets" / "denylist.txt"
     )
 
-    @field_validator("quicken_path", "denylist")
+    @field_validator("denylist")
     @classmethod
-    def _expand_home(cls, value: Path | None) -> Path | None:
-        return value.expanduser() if value is not None else None
+    def _expand_home(cls, value: Path) -> Path:
+        return value.expanduser()
 
     @field_validator("data_dir")
     @classmethod

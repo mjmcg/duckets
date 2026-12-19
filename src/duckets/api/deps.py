@@ -1,12 +1,12 @@
 """Shared dependencies for API routes."""
 
 from collections.abc import Iterator
-from datetime import date, datetime
-from zoneinfo import ZoneInfo
+from datetime import date
 
 from fastapi import Request
 from sqlalchemy.orm import Session
 
+from duckets.households.settings import household_today
 from duckets.settings import Settings
 
 
@@ -19,5 +19,5 @@ def get_session(request: Request) -> Iterator[Session]:
         yield session
 
 
-def today(settings: Settings) -> date:
-    return datetime.now(ZoneInfo(settings.timezone)).date()
+def today(session: Session) -> date:
+    return household_today(session)

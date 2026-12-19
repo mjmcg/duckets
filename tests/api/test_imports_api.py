@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 
 from duckets.app import create_app
 from duckets.dev.demo import DEMO_TODAY
+from duckets.households.settings import set_quicken_path
 from duckets.importers import pipeline
 from duckets.importers.pipeline import ReadResult
 from duckets.importers.quicken.importer import _Summary
@@ -30,8 +31,10 @@ LIMIT = 1_048_576
 
 @pytest.fixture
 def quicken_client(settings, tmp_path):
-    settings = settings.model_copy(update={"quicken_path": tmp_path / "fake.quicken"})
     app = create_app(settings, web_dist=tmp_path / "dist")
+    with app.state.household.writing(), app.state.household.factory() as session:
+        set_quicken_path(session, tmp_path / "fake.quicken")
+        session.commit()
     client = TestClient(app, base_url=LOCAL_URL, headers=REQUEST_HEADER)
     yield client
     client.close()
@@ -55,9 +58,9 @@ def test_read_quicken_without_path_is_409(api_client):
 
 
 def test_read_quicken_calls_pipeline(quicken_client, tmp_path, monkeypatch):
-    def fake_read(settings, factory):
-        assert settings.quicken_path == tmp_path / "fake.quicken"
-        assert factory is quicken_client.app.state.session_factory
+    def fake_read(household, settings):
+        assert household is quicken_client.app.state.household
+        assert settings is quicken_client.app.state.settings
         return ReadResult(7, 8, 2, "Read Quicken: 12345678 added; 2 differences.", True)
 
     monkeypatch.setattr("duckets.api.imports.read_quicken_now", fake_read)
@@ -72,12 +75,12 @@ def test_read_quicken_calls_pipeline(quicken_client, tmp_path, monkeypatch):
 
 
 def test_concurrent_read_refused(quicken_client):
-    with ThreadPoolExecutor() as executor, pipeline.READ_LOCK:
+    with ThreadPoolExecutor() as executor, quicken_client.app.state.household.writing():
         response = executor.submit(quicken_client.post, QUICKEN).result(timeout=3)
     assert response.status_code == 200
     assert response.json() == {
         "ok": False,
-        "message": "A Quicken read is already running.",
+        "message": "The household is busy. Try again.",
         "differences": 0,
         "import_run_id": None,
     }
@@ -86,20 +89,20 @@ def test_concurrent_read_refused(quicken_client):
 def test_read_lock_released_after_error(quicken_client, tmp_path, monkeypatch):
     def fail(path):
         assert path == tmp_path / "fake.quicken"
-        assert pipeline.READ_LOCK.locked()
+        assert quicken_client.app.state.household.write_lock.locked()
         raise RuntimeError("Synthetic read failure")
 
     monkeypatch.setattr(pipeline, "_read_bundle", fail)
     app = quicken_client.app
     with pytest.raises(RuntimeError, match="Synthetic read failure"):
-        pipeline.read_quicken_now(app.state.settings, app.state.session_factory)
-    assert not pipeline.READ_LOCK.locked()
+        pipeline.read_quicken_now(app.state.household, app.state.settings)
+    assert not app.state.household.write_lock.locked()
 
 
 def test_refresh_prices_counts(api_client, monkeypatch):
     monkeypatch.setattr(
         "duckets.api.imports.refresh_prices_now",
-        lambda settings, factory: PriceRefresh(3, ["ABC", "XYZ"], False),
+        lambda household, settings: PriceRefresh(3, ["ABC", "XYZ"], False),
     )
     response = api_client.post("/api/prices/refresh")
     assert response.status_code == 200

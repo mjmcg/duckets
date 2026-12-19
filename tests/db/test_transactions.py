@@ -43,6 +43,20 @@ def test_driver_leaves_transactions_to_sqlalchemy(engine):
         assert conn.connection.driver_connection.isolation_level is None
 
 
+def test_sql_errors_hide_parameters(engine):
+    secret = "vti-secret-value"
+    with engine.begin() as connection:
+        connection.exec_driver_sql("CREATE TABLE diagnostic_test (value TEXT UNIQUE)")
+        connection.exec_driver_sql("INSERT INTO diagnostic_test (value) VALUES (?)", (secret,))
+        with pytest.raises(IntegrityError) as raised:
+            connection.exec_driver_sql(
+                "INSERT INTO diagnostic_test (value) VALUES (?)",
+                (secret,),
+            )
+
+    assert secret not in str(raised.value)
+
+
 def test_foreign_keys_enforced_in_every_transaction(session, engine):
     # Keep the migration connection checked out so the session must use a new connection.
     with engine.connect():

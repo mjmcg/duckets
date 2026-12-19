@@ -32,7 +32,12 @@ def make_engine(path: Path) -> Engine:
         os.close(descriptor)
         if os.name != "nt":
             path.chmod(0o600)
-    return _configured_engine(create_engine(URL.create("sqlite+pysqlite", database=str(path))))
+    return _configured_engine(
+        create_engine(
+            URL.create("sqlite+pysqlite", database=str(path)),
+            hide_parameters=True,
+        )
+    )
 
 
 def open_existing_engine(path: Path) -> Engine:
@@ -44,6 +49,7 @@ def open_existing_engine(path: Path) -> Engine:
             URL.create("sqlite+pysqlite", database=str(path)),
             creator=lambda: _connect_existing(uri),
             poolclass=NullPool,
+            hide_parameters=True,
         )
     )
 
@@ -58,6 +64,7 @@ def open_readonly_engine(path: Path) -> Engine:
             URL.create("sqlite+pysqlite", database=str(path)),
             creator=lambda: _connect_existing(uri, timeout=5),
             poolclass=NullPool,
+            hide_parameters=True,
         )
     )
 

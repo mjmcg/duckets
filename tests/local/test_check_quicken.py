@@ -55,6 +55,16 @@ def test_check_quicken_prints_counts_only(tmp_path, monkeypatch, capsys):
     assert list(scratch.iterdir()) == []
 
 
+def test_check_quicken_accepts_relative_bundle(tmp_path, monkeypatch):
+    bundle = _synthetic_bundle(tmp_path)
+    denylist = tmp_path / "denylist.txt"
+    denylist.write_text("", encoding="utf-8")
+    monkeypatch.setenv("DUCKETS_DENYLIST", str(denylist))
+    monkeypatch.chdir(tmp_path)
+
+    assert check_quicken.main([str(bundle.relative_to(tmp_path))]) == 0
+
+
 def _synthetic_bundle(tmp_path):
     spec = SynthQuicken(
         accounts=(SAccount("brk", "Test Brokerage", institution="Test Firm"),),
@@ -91,26 +101,27 @@ def test_check_quicken_setup_failure_prints_class_only(tmp_path, monkeypatch, ca
     assert out.err == "Unexpected error: PermissionError\n"
 
 
-def test_check_quicken_migration_failure_disposes_the_engine(tmp_path, monkeypatch, capsys):
+def test_check_quicken_registry_failure_closes_the_registry(tmp_path, monkeypatch, capsys):
     bundle = _synthetic_bundle(tmp_path)
-    disposed = []
+    closed = []
+    real_close = check_quicken.HouseholdRegistry.close
 
-    class Spy:
-        def dispose(self):
-            disposed.append(True)
-
-    def boom(engine):
+    def boom(registry, household_id):
         raise RuntimeError("Zanzibar /Users/marmoset/private")
 
-    monkeypatch.setattr(check_quicken, "make_engine", lambda settings: Spy())
-    monkeypatch.setattr(check_quicken, "migrate", boom)
+    def close(registry):
+        closed.append(True)
+        real_close(registry)
+
+    monkeypatch.setattr(check_quicken.HouseholdRegistry, "open", boom)
+    monkeypatch.setattr(check_quicken.HouseholdRegistry, "close", close)
 
     assert check_quicken.main([str(bundle)]) == 1
 
     out = capsys.readouterr()
     assert out.err == "Unexpected error: RuntimeError\n"
     assert out.out == ""
-    assert disposed == [True]
+    assert closed == [True]
 
 
 def test_check_quicken_cleanup_failure_prints_class_only(tmp_path, monkeypatch, capsys):

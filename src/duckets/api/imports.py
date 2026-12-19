@@ -11,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 from duckets.api.deps import get_session, get_settings, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
+from duckets.households.settings import read_settings
 from duckets.importers.pipeline import read_quicken_now, refresh_prices_now
 from duckets.importers.snapshot import (
     SnapshotRefused,
@@ -32,9 +33,10 @@ _SNAPSHOT_LIMIT = 1_048_576
 
 @router.post("/imports/quicken")
 def read_quicken(request: Request, settings: AppSettings) -> JSONResponse:
-    if settings.quicken_path is None:
-        return error_response(409, "no_quicken_path", "No Quicken file is set.")
-    result = read_quicken_now(settings, request.app.state.session_factory)
+    with request.app.state.household.factory() as session:
+        if read_settings(session).quicken_path is None:
+            return error_response(409, "no_quicken_path", "No Quicken file is set.")
+    result = read_quicken_now(request.app.state.household, settings)
     return respond(
         {
             "ok": result.ok,
@@ -47,7 +49,7 @@ def read_quicken(request: Request, settings: AppSettings) -> JSONResponse:
 
 @router.post("/prices/refresh")
 def refresh_prices(request: Request, settings: AppSettings) -> JSONResponse:
-    result = refresh_prices_now(settings, request.app.state.session_factory)
+    result = refresh_prices_now(request.app.state.household, settings)
     return respond(
         {
             "fetched": result.fetched,
@@ -59,7 +61,7 @@ def refresh_prices(request: Request, settings: AppSettings) -> JSONResponse:
 
 @router.get("/prices/status")
 def get_price_status(session: DbSession, settings: AppSettings) -> JSONResponse:
-    return respond(price_status(session, today(settings), enabled=settings.prices_enabled))
+    return respond(price_status(session, today(session), enabled=settings.prices_enabled))
 
 
 def _snapshot_response(session: Session, body: bytearray, commit: bool) -> JSONResponse:

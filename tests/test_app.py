@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from duckets import app as app_module
 from duckets.app import create_app
+from duckets.households.settings import set_quicken_path
 from duckets.importers.pipeline import ReadResult
 from duckets.prices.service import PriceRefresh
 from duckets.settings import Settings
@@ -33,7 +34,7 @@ class Recorder:
             self.on_event_loop.append(True)
         self.calls.append(step)
 
-    def read(self, settings, factory, **kwargs):
+    def read(self, household, settings, **kwargs):
         self._note("read")
         if self.read_error is not None:
             raise self.read_error
@@ -41,7 +42,7 @@ class Recorder:
             None, None, 0, "Read Quicken: 0 added, 0 changed, 0 removed; 0 differences.", True
         )
 
-    def refresh(self, settings, factory, **kwargs):
+    def refresh(self, household, settings, **kwargs):
         self._note("prices")
         if self.calls.count("prices") >= self.want:
             self.prices.set()
@@ -58,9 +59,12 @@ def _install(monkeypatch, recorder, *, open_market=False, interval=0.01):
 def test_lifespan_reads_when_configured(settings, tmp_path, monkeypatch):
     recorder = Recorder()
     _install(monkeypatch, recorder)
-    configured = settings.model_copy(update={"quicken_path": tmp_path / "Absent.quicken"})
+    app = create_app(settings)
+    with app.state.household.writing(), app.state.household.factory() as session:
+        set_quicken_path(session, tmp_path / "Absent.quicken")
+        session.commit()
 
-    with TestClient(create_app(configured)):
+    with TestClient(app):
         assert recorder.prices.wait(5)
 
     assert recorder.calls[:2] == ["read", "prices"]
@@ -97,10 +101,13 @@ def test_lifespan_refreshes_prices_only_while_open(settings, monkeypatch):
 def test_lifespan_logs_error_class_only(settings, tmp_path, monkeypatch, caplog):
     recorder = Recorder(read_error=RuntimeError("Zanzibar"))
     _install(monkeypatch, recorder)
-    configured = settings.model_copy(update={"quicken_path": tmp_path / "Absent.quicken"})
+    app = create_app(settings)
+    with app.state.household.writing(), app.state.household.factory() as session:
+        set_quicken_path(session, tmp_path / "Absent.quicken")
+        session.commit()
 
     with caplog.at_level(logging.INFO, logger="duckets"):
-        with TestClient(create_app(configured)):
+        with TestClient(app):
             assert recorder.prices.wait(5)
 
     assert "Unexpected error: RuntimeError" in caplog.text
@@ -109,7 +116,6 @@ def test_lifespan_logs_error_class_only(settings, tmp_path, monkeypatch, caplog)
 
 
 def test_settings_ignore_the_shell():
-    assert Settings().quicken_path is None
     assert Settings().denylist == Path.home() / ".config/duckets/denylist.txt"
     assert not [name for name in os.environ if name.upper().startswith("DUCKETS_")]
 
@@ -123,7 +129,6 @@ def test_scrub_removes_duckets_variables_of_any_case(monkeypatch):
         hostile.setenv("Duckets_Denylist", "/nonexistent/mixed")
         scrub_duckets_environment(hostile)
         assert not [name for name in os.environ if name.upper().startswith("DUCKETS_")]
-        assert Settings().quicken_path is None
         assert Settings().denylist == Path.home() / ".config/duckets/denylist.txt"
 
 

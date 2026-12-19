@@ -8,16 +8,14 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
-from duckets.api.deps import get_session, get_settings, today
+from duckets.api.deps import get_session, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.api.inputs import DateText, DecimalText
 from duckets.services import hand_entry as service
-from duckets.settings import Settings
 
 router = APIRouter()
 DbSession = Annotated[Session, Depends(get_session)]
-AppSettings = Annotated[Settings, Depends(get_settings)]
 
 
 class _Input(BaseModel):
@@ -241,23 +239,21 @@ def get_employer(employer_id: int, session: DbSession) -> JSONResponse:
 
 
 @router.post("/employers", status_code=201)
-def create_employer(body: _Employer, session: DbSession, settings: AppSettings) -> JSONResponse:
+def create_employer(body: _Employer, session: DbSession) -> JSONResponse:
     return _write(
         session,
         lambda: service.create_employer(
             session,
             body.name,
             body.symbol,
-            today(settings),
+            today(session),
         ),
         status=201,
     )
 
 
 @router.put("/employers/{employer_id}")
-def update_employer(
-    employer_id: int, body: _Employer, session: DbSession, settings: AppSettings
-) -> JSONResponse:
+def update_employer(employer_id: int, body: _Employer, session: DbSession) -> JSONResponse:
     return _write(
         session,
         lambda: service.update_employer(
@@ -265,7 +261,7 @@ def update_employer(
             employer_id,
             body.name,
             body.symbol,
-            today(settings),
+            today(session),
         ),
     )
 
@@ -286,23 +282,21 @@ def get_award(award_id: int, session: DbSession) -> JSONResponse:
 
 
 @router.post("/awards", status_code=201)
-def create_award(body: _Award, session: DbSession, settings: AppSettings) -> JSONResponse:
+def create_award(body: _Award, session: DbSession) -> JSONResponse:
     return _write(
         session,
         lambda: service.create_award(
             session,
             *body.values(),
             body.provenance(),
-            today(settings),
+            today(session),
         ),
         status=201,
     )
 
 
 @router.put("/awards/{award_id}")
-def update_award(
-    award_id: int, body: _Award, session: DbSession, settings: AppSettings
-) -> JSONResponse:
+def update_award(award_id: int, body: _Award, session: DbSession) -> JSONResponse:
     return _write(
         session,
         lambda: service.update_award(
@@ -310,7 +304,7 @@ def update_award(
             award_id,
             *body.values(),
             body.provenance(),
-            today(settings),
+            today(session),
         ),
     )
 
@@ -331,25 +325,21 @@ def get_deferred_comp(plan_id: int, session: DbSession) -> JSONResponse:
 
 
 @router.post("/deferred-comp", status_code=201)
-def create_deferred_comp(
-    body: _DeferredComp, session: DbSession, settings: AppSettings
-) -> JSONResponse:
+def create_deferred_comp(body: _DeferredComp, session: DbSession) -> JSONResponse:
     return _write(
         session,
         lambda: service.create_deferred_comp(
             session,
             *body.values(),
             body.provenance(),
-            today(settings),
+            today(session),
         ),
         status=201,
     )
 
 
 @router.put("/deferred-comp/{plan_id}")
-def update_deferred_comp(
-    plan_id: int, body: _DeferredComp, session: DbSession, settings: AppSettings
-) -> JSONResponse:
+def update_deferred_comp(plan_id: int, body: _DeferredComp, session: DbSession) -> JSONResponse:
     return _write(
         session,
         lambda: service.update_deferred_comp(
@@ -357,7 +347,7 @@ def update_deferred_comp(
             plan_id,
             *body.values(),
             body.provenance(),
-            today(settings),
+            today(session),
         ),
     )
 
@@ -378,25 +368,21 @@ def get_income_stream(stream_id: int, session: DbSession) -> JSONResponse:
 
 
 @router.post("/income-streams", status_code=201)
-def create_income_stream(
-    body: _IncomeStream, session: DbSession, settings: AppSettings
-) -> JSONResponse:
+def create_income_stream(body: _IncomeStream, session: DbSession) -> JSONResponse:
     return _write(
         session,
         lambda: service.create_income_stream(
             session,
             body.values(),
             body.provenance(),
-            today(settings),
+            today(session),
         ),
         status=201,
     )
 
 
 @router.put("/income-streams/{stream_id}")
-def update_income_stream(
-    stream_id: int, body: _IncomeStream, session: DbSession, settings: AppSettings
-) -> JSONResponse:
+def update_income_stream(stream_id: int, body: _IncomeStream, session: DbSession) -> JSONResponse:
     return _write(
         session,
         lambda: service.update_income_stream(
@@ -404,7 +390,7 @@ def update_income_stream(
             stream_id,
             body.values(),
             body.provenance(),
-            today(settings),
+            today(session),
         ),
     )
 
@@ -425,25 +411,21 @@ def get_real_estate(real_estate_id: int, session: DbSession) -> JSONResponse:
 
 
 @router.post("/real-estate", status_code=201)
-def create_real_estate(
-    body: _RealEstate, session: DbSession, settings: AppSettings
-) -> JSONResponse:
+def create_real_estate(body: _RealEstate, session: DbSession) -> JSONResponse:
     return _write(
         session,
         lambda: service.create_real_estate(
             session,
             *body.values(),
             body.provenance(),
-            today(settings),
+            today(session),
         ),
         status=201,
     )
 
 
 @router.put("/real-estate/{real_estate_id}")
-def update_real_estate(
-    real_estate_id: int, body: _RealEstate, session: DbSession, settings: AppSettings
-) -> JSONResponse:
+def update_real_estate(real_estate_id: int, body: _RealEstate, session: DbSession) -> JSONResponse:
     return _write(
         session,
         lambda: service.update_real_estate(
@@ -451,7 +433,7 @@ def update_real_estate(
             real_estate_id,
             *body.values(),
             body.provenance(),
-            today(settings),
+            today(session),
         ),
     )
 
@@ -505,9 +487,7 @@ def delete_key_date(key_date_id: int, session: DbSession) -> JSONResponse:
 
 
 @router.put("/accounts/{account_id}/sources")
-def replace_sources(
-    account_id: int, body: _Sources, session: DbSession, settings: AppSettings
-) -> JSONResponse:
+def replace_sources(account_id: int, body: _Sources, session: DbSession) -> JSONResponse:
     return _write(
         session,
         lambda: {
@@ -516,7 +496,7 @@ def replace_sources(
                 account_id,
                 [service.SourceInput(s.kind, s.bucket_key, s.balance) for s in body.sources],
                 body.provenance(),
-                today(settings),
+                today(session),
             )
         },
     )
