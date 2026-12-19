@@ -70,9 +70,12 @@ def read_quicken_now(
     bundle: Path | None = None,
     today: date | None = None,
     wait: float = 0,
+    stop: threading.Event | None = None,
 ) -> ReadResult:
     try:
         with household.writing(timeout=wait):
+            if stop is not None and stop.is_set():
+                return ReadResult(None, None, 0, "Stopped before the read started.", False)
             with household.factory() as session:
                 household_settings = read_settings(session)
             selected_bundle = bundle or household_settings.quicken_path

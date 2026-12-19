@@ -3,10 +3,12 @@ import logging
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import func, select
 
 from duckets import app as app_module
 from duckets.app import create_app
@@ -14,6 +16,7 @@ from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import set_quicken_path
 from duckets.importers import pipeline
 from duckets.importers.pipeline import ReadResult
+from duckets.models.portfolio import ImportRun
 from duckets.prices.service import PriceRefresh
 from duckets.settings import Settings
 
@@ -195,6 +198,80 @@ def test_startup_read_waits_for_a_busy_household(settings, tmp_path, monkeypatch
         ] == ["The household is busy. Try again."]
     finally:
         app.state.households.close()
+
+
+def test_startup_read_waiting_at_shutdown_does_not_import(settings, tmp_path, monkeypatch, caplog):
+    app = create_app(settings)
+    household = _household(app)
+    bundle = tmp_path / "Synthetic.quicken"
+    with household.writing(), household.factory() as session:
+        set_quicken_path(session, bundle)
+        session.commit()
+
+    bundle_reads = []
+
+    def unexpected_bundle_read(path):
+        bundle_reads.append(path)
+        raise AssertionError("startup bundle was opened after stop")
+
+    real_read = app_module.read_quicken_now
+    waiting = threading.Event()
+    results = []
+
+    def observe_read(*args, **kwargs):
+        waiting.set()
+        result = real_read(*args, **kwargs)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(pipeline, "_read_bundle", unexpected_bundle_read)
+    monkeypatch.setattr(app_module, "read_quicken_now", observe_read)
+    monkeypatch.setattr(app_module, "BACKGROUND_WAIT_SECONDS", 5)
+    state = app_module._BackgroundState(threading.Event())
+    household.write_lock.acquire()
+    try:
+        with (
+            caplog.at_level(logging.INFO, logger="duckets"),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            future = executor.submit(
+                asyncio.run,
+                app_module._read_households(
+                    state,
+                    settings,
+                    app.state.households,
+                    [household.id],
+                ),
+            )
+            assert waiting.wait(2)
+            state.stop.set()
+            assert not future.done()
+            household.write_lock.release()
+            future.result(timeout=3)
+
+        with household.factory() as session:
+            import_runs = session.scalar(select(func.count()).select_from(ImportRun))
+    finally:
+        if household.write_lock.locked():
+            household.write_lock.release()
+        app.state.households.close()
+
+    assert bundle_reads == []
+    assert import_runs == 0
+    assert results == [
+        ReadResult(
+            None,
+            None,
+            0,
+            "Stopped before the read started.",
+            False,
+        )
+    ]
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage() == "Stopped before the read started."
+    ] == ["Stopped before the read started."]
 
 
 def test_background_refresh_skips_a_busy_household(settings, monkeypatch, caplog):

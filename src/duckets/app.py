@@ -98,6 +98,7 @@ async def _read_households(
             household,
             settings,
             wait=BACKGROUND_WAIT_SECONDS,
+            stop=state.stop,
         )
         if result is not None:
             logger.info(result.message)
