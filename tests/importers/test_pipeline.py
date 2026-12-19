@@ -304,6 +304,10 @@ def test_read_quicken_date_follows_the_bundle_read(settings, bundle, household, 
 
     assert result.ok is True
     assert engine_dates == [date(2026, 1, 2)]
+    with household.factory() as session:
+        assert set(
+            session.scalars(select(HoldingSnapshot.date).where(HoldingSnapshot.origin == "quicken"))
+        ) == {date(2026, 1, 2)}
 
 
 def test_second_read_changes_nothing(configured, factory, household):
@@ -794,6 +798,43 @@ def test_committing_a_snapshot_runs_the_engine(factory, monkeypatch):
         0,
         True,
     )
+
+
+def test_snapshot_commit_reconciles_only_when_the_quicken_day_matches(
+    configured, factory, household, monkeypatch
+):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+
+    next_day = TODAY + timedelta(days=1)
+    assert read_quicken_now(household, configured, today=TODAY).ok
+    file, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\nSnapshot only,CASH,125,,,{next_day.isoformat()},,,\n"
+    )
+    assert not errors
+    monkeypatch.setattr(pipeline, "household_today", lambda _session: next_day)
+
+    with factory() as session:
+        stale = pipeline.commit_snapshot_now(session, file, file_label="stale.csv")
+        stale_rows = session.scalar(
+            select(func.count())
+            .select_from(ReconciliationRow)
+            .where(ReconciliationRow.engine_run_id == stale.engine_run_id)
+        )
+        assert stale_rows == 0
+        session.commit()
+
+    assert read_quicken_now(household, configured, today=next_day).ok
+
+    with factory() as session:
+        matching = pipeline.commit_snapshot_now(session, file, file_label="matching.csv")
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == matching.engine_run_id)
+            )
+            > 0
+        )
 
 
 def test_a_failed_snapshot_engine_run_keeps_the_snapshot_and_stores_a_fixed_error(

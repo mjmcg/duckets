@@ -12,6 +12,7 @@ from sqlalchemy import func, inspect, select
 from sqlalchemy.orm import Session
 
 from duckets.db.types import utcnow
+from duckets.households.settings import household_today
 from duckets.models.household import Account, AccountSource, Bucket
 from duckets.models.portfolio import HoldingSnapshot, ImportRun, Lot, Price, Security
 
@@ -279,6 +280,10 @@ def _resolve_accounts(session: Session, file: SnapshotFile) -> dict[str, Account
 def _prepare(
     session: Session, file: SnapshotFile
 ) -> tuple[list[_HoldingChange], list[tuple[Account, Security, SnapshotLot, Lot]]]:
+    today = household_today(session)
+    for row in file.rows:
+        if row.as_of > today:
+            raise SnapshotRefused(f"line {row.line}: date is after today")
     accounts = _resolve_accounts(session, file)
     changes: list[_HoldingChange] = []
     securities: dict[str, Security] = {}
@@ -373,26 +378,25 @@ def _remove_replaced_lots(
     changes: list[_HoldingChange],
     lots: list[tuple[Account, Security, SnapshotLot, Lot]],
 ) -> int:
-    written_refs = {lot.source_ref for *_, lot in lots}
+    written_lots = {lot for *_, lot in lots}
+    candidates_by_holding: dict[tuple[int, int], list[Lot]] = {}
     removed = 0
     for change in changes:
         row, account, security = change.row, change.account, change.security
         if security is None:
             continue
-        prefix = f"{row.account}|{row.security}|{row.as_of}|"
-        candidates = session.scalars(
-            select(Lot).where(
-                Lot.source == "snapshot",
-                Lot.account_id == account.id,
-                Lot.security_id == security.id,
-            )
-        )
-        for lot in candidates:
-            if (
-                lot.source_ref is not None
-                and lot.source_ref.startswith(prefix)
-                and lot.source_ref not in written_refs
-            ):
+        key = (account.id, security.id)
+        if key not in candidates_by_holding:
+            candidates_by_holding[key] = session.scalars(
+                select(Lot).where(
+                    Lot.source == "snapshot",
+                    Lot.account_id == account.id,
+                    Lot.security_id == security.id,
+                )
+            ).all()
+        for lot in candidates_by_holding[key]:
+            parts = lot.source_ref.rsplit("|", 2) if lot.source_ref is not None else ()
+            if len(parts) == 3 and parts[-2] == str(row.as_of) and lot not in written_lots:
                 session.delete(lot)
                 removed += 1
     return removed

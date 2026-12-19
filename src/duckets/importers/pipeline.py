@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from duckets.households.errors import HouseholdBusy
@@ -39,7 +39,7 @@ from duckets.importers.quicken.reader import (
     snapshot_copy,
 )
 from duckets.importers.snapshot import SnapshotFile, commit_snapshot
-from duckets.models.portfolio import ImportRun
+from duckets.models.portfolio import HoldingSnapshot, ImportRun
 from duckets.models.results import EngineDiagnostic, EngineRun, ReconciliationRow
 from duckets.portfolio.numbers import reconcile
 from duckets.portfolio.runner import run_engine
@@ -113,11 +113,14 @@ def _read_bundle(bundle: Path):
 def commit_snapshot_now(session: Session, file: SnapshotFile, *, file_label: str) -> SnapshotResult:
     """Save a snapshot and recalculate it in the caller's transaction."""
     run = commit_snapshot(session, file, file_label=file_label)
-    engine_run = run_engine(
-        session, household_today(session), read_settings(session).time_zone, run
-    )
+    today = household_today(session)
+    engine_run = run_engine(session, today, read_settings(session).time_zone, run)
     if engine_run.status == "ok":
-        reconcile(session, engine_run)
+        latest_quicken_day = session.scalar(
+            select(func.max(HoldingSnapshot.date)).where(HoldingSnapshot.origin == "quicken")
+        )
+        if latest_quicken_day == engine_run.as_of:
+            reconcile(session, engine_run)
     else:
         engine_run.summary = json.dumps({"error": "EngineError"})
     return SnapshotResult(
@@ -178,7 +181,12 @@ def _read_quicken_locked(
     read_at = datetime.now(UTC)
     with session_factory() as session:
         run = import_quicken(
-            session, data, file_label=FILE_LABEL, read_at=read_at, denylist=settings.denylist
+            session,
+            data,
+            file_label=FILE_LABEL,
+            read_at=read_at,
+            denylist=settings.denylist,
+            today=current_today,
         )
         if run.status != "ok":
             error = json.loads(run.summary or "{}").get("error", "unknown")

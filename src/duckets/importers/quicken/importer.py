@@ -595,7 +595,7 @@ def _snapshots(
     for txn in data.transactions:
         if (
             txn.day is not None
-            and txn.day <= day
+            and (txn.position_pk is not None or txn.day <= day)
             and txn.amount is not None
             and txn.ztype not in _NON_CASH_TYPES
         ):
@@ -620,7 +620,13 @@ def _snapshots(
     return len(rows)
 
 
-def _store(session: Session, data: QuickenData, read_at: datetime, summary: _Summary) -> None:
+def _store(
+    session: Session,
+    data: QuickenData,
+    read_at: datetime,
+    today: date,
+    summary: _Summary,
+) -> None:
     accounts, proposals = _accounts(session, data, summary.accounts)
     securities = _securities(session, data, accounts, summary.securities)
     account_ids = {row.source_ref: row.id for row in accounts.values()}
@@ -648,7 +654,7 @@ def _store(session: Session, data: QuickenData, read_at: datetime, summary: _Sum
         session.delete(lot)
     summary.activities.removed = len(removed_activities)
     summary.lots.removed = len(removed_lots)
-    summary.snapshots = _snapshots(session, data, accounts, holdings, read_at.date())
+    summary.snapshots = _snapshots(session, data, accounts, holdings, today)
 
 
 def import_quicken(
@@ -658,6 +664,7 @@ def import_quicken(
     file_label: str,
     read_at: datetime,
     denylist: Path | None,
+    today: date | None = None,
 ) -> ImportRun:
     """Import within a savepoint and leave commit or rollback to the caller.
 
@@ -684,11 +691,12 @@ def import_quicken(
             raise denylist_error
         data, omitted_accounts = _filter_non_usd_accounts(session, data)
         with session.begin_nested():
-            _store(session, data, read_at, summary)
+            _store(session, data, read_at, today or read_at.date(), summary)
             if omitted_accounts:
                 noun = "account" if omitted_accounts == 1 else "accounts"
+                verb = "was" if omitted_accounts == 1 else "were"
                 summary.warnings.append(
-                    f"{omitted_accounts} {noun} in another currency was left out; "
+                    f"{omitted_accounts} {noun} in another currency {verb} left out; "
                     "Duckets supports US dollars only for now."
                 )
             run = ImportRun(
