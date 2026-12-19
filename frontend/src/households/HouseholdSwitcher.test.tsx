@@ -124,6 +124,25 @@ test("switching households keeps the page and changes the id", async () => {
   );
 });
 
+test("switching households moves focus to the new switcher", async () => {
+  const fetch = vi.fn(async () =>
+    householdResponse([
+      { id: "a", name: "Alpha" },
+      { id: "b", name: "Beta" },
+    ]),
+  );
+  vi.stubGlobal("fetch", fetch);
+
+  renderHousehold("/h/a/accounts", <h1>Household page</h1>);
+
+  const previous = await screen.findByLabelText("Household");
+  fireEvent.change(previous, { target: { value: "b" } });
+  const next = await screen.findByLabelText("Household");
+
+  expect(next).not.toBe(previous);
+  await waitFor(() => expect(document.activeElement).toBe(next));
+});
+
 test("query keys carry the household id", async () => {
   const heldProbe = deferred<Response>();
   const fetch = vi.fn(async (input: RequestInfo | URL) => {

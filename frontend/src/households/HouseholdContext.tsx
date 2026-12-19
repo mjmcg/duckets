@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router";
-import { api } from "../api/client";
+import { api, containedPath } from "../api/client";
 import { AppShell } from "../components/shell/AppShell";
 
 export type Household = { id: string; name: string };
@@ -16,20 +16,18 @@ function checkHouseholdId(id: string): void {
   }
 }
 
-function checkPath(path: string): void {
-  if (!path.startsWith("/")) throw new Error("Household paths must start with /");
-  const pathname = path.split(/[?#]/, 1)[0];
-  const unsafeSegment = pathname.split("/").some((segment) => segment === "." || segment === "..");
-  if (unsafeSegment || path.includes("\\") || /%(?:2e|2f|5c)/i.test(path)) {
-    throw new Error("Household paths cannot contain traversal or encoded separators");
+function rememberLastHousehold(id: string): void {
+  try {
+    localStorage.setItem(lastHouseholdKey, id);
+  } catch {
+    return;
   }
 }
 
 export function householdPath(id: string, path = "/"): string {
   checkHouseholdId(id);
-  checkPath(path);
   const base = `/h/${encodeURIComponent(id)}`;
-  return path === "/" ? base : `${base}${path}`;
+  return path === "/" ? base : containedPath(base, path);
 }
 
 export function householdKey(id: string, ...parts: unknown[]): unknown[] {
@@ -53,23 +51,36 @@ export function HouseholdLayout() {
   const householdId = useHouseholdId();
   const query = useHouseholds();
   const listed = query.data?.households.some(({ id }) => id === householdId) ?? false;
+  const [listFailed, setListFailed] = useState(false);
 
   useEffect(() => {
-    if (listed) localStorage.setItem(lastHouseholdKey, householdId);
+    if (listed) rememberLastHousehold(householdId);
   }, [householdId, listed]);
 
-  if (query.isPending) return <p>Loading…</p>;
+  useEffect(() => {
+    if (query.isError) setListFailed(true);
+    else if (query.isSuccess) setListFailed(false);
+  }, [query.isError, query.isSuccess]);
 
-  if (query.isError && (!query.data || !listed)) {
+  if (
+    (query.isError || (listFailed && query.fetchStatus !== "idle")) &&
+    (!query.data || !listed)
+  ) {
     return (
       <div>
         <p>Duckets can't read the household list.</p>
-        <button type="button" onClick={() => void query.refetch()}>
+        <button
+          type="button"
+          disabled={query.fetchStatus !== "idle"}
+          onClick={() => void query.refetch({ cancelRefetch: false })}
+        >
           Try again
         </button>
       </div>
     );
   }
+
+  if (query.isPending) return <p>Loading…</p>;
 
   if (!listed) {
     return (

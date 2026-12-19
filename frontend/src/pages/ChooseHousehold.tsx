@@ -1,6 +1,14 @@
 import { Navigate } from "react-router";
 import { householdPath, useHouseholds } from "../households/HouseholdContext";
 
+function storedHouseholdId(): string | null {
+  try {
+    return localStorage.getItem("duckets.lastHousehold");
+  } catch {
+    return null;
+  }
+}
+
 export function ChooseHousehold() {
   const query = useHouseholds();
 
@@ -22,7 +30,7 @@ export function ChooseHousehold() {
     return <Navigate to="/households/new" replace />;
   }
 
-  const storedId = localStorage.getItem("duckets.lastHousehold");
+  const storedId = storedHouseholdId();
   const selected = households.find(({ id }) => id === storedId) ?? households[0];
   return <Navigate to={householdPath(selected.id)} replace />;
 }

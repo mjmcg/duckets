@@ -1,7 +1,16 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { api, ApiError } from "./client";
 
-afterEach(() => vi.unstubAllGlobals());
+function unreadableResponse(status: number) {
+  const response = new Response(null, { status });
+  vi.spyOn(response, "json").mockRejectedValue(new TypeError("Body unavailable"));
+  return response;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 test("sends a POST with serialized JSON and the required request header", async () => {
   const fetch = vi.fn().mockResolvedValue(Response.json({ a: 1 }));
@@ -56,6 +65,19 @@ test("throws ApiError with an HTTP fallback for a non-JSON response", async () =
   await expect(result).rejects.toMatchObject({ status: 503, code: "http_503" });
 });
 
+test.each([409, 422])(
+  "preserves the %s status when reading the error body throws",
+  async (status) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(unreadableResponse(status)));
+
+    await expect(api.get("/api/x")).rejects.toMatchObject({
+      status,
+      code: `http_${status}`,
+      message: `HTTP ${status}`,
+    });
+  },
+);
+
 test("api.household prefixes the household path", async () => {
   const fetch = vi.fn(
     async (_input: RequestInfo | URL, _init?: RequestInit) =>
@@ -88,11 +110,13 @@ test("api.household refuses a path without a leading slash before fetching", () 
 
 test.each([
   "/../b/accounts",
-  "/./accounts",
-  "/accounts/../details",
-  "/accounts\\details",
   "/%2e%2e/accounts",
   "/%2E%2E/accounts",
+  "/.\t./accounts",
+  "/./x/../../y",
+  "/accounts/../../outside?next=/api/households/b",
+  "/accounts/../../outside#next",
+  "/accounts\\details",
   "/accounts/%2fdetails",
   "/accounts/%2Fdetails",
   "/accounts/%5cdetails",
@@ -107,6 +131,20 @@ test.each([
   expect(fetch).not.toHaveBeenCalled();
 });
 
+test.each([
+  ["/./accounts", "/api/households/a/accounts"],
+  ["/accounts/../details", "/api/households/a/details"],
+  ["/accounts?x=1", "/api/households/a/accounts?x=1"],
+  ["/accounts#details", "/api/households/a/accounts#details"],
+])("api.household normalizes %s inside the household", async (path, expected) => {
+  const fetch = vi.fn(async () => Response.json(null));
+  vi.stubGlobal("fetch", fetch);
+
+  await api.household("a").get(path);
+
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(expected, undefined);
+});
+
 test("api.household refuses ids that encode as path segments without a name", () => {
   const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);
@@ -115,4 +153,16 @@ test("api.household refuses ids that encode as path segments without a name", ()
     expect(() => api.household(id)).toThrow();
   }
   expect(fetch).not.toHaveBeenCalled();
+});
+
+test("api.household keeps encoded dots and tabs inside one id segment", async () => {
+  const fetch = vi.fn(async () => Response.json(null));
+  vi.stubGlobal("fetch", fetch);
+
+  await api.household("a%2eb\tc").get("/probe");
+
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(
+    "/api/households/a%252eb%09c/probe",
+    undefined,
+  );
 });
