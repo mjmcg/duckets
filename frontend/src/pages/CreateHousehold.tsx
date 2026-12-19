@@ -14,6 +14,21 @@ function normalizedName(name: string): string {
   return name.normalize("NFC").toLowerCase();
 }
 
+function createdHouseholdId(payload: unknown): string {
+  if (
+    typeof payload === "object" &&
+    payload !== null &&
+    "id" in payload &&
+    typeof payload.id === "string" &&
+    payload.id !== "" &&
+    payload.id !== "." &&
+    payload.id !== ".."
+  ) {
+    return payload.id;
+  }
+  throw new TypeError("Create response did not contain a usable household id");
+}
+
 export function CreateHousehold() {
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -63,17 +78,21 @@ export function CreateHousehold() {
       return;
     }
 
+    const listedIds = households === undefined
+      ? null
+      : new Set(households.map(({ id }) => id));
     sendingRef.current = true;
     setSending(true);
     setError(null);
 
-    let result: { id: string };
+    let createdId: string;
     try {
-      result = await api.send<{ id: string }>(
+      const result = await api.send<unknown>(
         "POST",
         "/api/households",
         { name: trimmedName },
       );
+      createdId = createdHouseholdId(result);
     } catch (caught) {
       const uncertain = !(caught instanceof ApiError) || caught.status >= 500;
       if (!uncertain) {
@@ -82,16 +101,23 @@ export function CreateHousehold() {
       }
 
       try {
+        await queryClient.cancelQueries({ queryKey: ["households"] });
+        if (listedIds === null) {
+          finishWithError("The household couldn't be created. Try again.");
+          return;
+        }
         const list = await queryClient.fetchQuery<HouseholdList>({
           queryKey: ["households"],
           queryFn: () => api.get<HouseholdList>("/api/households"),
           staleTime: 0,
         });
-        const created = list.households.find(
-          (household) => normalizedName(household.name) === normalizedName(trimmedName),
+        const created = list.households.filter(
+          (household) =>
+            !listedIds.has(household.id) &&
+            normalizedName(household.name) === normalizedName(trimmedName),
         );
-        if (activeRef.current && created) {
-          navigate(householdPath(created.id));
+        if (activeRef.current && created.length === 1) {
+          navigate(householdPath(created[0].id));
         } else {
           finishWithError("The household couldn't be created. Try again.");
         }
@@ -106,7 +132,7 @@ export function CreateHousehold() {
       queryKey: ["households"],
       refetchType: "all",
     });
-    if (activeRef.current) navigate(householdPath(result.id));
+    if (activeRef.current) navigate(householdPath(createdId));
   }
 
   return (

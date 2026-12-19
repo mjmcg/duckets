@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
@@ -53,9 +53,11 @@ function renderLayout(
 
 beforeEach(() => {
   localStorage.clear();
+  onlineManager.setOnline(true);
 });
 
 afterEach(() => {
+  onlineManager.setOnline(true);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -198,6 +200,37 @@ test("a held re-read keeps a failed list visible and disables Try again", async 
   await act(async () => {
     reread.resolve(householdResponse([{ id: "known", name: "Known" }]));
   });
+});
+
+test("an offline retry stays visible and disabled until the read succeeds", async () => {
+  const user = userEvent.setup();
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json(
+        { error: { code: "household_unavailable", message: "Unavailable" } },
+        { status: 503 },
+      ),
+    )
+    .mockResolvedValueOnce(householdResponse([{ id: "known", name: "Known" }]));
+  vi.stubGlobal("fetch", fetch);
+
+  renderLayout("/h/known");
+
+  const failure = await screen.findByText("Duckets can't read the household list.");
+  act(() => onlineManager.setOnline(false));
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+
+  expect(screen.getByText("Duckets can't read the household list.")).toBe(failure);
+  expect(screen.getByRole("button", { name: "Try again" })).toHaveProperty(
+    "disabled",
+    true,
+  );
+  expect(fetch).toHaveBeenCalledTimes(1);
+
+  act(() => onlineManager.setOnline(true));
+  expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
+  expect(fetch.mock.calls.length).toBeGreaterThanOrEqual(2);
 });
 
 test("two Try again clicks join the same pending list read", async () => {

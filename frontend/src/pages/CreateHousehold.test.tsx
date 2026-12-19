@@ -13,6 +13,12 @@ function householdResponse(households: Household[]) {
   return Response.json({ households });
 }
 
+function unreadableResponse(status: number) {
+  const response = new Response(null, { status });
+  vi.spyOn(response, "json").mockRejectedValue(new TypeError("Body unavailable"));
+  return response;
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((complete) => {
@@ -251,6 +257,27 @@ test("a server invalid response shows the combined name message without a re-rea
   expect(listCalls(fetch)).toHaveLength(1);
 });
 
+test.each([409, 422])(
+  "an unreadable %s response keeps the known status and does not re-read",
+  async (status) => {
+    const user = userEvent.setup();
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") return unreadableResponse(status);
+      return householdResponse([{ id: "existing", name: "Existing" }]);
+    });
+    vi.stubGlobal("fetch", fetch);
+    renderCreate();
+
+    await user.type(screen.getByLabelText("Name"), "Certain");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+
+    expect(
+      await screen.findByText("The household couldn't be created. Try again."),
+    ).not.toBeNull();
+    expect(listCalls(fetch)).toHaveLength(1);
+  },
+);
+
 test("a network error re-reads the list and finds a NFC-insensitive name", async () => {
   const user = userEvent.setup();
   let listRequestCount = 0;
@@ -310,6 +337,137 @@ test("a network error with no matching household shows the existing failure", as
   expect(listRequestCount).toBe(2);
 });
 
+test("an uncertain create never opens an older household with the same name", async () => {
+  const user = userEvent.setup();
+  let listRequestCount = 0;
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "POST") throw new TypeError("Network unavailable");
+    if (String(input) === "/api/households") {
+      listRequestCount += 1;
+      return householdResponse([{ id: "older", name: "Same name" }]);
+    }
+    throw new Error(`Unexpected request: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  const queryClient = renderCreate();
+  await waitFor(() =>
+    expect(queryClient.getQueryData(["households"])).toEqual({
+      households: [{ id: "older", name: "Same name" }],
+    }),
+  );
+
+  await user.type(screen.getByLabelText("Name"), "same name");
+  await user.click(screen.getByRole("button", { name: "Create" }));
+
+  expect(
+    await screen.findByText("The household couldn't be created. Try again."),
+  ).not.toBeNull();
+  expect(screen.queryByRole("heading", { name: "/h/older" })).toBeNull();
+  expect(listRequestCount).toBe(2);
+});
+
+test("an uncertain create requires exactly one new matching id", async () => {
+  const user = userEvent.setup();
+  let listRequestCount = 0;
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "POST") {
+      return Response.json(
+        { error: { code: "household_unavailable", message: "Unavailable" } },
+        { status: 503 },
+      );
+    }
+    if (String(input) === "/api/households") {
+      listRequestCount += 1;
+      return listRequestCount === 1
+        ? householdResponse([{ id: "existing", name: "Existing" }])
+        : householdResponse([
+            { id: "existing", name: "Existing" },
+            { id: "new-a", name: "New name" },
+            { id: "new-b", name: "NEW NAME" },
+          ]);
+    }
+    throw new Error(`Unexpected request: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  const queryClient = renderCreate();
+  await waitFor(() => expect(queryClient.getQueryData(["households"])).not.toBeUndefined());
+
+  await user.type(screen.getByLabelText("Name"), "new name");
+  await user.click(screen.getByRole("button", { name: "Create" }));
+
+  expect(
+    await screen.findByText("The household couldn't be created. Try again."),
+  ).not.toBeNull();
+  expect(listRequestCount).toBe(2);
+});
+
+test("an uncertain create fails when the pre-create list was not loaded", async () => {
+  const user = userEvent.setup();
+  const initialList = deferred<Response>();
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "POST") throw new TypeError("Network unavailable");
+    if (String(input) === "/api/households") return initialList.promise;
+    throw new Error(`Unexpected request: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  renderCreate();
+
+  await user.type(screen.getByLabelText("Name"), "Created before read");
+  await user.click(screen.getByRole("button", { name: "Create" }));
+  await waitFor(() => expect(postCalls(fetch)).toHaveLength(1));
+  await act(async () => {
+    initialList.resolve(
+      householdResponse([{ id: "created", name: "Created before read" }]),
+    );
+  });
+
+  expect(
+    await screen.findByText("The household couldn't be created. Try again."),
+  ).not.toBeNull();
+  expect(screen.queryByRole("heading", { name: "/h/created" })).toBeNull();
+});
+
+test("an uncertain create cancels a pre-create list read and starts another", async () => {
+  const user = userEvent.setup();
+  const staleRead = deferred<Response>();
+  let listRequestCount = 0;
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "POST") {
+      return unreadableResponse(201);
+    }
+    if (String(input) === "/api/households") {
+      listRequestCount += 1;
+      if (listRequestCount === 1) {
+        return householdResponse([{ id: "existing", name: "Existing" }]);
+      }
+      if (listRequestCount === 2) return staleRead.promise;
+      return householdResponse([
+        { id: "existing", name: "Existing" },
+        { id: "recovered", name: "Recovered" },
+      ]);
+    }
+    throw new Error(`Unexpected request: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  const queryClient = renderCreate();
+  await waitFor(() =>
+    expect(queryClient.getQueryData(["households"])).toEqual({
+      households: [{ id: "existing", name: "Existing" }],
+    }),
+  );
+  void queryClient.refetchQueries({ queryKey: ["households"] });
+  await waitFor(() => expect(listRequestCount).toBe(2));
+
+  await user.type(screen.getByLabelText("Name"), "Recovered");
+  await user.click(screen.getByRole("button", { name: "Create" }));
+
+  expect(await screen.findByRole("heading", { name: "/h/recovered" })).not.toBeNull();
+  expect(listRequestCount).toBe(3);
+  await act(async () => {
+    staleRead.resolve(householdResponse([{ id: "existing", name: "Existing" }]));
+  });
+});
+
 test.each([
   [
     "a 5xx",
@@ -320,6 +478,7 @@ test.each([
       ),
   ],
   ["a 2xx body that cannot be read", () => new Response("not json", { status: 201 })],
+  ["a 2xx body without a usable id", () => Response.json({}, { status: 201 })],
 ])("%s create result re-reads the list and finds the household", async (_label, result) => {
   const user = userEvent.setup();
   let listRequestCount = 0;

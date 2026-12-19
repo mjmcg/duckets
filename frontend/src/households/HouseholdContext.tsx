@@ -62,13 +62,16 @@ export function HouseholdLayout() {
     else if (query.isSuccess) setListFailed(false);
   }, [query.isError, query.isSuccess]);
 
-  if ((query.isError || (listFailed && query.isFetching)) && (!query.data || !listed)) {
+  if (
+    (query.isError || (listFailed && query.fetchStatus !== "idle")) &&
+    (!query.data || !listed)
+  ) {
     return (
       <div>
         <p>Duckets can't read the household list.</p>
         <button
           type="button"
-          disabled={query.isFetching}
+          disabled={query.fetchStatus !== "idle"}
           onClick={() => void query.refetch({ cancelRefetch: false })}
         >
           Try again

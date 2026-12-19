@@ -15,8 +15,8 @@ async function responseError(response: Response): Promise<ApiError> {
   let payload: unknown;
   try {
     payload = await response.json();
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
+  } catch {
+    payload = undefined;
   }
 
   if (typeof payload === "object" && payload !== null && "error" in payload) {

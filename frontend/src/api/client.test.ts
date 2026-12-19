@@ -1,7 +1,16 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { api, ApiError } from "./client";
 
-afterEach(() => vi.unstubAllGlobals());
+function unreadableResponse(status: number) {
+  const response = new Response(null, { status });
+  vi.spyOn(response, "json").mockRejectedValue(new TypeError("Body unavailable"));
+  return response;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 test("sends a POST with serialized JSON and the required request header", async () => {
   const fetch = vi.fn().mockResolvedValue(Response.json({ a: 1 }));
@@ -55,6 +64,19 @@ test("throws ApiError with an HTTP fallback for a non-JSON response", async () =
   await expect(result).rejects.toBeInstanceOf(ApiError);
   await expect(result).rejects.toMatchObject({ status: 503, code: "http_503" });
 });
+
+test.each([409, 422])(
+  "preserves the %s status when reading the error body throws",
+  async (status) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(unreadableResponse(status)));
+
+    await expect(api.get("/api/x")).rejects.toMatchObject({
+      status,
+      code: `http_${status}`,
+      message: `HTTP ${status}`,
+    });
+  },
+);
 
 test("api.household prefixes the household path", async () => {
   const fetch = vi.fn(
