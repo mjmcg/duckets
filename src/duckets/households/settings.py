@@ -66,12 +66,22 @@ def set_finnhub_api_key(session: Session, value: str | None) -> None:
     _household(session).finnhub_api_key = stored
 
 
+def household_today_in_zone(time_zone: str, now: datetime | None = None) -> date:
+    now = now or datetime.now(UTC)
+    if now.utcoffset() is None:
+        raise ValueError("now must be aware")
+    try:
+        zone = ZoneInfo(time_zone)
+    except Exception:
+        raise HouseholdUnavailable("Household is unavailable.") from None
+    return now.astimezone(zone).date()
+
+
 def household_today(session: Session, now: datetime | None = None) -> date:
     now = now or datetime.now(UTC)
     if now.utcoffset() is None:
         raise ValueError("now must be aware")
     try:
-        zone = ZoneInfo(read_settings(session).time_zone)
+        return household_today_in_zone(read_settings(session).time_zone, now)
     except Exception:
         raise HouseholdUnavailable("Household is unavailable.") from None
-    return now.astimezone(zone).date()

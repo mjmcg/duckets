@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from duckets.households.errors import HouseholdBusy
 from duckets.households.registry import OpenHousehold
-from duckets.households.settings import household_today, read_settings
+from duckets.households.settings import household_today, household_today_in_zone, read_settings
 from duckets.importers.quicken.importer import import_quicken
 from duckets.importers.quicken.reader import (
     QuickenError,
@@ -69,7 +69,6 @@ def read_quicken_now(
         with household.writing(timeout=0):
             with household.factory() as session:
                 household_settings = read_settings(session)
-                current_today = today or household_today(session)
             selected_bundle = bundle or household_settings.quicken_path
             if selected_bundle is None:
                 raise ValueError("quicken_path is not set")
@@ -78,7 +77,7 @@ def read_quicken_now(
                 household_settings.time_zone,
                 settings,
                 household.factory,
-                today=current_today,
+                today=today,
             )
     except HouseholdBusy:
         return ReadResult(None, None, 0, "The household is busy. Try again.", False)
@@ -90,7 +89,7 @@ def _read_quicken_locked(
     settings: Settings,
     session_factory: sessionmaker[Session],
     *,
-    today: date,
+    today: date | None,
 ) -> ReadResult:
     try:
         data = _read_bundle(bundle)
@@ -99,6 +98,7 @@ def _read_quicken_locked(
     except QuickenError as error:
         return ReadResult(None, None, 0, str(error), False)
 
+    current_today = today or household_today_in_zone(time_zone)
     read_at = datetime.now(UTC)
     with session_factory() as session:
         run = import_quicken(
@@ -111,7 +111,7 @@ def _read_quicken_locked(
                 run.id, None, 0, f"The import failed ({error}); nothing was imported.", False
             )
         counts = f"{run.added} added, {run.changed} changed, {run.removed} removed"
-        engine_run = run_engine(session, today, time_zone, run)
+        engine_run = run_engine(session, current_today, time_zone, run)
         if engine_run.status != "ok":
             # The runner stores str(error), which can carry private values; keep a fixed code.
             engine_run.summary = json.dumps({"error": "EngineError"})

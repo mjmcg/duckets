@@ -13,6 +13,7 @@ from sqlalchemy import func, select, text
 
 from duckets.db import session_factory
 from duckets.engine.errors import EngineError
+from duckets.households import settings as household_settings
 from duckets.households.registry import HouseholdRegistry, stopgap_household
 from duckets.households.settings import set_quicken_path
 from duckets.importers import pipeline
@@ -259,6 +260,46 @@ def test_read_quicken_uses_household_time_zone(settings, bundle, monkeypatch):
         assert zones == ["Pacific/Kiritimati"]
     finally:
         registry.close()
+
+
+def test_read_quicken_date_follows_the_bundle_read(settings, bundle, household, monkeypatch):
+    from duckets.households.settings import set_time_zone
+
+    settings.denylist.write_text("", encoding="utf-8")
+    with household.writing(), household.factory() as session:
+        set_time_zone(session, "America/New_York")
+        session.commit()
+
+    instants = [datetime(2026, 1, 2, 4, 59, tzinfo=UTC)]
+
+    class CrossingMidnight(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = instants[0]
+            return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
+
+    real_read_bundle = pipeline._read_bundle
+
+    def read_across_midnight(selected_bundle):
+        data = real_read_bundle(selected_bundle)
+        instants[0] = datetime(2026, 1, 2, 5, 1, tzinfo=UTC)
+        return data
+
+    engine_dates = []
+    real_run_engine = pipeline.run_engine
+
+    def record_date(session, today, time_zone, imported):
+        engine_dates.append(today)
+        return real_run_engine(session, today, time_zone, imported)
+
+    monkeypatch.setattr(household_settings, "datetime", CrossingMidnight)
+    monkeypatch.setattr(pipeline, "_read_bundle", read_across_midnight)
+    monkeypatch.setattr(pipeline, "run_engine", record_date)
+
+    result = read_quicken_now(household, settings, bundle=bundle)
+
+    assert result.ok is True
+    assert engine_dates == [date(2026, 1, 2)]
 
 
 def test_second_read_changes_nothing(configured, factory, household):

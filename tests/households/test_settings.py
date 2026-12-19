@@ -74,6 +74,14 @@ def test_today_rejects_unknown_stored_zone(session):
         household_today(session, datetime(2026, 6, 15, 12, tzinfo=UTC))
 
 
+def _absolute_path_with_length(tmp_path, length):
+    anchor = Path(tmp_path.anchor)
+    path = anchor / ("x" * (length - len(str(anchor))))
+    assert path.is_absolute()
+    assert len(str(path)) == length
+    return path
+
+
 def test_set_quicken_path_expands_and_limits(session, tmp_path):
     path = Path("~/x.quicken")
     set_quicken_path(session, path)
@@ -82,8 +90,14 @@ def test_set_quicken_path_expands_and_limits(session, tmp_path):
     set_quicken_path(session, None)
     assert read_settings(session).quicken_path is None
 
+    accepted = _absolute_path_with_length(tmp_path, 1024)
+    set_quicken_path(session, accepted)
+    assert read_settings(session).quicken_path == accepted
+
     with pytest.raises(ValueError, match="^Quicken path is too long$"):
-        set_quicken_path(session, tmp_path / ("x" * 1025))
+        set_quicken_path(session, _absolute_path_with_length(tmp_path, 1025))
+    assert read_settings(session).quicken_path == accepted
+
     with pytest.raises(ValueError, match="^Quicken path must be absolute$"):
         set_quicken_path(session, Path("relative.quicken"))
 
