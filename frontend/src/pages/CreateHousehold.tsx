@@ -37,6 +37,7 @@ export function CreateHousehold() {
         "/api/households",
         { name: trimmedName },
       );
+      await queryClient.cancelQueries({ queryKey: ["households"] });
       await queryClient.invalidateQueries({ queryKey: ["households"] });
       navigate(householdPath(result.id));
     } catch (caught) {

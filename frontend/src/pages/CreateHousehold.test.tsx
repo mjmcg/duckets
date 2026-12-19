@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { HouseholdLayout } from "../households/HouseholdContext";
 import { CreateHousehold } from "./CreateHousehold";
 
 type Household = { id: string; name: string };
@@ -42,6 +43,31 @@ function renderCreate() {
   );
 
   return queryClient;
+}
+
+function renderCreateWithLayout() {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  function LocationPage() {
+    const location = useLocation();
+    return <p>{location.pathname}</p>;
+  }
+
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/households/new"]}>
+        <LocationPage />
+        <Routes>
+          <Route path="/households/new" element={<CreateHousehold />} />
+          <Route path="/h/:householdId" element={<HouseholdLayout />}>
+            <Route index element={<h1>Household ready</h1>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
 }
 
 function postCalls(fetch: ReturnType<typeof vi.fn>) {
@@ -207,6 +233,101 @@ test("Create stays disabled while the household list is invalidated", async () =
   expect(
     await screen.findByRole("heading", { name: "/h/after-list" }),
   ).not.toBeNull();
+});
+
+test("a create cancels a pending list read before refetching", async () => {
+  const user = userEvent.setup();
+  const firstList = deferred<Response>();
+  let listRequestCount = 0;
+  let recoverList = false;
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === "/api/households" && init?.method === "POST") {
+      return Response.json({ id: "new-household" }, { status: 201 });
+    }
+    if (String(input) === "/api/households") {
+      listRequestCount += 1;
+      if (listRequestCount === 1) return firstList.promise;
+      if (recoverList) {
+        return householdResponse([{ id: "new-household", name: "New household" }]);
+      }
+      return Response.json(
+        { error: { code: "household_unavailable", message: "Unavailable" } },
+        { status: 503 },
+      );
+    }
+    throw new Error(`Unexpected request: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  renderCreateWithLayout();
+
+  await user.type(screen.getByLabelText("Name"), "New household");
+  await user.click(screen.getByRole("button", { name: "Create" }));
+  await waitFor(() => expect(postCalls(fetch)).toHaveLength(1));
+  await waitFor(() => expect(listRequestCount).toBeGreaterThanOrEqual(2));
+  await act(async () => {
+    firstList.resolve(householdResponse([]));
+  });
+
+  expect(
+    await screen.findByText("Duckets can't read the household list."),
+  ).not.toBeNull();
+  expect(screen.getByText("/h/new-household")).not.toBeNull();
+  expect(screen.queryByRole("heading", { name: "No such household" })).toBeNull();
+  expect(postCalls(fetch)).toHaveLength(1);
+
+  recoverList = true;
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+
+  expect(await screen.findByRole("heading", { name: "Household ready" })).not.toBeNull();
+  expect(postCalls(fetch)).toHaveLength(1);
+});
+
+test("a create whose list refetch fails lands on the new household's recovery state", async () => {
+  const user = userEvent.setup();
+  let listRequestCount = 0;
+  let recoverList = false;
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === "/api/households" && init?.method === "POST") {
+      return Response.json({ id: "new-household" }, { status: 201 });
+    }
+    if (String(input) === "/api/households") {
+      listRequestCount += 1;
+      if (listRequestCount === 1) {
+        return householdResponse([{ id: "existing", name: "Existing household" }]);
+      }
+      if (recoverList) {
+        return householdResponse([
+          { id: "existing", name: "Existing household" },
+          { id: "new-household", name: "New household" },
+        ]);
+      }
+      return Response.json(
+        { error: { code: "household_unavailable", message: "Unavailable" } },
+        { status: 503 },
+      );
+    }
+    throw new Error(`Unexpected request: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  renderCreateWithLayout();
+
+  expect(await screen.findByRole("link", { name: "Cancel" })).not.toBeNull();
+  await user.type(screen.getByLabelText("Name"), "New household");
+  await user.click(screen.getByRole("button", { name: "Create" }));
+
+  expect(
+    await screen.findByText("Duckets can't read the household list."),
+  ).not.toBeNull();
+  expect(screen.getByText("/h/new-household")).not.toBeNull();
+  expect(screen.queryByRole("heading", { name: "No such household" })).toBeNull();
+  expect(postCalls(fetch)).toHaveLength(1);
+  expect(listRequestCount).toBeGreaterThanOrEqual(2);
+
+  recoverList = true;
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+
+  expect(await screen.findByRole("heading", { name: "Household ready" })).not.toBeNull();
+  expect(postCalls(fetch)).toHaveLength(1);
 });
 
 test("Cancel shows only when a household exists", async () => {

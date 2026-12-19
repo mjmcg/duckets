@@ -55,7 +55,7 @@ export function HouseholdLayout() {
 
   if (query.isPending) return <p>Loading…</p>;
 
-  if (query.isError && !query.data) {
+  if (query.isError && (!query.data || !listed)) {
     return (
       <div>
         <p>Duckets can't read the household list.</p>
