@@ -80,7 +80,9 @@ export function HouseholdLayout() {
     );
   }
 
-  if (query.isPending) return <p>Loading…</p>;
+  if (query.isPending || (!listed && query.fetchStatus === "fetching")) {
+    return <p>Loading…</p>;
+  }
 
   if (!listed) {
     return (

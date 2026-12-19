@@ -280,6 +280,21 @@ test("the list shows a loading state until it is ready", async () => {
   expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
 });
 
+test("an unlisted id waits for a list refresh before not found", async () => {
+  const refresh = deferred<Response>();
+  vi.stubGlobal("fetch", vi.fn(() => refresh.promise));
+  const listed = { id: "aaaaaaaaaaaaaaaa", name: "Listed" };
+
+  renderLayout("/h/bbbbbbbbbbbbbbbb", undefined, [listed]);
+
+  expect(screen.getByText("Loading…")).not.toBeNull();
+  expect(screen.queryByRole("heading", { name: "No such household" })).toBeNull();
+  await act(async () => {
+    refresh.resolve(householdResponse([listed]));
+  });
+  expect(await screen.findByRole("heading", { name: "No such household" })).not.toBeNull();
+});
+
 test("opening a household stores only its id", async () => {
   const fetch = vi.fn(async () =>
     householdResponse([{ id: "known/with-slash", name: "Do not store this name" }]),
