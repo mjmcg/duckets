@@ -79,6 +79,52 @@ def test_lifespan_reads_when_configured(settings, tmp_path, monkeypatch):
     assert recorder.on_event_loop == [False] * len(recorder.calls)
 
 
+def test_lifespan_refreshes_household_created_during_startup_reads(settings, tmp_path, monkeypatch):
+    read_started = threading.Event()
+    release_read = threading.Event()
+    refreshed_both = threading.Event()
+    refreshes = []
+
+    def read(_household, _settings, **_kwargs):
+        read_started.set()
+        assert release_read.wait(5)
+        return ReadResult(
+            None, None, 0, "Read Quicken: 0 added, 0 changed, 0 removed; 0 differences.", True
+        )
+
+    def refresh(household, _settings, **_kwargs):
+        refreshes.append(household.id)
+        if len(refreshes) == 2:
+            refreshed_both.set()
+        return PriceRefresh(0, [], False)
+
+    monkeypatch.setattr(app_module, "read_quicken_now", read)
+    monkeypatch.setattr(app_module, "refresh_prices_now", refresh)
+    app = create_app(settings)
+    first_id = app.state.households.create("First startup household")
+    first = app.state.households.open(first_id)
+    with first.writing(), first.factory() as session:
+        set_quicken_path(session, tmp_path / "Absent.quicken")
+        session.commit()
+
+    async def run():
+        async with app.router.lifespan_context(app):
+            assert await asyncio.to_thread(read_started.wait, 5)
+            second_id = await asyncio.to_thread(
+                app.state.households.create, "Second startup household"
+            )
+            release_read.set()
+            assert await asyncio.to_thread(refreshed_both.wait, 5)
+            return second_id
+
+    try:
+        second_id = asyncio.run(run())
+    finally:
+        release_read.set()
+
+    assert set(refreshes) == {first_id, second_id}
+
+
 def test_lifespan_skips_read_when_not_configured(settings, monkeypatch):
     recorder = Recorder()
     _install(monkeypatch, recorder)
@@ -151,7 +197,16 @@ def test_health(settings):
     client = TestClient(app, base_url="http://127.0.0.1:8423")
     try:
         response = client.get("/api/health")
+        assert response.status_code == 200
         assert response.json() == {"status": "ok", "version": "0.1.0"}
+
+        redirected = client.get(
+            "/api/health/?probe=1",
+            follow_redirects=False,
+        )
+        assert redirected.status_code == 307
+        assert redirected.headers["location"] == "http://127.0.0.1:8423/api/health?probe=1"
+        assert client.get("/api/health/").json() == response.json()
     finally:
         client.close()
         app.state.households.close()

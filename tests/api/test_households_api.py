@@ -154,6 +154,25 @@ def test_bad_household_ids_touch_no_files(api_client, settings):
     assert after == before
 
 
+@pytest.mark.parametrize("household_id", ["ABCDEF0123456789", "0123456789abcdef"])
+def test_sessionless_route_checks_bad_household_ids(api_client, settings, household_id):
+    before = sorted(path.relative_to(settings.data_dir) for path in settings.data_dir.rglob("*"))
+
+    response = api_client.get(
+        f"/api/households/{household_id}/snapshot-template",
+    )
+
+    assert response.status_code == 404
+    assert response.json() == {
+        "error": {
+            "code": "unknown_household",
+            "message": "No such household.",
+        }
+    }
+    after = sorted(path.relative_to(settings.data_dir) for path in settings.data_dir.rglob("*"))
+    assert after == before
+
+
 def test_old_paths_are_gone(api_client):
     response = api_client.get("/api/accounts")
 
@@ -216,7 +235,19 @@ def test_write_waits_for_the_gate(api_app, api_client, hh, household_id, monkeyp
     )
 
 
-def test_write_holds_the_gate_from_its_first_read(api_app, api_client, hh, household_id):
+@pytest.mark.parametrize(
+    ("method", "locked"),
+    [
+        ("POST", True),
+        ("PUT", True),
+        ("PATCH", True),
+        ("DELETE", True),
+        ("GET", False),
+    ],
+)
+def test_write_holds_the_gate_from_its_first_read(
+    api_app, api_client, hh, household_id, method, locked
+):
     household = api_app.state.households.open(household_id)
 
     def gate(session: DbSession):
@@ -225,10 +256,11 @@ def test_write_holds_the_gate_from_its_first_read(api_app, api_client, hh, house
         return {"locked": locked}
 
     path = "/api/households/{household_id}/test/gate"
-    api_app.add_api_route(path, gate, methods=["GET", "POST"])
+    api_app.add_api_route(path, gate, methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
 
-    assert api_client.post(f"{hh}/test/gate").json() == {"locked": True}
-    assert api_client.get(f"{hh}/test/gate").json() == {"locked": False}
+    response = api_client.request(method, f"{hh}/test/gate")
+    assert response.status_code == 200
+    assert response.json() == {"locked": locked}
 
 
 def test_settings_never_return_path_or_key(api_app, api_client, hh, household_id):

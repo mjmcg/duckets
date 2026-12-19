@@ -11,8 +11,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 from starlette.exceptions import HTTPException
 from starlette.staticfiles import StaticFiles
 from starlette.types import Receive, Scope, Send
@@ -124,7 +124,9 @@ async def _background(
     if household_ids is not None:
         await _read_households(state, settings, households, household_ids)
         if not state.stop.is_set():
-            await _refresh_households(state, settings, households, household_ids)
+            household_ids = await _step(state, households.ids)
+            if household_ids is not None and not state.stop.is_set():
+                await _refresh_households(state, settings, households, household_ids)
 
     while not state.stop.is_set():
         while not state.stop.is_set():
@@ -252,6 +254,10 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
         @app.get("/api/health")
         def health() -> JSONResponse:
             return respond({"status": "ok", "version": __version__})
+
+        @app.get("/api/health/", include_in_schema=False)
+        def health_slash(request: Request) -> RedirectResponse:
+            return RedirectResponse(request.url.replace(path="/api/health"), status_code=307)
 
         _install_frontend(
             app,
