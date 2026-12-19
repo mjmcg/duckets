@@ -4,12 +4,13 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from duckets.api.deps import get_session, today
 from duckets.api.encode import respond
 from duckets.api.inputs import DecimalText
+from duckets.households.settings import read_settings, set_time_zone
 from duckets.models.household import reorder_buckets
 from duckets.services import accounts
 
@@ -50,7 +51,8 @@ class _BucketOrder(_Input):
 
 
 class _HouseholdSettings(_Input):
-    concentration_threshold: DecimalText
+    concentration_threshold: DecimalText = Field(default=None)
+    time_zone: str = Field(default=None)
 
 
 @router.get("/accounts")
@@ -109,11 +111,24 @@ def set_bucket_order(order: _BucketOrder, session: DbSession) -> JSONResponse:
 
 @router.get("/settings/household")
 def household_settings(session: DbSession) -> JSONResponse:
-    return respond({"concentration_threshold": accounts.concentration_threshold(session)})
+    return respond(_household_settings_response(session))
 
 
 @router.put("/settings/household")
 def set_household_settings(settings: _HouseholdSettings, session: DbSession) -> JSONResponse:
-    value = accounts.set_concentration_threshold(session, settings.concentration_threshold)
+    if "concentration_threshold" in settings.model_fields_set:
+        accounts.set_concentration_threshold(session, settings.concentration_threshold)
+    if "time_zone" in settings.model_fields_set:
+        set_time_zone(session, settings.time_zone)
     session.commit()
-    return respond({"concentration_threshold": value})
+    return respond(_household_settings_response(session))
+
+
+def _household_settings_response(session: Session) -> dict[str, object]:
+    settings = read_settings(session)
+    return {
+        "concentration_threshold": settings.concentration_threshold,
+        "time_zone": settings.time_zone,
+        "quicken_path_set": settings.quicken_path is not None,
+        "finnhub_api_key_set": settings.finnhub_api_key is not None,
+    }

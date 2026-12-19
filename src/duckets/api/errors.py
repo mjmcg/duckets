@@ -7,6 +7,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
+from duckets.households.errors import (
+    HouseholdBusy,
+    HouseholdNameTaken,
+    HouseholdUnavailable,
+    UnknownHousehold,
+)
+from duckets.households.store import HouseholdListError
 from duckets.text import mask_numbers
 
 
@@ -32,3 +39,22 @@ def install(app: FastAPI) -> None:
     @app.exception_handler(ValueError)
     async def value_error(_request: Request, error: ValueError) -> JSONResponse:
         return error_response(422, "invalid", mask_numbers(str(error)))
+
+    @app.exception_handler(UnknownHousehold)
+    async def unknown_household(_request: Request, _error: UnknownHousehold) -> JSONResponse:
+        return error_response(404, "unknown_household", "No such household.")
+
+    @app.exception_handler(HouseholdUnavailable)
+    @app.exception_handler(HouseholdListError)
+    async def household_unavailable(
+        _request: Request, _error: HouseholdUnavailable | HouseholdListError
+    ) -> JSONResponse:
+        return error_response(503, "household_unavailable", "This household can't be opened.")
+
+    @app.exception_handler(HouseholdBusy)
+    async def household_busy(_request: Request, _error: HouseholdBusy) -> JSONResponse:
+        return error_response(503, "household_busy", "The household is busy. Try again.")
+
+    @app.exception_handler(HouseholdNameTaken)
+    async def household_name_taken(_request: Request, error: HouseholdNameTaken) -> JSONResponse:
+        return error_response(409, "household_name_taken", str(error))

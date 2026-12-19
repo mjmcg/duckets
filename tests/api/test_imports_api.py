@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
+from duckets.api import deps
 from duckets.app import create_app
 from duckets.dev.demo import DEMO_TODAY
 from duckets.households.settings import set_quicken_path
@@ -24,21 +25,25 @@ from duckets.prices.service import PriceRefresh
 
 LOCAL_URL = "http://127.0.0.1:8423"
 REQUEST_HEADER = {"X-Duckets-Request": "1"}
-SNAPSHOT = "/api/imports/snapshot"
-QUICKEN = "/api/imports/quicken"
+SNAPSHOT = "/imports/snapshot"
+QUICKEN = "/imports/quicken"
 LIMIT = 1_048_576
 
 
 @pytest.fixture
 def quicken_client(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
-    with app.state.household.writing(), app.state.household.factory() as session:
+    household_id = app.state.households.create("Quicken household")
+    household = app.state.households.open(household_id)
+    with household.writing(), household.factory() as session:
         set_quicken_path(session, tmp_path / "fake.quicken")
         session.commit()
     client = TestClient(app, base_url=LOCAL_URL, headers=REQUEST_HEADER)
+    client.household = household
+    client.hh = f"/api/households/{household_id}"
     yield client
     client.close()
-    app.state.engine.dispose()
+    app.state.households.close()
 
 
 def _snapshot(account="Joint brokerage", units="120"):
@@ -49,8 +54,8 @@ def _count(session, model):
     return session.scalar(select(func.count()).select_from(model))
 
 
-def test_read_quicken_without_path_is_409(api_client):
-    response = api_client.post(QUICKEN)
+def test_read_quicken_without_path_is_409(api_client, hh):
+    response = api_client.post(f"{hh}{QUICKEN}")
     assert response.status_code == 409
     assert response.json() == {
         "error": {"code": "no_quicken_path", "message": "No Quicken file is set."}
@@ -59,12 +64,12 @@ def test_read_quicken_without_path_is_409(api_client):
 
 def test_read_quicken_calls_pipeline(quicken_client, tmp_path, monkeypatch):
     def fake_read(household, settings):
-        assert household is quicken_client.app.state.household
+        assert household is quicken_client.household
         assert settings is quicken_client.app.state.settings
         return ReadResult(7, 8, 2, "Read Quicken: 12345678 added; 2 differences.", True)
 
     monkeypatch.setattr("duckets.api.imports.read_quicken_now", fake_read)
-    response = quicken_client.post(QUICKEN)
+    response = quicken_client.post(f"{quicken_client.hh}{QUICKEN}")
     assert response.status_code == 200
     assert response.json() == {
         "ok": True,
@@ -75,8 +80,10 @@ def test_read_quicken_calls_pipeline(quicken_client, tmp_path, monkeypatch):
 
 
 def test_concurrent_read_refused(quicken_client):
-    with ThreadPoolExecutor() as executor, quicken_client.app.state.household.writing():
-        response = executor.submit(quicken_client.post, QUICKEN).result(timeout=3)
+    with ThreadPoolExecutor() as executor, quicken_client.household.writing():
+        response = executor.submit(quicken_client.post, f"{quicken_client.hh}{QUICKEN}").result(
+            timeout=3
+        )
     assert response.status_code == 200
     assert response.json() == {
         "ok": False,
@@ -89,30 +96,34 @@ def test_concurrent_read_refused(quicken_client):
 def test_read_lock_released_after_error(quicken_client, tmp_path, monkeypatch):
     def fail(path):
         assert path == tmp_path / "fake.quicken"
-        assert quicken_client.app.state.household.write_lock.locked()
+        assert quicken_client.household.write_lock.locked()
         raise RuntimeError("Synthetic read failure")
 
     monkeypatch.setattr(pipeline, "_read_bundle", fail)
     app = quicken_client.app
     with pytest.raises(RuntimeError, match="Synthetic read failure"):
-        pipeline.read_quicken_now(app.state.household, app.state.settings)
-    assert not app.state.household.write_lock.locked()
+        pipeline.read_quicken_now(quicken_client.household, app.state.settings)
+    assert not quicken_client.household.write_lock.locked()
 
 
-def test_refresh_prices_counts(api_client, monkeypatch):
+def test_refresh_prices_counts(api_client, hh, monkeypatch):
+    def refresh(_household, _settings, *, wait):
+        assert wait == deps.WRITE_WAIT_SECONDS
+        return PriceRefresh(3, ["ABC", "XYZ"], False)
+
     monkeypatch.setattr(
         "duckets.api.imports.refresh_prices_now",
-        lambda household, settings: PriceRefresh(3, ["ABC", "XYZ"], False),
+        refresh,
     )
-    response = api_client.post("/api/prices/refresh")
+    response = api_client.post(f"{hh}/prices/refresh")
     assert response.status_code == 200
     assert response.json() == {"fetched": 3, "failed": 2, "skipped_disabled": False}
 
 
-def test_snapshot_preview_saves_nothing(api_client, api_db, demo_ids):
+def test_snapshot_preview_saves_nothing(api_client, api_db, demo_ids, hh):
     before = (_count(api_db, HoldingSnapshot), _count(api_db, ImportRun))
     api_db.rollback()
-    response = api_client.post(SNAPSHOT, content=_snapshot().encode("utf-8-sig"))
+    response = api_client.post(f"{hh}{SNAPSHOT}", content=_snapshot().encode("utf-8-sig"))
     assert response.status_code == 200
     assert response.json() == {
         "accounts": [{"name": "Joint brokerage", "state": "existing"}],
@@ -122,8 +133,8 @@ def test_snapshot_preview_saves_nothing(api_client, api_db, demo_ids):
     assert (_count(api_db, HoldingSnapshot), _count(api_db, ImportRun)) == before
 
 
-def test_snapshot_preview_masks_name(api_client, demo_ids):
-    response = api_client.post(SNAPSHOT, content=_snapshot(account="Fund 65432109"))
+def test_snapshot_preview_masks_name(api_client, demo_ids, hh):
+    response = api_client.post(f"{hh}{SNAPSHOT}", content=_snapshot(account="Fund 65432109"))
     assert response.status_code == 200
     assert response.json() == {
         "accounts": [{"name": "Fund …2109", "state": "new"}],
@@ -132,12 +143,12 @@ def test_snapshot_preview_masks_name(api_client, demo_ids):
     }
 
 
-def test_snapshot_commit(api_client, api_db, demo_ids):
+def test_snapshot_commit(api_client, api_db, demo_ids, hh):
     filename = "sample-holdings.csv"
     engine_runs = _count(api_db, EngineRun)
     api_db.rollback()
     response = api_client.post(
-        SNAPSHOT,
+        f"{hh}{SNAPSHOT}",
         params={"commit": "true"},
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         content=_snapshot(),
@@ -146,7 +157,7 @@ def test_snapshot_commit(api_client, api_db, demo_ids):
     run_id = response.json()["import_run_id"]
     assert response.json() == {"import_run_id": run_id, "added": 0, "changed": 1}
     assert filename not in response.text
-    assert filename not in api_client.get("/api/imports").text
+    assert filename not in api_client.get(f"{hh}/imports").text
     assert api_db.get(ImportRun, run_id).file_label == "Uploaded snapshot"
     position = api_db.scalars(
         select(HoldingSnapshot).where(
@@ -159,8 +170,10 @@ def test_snapshot_commit(api_client, api_db, demo_ids):
     assert _count(api_db, EngineRun) == engine_runs
 
 
-def test_snapshot_errors_list_lines(api_client, api_db, demo_ids):
-    response = api_client.post(SNAPSHOT, params={"commit": "true"}, content=_snapshot(units="ten"))
+def test_snapshot_errors_list_lines(api_client, api_db, demo_ids, hh):
+    response = api_client.post(
+        f"{hh}{SNAPSHOT}", params={"commit": "true"}, content=_snapshot(units="ten")
+    )
     assert response.status_code == 422
     assert response.json() == {
         "error": {
@@ -172,24 +185,26 @@ def test_snapshot_errors_list_lines(api_client, api_db, demo_ids):
     assert _count(api_db, ImportRun) == 0
 
 
-def test_snapshot_line_messages_mask_numbers(api_client, monkeypatch):
+def test_snapshot_line_messages_mask_numbers(api_client, hh, monkeypatch):
     monkeypatch.setattr(
         "duckets.api.imports.parse_snapshot",
         lambda _text: (SnapshotFile(()), [SnapshotError(2, "Problem with Fund 87654321")]),
     )
-    response = api_client.post(SNAPSHOT, content=_snapshot())
+    response = api_client.post(f"{hh}{SNAPSHOT}", content=_snapshot())
     assert response.status_code == 422
     assert response.json()["error"]["lines"] == [{"line": 2, "message": "Problem with Fund …4321"}]
 
 
 @pytest.mark.parametrize("commit", ["true", "false"])
-def test_snapshot_refused_is_409_masked(api_client, api_db, demo_ids, commit):
+def test_snapshot_refused_is_409_masked(api_client, api_db, demo_ids, commit, hh):
     account = api_db.get(Account, demo_ids.checking)
     account.imported_name = "Checking 123456789"
     account.tracking_mode = "transactions"
     api_db.commit()
     response = api_client.post(
-        SNAPSHOT, params={"commit": commit}, content=_snapshot(account=account.imported_name)
+        f"{hh}{SNAPSHOT}",
+        params={"commit": commit},
+        content=_snapshot(account=account.imported_name),
     )
     assert response.status_code == 409
     assert response.json() == {
@@ -202,7 +217,7 @@ def test_snapshot_refused_is_409_masked(api_client, api_db, demo_ids, commit):
     assert _count(api_db, ImportRun) == 0
 
 
-def test_snapshot_too_large(api_app, api_client):
+def test_snapshot_too_large(api_app, api_client, hh):
     async def content():
         yield b"#" * LIMIT
         yield b"\n"
@@ -212,7 +227,7 @@ def test_snapshot_too_large(api_app, api_client):
         async with AsyncClient(
             transport=ASGITransport(app=api_app), base_url=LOCAL_URL, headers=REQUEST_HEADER
         ) as client:
-            return await client.post(SNAPSHOT, content=content())
+            return await client.post(f"{hh}{SNAPSHOT}", content=content())
 
     response = asyncio.run(upload())
     assert response.status_code == 413
@@ -221,20 +236,20 @@ def test_snapshot_too_large(api_app, api_client):
     }
 
     header = f"{TEMPLATE_HEADER}\n#".encode()
-    response = api_client.post(SNAPSHOT, content=header + b"x" * (LIMIT - len(header)))
+    response = api_client.post(f"{hh}{SNAPSHOT}", content=header + b"x" * (LIMIT - len(header)))
     assert response.status_code == 200
     assert response.json() == {"accounts": [], "added": 0, "changed": 0}
 
 
-def test_snapshot_not_utf8(api_client):
-    response = api_client.post(SNAPSHOT, content=b"\xff")
+def test_snapshot_not_utf8(api_client, hh):
+    response = api_client.post(f"{hh}{SNAPSHOT}", content=b"\xff")
     assert response.status_code == 422
     assert response.json() == {
         "error": {"code": "invalid", "message": "The file isn't UTF-8 text."}
     }
 
 
-def test_imports_list(api_client, api_db):
+def test_imports_list(api_client, api_db, hh):
     created = datetime(2026, 6, 15, tzinfo=UTC)
     api_db.add_all(
         ImportRun(
@@ -250,7 +265,7 @@ def test_imports_list(api_client, api_db):
     )
     api_db.commit()
 
-    response = api_client.get("/api/imports")
+    response = api_client.get(f"{hh}/imports")
     assert response.status_code == 200
     rows = response.json()["imports"]
     assert [row["id"] for row in rows] == list(range(52, 2, -1))
@@ -271,7 +286,7 @@ def test_imports_list(api_client, api_db):
     assert "Not public" not in response.text
 
 
-def test_imports_list_shows_quicken_warnings(api_client, api_db):
+def test_imports_list_shows_quicken_warnings(api_client, api_db, hh):
     created = datetime(2026, 6, 15, tzinfo=UTC)
     summary = _Summary(
         warnings=[
@@ -293,7 +308,7 @@ def test_imports_list_shows_quicken_warnings(api_client, api_db):
     )
     api_db.commit()
 
-    response = api_client.get("/api/imports")
+    response = api_client.get(f"{hh}/imports")
 
     assert response.status_code == 200
     row = response.json()["imports"][0]
@@ -307,7 +322,7 @@ def test_imports_list_shows_quicken_warnings(api_client, api_db):
     assert '"lots"' not in response.text
 
 
-def test_imports_list_drops_bad_warnings_one_at_a_time(api_client, api_db):
+def test_imports_list_drops_bad_warnings_one_at_a_time(api_client, api_db, hh):
     created = datetime(2026, 6, 15, tzinfo=UTC)
     summary = json.dumps(
         {
@@ -327,7 +342,7 @@ def test_imports_list_drops_bad_warnings_one_at_a_time(api_client, api_db):
     )
     api_db.commit()
 
-    response = api_client.get("/api/imports")
+    response = api_client.get(f"{hh}/imports")
 
     assert response.status_code == 200
     assert response.json()["imports"][0]["warnings"] == [
@@ -360,7 +375,7 @@ def test_imports_list_drops_bad_warnings_one_at_a_time(api_client, api_db):
     ],
 )
 def test_imports_list_defaults_unavailable_quicken_details(
-    api_client, api_db, source, status, summary
+    api_client, api_db, source, status, summary, hh
 ):
     created = datetime(2026, 6, 15, tzinfo=UTC)
     api_db.add(
@@ -374,21 +389,21 @@ def test_imports_list_defaults_unavailable_quicken_details(
     )
     api_db.commit()
 
-    row = api_client.get("/api/imports").json()["imports"][0]
+    row = api_client.get(f"{hh}/imports").json()["imports"][0]
 
     assert row["warnings"] == []
     assert row["lots_skipped"] == 0
     assert row["lot_assignments_dropped"] == 0
 
 
-def test_snapshot_template(api_client):
-    response = api_client.get("/api/snapshot-template")
+def test_snapshot_template(api_client, hh):
+    response = api_client.get(f"{hh}/snapshot-template")
     assert response.status_code == 200
     assert response.text == template_csv()
     assert response.headers["content-type"].startswith("text/csv")
 
 
-def test_price_status_route(api_client, demo_ids, monkeypatch):
+def test_price_status_route(api_client, demo_ids, monkeypatch, hh):
     days = iter((DEMO_TODAY, date(2026, 6, 22)))
     monkeypatch.setattr("duckets.api.imports.today", lambda settings: next(days), raising=False)
     expected = {
@@ -398,11 +413,11 @@ def test_price_status_route(api_client, demo_ids, monkeypatch):
         "current": 4,
         "not_current": [],
     }
-    current = api_client.get("/api/prices/status")
+    current = api_client.get(f"{hh}/prices/status")
     assert current.status_code == 200
     assert current.json() == expected
 
-    stale = api_client.get("/api/prices/status")
+    stale = api_client.get(f"{hh}/prices/status")
     assert stale.status_code == 200
     assert stale.json() == expected | {
         "current": 0,

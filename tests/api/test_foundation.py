@@ -26,12 +26,16 @@ def web_dist(tmp_path):
 
 @pytest.fixture
 def app(settings, web_dist):
-    return create_app(settings, web_dist=web_dist)
+    application = create_app(settings, web_dist=web_dist)
+    yield application
+    application.state.households.close()
 
 
 @pytest.fixture
 def client(app):
-    return TestClient(app, base_url=LOCAL_URL)
+    test_client = TestClient(app, base_url=LOCAL_URL)
+    yield test_client
+    test_client.close()
 
 
 @pytest.fixture
@@ -39,7 +43,11 @@ def built_client(settings, web_dist):
     (web_dist / "assets").mkdir(parents=True)
     (web_dist / "assets" / "app.js").write_text("console.log('app');", encoding="utf-8")
     (web_dist / "index.html").write_text("<p>app</p>", encoding="utf-8")
-    return TestClient(create_app(settings, web_dist=web_dist), base_url=LOCAL_URL)
+    application = create_app(settings, web_dist=web_dist)
+    test_client = TestClient(application, base_url=LOCAL_URL)
+    yield test_client
+    test_client.close()
+    application.state.households.close()
 
 
 @pytest.fixture
@@ -113,7 +121,9 @@ def test_float_refused():
 def test_today_leaves_the_request_session_idle(app):
     from duckets.api.deps import today
 
-    with app.state.session_factory() as session:
+    household_id = app.state.households.create("Today household")
+    household = app.state.households.open(household_id)
+    with household.factory() as session:
         assert not session.in_transaction()
         today(session)
         assert not session.in_transaction()
@@ -132,15 +142,17 @@ def test_request_dependencies_use_settings_and_close_session(settings, web_dist,
 
     monkeypatch.setattr(household_settings, "datetime", FixedDatetime)
     app = create_app(settings, web_dist=web_dist)
-    with app.state.household.writing(), app.state.household.factory() as session:
+    household_id = app.state.households.create("Dependency household")
+    household = app.state.households.open(household_id)
+    with household.writing(), household.factory() as session:
         household_settings.set_time_zone(session, "America/Los_Angeles")
         session.commit()
-    engine = app.state.engine
+    engine = household.engine
     sessions = []
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE dependency_test (value INTEGER)"))
 
-    @app.get("/api/test/dependencies")
+    @app.get("/api/households/{household_id}/test/dependencies")
     def use_dependencies(
         configured: Annotated[Settings, Depends(deps.get_settings)],
         session: Annotated[Session, Depends(deps.get_session)],
@@ -151,16 +163,23 @@ def test_request_dependencies_use_settings_and_close_session(settings, web_dist,
             raise ValueError("Synthetic request failed.")
         return {"day": deps.today(session).isoformat()}
 
-    response = TestClient(app, base_url=LOCAL_URL).get("/api/test/dependencies")
-    if fail:
-        assert response.status_code == 422
-    else:
-        assert response.status_code == 200
-        assert response.json() == {"day": "2026-01-01"}
-    assert len(sessions) == 1
-    assert not sessions[0].in_transaction()
-    with engine.connect() as connection:
-        assert connection.execute(text("SELECT COUNT(*) FROM dependency_test")).scalar_one() == 0
+    test_client = TestClient(app, base_url=LOCAL_URL)
+    try:
+        response = test_client.get(f"/api/households/{household_id}/test/dependencies")
+        if fail:
+            assert response.status_code == 422
+        else:
+            assert response.status_code == 200
+            assert response.json() == {"day": "2026-01-01"}
+        assert len(sessions) == 1
+        assert not sessions[0].in_transaction()
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT COUNT(*) FROM dependency_test")).scalar_one() == 0
+            )
+    finally:
+        test_client.close()
+        app.state.households.close()
 
 
 @pytest.mark.parametrize("path", ["/api/health", "/assets/app.js"])
@@ -201,7 +220,12 @@ def test_localhost_allowed(client, host):
 def test_configured_host_allowed(settings, web_dist):
     settings = settings.model_copy(update={"host": "0.0.0.0"})
     app = create_app(settings, web_dist=web_dist)
-    assert TestClient(app, base_url="http://0.0.0.0:8423").get("/api/health").status_code == 200
+    test_client = TestClient(app, base_url="http://0.0.0.0:8423")
+    try:
+        assert test_client.get("/api/health").status_code == 200
+    finally:
+        test_client.close()
+        app.state.households.close()
 
 
 @pytest.mark.parametrize("method", MUTATING_METHODS)
@@ -333,10 +357,11 @@ def test_mask_numbers_moved():
 
 def test_no_transaction_edit_or_undo_routes(api_app):
     paths = api_app.openapi()["paths"]
+    household_prefix = "/api/households/{household_id}"
     retired_paths = sorted(
         path
         for path in paths
-        if path.startswith(("/api/transactions", "/api/imports/{"))
+        if path.startswith((f"{household_prefix}/transactions", f"{household_prefix}/imports/{{"))
         or "import-exceptions" in path
         or "/ignored/" in path
         or path.endswith("/undo")

@@ -29,12 +29,19 @@ from duckets.db.engine import (
 )
 from duckets.households.errors import (
     HouseholdBusy,
+    HouseholdNameTaken,
     HouseholdUnavailable,
     ReadOnlyRegistry,
     UnknownHousehold,
 )
 from duckets.households.owner import OwnerLock
-from duckets.households.store import HouseholdEntry, HouseholdList, ensure_private_dirs, valid_id
+from duckets.households.store import (
+    HouseholdEntry,
+    HouseholdList,
+    ensure_private_dirs,
+    household_name_key,
+    valid_id,
+)
 from duckets.models import Household
 from duckets.settings import Settings
 
@@ -134,7 +141,10 @@ class HouseholdRegistry:
             household_id = secrets.token_hex(8)
             if not valid_id(household_id):
                 raise RuntimeError("household id generator failed")
-            listed = {entry.id for entry in self._households.entries()}
+            entries = self._households.entries()
+            if any(household_name_key(entry.name) == household_name_key(name) for entry in entries):
+                raise HouseholdNameTaken()
+            listed = {entry.id for entry in entries}
             self._check_households_dir()
             ensure_private_dirs(self.settings)
             self._tighten_writer_folder_modes()
@@ -185,6 +195,7 @@ class HouseholdRegistry:
                         HouseholdEntry(
                             id=household_id,
                             file=f"households/{household_id}.sqlite3",
+                            name=name,
                         )
                     )
                     listed_household = True
@@ -348,6 +359,11 @@ class HouseholdRegistry:
         with self._state_changed:
             self._wait_for_close()
             return [entry.id for entry in self._households.entries()]
+
+    def households(self) -> list[HouseholdEntry]:
+        with self._state_changed:
+            self._wait_for_close()
+            return self._households.entries()
 
     def is_unlocked(self, household_id: str) -> bool:
         with self._state_changed:
@@ -628,7 +644,7 @@ class HouseholdRegistry:
             raise ValueError("household name must be 1 to 100 characters")
         name = value.strip()
         if not 1 <= len(name) <= 100 or any(
-            unicodedata.category(char) in {"Cc", "Cf"} for char in name
+            unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in name
         ):
             raise ValueError("household name must be 1 to 100 characters")
         return name

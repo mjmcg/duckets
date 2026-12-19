@@ -21,6 +21,7 @@ from sqlalchemy.pool import NullPool
 from duckets.db import engine as engine_module
 from duckets.db import make_engine
 from duckets.db.engine import alembic_config
+from duckets.households import errors as household_errors
 from duckets.households import registry as registry_module
 from duckets.households.owner import DataFolderBusy, OwnerLock
 from duckets.households.registry import (
@@ -58,7 +59,6 @@ def test_create_makes_a_migrated_file_named_by_id(settings):
                 "0009"
             )
         assert household_id in registry.ids()
-        assert name not in settings.list_path.read_text(encoding="utf-8")
         assert all(name not in file.name for file in settings.data_dir.rglob("*"))
     finally:
         registry.close()
@@ -84,7 +84,7 @@ def test_create_validates_generated_id_before_reading_list(settings, monkeypatch
         registry.close()
 
 
-@pytest.mark.parametrize("name", ["", "   ", "x" * 101, "bad\nname", "\u200b"])
+@pytest.mark.parametrize("name", ["", "   ", "x" * 101, "bad\nname", "\u200b", "\ud800"])
 def test_create_refuses_bad_names(settings, name):
     registry = HouseholdRegistry(settings)
     try:
@@ -94,6 +94,27 @@ def test_create_refuses_bad_names(settings, name):
         assert settings.data_dir.exists()
         assert not settings.list_path.exists()
         assert not settings.households_dir.exists()
+    finally:
+        registry.close()
+
+
+def test_household_names_are_unique(settings):
+    registry = HouseholdRegistry(settings)
+    try:
+        household_id = registry.create("Smith")
+        before = set(settings.data_dir.rglob("*"))
+        duplicate_error = getattr(household_errors, "HouseholdNameTaken", ValueError)
+
+        for name in (" smith ", "SMITH"):
+            with pytest.raises(
+                duplicate_error,
+                match="^A household with that name already exists\\.$",
+            ):
+                registry.create(name)
+
+        assert [entry.id for entry in registry.households()] == [household_id]
+        assert set(settings.data_dir.rglob("*")) == before
+        assert registry.create("Smith 2") != household_id
     finally:
         registry.close()
 
@@ -894,6 +915,7 @@ def test_cached_open_still_requires_a_listed_household(settings):
             HouseholdEntry(
                 id=household_id,
                 file=f"households/{household_id}.sqlite3",
+                name="Restored household",
             )
         )
         with pytest.raises(HouseholdUnavailable):
