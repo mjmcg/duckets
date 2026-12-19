@@ -27,7 +27,10 @@ from duckets.households.settings import (
     read_settings,
     set_time_zone,
 )
-from duckets.importers.quicken.importer import import_quicken
+from duckets.importers.quicken.importer import (
+    EXISTING_ACCOUNT_CURRENCY_MESSAGE,
+    import_quicken,
+)
 from duckets.importers.quicken.reader import (
     QuickenError,
     QuickenNotFound,
@@ -35,6 +38,7 @@ from duckets.importers.quicken.reader import (
     read_quicken,
     snapshot_copy,
 )
+from duckets.importers.snapshot import SnapshotFile, commit_snapshot
 from duckets.models.portfolio import ImportRun
 from duckets.models.results import EngineDiagnostic, EngineRun, ReconciliationRow
 from duckets.portfolio.numbers import reconcile
@@ -43,7 +47,6 @@ from duckets.prices.finnhub import FinnhubProvider
 from duckets.prices.registry import ProviderRegistry
 from duckets.prices.service import PriceRefresh, refresh_prices
 from duckets.prices.yahoo import YahooProvider
-from duckets.services.valuation import latest_engine_run
 from duckets.settings import Settings
 
 FILE_LABEL = "Quicken file"
@@ -59,21 +62,33 @@ class ReadResult:
     ok: bool
 
 
+@dataclass(frozen=True)
+class SnapshotResult:
+    import_run_id: int
+    engine_run_id: int
+    added: int
+    changed: int
+    removed: int
+    recalculated: bool
+
+
 class QuickenPathNotSet(ValueError):
     """The household has no Quicken file configured."""
 
 
-def change_time_zone(session: Session, value: str) -> bool:
+def change_time_zone(session: Session, value: str, now: datetime | None = None) -> bool:
     previous = read_settings(session).time_zone
-    set_time_zone(session, value)
     if value == previous:
         return True
+    instant = now or datetime.now(UTC)
+    previous_today = household_today_in_zone(previous, instant)
+    set_time_zone(session, value)
+    today = household_today(session, instant)
 
-    latest = latest_engine_run(session)
+    latest = session.scalar(select(EngineRun).order_by(EngineRun.id.desc()).limit(1))
     if latest is None:
         return True
-    today = household_today(session)
-    if latest.as_of == today:
+    if previous_today == today and latest.status != "failed":
         return True
 
     imported = session.scalar(
@@ -93,6 +108,26 @@ def _read_bundle(bundle: Path):
         copy = snapshot_copy(bundle, Path(tmp) / "copy")
         with closing(open_readonly(copy)) as connection:
             return read_quicken(connection)
+
+
+def commit_snapshot_now(session: Session, file: SnapshotFile, *, file_label: str) -> SnapshotResult:
+    """Save a snapshot and recalculate it in the caller's transaction."""
+    run = commit_snapshot(session, file, file_label=file_label)
+    engine_run = run_engine(
+        session, household_today(session), read_settings(session).time_zone, run
+    )
+    if engine_run.status == "ok":
+        reconcile(session, engine_run)
+    else:
+        engine_run.summary = json.dumps({"error": "EngineError"})
+    return SnapshotResult(
+        run.id,
+        engine_run.id,
+        run.added,
+        run.changed,
+        run.removed,
+        engine_run.status == "ok",
+    )
 
 
 def read_quicken_now(
@@ -148,9 +183,12 @@ def _read_quicken_locked(
         if run.status != "ok":
             error = json.loads(run.summary or "{}").get("error", "unknown")
             session.commit()
-            return ReadResult(
-                run.id, None, 0, f"The import failed ({error}); nothing was imported.", False
+            message = (
+                error
+                if error == EXISTING_ACCOUNT_CURRENCY_MESSAGE
+                else f"The import failed ({error}); nothing was imported."
             )
+            return ReadResult(run.id, None, 0, message, False)
         counts = f"{run.added} added, {run.changed} changed, {run.removed} removed"
         engine_run = run_engine(session, current_today, time_zone, run)
         if engine_run.status != "ok":

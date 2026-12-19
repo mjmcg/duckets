@@ -4,7 +4,8 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import select
 
-from duckets.models.household import Account
+from duckets.models.employer import Employer, EquityAward
+from duckets.models.household import Account, Person
 from duckets.models.portfolio import HoldingSnapshot, Price, Security
 from duckets.prices import service
 from duckets.prices.provider import Quote
@@ -260,6 +261,53 @@ def test_precedence_on_same_day(session, held_security):
     assert current_price(session, security_id, SATURDAY) == PricePoint(
         security_id, Decimal("10"), thursday, "yahoo", True
     )
+
+
+def test_a_price_dated_after_today_is_ignored(session, held_security):
+    _price(session, held_security, FRIDAY, "quicken")
+    _price(session, held_security, date(2026, 6, 9), "yahoo")
+
+    assert current_price(session, held_security.id, MONDAY) == PricePoint(
+        held_security.id, Decimal("10"), FRIDAY, "quicken", True
+    )
+
+
+def test_award_stock_without_a_holding_is_refreshed_and_counted_in_status(session):
+    award_security = _security(session, "acme", quote_symbol="ACME")
+    unused_security = _security(session, "unused")
+    employer = Employer(name="Synthetic employer", security_id=award_security.id)
+    unused_employer = Employer(name="No awards yet", security_id=unused_security.id)
+    person = Person(
+        household_id=1,
+        name="Synthetic person",
+        birth_date=date(1980, 1, 2),
+        planned_retirement=None,
+    )
+    session.add_all((employer, unused_employer, person))
+    session.flush()
+    session.add(
+        EquityAward(
+            person_id=person.id,
+            employer_id=employer.id,
+            award_type="rsu",
+            grant_date=date(2025, 1, 2),
+            units=Decimal("10"),
+            strike=None,
+            expires=None,
+            notes=None,
+            source="manual",
+        )
+    )
+    session.commit()
+    registry = FakeRegistry(
+        latest=Quote("ACME", MONDAY, Decimal("12.5"), "yahoo"),
+    )
+
+    assert refresh_prices(session, registry, MONDAY, enabled=True) == PriceRefresh(1, [], False)
+    assert registry.latest_requests == ["ACME"]
+    status = service.price_status(session, MONDAY, enabled=True)
+    assert status.enabled is True
+    assert (status.securities, status.current, status.not_current) == (1, 1, ())
 
 
 def test_no_registry_fails_every_symbol(session, held_security):

@@ -368,6 +368,36 @@ def _prepare_lots(
     return lots
 
 
+def _remove_replaced_lots(
+    session: Session,
+    changes: list[_HoldingChange],
+    lots: list[tuple[Account, Security, SnapshotLot, Lot]],
+) -> int:
+    written_refs = {lot.source_ref for *_, lot in lots}
+    removed = 0
+    for change in changes:
+        row, account, security = change.row, change.account, change.security
+        if security is None:
+            continue
+        prefix = f"{row.account}|{row.security}|{row.as_of}|"
+        candidates = session.scalars(
+            select(Lot).where(
+                Lot.source == "snapshot",
+                Lot.account_id == account.id,
+                Lot.security_id == security.id,
+            )
+        )
+        for lot in candidates:
+            if (
+                lot.source_ref is not None
+                and lot.source_ref.startswith(prefix)
+                and lot.source_ref not in written_refs
+            ):
+                session.delete(lot)
+                removed += 1
+    return removed
+
+
 def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) -> ImportRun:
     """Apply a snapshot and flush its import run; the caller owns the transaction."""
     started_at = utcnow()
@@ -397,6 +427,7 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
             )
         )
     session.flush()
+    removed = _remove_replaced_lots(session, changes, lots)
 
     prices: dict[tuple[int, date], Price] = {}
     with session.no_autoflush:
@@ -457,7 +488,7 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
         status="ok",
         added=preview.added,
         changed=preview.changed,
-        removed=0,
+        removed=removed,
     )
     session.add(run)
     session.flush()

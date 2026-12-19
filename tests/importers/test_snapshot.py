@@ -286,6 +286,156 @@ def test_commit_is_idempotent(session, basic_text):
     assert {model: set(session.scalars(select(model.id))) for model in models} == before
 
 
+def test_a_corrected_snapshot_with_fewer_lots_removes_the_rest(session, basic_text):
+    from duckets.importers.snapshot import commit_snapshot, parse_snapshot
+
+    first, errors = parse_snapshot(basic_text)
+    assert not errors
+    commit_snapshot(session, first, file_label="first.csv")
+    corrected, errors = parse_snapshot(
+        basic_text.replace(
+            "Example Workplace Plan,abc,,,,2026-06-30,2025-01-02,4,40",
+            "Example Workplace Plan,abc,,,,2026-06-30,2025-01-02,10,100",
+        ).replace(
+            "Example Workplace Plan,abc,,,,2026-06-30,2025-04-03,6,60\n",
+            "",
+        )
+    )
+    assert not errors
+
+    run = commit_snapshot(session, corrected, file_label="corrected.csv")
+
+    lots = session.scalars(select(Lot).order_by(Lot.id)).all()
+    assert run.removed == 1
+    assert [(lot.source_ref, lot.quantity, lot.cost_basis) for lot in lots] == [
+        (
+            "Example Workplace Plan|abc|2026-06-30|1",
+            Decimal("10"),
+            Decimal("100"),
+        )
+    ]
+
+
+def test_a_row_now_without_lots_removes_its_lots(session, basic_text):
+    from duckets.importers.snapshot import commit_snapshot, parse_snapshot
+
+    first, errors = parse_snapshot(basic_text)
+    assert not errors
+    commit_snapshot(session, first, file_label="first.csv")
+    corrected, errors = parse_snapshot(
+        "\n".join(
+            line
+            for line in basic_text.splitlines()
+            if not line.startswith("Example Workplace Plan,abc,,,,")
+        )
+    )
+    assert not errors
+
+    run = commit_snapshot(session, corrected, file_label="corrected.csv")
+
+    assert run.removed == 2
+    assert session.scalars(select(Lot).where(Lot.source == "snapshot")).first() is None
+
+
+def test_a_holding_not_in_the_file_keeps_its_lots(session, basic_text):
+    from duckets.importers.snapshot import commit_snapshot, parse_snapshot
+
+    initial, errors = parse_snapshot(
+        basic_text
+        + "Example Workplace Plan,def,5,50,,2026-06-30,,,\n"
+        + "Example Workplace Plan,def,,,,2026-06-30,2025-05-04,5,50\n"
+    )
+    assert not errors
+    commit_snapshot(session, initial, file_label="first.csv")
+    corrected, errors = parse_snapshot(
+        "\n".join(
+            line
+            for line in basic_text.splitlines()
+            if not line.startswith("Example Workplace Plan,abc,,,,")
+        )
+    )
+    assert not errors
+
+    run = commit_snapshot(session, corrected, file_label="corrected.csv")
+
+    assert run.removed == 2
+    lots = session.scalars(select(Lot).where(Lot.source == "snapshot")).all()
+    assert [(lot.source_ref, lot.quantity) for lot in lots] == [
+        ("Example Workplace Plan|def|2026-06-30|1", Decimal("5"))
+    ]
+
+
+def test_a_security_name_with_percent_or_underscore_removes_only_its_own_lots(session):
+    from duckets.importers.snapshot import (
+        TEMPLATE_HEADER,
+        commit_snapshot,
+        parse_snapshot,
+    )
+
+    first, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\n"
+        "Example Plan,Fund%_A,10,100,,2026-06-30,,,\n"
+        "Example Plan,Fund%_A,,,,2026-06-30,2025-01-02,4,40\n"
+        "Example Plan,Fund%_A,,,,2026-06-30,2025-04-03,6,60\n"
+    )
+    assert not errors
+    commit_snapshot(session, first, file_label="first.csv")
+    account = session.scalars(select(Account).where(Account.name == "Example Plan")).one()
+    security = session.scalars(select(Security).where(Security.name == "Fund%_A")).one()
+    unrelated_account = Account(
+        name="Other Plan",
+        account_type="BROKERAGE",
+        tracking_mode="holdings",
+        source="manual",
+    )
+    unrelated_security = Security(
+        name="Fund%_A",
+        security_type="collective_fund",
+        source="manual",
+    )
+    session.add_all((unrelated_account, unrelated_security))
+    session.flush()
+    session.add_all(
+        (
+            Lot(
+                account_id=account.id,
+                security_id=security.id,
+                acquired=date(2025, 6, 1),
+                quantity=Decimal("1"),
+                open_quantity=Decimal("1"),
+                cost_basis=Decimal("10"),
+                origin="snapshot",
+                source="snapshot",
+                source_ref="Example Plan|Fund123A|2026-06-30|1",
+            ),
+            Lot(
+                account_id=unrelated_account.id,
+                security_id=unrelated_security.id,
+                acquired=date(2025, 6, 1),
+                quantity=Decimal("1"),
+                open_quantity=Decimal("1"),
+                cost_basis=Decimal("10"),
+                origin="snapshot",
+                source="snapshot",
+                source_ref="Example Plan|Fund%_A|2026-06-30|99",
+            ),
+        )
+    )
+    session.flush()
+    corrected, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\nExample Plan,Fund%_A,10,100,,2026-06-30,,,\n"
+    )
+    assert not errors
+
+    run = commit_snapshot(session, corrected, file_label="corrected.csv")
+
+    assert run.removed == 2
+    assert sorted(session.scalars(select(Lot.source_ref).where(Lot.source == "snapshot"))) == [
+        "Example Plan|Fund%_A|2026-06-30|99",
+        "Example Plan|Fund123A|2026-06-30|1",
+    ]
+
+
 def test_preview_and_commit_agree_on_changed_holdings(session, basic_text):
     from duckets.importers.snapshot import (
         SnapshotPreview,

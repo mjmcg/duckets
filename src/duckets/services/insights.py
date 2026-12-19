@@ -124,10 +124,10 @@ def _concentration(context: InsightContext) -> list[Insight]:
     result: list[Insight] = []
     for employer in session.scalars(select(Employer)):
         security_id = employer.security_id
-        if security_id is None:
-            continue
         parts = {
-            "shares": _sum_exact(held.get(security_id, [])),
+            "shares": (
+                _sum_exact(held.get(security_id, [])) if security_id is not None else Decimal(0)
+            ),
             "awards": _sum_exact(awards.get(employer.id, [])),
             "deferred comp": _sum_exact(plans.get(employer.id, [])),
         }
@@ -147,7 +147,7 @@ def _concentration(context: InsightContext) -> list[Insight]:
                 f"{name} is {percent_text(fraction)} of net worth",
                 f"{whole_money_text(exposure)} across {name} {part_text}. "
                 f"Your threshold is {percent_text(threshold)}.",
-                f"/securities/{security_id}",
+                f"/securities/{security_id}" if security_id is not None else None,
                 exposure,
                 fraction,
             )

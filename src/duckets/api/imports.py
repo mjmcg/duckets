@@ -13,10 +13,14 @@ from duckets.api.deps import get_household, get_session, get_settings, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.households.registry import OpenHousehold
-from duckets.importers.pipeline import QuickenPathNotSet, read_quicken_now, refresh_prices_now
+from duckets.importers.pipeline import (
+    QuickenPathNotSet,
+    commit_snapshot_now,
+    read_quicken_now,
+    refresh_prices_now,
+)
 from duckets.importers.snapshot import (
     SnapshotRefused,
-    commit_snapshot,
     parse_snapshot,
     preview_snapshot,
     template_csv,
@@ -88,9 +92,16 @@ def _snapshot_response(session: Session, body: bytearray, commit: bool) -> JSONR
         )
     try:
         if commit:
-            run = commit_snapshot(session, file, file_label="Uploaded snapshot")
+            result = commit_snapshot_now(session, file, file_label="Uploaded snapshot")
             session.commit()
-            return respond({"import_run_id": run.id, "added": run.added, "changed": run.changed})
+            return respond(
+                {
+                    "import_run_id": result.import_run_id,
+                    "added": result.added,
+                    "changed": result.changed,
+                    "recalculated": result.recalculated,
+                }
+            )
         preview = preview_snapshot(session, file)
     except SnapshotRefused as error:
         return error_response(409, "snapshot_refused", mask_numbers(str(error)))
