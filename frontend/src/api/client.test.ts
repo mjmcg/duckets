@@ -86,6 +86,27 @@ test("api.household refuses a path without a leading slash before fetching", () 
   expect(fetch).not.toHaveBeenCalled();
 });
 
+test.each([
+  "/../b/accounts",
+  "/./accounts",
+  "/accounts/../details",
+  "/accounts\\details",
+  "/%2e%2e/accounts",
+  "/%2E%2E/accounts",
+  "/accounts/%2fdetails",
+  "/accounts/%2Fdetails",
+  "/accounts/%5cdetails",
+  "/accounts/%5Cdetails",
+])("api.household refuses an unsafe path segment in %s before fetching", (path) => {
+  const fetch = vi.fn(async () => Response.json(null));
+  vi.stubGlobal("fetch", fetch);
+  const household = api.household("a");
+
+  expect(() => household.get(path)).toThrow();
+  expect(() => household.send("POST", path, {})).toThrow();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 test("api.household refuses ids that encode as path segments without a name", () => {
   const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);

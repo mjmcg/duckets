@@ -61,6 +61,21 @@ test("householdPath refuses a path without a leading slash", () => {
   expect(() => householdPath("a", "accounts")).toThrow();
 });
 
+test.each([
+  "/../bbbbbbbbbbbbbbbb/accounts",
+  "/./accounts",
+  "/accounts/../details",
+  "/accounts\\details",
+  "/%2e%2e/accounts",
+  "/%2E%2E/accounts",
+  "/accounts/%2fdetails",
+  "/accounts/%2Fdetails",
+  "/accounts/%5cdetails",
+  "/accounts/%5Cdetails",
+])("householdPath refuses an unsafe path segment in %s", (path) => {
+  expect(() => householdPath("aaaaaaaaaaaaaaaa", path)).toThrow();
+});
+
 test("householdPath refuses ids that encode as path segments without a name", () => {
   for (const id of ["", ".", ".."]) {
     expect(() => householdPath(id)).toThrow();

@@ -47,6 +47,11 @@ function checkHouseholdId(id: string): void {
 
 function checkHouseholdPath(path: string): void {
   if (!path.startsWith("/")) throw new Error("Household paths must start with /");
+  const pathname = path.split(/[?#]/, 1)[0];
+  const unsafeSegment = pathname.split("/").some((segment) => segment === "." || segment === "..");
+  if (unsafeSegment || path.includes("\\") || /%(?:2e|2f|5c)/i.test(path)) {
+    throw new Error("Household paths cannot contain traversal or encoded separators");
+  }
 }
 
 export const api = {

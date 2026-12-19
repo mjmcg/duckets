@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App";
 
@@ -72,6 +72,6 @@ test("an unknown path goes to / and chooses a household", async () => {
 
   render(<App />);
 
-  await waitFor(() => expect(window.location.pathname).toBe("/h/first"));
-  expect(screen.getByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  expect(window.location.pathname).toBe("/h/first");
 });
