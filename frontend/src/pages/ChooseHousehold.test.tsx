@@ -32,6 +32,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -53,6 +54,19 @@ test("chooses the stored listed household", async () => {
 
 test("chooses the first listed household when the stored one is missing", async () => {
   localStorage.setItem("duckets.lastHousehold", "removed");
+  vi.stubGlobal("fetch", vi.fn(async () =>
+    Response.json({ households: [{ id: "first", name: "First" }] }),
+  ));
+
+  renderChooser();
+
+  expect(await screen.findByRole("heading", { name: "/h/first" })).not.toBeNull();
+});
+
+test("chooses the first household when browser storage is unavailable", async () => {
+  vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+    throw new DOMException("Blocked", "SecurityError");
+  });
   vi.stubGlobal("fetch", vi.fn(async () =>
     Response.json({ households: [{ id: "first", name: "First" }] }),
   ));

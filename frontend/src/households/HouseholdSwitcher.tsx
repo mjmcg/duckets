@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useEffect, useId, useRef } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import {
   householdPath,
@@ -8,17 +8,42 @@ import {
 
 export function HouseholdSwitcher() {
   const controlId = useId();
+  const controlRef = useRef<HTMLSelectElement>(null);
   const householdId = useHouseholdId();
   const query = useHouseholds();
   const location = useLocation();
   const navigate = useNavigate();
   const households = query.data?.households;
 
+  useEffect(() => {
+    const shouldFocus =
+      typeof location.state === "object" &&
+      location.state !== null &&
+      "focusSwitcher" in location.state &&
+      location.state.focusSwitcher === true;
+    if (!households || !shouldFocus || !controlRef.current) return;
+
+    controlRef.current.focus();
+    navigate(`${location.pathname}${location.search}${location.hash}`, {
+      replace: true,
+      state: null,
+    });
+  }, [
+    households,
+    location.hash,
+    location.pathname,
+    location.search,
+    location.state,
+    navigate,
+  ]);
+
   if (!households) return null;
 
   function switchHousehold(nextId: string) {
     const tail = location.pathname.split("/").slice(3).join("/");
-    navigate(householdPath(nextId, tail ? `/${tail}` : "/"));
+    navigate(householdPath(nextId, tail ? `/${tail}` : "/"), {
+      state: { focusSwitcher: true },
+    });
   }
 
   return (
@@ -27,6 +52,7 @@ export function HouseholdSwitcher() {
         Household
       </label>
       <select
+        ref={controlRef}
         id={controlId}
         value={householdId}
         onChange={(event) => switchHousehold(event.target.value)}

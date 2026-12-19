@@ -88,11 +88,13 @@ test("api.household refuses a path without a leading slash before fetching", () 
 
 test.each([
   "/../b/accounts",
-  "/./accounts",
-  "/accounts/../details",
-  "/accounts\\details",
   "/%2e%2e/accounts",
   "/%2E%2E/accounts",
+  "/.\t./accounts",
+  "/./x/../../y",
+  "/accounts/../../outside?next=/api/households/b",
+  "/accounts/../../outside#next",
+  "/accounts\\details",
   "/accounts/%2fdetails",
   "/accounts/%2Fdetails",
   "/accounts/%5cdetails",
@@ -107,6 +109,20 @@ test.each([
   expect(fetch).not.toHaveBeenCalled();
 });
 
+test.each([
+  ["/./accounts", "/api/households/a/accounts"],
+  ["/accounts/../details", "/api/households/a/details"],
+  ["/accounts?x=1", "/api/households/a/accounts?x=1"],
+  ["/accounts#details", "/api/households/a/accounts#details"],
+])("api.household normalizes %s inside the household", async (path, expected) => {
+  const fetch = vi.fn(async () => Response.json(null));
+  vi.stubGlobal("fetch", fetch);
+
+  await api.household("a").get(path);
+
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(expected, undefined);
+});
+
 test("api.household refuses ids that encode as path segments without a name", () => {
   const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);
@@ -115,4 +131,16 @@ test("api.household refuses ids that encode as path segments without a name", ()
     expect(() => api.household(id)).toThrow();
   }
   expect(fetch).not.toHaveBeenCalled();
+});
+
+test("api.household keeps encoded dots and tabs inside one id segment", async () => {
+  const fetch = vi.fn(async () => Response.json(null));
+  vi.stubGlobal("fetch", fetch);
+
+  await api.household("a%2eb\tc").get("/probe");
+
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(
+    "/api/households/a%252eb%09c/probe",
+    undefined,
+  );
 });

@@ -45,13 +45,17 @@ function checkHouseholdId(id: string): void {
   }
 }
 
-function checkHouseholdPath(path: string): void {
+export function containedPath(prefix: string, path: string): string {
   if (!path.startsWith("/")) throw new Error("Household paths must start with /");
-  const pathname = path.split(/[?#]/, 1)[0];
-  const unsafeSegment = pathname.split("/").some((segment) => segment === "." || segment === "..");
-  if (unsafeSegment || path.includes("\\") || /%(?:2e|2f|5c)/i.test(path)) {
+  if (path.includes("\\") || /%(?:2f|5c)/i.test(path)) {
     throw new Error("Household paths cannot contain traversal or encoded separators");
   }
+
+  const url = new URL(prefix + path, "http://duckets.invalid");
+  if (url.pathname !== prefix && !url.pathname.startsWith(`${prefix}/`)) {
+    throw new Error("Household path leaves its household");
+  }
+  return `${url.pathname}${url.search}${url.hash}`;
 }
 
 export const api = {
@@ -73,13 +77,11 @@ export const api = {
 
     return {
       get<T>(path: string): Promise<T> {
-        checkHouseholdPath(path);
-        return request<T>(`${prefix}${path}`);
+        return request<T>(containedPath(prefix, path));
       },
 
       send<T>(method: MutationMethod, path: string, body?: unknown): Promise<T> {
-        checkHouseholdPath(path);
-        return api.send<T>(method, `${prefix}${path}`, body);
+        return api.send<T>(method, containedPath(prefix, path), body);
       },
     };
   },

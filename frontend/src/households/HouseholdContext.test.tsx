@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { Link, MemoryRouter, Route, Routes } from "react-router";
@@ -24,10 +24,17 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function renderLayout(path: string, page: ReactNode = <h1>Household page</h1>) {
+function renderLayout(
+  path: string,
+  page: ReactNode = <h1>Household page</h1>,
+  households?: Household[],
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  if (households) {
+    queryClient.setQueryData(["households"], { households });
+  }
 
   render(
     <QueryClientProvider client={queryClient}>
@@ -49,6 +56,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -63,11 +71,13 @@ test("householdPath refuses a path without a leading slash", () => {
 
 test.each([
   "/../bbbbbbbbbbbbbbbb/accounts",
-  "/./accounts",
-  "/accounts/../details",
-  "/accounts\\details",
   "/%2e%2e/accounts",
   "/%2E%2E/accounts",
+  "/.\t./accounts",
+  "/./x/../../y",
+  "/accounts/../../outside?next=/h/b",
+  "/accounts/../../outside#next",
+  "/accounts\\details",
   "/accounts/%2fdetails",
   "/accounts/%2Fdetails",
   "/accounts/%5cdetails",
@@ -76,17 +86,33 @@ test.each([
   expect(() => householdPath("aaaaaaaaaaaaaaaa", path)).toThrow();
 });
 
+test.each([
+  ["/./accounts", "/h/a/accounts"],
+  ["/accounts/../details", "/h/a/details"],
+  ["/accounts?x=1", "/h/a/accounts?x=1"],
+  ["/accounts#details", "/h/a/accounts#details"],
+])("householdPath normalizes %s inside the household", (path, expected) => {
+  expect(householdPath("a", path)).toBe(expected);
+});
+
 test("householdPath refuses ids that encode as path segments without a name", () => {
   for (const id of ["", ".", ".."]) {
     expect(() => householdPath(id)).toThrow();
   }
 });
 
+test("householdPath keeps encoded dots and tabs inside one id segment", () => {
+  expect(householdPath("a%2eb\tc", "/accounts")).toBe(
+    "/h/a%252eb%09c/accounts",
+  );
+  expect(householdPath("a%2eb\tc", "/")).toBe("/h/a%252eb%09c");
+});
+
 test("householdKey starts with the household and its id", () => {
   expect(householdKey("a", "probe", 2)).toEqual(["household", "a", "probe", 2]);
 });
 
-test.each(["../x", "missing"])(
+test.each(["../x", "0123456789abcdef"])(
   "unknown household id %s shows the not-found message and makes no household request",
   async (id) => {
     const fetch = vi.fn(
@@ -146,6 +172,67 @@ test("a failed list shows the message and Try again refetches", async () => {
   expect(fetch.mock.calls.every(([path]) => path === "/api/households")).toBe(true);
 });
 
+test("a held re-read keeps a failed list visible and disables Try again", async () => {
+  const user = userEvent.setup();
+  const reread = deferred<Response>();
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json(
+        { error: { code: "household_unavailable", message: "Unavailable" } },
+        { status: 503 },
+      ),
+    )
+    .mockImplementationOnce(() => reread.promise);
+  vi.stubGlobal("fetch", fetch);
+
+  renderLayout("/h/known");
+
+  const failure = await screen.findByText("Duckets can't read the household list.");
+  const retry = screen.getByRole("button", { name: "Try again" });
+  await user.click(retry);
+
+  expect(screen.getByText("Duckets can't read the household list.")).toBe(failure);
+  expect(retry).toHaveProperty("disabled", true);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  await act(async () => {
+    reread.resolve(householdResponse([{ id: "known", name: "Known" }]));
+  });
+});
+
+test("two Try again clicks join the same pending list read", async () => {
+  const reread = deferred<Response>();
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json(
+        { error: { code: "household_unavailable", message: "Unavailable" } },
+        { status: 503 },
+      ),
+    )
+    .mockImplementation(() => reread.promise);
+  vi.stubGlobal("fetch", fetch);
+
+  renderLayout(
+    "/h/0123456789abcdef",
+    <h1>Household page</h1>,
+    [{ id: "known", name: "Known" }],
+  );
+
+  const retry = await screen.findByRole("button", { name: "Try again" });
+  act(() => {
+    fireEvent.click(retry);
+    fireEvent.click(retry);
+  });
+
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  await act(async () => {
+    reread.resolve(
+      householdResponse([{ id: "known", name: "Known" }]),
+    );
+  });
+});
+
 test("the list shows a loading state until it is ready", async () => {
   const request = deferred<Response>();
   const fetch = vi.fn(() => request.promise);
@@ -174,6 +261,23 @@ test("opening a household stores only its id", async () => {
   );
   expect(localStorage.length).toBe(1);
   expect(JSON.stringify({ ...localStorage })).not.toContain("Do not store this name");
+});
+
+test("a storage refusal does not prevent a household from opening", async () => {
+  vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+    throw new DOMException("Blocked", "SecurityError");
+  });
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("Blocked", "SecurityError");
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => householdResponse([{ id: "known", name: "Known" }])),
+  );
+
+  renderLayout("/h/known");
+
+  expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
 });
 
 test("a failed refetch keeps a cached household list rendered", async () => {

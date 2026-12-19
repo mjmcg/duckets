@@ -5,15 +5,32 @@ import type { PanelSection } from "./PanelContext";
 
 const storageKey = "duckets.panel.collapsed";
 
+function storedCollapsed(): boolean {
+  try {
+    return localStorage.getItem(storageKey) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function rememberCollapsed(collapsed: boolean): void {
+  try {
+    localStorage.setItem(storageKey, String(collapsed));
+  } catch {
+    return;
+  }
+}
+
 export function SidePanel({ sections }: { sections: PanelSection[] }) {
-  const [collapsed, setCollapsed] = useState(() => localStorage.getItem(storageKey) === "true");
+  const [collapsed, setCollapsed] = useState(storedCollapsed);
   const contentId = useId();
   const toggleLabel = collapsed ? "Expand side panel" : "Collapse side panel";
   const ToggleIcon = collapsed ? PanelRightOpen : PanelRightClose;
 
   function toggle() {
-    localStorage.setItem(storageKey, String(!collapsed));
-    setCollapsed(!collapsed);
+    const next = !collapsed;
+    rememberCollapsed(next);
+    setCollapsed(next);
   }
 
   return (
