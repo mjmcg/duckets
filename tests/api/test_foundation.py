@@ -1,0 +1,369 @@
+import asyncio
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from typing import Annotated
+
+import pytest
+from fastapi import Depends
+from fastapi.testclient import TestClient
+from httpx2 import ASGITransport, AsyncClient
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+from starlette.exceptions import HTTPException
+
+from duckets.app import create_app
+from duckets.settings import Settings
+
+LOCAL_URL = "http://127.0.0.1:8423"
+MUTATING_METHODS = ["POST", "PUT", "PATCH", "DELETE"]
+
+
+@pytest.fixture
+def web_dist(tmp_path):
+    return tmp_path / "dist"
+
+
+@pytest.fixture
+def app(settings, web_dist):
+    application = create_app(settings, web_dist=web_dist)
+    yield application
+    application.state.households.close()
+
+
+@pytest.fixture
+def client(app):
+    test_client = TestClient(app, base_url=LOCAL_URL)
+    yield test_client
+    test_client.close()
+
+
+@pytest.fixture
+def built_client(settings, web_dist):
+    (web_dist / "assets").mkdir(parents=True)
+    (web_dist / "assets" / "app.js").write_text("console.log('app');", encoding="utf-8")
+    (web_dist / "index.html").write_text("<p>app</p>", encoding="utf-8")
+    application = create_app(settings, web_dist=web_dist)
+    test_client = TestClient(application, base_url=LOCAL_URL)
+    yield test_client
+    test_client.close()
+    application.state.households.close()
+
+
+@pytest.fixture
+def mutation_calls(app):
+    calls = []
+
+    def mutate():
+        calls.append("called")
+        return {"ok": True}
+
+    app.add_api_route("/api/test/mutation", mutate, methods=MUTATING_METHODS)
+    return calls
+
+
+def test_decimal_serialized_as_string(app, client):
+    from duckets.api.encode import respond
+
+    def value():
+        return respond({"v": Decimal("0.10"), "large": Decimal("12345678901234567.89")})
+
+    app.add_api_route("/api/test/decimal", value)
+    assert client.get("/api/test/decimal").json() == {
+        "v": "0.10",
+        "large": "12345678901234567.89",
+    }
+
+
+def test_dataclass_and_dates(app, client):
+    from duckets.api.encode import respond
+
+    @dataclass(frozen=True)
+    class Record:
+        day: date
+        instant: datetime
+        values: tuple[Decimal, int, bool, None]
+
+    def record():
+        return respond(
+            Record(
+                date(2026, 1, 2),
+                datetime(2026, 1, 2, 3, 4, tzinfo=UTC),
+                (Decimal("1.00"), 1, True, None),
+            ),
+            status=201,
+        )
+
+    app.add_api_route("/api/test/record", record)
+    response = client.get("/api/test/record")
+    assert response.status_code == 201
+    assert response.json() == {
+        "day": "2026-01-02",
+        "instant": "2026-01-02T03:04:00+00:00",
+        "values": ["1.00", 1, True, None],
+    }
+
+
+def test_unknown_encoding_type_raises():
+    from duckets.api.encode import respond
+
+    with pytest.raises(TypeError):
+        respond({"v": [b"bytes"]})
+
+
+def test_float_refused():
+    from duckets.api.encode import respond
+
+    with pytest.raises(TypeError):
+        respond({"v": 1.23})
+
+
+def test_today_leaves_the_request_session_idle(app):
+    from duckets.api.deps import today
+
+    household_id = app.state.households.create("Today household")
+    household = app.state.households.open(household_id)
+    with household.factory() as session:
+        assert not session.in_transaction()
+        today(session)
+        assert not session.in_transaction()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_request_dependencies_use_settings_and_close_session(settings, web_dist, monkeypatch, fail):
+    from duckets.api import deps
+    from duckets.households import settings as household_settings
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = datetime(2026, 1, 2, 6, tzinfo=UTC)
+            return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
+
+    monkeypatch.setattr(household_settings, "datetime", FixedDatetime)
+    app = create_app(settings, web_dist=web_dist)
+    household_id = app.state.households.create("Dependency household")
+    household = app.state.households.open(household_id)
+    with household.writing(), household.factory() as session:
+        household_settings.set_time_zone(session, "America/Los_Angeles")
+        session.commit()
+    engine = household.engine
+    sessions = []
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE dependency_test (value INTEGER)"))
+
+    @app.get("/api/households/{household_id}/test/dependencies")
+    def use_dependencies(
+        configured: Annotated[Settings, Depends(deps.get_settings)],
+        session: Annotated[Session, Depends(deps.get_session)],
+    ):
+        sessions.append(session)
+        session.execute(text("INSERT INTO dependency_test VALUES (1)"))
+        if fail:
+            raise ValueError("Synthetic request failed.")
+        return {"day": deps.today(session).isoformat()}
+
+    test_client = TestClient(app, base_url=LOCAL_URL)
+    try:
+        response = test_client.get(f"/api/households/{household_id}/test/dependencies")
+        if fail:
+            assert response.status_code == 422
+        else:
+            assert response.status_code == 200
+            assert response.json() == {"day": "2026-01-01"}
+        assert len(sessions) == 1
+        assert not sessions[0].in_transaction()
+        with engine.connect() as connection:
+            assert (
+                connection.execute(text("SELECT COUNT(*) FROM dependency_test")).scalar_one() == 0
+            )
+    finally:
+        test_client.close()
+        app.state.households.close()
+
+
+@pytest.mark.parametrize("path", ["/api/health", "/assets/app.js"])
+def test_foreign_host_refused(built_client, path):
+    response = built_client.get(path, headers={"Host": "evil.example"})
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "unknown_host"
+
+
+def test_rebinding_host_with_port_refused(client):
+    response = client.get("/api/health", headers={"Host": "evil.example:8423"})
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "unknown_host"
+
+
+def test_missing_host_refused(app):
+    async def request_without_host():
+        # TestClient fills in a Host header when it is missing.
+        async with AsyncClient(transport=ASGITransport(app=app), base_url=LOCAL_URL) as client:
+            request = client.build_request("GET", "/api/health")
+            del request.headers["host"]
+            return await client.send(request)
+
+    response = asyncio.run(request_without_host())
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "unknown_host"
+
+
+def test_ipv6_loopback_allowed(client):
+    assert client.get("/api/health", headers={"Host": "[::1]:8423"}).status_code == 200
+
+
+@pytest.mark.parametrize("host", ["localhost:8423", "LOCALHOST:8423"])
+def test_localhost_allowed(client, host):
+    assert client.get("/api/health", headers={"Host": host}).status_code == 200
+
+
+def test_configured_host_allowed(settings, web_dist):
+    settings = settings.model_copy(update={"host": "0.0.0.0"})
+    app = create_app(settings, web_dist=web_dist)
+    test_client = TestClient(app, base_url="http://0.0.0.0:8423")
+    try:
+        assert test_client.get("/api/health").status_code == 200
+    finally:
+        test_client.close()
+        app.state.households.close()
+
+
+@pytest.mark.parametrize("method", MUTATING_METHODS)
+def test_mutation_without_header_refused(client, mutation_calls, method):
+    response = client.request(method, "/api/test/mutation")
+    assert not mutation_calls
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "missing_request_header"
+
+
+@pytest.mark.parametrize("value", ["yes", "01", "1 "])
+def test_mutation_wrong_header_value_refused(client, mutation_calls, value):
+    response = client.post("/api/test/mutation", headers={"X-Duckets-Request": value})
+    assert not mutation_calls
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "missing_request_header"
+
+
+@pytest.mark.parametrize("method", MUTATING_METHODS)
+def test_mutation_with_header_allowed(client, mutation_calls, method):
+    response = client.request(method, "/api/test/mutation", headers={"X-Duckets-Request": "1"})
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert mutation_calls == ["called"]
+
+
+def test_host_refusal_precedes_header_refusal(client, mutation_calls):
+    response = client.post("/api/test/mutation", headers={"Host": "evil.example"})
+    assert not mutation_calls
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "unknown_host"
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "OPTIONS"])
+def test_get_needs_no_header(app, client, method):
+    app.add_api_route("/api/test/read", lambda: {"ok": True}, methods=[method])
+    assert client.request(method, "/api/test/read").status_code == 200
+
+
+def test_built_root_serves_index(built_client):
+    response = built_client.get("/")
+    assert response.status_code == 200
+    assert response.text == "<p>app</p>"
+    assert response.headers["content-type"].startswith("text/html")
+
+
+def test_spa_fallback_serves_index(built_client):
+    index = built_client.get("/accounts/3")
+    assert index.status_code == 200
+    assert index.text == "<p>app</p>"
+    assert index.headers["content-type"].startswith("text/html")
+
+    asset = built_client.get("/assets/app.js")
+    assert asset.status_code == 200
+    assert asset.text == "console.log('app');"
+    assert built_client.head("/assets/app.js").status_code == 200
+    assert built_client.head("/accounts/3").status_code == 404
+
+
+@pytest.mark.parametrize("path", ["/api", "/api/nope"])
+def test_unknown_api_path_is_json_404(built_client, path):
+    response = built_client.get(path)
+    assert response.status_code == 404
+    assert response.json() == {"error": {"code": "not_found", "message": "Not Found"}}
+
+
+def test_frontend_not_built_message(client):
+    response = client.get("/")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert response.text == "Frontend not built. Run: npm --prefix frontend run build"
+
+
+def test_value_error_shape(app, client):
+    def invalid():
+        raise ValueError("account 123456789 is closed")
+
+    app.add_api_route("/api/test/error", invalid)
+    response = client.get("/api/test/error")
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {"code": "invalid", "message": "account …6789 is closed"},
+    }
+
+
+def test_validation_error_shape(app, client):
+    def typed(limit: int):
+        return limit
+
+    app.add_api_route("/api/test/typed", typed)
+    response = client.get("/api/test/typed", params={"limit": "bad"})
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {"code": "invalid", "message": "The request isn't valid."},
+    }
+
+
+def test_http_exception_shape_and_headers(app, client):
+    def refused():
+        raise HTTPException(409, "Account 123456789 is closed.", headers={"Retry-After": "60"})
+
+    app.add_api_route("/api/test/refused", refused)
+    response = client.get("/api/test/refused")
+    assert response.status_code == 409
+    assert response.headers["retry-after"] == "60"
+    assert response.json() == {
+        "error": {"code": "http_409", "message": "Account …6789 is closed."},
+    }
+
+
+@pytest.mark.parametrize("path", ["/../pyproject.toml", "/%2e%2e/pyproject.toml", "/outside"])
+def test_path_traversal_refused(built_client, web_dist, path):
+    outside = web_dist.parent / "pyproject.toml"
+    outside.write_text("outside the frontend", encoding="utf-8")
+    (web_dist / "outside").symlink_to(outside)
+
+    response = built_client.get(path)
+    assert response.status_code in {200, 400, 404}
+    assert "outside the frontend" not in response.text
+
+
+def test_mask_numbers_moved():
+    from duckets import cli
+    from duckets.text import mask_numbers
+
+    assert mask_numbers("Acct 123456789") == "Acct …6789"
+    assert cli.mask_numbers is mask_numbers
+
+
+def test_no_transaction_edit_or_undo_routes(api_app):
+    paths = api_app.openapi()["paths"]
+    household_prefix = "/api/households/{household_id}"
+    retired_paths = sorted(
+        path
+        for path in paths
+        if path.startswith((f"{household_prefix}/transactions", f"{household_prefix}/imports/{{"))
+        or "import-exceptions" in path
+        or "/ignored/" in path
+        or path.endswith("/undo")
+    )
+    assert not retired_paths, "\n".join(retired_paths)

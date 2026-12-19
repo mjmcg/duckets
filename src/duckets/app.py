@@ -2,22 +2,288 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+import asyncio
+import logging
+import threading
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 
-from duckets import __version__
-from duckets.db import make_engine, migrate
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
+from starlette.exceptions import HTTPException
+from starlette.staticfiles import StaticFiles
+from starlette.types import Receive, Scope, Send
+
+from duckets import __version__, web
+from duckets.api import build_router, errors
+from duckets.api.encode import respond
+from duckets.api.security import LocalOnlyMiddleware, allowed_hosts
+from duckets.households.errors import HouseholdBusy
+from duckets.households.owner import synced_folder
+from duckets.households.registry import HouseholdRegistry
+from duckets.households.settings import read_settings
+from duckets.importers.pipeline import read_quicken_now, refresh_prices_now
+from duckets.prices.calendar import market_open
 from duckets.settings import Settings
 
+PRICE_INTERVAL_SECONDS = 900
+BACKGROUND_WAIT_SECONDS = 30
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+logger = logging.getLogger("duckets")
+
+
+@dataclass
+class _BackgroundState:
+    stop: threading.Event
+    running: asyncio.Task[object] | None = None
+
+
+async def _step(state: _BackgroundState, func, *args, **kwargs):
+    """Run one blocking step off the event loop; a failure logs its class name only."""
+    running = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+    state.running = running
+    try:
+        result = await asyncio.shield(running)
+    except asyncio.CancelledError:
+        raise
+    except HouseholdBusy:
+        state.running = None
+        raise
+    except Exception as error:
+        logger.error("Unexpected error: %s", type(error).__name__)
+        state.running = None
+        return None
+    else:
+        state.running = None
+        return result
+
+
+def _quicken_configured(household) -> bool:
+    with household.factory() as session:
+        return read_settings(session).quicken_path is not None
+
+
+async def _open_unlocked(state: _BackgroundState, households: HouseholdRegistry, household_id):
+    if state.stop.is_set():
+        return None
+    unlocked = await _step(state, households.is_unlocked, household_id)
+    if not unlocked or state.stop.is_set():
+        return None
+    return await _step(state, households.open, household_id)
+
+
+async def _read_households(
+    state: _BackgroundState,
+    settings: Settings,
+    households: HouseholdRegistry,
+    household_ids: list[str],
+) -> None:
+    for household_id in household_ids:
+        household = await _open_unlocked(state, households, household_id)
+        if household is None or state.stop.is_set():
+            if state.stop.is_set():
+                return
+            continue
+        configured = await _step(state, _quicken_configured, household)
+        if not configured or state.stop.is_set():
+            if state.stop.is_set():
+                return
+            continue
+        result = await _step(
+            state,
+            read_quicken_now,
+            household,
+            settings,
+            wait=BACKGROUND_WAIT_SECONDS,
+            stop=state.stop,
+        )
+        if result is not None:
+            logger.info(result.message)
+
+
+async def _refresh_households(
+    state: _BackgroundState,
+    settings: Settings,
+    households: HouseholdRegistry,
+    household_ids: list[str],
+) -> None:
+    for household_id in household_ids:
+        household = await _open_unlocked(state, households, household_id)
+        if state.stop.is_set():
+            return
+        if household is None:
+            continue
+        try:
+            result = await _step(
+                state,
+                refresh_prices_now,
+                household,
+                settings,
+                wait=BACKGROUND_WAIT_SECONDS,
+                stop=state.stop,
+            )
+        except HouseholdBusy:
+            logger.info("Prices: a household was busy; it's tried on the next pass.")
+            continue
+        if result is not None:
+            logger.info("Prices: %d fetched, %d failed.", result.fetched, len(result.failed))
+
+
+async def _background(
+    settings: Settings,
+    households: HouseholdRegistry,
+    state: _BackgroundState,
+) -> None:
+    household_ids = await _step(state, households.ids)
+    if household_ids is not None:
+        await _read_households(state, settings, households, household_ids)
+        if not state.stop.is_set():
+            household_ids = await _step(state, households.ids)
+            if household_ids is not None and not state.stop.is_set():
+                await _refresh_households(state, settings, households, household_ids)
+
+    while not state.stop.is_set():
+        while not state.stop.is_set():
+            await asyncio.sleep(PRICE_INTERVAL_SECONDS)
+            if market_open(datetime.now(UTC)):
+                break
+        if state.stop.is_set():
+            return
+        household_ids = await _step(state, households.ids)
+        if household_ids is not None:
+            await _refresh_households(state, settings, households, household_ids)
+
+
+async def _shutdown_background(
+    task: asyncio.Task[None],
+    state: _BackgroundState,
+    households: HouseholdRegistry,
+) -> None:
+    state.stop.set()
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception as error:
+        logger.error("Unexpected error: %s", type(error).__name__)
+
+    running = state.running
+    if running is not None:
+        try:
+            await asyncio.shield(running)
+        except Exception as error:
+            logger.error("Unexpected error: %s", type(error).__name__)
+        finally:
+            state.running = None
+    try:
+        await asyncio.to_thread(households.close)
+    except Exception as error:
+        logger.error("Unexpected error: %s", type(error).__name__)
+
+
+async def _finish_shutdown(
+    task: asyncio.Task[None],
+    state: _BackgroundState,
+    households: HouseholdRegistry,
+) -> None:
+    shutdown = asyncio.create_task(_shutdown_background(task, state, households))
+    cancellation = None
+    while not shutdown.done():
+        try:
+            await asyncio.shield(shutdown)
+        except asyncio.CancelledError as error:
+            cancellation = error
+    if cancellation is not None:
+        raise cancellation
+
+
+def _install_frontend(app: FastAPI, web_dist: Path) -> None:
+    if not (web_dist / "index.html").is_file():
+
+        @app.get("/", response_class=PlainTextResponse, include_in_schema=False)
+        def frontend_not_built() -> str:
+            return "Frontend not built. Run: npm --prefix frontend run build"
+
+        return
+
+    static = StaticFiles(directory=web_dist)
+    not_found = app.router.default
+
+    async def frontend_fallback(scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope["path"]
+        if (
+            scope["type"] != "http"
+            or scope["method"] not in {"GET", "HEAD"}
+            or path == "/api"
+            or path.startswith("/api/")
+        ):
+            await not_found(scope, receive, send)
+            return
+
+        try:
+            response = await static.get_response(static.get_path(scope), scope)
+        except HTTPException as error:
+            if error.status_code != 404 or scope["method"] != "GET":
+                raise
+            response = await static.get_response("index.html", scope)
+        await response(scope, receive, send)
+
+    # The default handler runs only after routing, including for routes added later.
+    app.router.default = frontend_fallback
+
+
+def create_app(settings: Settings | None = None, web_dist: Path | None = None) -> FastAPI:
     settings = settings or Settings()
-    app = FastAPI(title="Duckets", version=__version__)
-    app.state.settings = settings
-    app.state.engine = make_engine(settings)
-    migrate(app.state.engine)
+    households = HouseholdRegistry(settings)
+    try:
+        sync_kind = synced_folder(settings.data_dir, Path.home())
+        if sync_kind is not None:
+            logger.warning(
+                "The data folder is inside %s; Duckets may be damaged if it syncs while running.",
+                sync_kind,
+            )
 
-    @app.get("/api/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok", "version": __version__}
+        @asynccontextmanager
+        async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+            state = _BackgroundState(threading.Event())
+            task = asyncio.create_task(_background(settings, households, state))
+            try:
+                yield
+            finally:
+                await _finish_shutdown(task, state, households)
 
-    return app
+        app = FastAPI(
+            title="Duckets",
+            version=__version__,
+            lifespan=lifespan,
+            redirect_slashes=False,
+        )
+        app.state.settings = settings
+        app.state.households = households
+        app.add_middleware(LocalOnlyMiddleware, hosts=allowed_hosts(settings))
+        errors.install(app)
+        app.include_router(build_router())
+
+        @app.get("/api/health")
+        def health() -> JSONResponse:
+            return respond({"status": "ok", "version": __version__})
+
+        @app.get("/api/health/", include_in_schema=False)
+        def health_slash(request: Request) -> RedirectResponse:
+            return RedirectResponse(request.url.replace(path="/api/health"), status_code=307)
+
+        _install_frontend(
+            app,
+            web_dist if web_dist is not None else Path(web.__file__).parent / "dist",
+        )
+        return app
+    except BaseException:
+        try:
+            households.close()
+        except BaseException as error:
+            logger.error("Household registry cleanup failed: %s", type(error).__name__)
+        raise

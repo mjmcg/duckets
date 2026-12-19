@@ -1,0 +1,199 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { ReactNode } from "react";
+import { Link, MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import {
+  HouseholdLayout,
+  householdKey,
+  householdPath,
+} from "./HouseholdContext";
+
+type Household = { id: string; name: string };
+
+function householdResponse(households: Household[]) {
+  return Response.json({ households });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
+function renderLayout(path: string, page: ReactNode = <h1>Household page</h1>) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={[path]}>
+        <Routes>
+          <Route path="/h/:householdId" element={<HouseholdLayout />}>
+            <Route index element={page} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  return queryClient;
+}
+
+beforeEach(() => {
+  localStorage.clear();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+test("householdPath encodes the id and joins the path", () => {
+  expect(householdPath("a/b c")).toBe("/h/a%2Fb%20c");
+  expect(householdPath("a/b c", "/accounts")).toBe("/h/a%2Fb%20c/accounts");
+});
+
+test("householdPath refuses a path without a leading slash", () => {
+  expect(() => householdPath("a", "accounts")).toThrow();
+});
+
+test.each([
+  "/../bbbbbbbbbbbbbbbb/accounts",
+  "/./accounts",
+  "/accounts/../details",
+  "/accounts\\details",
+  "/%2e%2e/accounts",
+  "/%2E%2E/accounts",
+  "/accounts/%2fdetails",
+  "/accounts/%2Fdetails",
+  "/accounts/%5cdetails",
+  "/accounts/%5Cdetails",
+])("householdPath refuses an unsafe path segment in %s", (path) => {
+  expect(() => householdPath("aaaaaaaaaaaaaaaa", path)).toThrow();
+});
+
+test("householdPath refuses ids that encode as path segments without a name", () => {
+  for (const id of ["", ".", ".."]) {
+    expect(() => householdPath(id)).toThrow();
+  }
+});
+
+test("householdKey starts with the household and its id", () => {
+  expect(householdKey("a", "probe", 2)).toEqual(["household", "a", "probe", 2]);
+});
+
+test.each(["../x", "missing"])(
+  "unknown household id %s shows the not-found message and makes no household request",
+  async (id) => {
+    const fetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        householdResponse([{ id: "known", name: "Known" }]),
+    );
+    vi.stubGlobal("fetch", fetch);
+
+    renderLayout(householdPath(id));
+
+    expect(
+      await screen.findByRole("heading", { name: "No such household" }),
+    ).not.toBeNull();
+    expect(screen.getByRole("link", { name: "Choose a household" }).getAttribute("href")).toBe("/");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.lastCall?.[0]).toBe("/api/households");
+  },
+);
+
+test("a malformed id (/h/%E0%A4%A) shows the not-found message", async () => {
+  const fetch = vi.fn(
+    async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      householdResponse([{ id: "known", name: "Known" }]),
+  );
+  vi.stubGlobal("fetch", fetch);
+
+  renderLayout("/h/%E0%A4%A");
+
+  expect(
+    await screen.findByRole("heading", { name: "No such household" }),
+  ).not.toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch.mock.lastCall?.[0]).toBe("/api/households");
+});
+
+test("a failed list shows the message and Try again refetches", async () => {
+  const user = userEvent.setup();
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json(
+        { error: { code: "household_unavailable", message: "Unavailable" } },
+        { status: 503 },
+      ),
+    )
+    .mockResolvedValueOnce(householdResponse([{ id: "known", name: "Known" }]));
+  vi.stubGlobal("fetch", fetch);
+
+  renderLayout("/h/known");
+
+  expect(
+    await screen.findByText("Duckets can't read the household list."),
+  ).not.toBeNull();
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
+  expect(fetch.mock.calls.length).toBeGreaterThanOrEqual(2);
+  expect(fetch.mock.calls.every(([path]) => path === "/api/households")).toBe(true);
+});
+
+test("the list shows a loading state until it is ready", async () => {
+  const request = deferred<Response>();
+  const fetch = vi.fn(() => request.promise);
+  vi.stubGlobal("fetch", fetch);
+
+  renderLayout("/h/known");
+
+  expect(screen.getByText("Loading…")).not.toBeNull();
+  await act(async () => {
+    request.resolve(householdResponse([{ id: "known", name: "Known" }]));
+  });
+  expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
+});
+
+test("opening a household stores only its id", async () => {
+  const fetch = vi.fn(async () =>
+    householdResponse([{ id: "known/with-slash", name: "Do not store this name" }]),
+  );
+  vi.stubGlobal("fetch", fetch);
+
+  renderLayout(householdPath("known/with-slash"));
+
+  expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
+  await waitFor(() =>
+    expect(localStorage.getItem("duckets.lastHousehold")).toBe("known/with-slash"),
+  );
+  expect(localStorage.length).toBe(1);
+  expect(JSON.stringify({ ...localStorage })).not.toContain("Do not store this name");
+});
+
+test("a failed refetch keeps a cached household list rendered", async () => {
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(householdResponse([{ id: "known", name: "Known" }]))
+    .mockResolvedValueOnce(
+      Response.json(
+        { error: { code: "household_unavailable", message: "Unavailable" } },
+        { status: 503 },
+      ),
+    );
+  vi.stubGlobal("fetch", fetch);
+  const queryClient = renderLayout("/h/known");
+
+  expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: ["households"] });
+  });
+
+  expect(screen.getByRole("heading", { name: "Household page" })).not.toBeNull();
+  expect(screen.queryByText("Duckets can't read the household list.")).toBeNull();
+});

@@ -6,13 +6,14 @@ from collections.abc import Collection
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import CheckConstraint, ForeignKey, String, UniqueConstraint, select
+from sqlalchemy import CheckConstraint, ForeignKey, String, UniqueConstraint, false, select, text
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from duckets.db.base import Base, Provenance, Timestamps
 from duckets.db.types import Money, Quantity
 
 TRACKING_MODES = ("transactions", "holdings")
+OPENING_MODES = ("full_history", "quicken_lots")
 SOURCE_KINDS = ("whole", "pre_tax", "roth", "after_tax")
 LIABILITIES = "liabilities"
 
@@ -23,9 +24,19 @@ def _in(column: str, values: tuple[str, ...]) -> str:
 
 class Household(Base):
     __tablename__ = "household"
+    __table_args__ = (CheckConstraint("id = 1", name="single_row"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
+    concentration_threshold: Mapped[Decimal] = mapped_column(
+        Quantity, default=Decimal("0.10"), server_default=text("'0.10'")
+    )
+    uid: Mapped[str] = mapped_column(String(16), default="", server_default=text("''"))
+    time_zone: Mapped[str] = mapped_column(
+        String(64), default="America/New_York", server_default=text("'America/New_York'")
+    )
+    quicken_path: Mapped[str | None] = mapped_column(String(1024))
+    finnhub_api_key: Mapped[str | None] = mapped_column(String(200))
 
 
 class Person(Base):
@@ -35,6 +46,7 @@ class Person(Base):
     household_id: Mapped[int] = mapped_column(ForeignKey("household.id"))
     name: Mapped[str] = mapped_column(String(200))
     birth_date: Mapped[date]
+    planned_retirement: Mapped[date | None]
 
 
 class Institution(Provenance, Base):
@@ -59,18 +71,28 @@ class Account(Provenance, Timestamps, Base):
     __table_args__ = (
         UniqueConstraint("source", "source_ref"),
         CheckConstraint(_in("tracking_mode", TRACKING_MODES), name="tracking_mode"),
+        CheckConstraint(_in("opening_mode", OPENING_MODES), name="opening_mode"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     institution_id: Mapped[int | None] = mapped_column(ForeignKey("institution.id"))
     employer_id: Mapped[int | None] = mapped_column(ForeignKey("employer.id"))
     name: Mapped[str] = mapped_column(String(200))
+    imported_name: Mapped[str] = mapped_column(
+        String(200), default=lambda context: context.get_current_parameters()["name"]
+    )
+    name_set_by_user: Mapped[bool] = mapped_column(default=False, server_default=false())
     account_type: Mapped[str] = mapped_column(String(32))
     cost_basis_method: Mapped[str | None] = mapped_column(String(32))
     is_closed: Mapped[bool] = mapped_column(default=False)
     is_included: Mapped[bool] = mapped_column(default=True)
     tracking_mode: Mapped[str] = mapped_column(String(16))
+    mapping_confirmed: Mapped[bool] = mapped_column(default=False, server_default=false())
+    opening_mode: Mapped[str] = mapped_column(
+        String(16), default="full_history", server_default=text("'full_history'")
+    )
     notes: Mapped[str | None]
+    access_rule: Mapped[str | None]
 
     owners: Mapped[list[AccountOwner]] = relationship(
         back_populates="account", cascade="all, delete-orphan"

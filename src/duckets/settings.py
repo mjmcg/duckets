@@ -25,6 +25,15 @@ class Settings(BaseSettings):
     data_dir: Path = Field(default_factory=lambda: Path(platformdirs.user_data_dir("duckets")))
     host: str = "127.0.0.1"
     port: int = 8423
+    prices_enabled: bool = True
+    denylist: Path = Field(
+        default_factory=lambda: Path.home() / ".config" / "duckets" / "denylist.txt"
+    )
+
+    @field_validator("denylist")
+    @classmethod
+    def _expand_home(cls, value: Path) -> Path:
+        return value.expanduser()
 
     @field_validator("data_dir")
     @classmethod
@@ -39,5 +48,9 @@ class Settings(BaseSettings):
         return value
 
     @property
-    def db_path(self) -> Path:
-        return self.data_dir / "duckets.sqlite3"
+    def households_dir(self) -> Path:
+        return self.data_dir / "households"
+
+    @property
+    def list_path(self) -> Path:
+        return self.data_dir / "households.json"

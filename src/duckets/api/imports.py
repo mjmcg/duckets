@@ -1,0 +1,188 @@
+"""Read Quicken, refresh prices, and upload holdings snapshots."""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse, Response
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+
+from duckets.api import deps
+from duckets.api.deps import get_household, get_session, get_settings, today
+from duckets.api.encode import respond
+from duckets.api.errors import error_response
+from duckets.households.registry import OpenHousehold
+from duckets.importers.pipeline import QuickenPathNotSet, read_quicken_now, refresh_prices_now
+from duckets.importers.snapshot import (
+    SnapshotRefused,
+    commit_snapshot,
+    parse_snapshot,
+    preview_snapshot,
+    template_csv,
+)
+from duckets.models.portfolio import ImportRun
+from duckets.prices.service import price_status
+from duckets.settings import Settings
+from duckets.text import mask_numbers
+
+router = APIRouter()
+DbSession = Annotated[Session, Depends(get_session)]
+AppSettings = Annotated[Settings, Depends(get_settings)]
+OpenedHousehold = Annotated[OpenHousehold, Depends(get_household)]
+_SNAPSHOT_LIMIT = 1_048_576
+
+
+@router.post("/imports/quicken")
+def read_quicken(household: OpenedHousehold, settings: AppSettings) -> JSONResponse:
+    try:
+        result = read_quicken_now(household, settings)
+    except QuickenPathNotSet:
+        return error_response(409, "no_quicken_path", "No Quicken file is set.")
+    return respond(
+        {
+            "ok": result.ok,
+            "message": mask_numbers(result.message),
+            "differences": result.differences,
+            "import_run_id": result.import_run_id,
+        }
+    )
+
+
+@router.post("/prices/refresh")
+def refresh_prices(household: OpenedHousehold, settings: AppSettings) -> JSONResponse:
+    result = refresh_prices_now(household, settings, wait=deps.WRITE_WAIT_SECONDS)
+    return respond(
+        {
+            "fetched": result.fetched,
+            "failed": len(result.failed),
+            "skipped_disabled": result.skipped_disabled,
+        }
+    )
+
+
+@router.get("/prices/status")
+def get_price_status(session: DbSession, settings: AppSettings) -> JSONResponse:
+    return respond(price_status(session, today(session), enabled=settings.prices_enabled))
+
+
+def _snapshot_response(session: Session, body: bytearray, commit: bool) -> JSONResponse:
+    try:
+        text = body.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return error_response(422, "invalid", "The file isn't UTF-8 text.")
+    file, errors = parse_snapshot(text)
+    if errors:
+        return respond(
+            {
+                "error": {
+                    "code": "invalid_snapshot",
+                    "message": "The snapshot has problems.",
+                    "lines": [
+                        {"line": error.line, "message": mask_numbers(error.message)}
+                        for error in errors
+                    ],
+                }
+            },
+            status=422,
+        )
+    try:
+        if commit:
+            run = commit_snapshot(session, file, file_label="Uploaded snapshot")
+            session.commit()
+            return respond({"import_run_id": run.id, "added": run.added, "changed": run.changed})
+        preview = preview_snapshot(session, file)
+    except SnapshotRefused as error:
+        return error_response(409, "snapshot_refused", mask_numbers(str(error)))
+    return respond(
+        {
+            "accounts": [
+                {"name": mask_numbers(name), "state": state} for name, state in preview.accounts
+            ],
+            "added": preview.added,
+            "changed": preview.changed,
+        }
+    )
+
+
+@router.post("/imports/snapshot")
+async def upload_snapshot(
+    request: Request, session: DbSession, commit: bool = False
+) -> JSONResponse:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > _SNAPSHOT_LIMIT:
+            return error_response(413, "too_large", "The file is larger than 1 MB.")
+        body.extend(chunk)
+    return await run_in_threadpool(_snapshot_response, session, body, commit)
+
+
+@router.get("/imports")
+def list_imports(session: DbSession) -> JSONResponse:
+    import json
+
+    def reject_json_constant(_value: str) -> object:
+        raise ValueError("invalid JSON constant")
+
+    def quicken_summary(run: ImportRun) -> dict[str, list[str] | int]:
+        defaults: dict[str, list[str] | int] = {
+            "warnings": [],
+            "lots_skipped": 0,
+            "lot_assignments_dropped": 0,
+        }
+        if run.source != "quicken" or run.status != "ok" or run.summary is None:
+            return defaults
+        try:
+            summary = json.loads(run.summary, parse_constant=reject_json_constant)
+        except (TypeError, ValueError, RecursionError):
+            return defaults
+        if not isinstance(summary, dict):
+            return defaults
+
+        warnings = summary.get("warnings")
+        if isinstance(warnings, list):
+            for warning in warnings:
+                if not isinstance(warning, str):
+                    continue
+                try:
+                    warning.encode("utf-8")
+                except UnicodeEncodeError:
+                    continue
+                defaults["warnings"].append(warning)
+        lots = summary.get("lots")
+        if isinstance(lots, dict):
+            skipped = lots.get("skipped")
+            if type(skipped) is int and skipped >= 0:
+                defaults["lots_skipped"] = skipped
+        dropped = summary.get("lot_assignments_dropped")
+        if type(dropped) is int and dropped >= 0:
+            defaults["lot_assignments_dropped"] = dropped
+        return defaults
+
+    runs = session.scalars(select(ImportRun).order_by(ImportRun.id.desc()).limit(50))
+    return respond(
+        {
+            "imports": [
+                {
+                    "id": run.id,
+                    "source": run.source,
+                    "started_at": run.started_at,
+                    "finished_at": run.finished_at,
+                    "file_label": mask_numbers(run.file_label)
+                    if run.file_label is not None
+                    else None,
+                    "added": run.added,
+                    "changed": run.changed,
+                    "removed": run.removed,
+                    "status": run.status,
+                    **quicken_summary(run),
+                }
+                for run in runs
+            ]
+        }
+    )
+
+
+@router.get("/snapshot-template")
+def snapshot_template() -> Response:
+    return Response(template_csv(), media_type="text/csv")

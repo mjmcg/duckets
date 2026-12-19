@@ -10,7 +10,9 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     String,
+    Text,
     UniqueConstraint,
+    false,
     func,
     literal_column,
 )
@@ -24,8 +26,10 @@ SECURITY_TYPES = ("stock", "etf", "mutual_fund", "bond", "cash", "collective_fun
 ACTIVITY_TYPES = (
     "buy", "sell", "dividend", "reinvest", "interest", "deposit", "withdrawal", "transfer_in",
     "transfer_out", "split", "fee", "tax", "add_shares", "remove_shares", "other",
+    "return_of_capital", "capital_gain", "short_sell", "buy_to_cover",
 )  # fmt: skip
 LOT_ORIGINS = ("quicken", "snapshot", "engine")
+TAG_ORIGINS = ("quicken", "duckets")
 IMPORT_STATUSES = ("running", "ok", "failed")
 
 
@@ -38,7 +42,13 @@ class Security(Provenance, Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     symbol: Mapped[str | None] = mapped_column(String(32))
+    quote_symbol: Mapped[str | None] = mapped_column(String(32))
+    cusip: Mapped[str | None] = mapped_column(String(12))
     name: Mapped[str] = mapped_column(String(200))
+    imported_name: Mapped[str] = mapped_column(
+        String(200), default=lambda context: context.get_current_parameters()["name"]
+    )
+    name_set_by_user: Mapped[bool] = mapped_column(default=False, server_default=false())
     security_type: Mapped[str] = mapped_column(String(16))
     currency: Mapped[str] = mapped_column(String(3), default="USD")
 
@@ -52,6 +62,7 @@ class Price(Base):
     date: Mapped[date]
     close: Mapped[Decimal] = mapped_column(Money)
     provider: Mapped[str] = mapped_column(String(32))
+    fetched_at: Mapped[datetime | None] = mapped_column(UtcDateTime)
 
 
 class Activity(Provenance, Timestamps, Base):
@@ -65,12 +76,75 @@ class Activity(Provenance, Timestamps, Base):
     account_id: Mapped[int] = mapped_column(ForeignKey("account.id"))
     security_id: Mapped[int | None] = mapped_column(ForeignKey("security.id"))
     date: Mapped[date]
-    activity_type: Mapped[str] = mapped_column(String(16))
+    activity_type: Mapped[str] = mapped_column(String(24))
+    subtype: Mapped[str | None] = mapped_column(String(24))
     quantity: Mapped[Decimal | None] = mapped_column(Quantity)
+    unit_price: Mapped[Decimal | None] = mapped_column(Money)
     amount: Mapped[Decimal | None] = mapped_column(Money)
     fee: Mapped[Decimal | None] = mapped_column(Money)
     transfer_pair_id: Mapped[int | None] = mapped_column(ForeignKey("activity.id"))
     memo: Mapped[str | None]
+    payee: Mapped[str | None] = mapped_column(Text)
+    is_placeholder: Mapped[bool] = mapped_column(default=False, server_default=false())
+    acquired: Mapped[date | None]
+
+
+class Category(Provenance, Base):
+    __tablename__ = "category"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("category.id"))
+
+
+class ActivityLine(Base):
+    __tablename__ = "activity_line"
+    __table_args__ = (UniqueConstraint("activity_id", "sequence"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    activity_id: Mapped[int] = mapped_column(ForeignKey("activity.id"))
+    sequence: Mapped[int]
+    category_id: Mapped[int | None] = mapped_column(ForeignKey("category.id"))
+    amount: Mapped[Decimal | None] = mapped_column(Money)
+    is_transfer: Mapped[bool]
+
+
+class Tag(Base):
+    __tablename__ = "tag"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100, collation="NOCASE"), unique=True)
+
+
+class ActivityTag(Base):
+    __tablename__ = "activity_tag"
+    __table_args__ = (CheckConstraint(_in("origin", TAG_ORIGINS), name="origin"),)
+
+    activity_id: Mapped[int] = mapped_column(ForeignKey("activity.id"), primary_key=True)
+    tag_id: Mapped[int] = mapped_column(ForeignKey("tag.id"), primary_key=True)
+    origin: Mapped[str] = mapped_column(String(16), primary_key=True)
+
+
+class LotAssignment(Base):
+    """The quantity sold by an activity from a purchase activity's lot."""
+
+    __tablename__ = "lot_assignment"
+    __table_args__ = (UniqueConstraint("activity_id", "lot_activity_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    activity_id: Mapped[int] = mapped_column(ForeignKey("activity.id"))
+    lot_activity_id: Mapped[int] = mapped_column(ForeignKey("activity.id"))
+    quantity: Mapped[Decimal] = mapped_column(Quantity)
+
+
+class PositionMethod(Base):
+    """A holding's cost-basis method, overriding the account's."""
+
+    __tablename__ = "position_method"
+
+    account_id: Mapped[int] = mapped_column(ForeignKey("account.id"), primary_key=True)
+    security_id: Mapped[int] = mapped_column(ForeignKey("security.id"), primary_key=True)
+    method: Mapped[str] = mapped_column(String(24))
 
 
 class Lot(Provenance, Base):

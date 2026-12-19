@@ -3,12 +3,305 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import ipaddress
+import re
 import sys
+import warnings
+from pathlib import Path
 
+from pydantic import ValidationError
+from sqlalchemy import select
+
+from duckets.households.errors import (
+    HouseholdNameTaken,
+    HouseholdUnavailable,
+    UnknownHousehold,
+)
+from duckets.households.owner import DataFolderBusy
+from duckets.households.registry import HouseholdRegistry, OpenHousehold
+from duckets.households.settings import read_settings, set_finnhub_api_key, set_quicken_path
+from duckets.households.store import HouseholdListError, valid_id
+from duckets.models.household import OPENING_MODES
 from duckets.settings import Settings
+from duckets.text import _LONG_NUMBER as _LONG_NUMBER
+from duckets.text import mask_numbers
 
 NETWORK_REFUSED = "Serving on the network needs a password, which isn't available yet."
+DATA_FOLDER_BUSY = "Duckets is already running on this data folder. Stop it, then try again."
+HOUSEHOLD_NEEDED = "Name a household with --household (see: duckets households)."
+NO_HOUSEHOLD = "No such household."
+HOUSEHOLD_UNAVAILABLE = "This household can't be opened."
+HOUSEHOLD_LIST_UNREADABLE = "The household list can't be read."
+HOUSEHOLD_CREATE_FAILED = "The household couldn't be created."
+_MAX_ACCOUNT_ID = 2**63 - 1
+_ARGUMENT_HEAD = re.compile(r"argument (?:-{1,2})?[A-Za-z][\w-]*(?=: )")
+_KNOWN_USAGE_MESSAGE = re.compile(
+    r"argument (?:-{1,2})?[A-Za-z][\w-]*: expected (?:one argument|2 arguments)"
+    r"|the following arguments are required: [A-Za-z][\w-]*(?:, [A-Za-z-][\w-]*)*"
+)
+
+
+def _read_quicken(args, settings, household) -> int:
+    from duckets.importers import pipeline
+
+    bundle = Path(args.file).expanduser() if args.file is not None else None
+    if bundle is None:
+        with household.factory() as session:
+            if read_settings(session).quicken_path is None:
+                print("No Quicken file is set. Use --file.", file=sys.stderr)
+                return 2
+    result = pipeline.read_quicken_now(household, settings, bundle=bundle)
+    for line in pipeline.summary_lines(household, result):
+        print(line)
+    return 0 if result.ok else 1
+
+
+def _import_snapshot(args, settings, factory) -> int:
+    from duckets.importers.snapshot import (
+        SnapshotRefused,
+        commit_snapshot,
+        parse_snapshot,
+        preview_snapshot,
+    )
+
+    file, errors = parse_snapshot(Path(args.file).read_text(encoding="utf-8-sig"))
+    if errors:
+        print(f"{len(errors)} problems:")
+        for error in errors:
+            print(f"line {error.line}: {error.message}")
+        return 1
+    with factory() as session:
+        try:
+            if not args.commit:
+                preview = preview_snapshot(session, file)
+                for name, state in preview.accounts:
+                    print(f"  {mask_numbers(name)} ({state})")
+                print(f"{preview.added} holdings added, {preview.changed} changed.")
+                print("Nothing was saved. Run again with --commit to save.")
+                return 0
+            run = commit_snapshot(session, file, file_label=Path(args.file).name)
+            session.commit()
+        except SnapshotRefused as refused:
+            print(mask_numbers(str(refused)), file=sys.stderr)
+            return 1
+    print(f"Saved: {run.added} holdings added, {run.changed} changed.")
+    return 0
+
+
+def _refresh_prices(settings, household) -> int:
+    from duckets.importers import pipeline
+
+    if not settings.prices_enabled:
+        print("Prices are turned off (DUCKETS_PRICES_ENABLED=false).")
+        return 0
+    result = pipeline.refresh_prices_now(household, settings)
+    print(f"Prices: {result.fetched} fetched, {len(result.failed)} failed.")
+    return 0
+
+
+def _accounts(args, factory) -> int:
+    from duckets.models.household import Account
+
+    with factory() as session:
+        if args.opening_mode is not None:
+            account = session.get(Account, args.opening_mode[0])
+            if account is None:
+                print(f"No account with id {args.opening_mode[0]}.", file=sys.stderr)
+                return 1
+            mode = args.opening_mode[1]
+            if mode == "quicken_lots" and account.tracking_mode == "holdings":
+                print(
+                    "An account tracked by holdings can't open from Quicken's lots.",
+                    file=sys.stderr,
+                )
+                return 1
+            account.opening_mode = mode
+            session.commit()
+            print(f"Account {account.id}: opening mode {mode}.")
+            return 0
+        pending = session.scalars(
+            select(Account).where(Account.mapping_confirmed.is_(False)).order_by(Account.id)
+        ).all()
+        for account in pending:
+            state = "included" if account.is_included else "excluded"
+            print(
+                f"{account.id}  {mask_numbers(account.name)} · {account.account_type} · "
+                f"{account.tracking_mode} · {account.opening_mode} · {state}"
+            )
+        if args.confirm_all:
+            for account in pending:
+                account.mapping_confirmed = True
+            session.commit()
+            print(f"Confirmed {len(pending)} accounts.")
+        else:
+            print(f"{len(pending)} accounts to confirm.")
+    return 0
+
+
+def _open_household(registry: HouseholdRegistry, requested: str | None) -> OpenHousehold | None:
+    household_ids = registry.ids()
+    if requested is None:
+        if len(household_ids) != 1:
+            print(HOUSEHOLD_NEEDED, file=sys.stderr)
+            return None
+        requested = household_ids[0]
+    if not valid_id(requested) or requested not in household_ids:
+        print(NO_HOUSEHOLD, file=sys.stderr)
+        return None
+    return registry.open(requested)
+
+
+def _listed_id(registry: HouseholdRegistry, requested: str) -> str | None:
+    if not valid_id(requested) or requested not in registry.ids():
+        print(NO_HOUSEHOLD, file=sys.stderr)
+        return None
+    return requested
+
+
+def _run_command(args, settings: Settings) -> int:
+    registry = HouseholdRegistry(settings)
+    try:
+        if args.command == "refresh-prices" and not settings.prices_enabled:
+            print("Prices are turned off (DUCKETS_PRICES_ENABLED=false).")
+            return 0
+        household = _open_household(registry, args.household)
+        if household is None:
+            return 2
+        if args.command == "read-quicken":
+            return _read_quicken(args, settings, household)
+        if args.command == "import-snapshot":
+            return _import_snapshot(args, settings, household.factory)
+        if args.command == "refresh-prices":
+            return _refresh_prices(settings, household)
+        return _accounts(args, household.factory)
+    finally:
+        registry.close()
+
+
+def _list_households(settings: Settings) -> int:
+    registry = HouseholdRegistry(settings, read_only=True)
+    try:
+        households = registry.households()
+        if not households:
+            print("No households yet. Create one with: duckets households create NAME")
+            return 0
+        for entry in households:
+            print(f"{entry.id}  {mask_numbers(entry.name)}")
+        return 0
+    finally:
+        registry.close()
+
+
+def _create_household(args, registry: HouseholdRegistry) -> int:
+    try:
+        household_id = registry.create(args.name)
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    except HouseholdNameTaken as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    except HouseholdUnavailable:
+        print(HOUSEHOLD_CREATE_FAILED, file=sys.stderr)
+        return 1
+    print(household_id)
+    return 0
+
+
+def _remove_household(args, registry: HouseholdRegistry) -> int:
+    household_id = _listed_id(registry, args.household_id)
+    if household_id is None:
+        return 2
+    if not args.yes:
+        print(
+            "This removes the household from the list. Its file is kept, but Duckets can't "
+            "add it back until restore arrives (Plan 8). Run again with --yes.",
+            file=sys.stderr,
+        )
+        return 2
+    registry.remove(household_id)
+    print("Removed from the list; the file is kept.")
+    return 0
+
+
+def _read_price_key() -> str | None:
+    if sys.stdin.isatty():
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            value = getpass.getpass("Price key: ")
+    else:
+        value = sys.stdin.readline()
+    value = value.strip()
+    return value or None
+
+
+def _set_household(args, registry: HouseholdRegistry) -> int:
+    household_id = _listed_id(registry, args.household_id)
+    if household_id is None:
+        return 2
+    price_key = None
+    if args.price_key_stdin:
+        try:
+            price_key = _read_price_key()
+        except getpass.GetPassWarning:
+            print(
+                "The key can't be typed here without showing it. Pipe it in instead.",
+                file=sys.stderr,
+            )
+            return 2
+        if price_key is None:
+            print("No key on standard input.", file=sys.stderr)
+            return 2
+
+    household = registry.open(household_id)
+    output = []
+    with household.writing(), household.factory() as session:
+        try:
+            if args.time_zone is not None:
+                from duckets.importers.pipeline import change_time_zone
+
+                if change_time_zone(session, args.time_zone):
+                    output.append("Time zone set.")
+                else:
+                    output.append(
+                        "Time zone set. The numbers couldn't be recalculated; "
+                        "they will be on the next Quicken read."
+                    )
+            if args.quicken_file is not None:
+                try:
+                    set_quicken_path(session, Path(args.quicken_file))
+                except RuntimeError:
+                    print("The Quicken file path can't be used.", file=sys.stderr)
+                    return 2
+                output.append("Quicken file set.")
+            elif args.no_quicken_file:
+                set_quicken_path(session, None)
+                output.append("Quicken file cleared.")
+            if args.price_key_stdin:
+                set_finnhub_api_key(session, price_key)
+                output.append("Price key set.")
+            elif args.no_price_key:
+                set_finnhub_api_key(session, None)
+                output.append("Price key cleared.")
+            session.commit()
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+    print("\n".join(output))
+    return 0
+
+
+def _write_households(args, settings: Settings) -> int:
+    registry = HouseholdRegistry(settings)
+    try:
+        if args.household_command == "create":
+            return _create_household(args, registry)
+        if args.household_command == "remove":
+            return _remove_household(args, registry)
+        return _set_household(args, registry)
+    finally:
+        registry.close()
 
 
 def _is_loopback(host: str) -> bool:
@@ -20,27 +313,164 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="duckets")
-    sub = parser.add_subparsers(dest="command", required=True)
-    serve = sub.add_parser("serve", help="run the Duckets web app")
-    serve.add_argument("--host")
-    serve.add_argument("--port", type=int)
-    args = parser.parse_args(argv)
+def _usage_error(parser: argparse.ArgumentParser, message: str) -> None:
+    parser.print_usage(sys.stderr)
+    parser.exit(2, f"{parser.prog}: error: {message}\n")
 
-    if args.command == "serve":
-        overrides = {k: v for k, v in (("host", args.host), ("port", args.port)) if v is not None}
+
+class _Parser(argparse.ArgumentParser):
+    """argparse echoes the offending argument; a path or name in it must not reach the terminal."""
+
+    def error(self, message: str):
+        # Only whole messages of a known shape are kept; a suffix or prefix match could be
+        # user text (a crafted file name), so everything else becomes fixed wording.
+        if message.startswith("unrecognized arguments"):
+            safe = "unrecognized arguments"
+        elif _KNOWN_USAGE_MESSAGE.fullmatch(message):
+            safe = message
+        elif head := _ARGUMENT_HEAD.match(message):
+            safe = f"{head.group()}: invalid value"
+        else:
+            safe = "invalid arguments"
+        _usage_error(self, safe)
+
+
+class _OpeningMode(argparse.Action):
+    """`--opening-mode ID MODE`: two unlike values, so argparse's own choices can't check both."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        account_id, mode = values
+        if mode not in OPENING_MODES:
+            _usage_error(
+                parser,
+                f"argument --opening-mode: invalid MODE (choose from {', '.join(OPENING_MODES)})",
+            )
+        digits = account_id.lstrip("0") or "0"
+        if not (
+            account_id.isascii()
+            and account_id.isdecimal()
+            and len(digits) <= len(str(_MAX_ACCOUNT_ID))
+            and int(digits) <= _MAX_ACCOUNT_ID
+        ):
+            _usage_error(parser, "argument --opening-mode: ID must be a whole number")
+        setattr(namespace, self.dest, (int(digits), mode))
+
+
+def _validate_set_options(args, parser: argparse.ArgumentParser) -> None:
+    if args.command != "households" or args.household_command != "set":
+        return
+    if args.quicken_file is not None and args.no_quicken_file:
+        _usage_error(parser, "use only one of --quicken-file and --no-quicken-file")
+    if args.price_key_stdin and args.no_price_key:
+        _usage_error(parser, "use only one of --price-key-stdin and --no-price-key")
+    if (
+        args.time_zone is None
+        and args.quicken_file is None
+        and not args.no_quicken_file
+        and not args.price_key_stdin
+        and not args.no_price_key
+    ):
+        _usage_error(parser, "name at least one setting to change")
+
+
+def _serve(args) -> int:
+    overrides = {k: v for k, v in (("host", args.host), ("port", args.port)) if v is not None}
+    try:
         settings = Settings(**overrides)
-        if not _is_loopback(settings.host):
-            print(NETWORK_REFUSED, file=sys.stderr)
-            return 2
+    except ValidationError:
+        print("The settings are invalid; check the DUCKETS_ variables.", file=sys.stderr)
+        return 2
+    if not _is_loopback(settings.host):
+        print(NETWORK_REFUSED, file=sys.stderr)
+        return 2
+    try:
         import uvicorn
 
         from duckets.app import create_app
 
-        uvicorn.run(create_app(settings), host=settings.host, port=settings.port)
-        return 0
-    return 2
+        app = create_app(settings)
+    except DataFolderBusy:
+        print(DATA_FOLDER_BUSY, file=sys.stderr)
+        return 2
+    except HouseholdUnavailable:
+        print("The data folder can't be used.", file=sys.stderr)
+        return 2
+    except OSError as error:
+        print(f"The data folder can't be used ({error.strerror}).", file=sys.stderr)
+        return 2
+    uvicorn.run(app, host=settings.host, port=settings.port)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _Parser(prog="duckets", allow_abbrev=False)
+    sub = parser.add_subparsers(dest="command", required=True)
+    serve = sub.add_parser("serve", help="run the Duckets web app", allow_abbrev=False)
+    serve.add_argument("--host")
+    serve.add_argument("--port", type=int)
+    read = sub.add_parser(
+        "read-quicken", help="read the Quicken file and reconcile", allow_abbrev=False
+    )
+    read.add_argument("--household")
+    read.add_argument("--file")
+    snapshot = sub.add_parser(
+        "import-snapshot",
+        help="preview or save a holdings snapshot CSV",
+        allow_abbrev=False,
+    )
+    snapshot.add_argument("--household")
+    snapshot.add_argument("file")
+    snapshot.add_argument("--commit", action="store_true")
+    refresh = sub.add_parser("refresh-prices", help="fetch current prices", allow_abbrev=False)
+    refresh.add_argument("--household")
+    accounts = sub.add_parser(
+        "accounts", help="review accounts that need confirming", allow_abbrev=False
+    )
+    accounts.add_argument("--household")
+    accounts.add_argument("--confirm-all", action="store_true")
+    accounts.add_argument("--opening-mode", nargs=2, metavar=("ID", "MODE"), action=_OpeningMode)
+
+    households = sub.add_parser("households", help="list and manage households", allow_abbrev=False)
+    household_sub = households.add_subparsers(dest="household_command")
+    household_create = household_sub.add_parser("create", allow_abbrev=False)
+    household_create.add_argument("name")
+    household_remove = household_sub.add_parser("remove", allow_abbrev=False)
+    household_remove.add_argument("household_id")
+    household_remove.add_argument("--yes", action="store_true")
+    household_set = household_sub.add_parser("set", allow_abbrev=False)
+    household_set.add_argument("household_id")
+    household_set.add_argument("--time-zone")
+    household_set.add_argument("--quicken-file")
+    household_set.add_argument("--no-quicken-file", action="store_true")
+    household_set.add_argument("--price-key-stdin", action="store_true")
+    household_set.add_argument("--no-price-key", action="store_true")
+    args = parser.parse_args(argv)
+    _validate_set_options(args, household_set)
+
+    if args.command == "serve":
+        return _serve(args)
+    try:
+        settings = Settings()
+        if args.command == "households":
+            if args.household_command is None:
+                return _list_households(settings)
+            return _write_households(args, settings)
+        return _run_command(args, settings)
+    except DataFolderBusy:
+        print(DATA_FOLDER_BUSY, file=sys.stderr)
+        return 2
+    except HouseholdListError:
+        print(HOUSEHOLD_LIST_UNREADABLE, file=sys.stderr)
+        return 1
+    except UnknownHousehold:
+        print(NO_HOUSEHOLD, file=sys.stderr)
+        return 2
+    except HouseholdUnavailable:
+        print(HOUSEHOLD_UNAVAILABLE, file=sys.stderr)
+        return 1
+    except Exception as error:
+        print(f"Unexpected error: {type(error).__name__}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

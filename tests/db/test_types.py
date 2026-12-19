@@ -1,8 +1,10 @@
+import warnings
 from decimal import Decimal
 
 import pytest
 from sqlalchemy.exc import StatementError
 
+from duckets.db.types import Money, Quantity
 from duckets.models import Account, AccountSource, Bucket
 
 
@@ -54,3 +56,11 @@ def test_money_rejects_float(session):
     )
     with pytest.raises((TypeError, StatementError)):
         session.flush()
+
+
+@pytest.mark.parametrize("type_", [Money, Quantity])
+def test_exact_types_are_cacheable(type_):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        # SQLAlchemy warns unless the class itself (not a base class) sets cache_ok.
+        assert type_()._static_cache_key is not None

@@ -1,6 +1,915 @@
-from duckets.cli import main
+import io
+import sys
+import warnings
+from contextlib import contextmanager
+from datetime import date
+from pathlib import Path
+
+import pytest
+from sqlalchemy import func, select
+
+from duckets.cli import main, mask_numbers
+from duckets.households.registry import HouseholdRegistry
+from duckets.households.settings import read_settings
+from duckets.importers import pipeline
+from duckets.importers.snapshot import parse_snapshot
+from duckets.models.household import Account
+from duckets.models.portfolio import HoldingSnapshot, ImportRun
+from tests.quicken.synth import (
+    SAccount,
+    SPosition,
+    SSecurity,
+    STxn,
+    SynthQuicken,
+    build_quicken,
+)
+
+FIXTURES = Path(__file__).parent / "fixtures" / "synthetic"
+
+
+@pytest.fixture
+def cli_env_empty(monkeypatch, settings):
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
+    monkeypatch.setenv("DUCKETS_PRICES_ENABLED", "false")
+    settings.denylist.write_text("", encoding="utf-8")
+    return settings
+
+
+@pytest.fixture
+def cli_env(cli_env_empty):
+    _create_household(cli_env_empty, "Existing household")
+    return cli_env_empty
+
+
+def _create_household(settings, name):
+    registry = HouseholdRegistry(settings)
+    try:
+        return registry.create(name)
+    finally:
+        registry.close()
+
+
+def _household_ids(settings):
+    registry = HouseholdRegistry(settings, read_only=True)
+    try:
+        return registry.ids()
+    finally:
+        registry.close()
+
+
+def _distinctive_bundle(tmp_path) -> Path:
+    day = date(2025, 1, 2)
+    spec = SynthQuicken(
+        accounts=(
+            SAccount(
+                "brk",
+                "Zanzibar Quokka Brokerage",
+                institution="Test Firm",
+                account_number="000000987654",
+            ),
+        ),
+        securities=(SSecurity("qk", "Quokka Holdings Fund", "qkx", 4),),
+        positions=(SPosition("pos", "brk", "qk"),),
+        transactions=(STxn("buy", "brk", 3, day, -1234.56, 7, "pos"),),
+    )
+    return build_quicken(tmp_path / "Marmoset Family", spec)
+
+
+def _two_account_bundle(tmp_path) -> Path:
+    spec = SynthQuicken(
+        accounts=(
+            SAccount("a", "Test Brokerage 000000700010", institution="Test Firm"),
+            SAccount("b", "Test Cash", institution="Test Firm"),
+        ),
+    )
+    return build_quicken(tmp_path / "bundle", spec)
+
+
+@contextmanager
+def _db_session(settings, household_id=None):
+    registry = HouseholdRegistry(settings, read_only=True)
+    household = registry.open(household_id or registry.ids()[0])
+    try:
+        with household.factory() as session:
+            yield session
+    finally:
+        household.engine.dispose()
+        registry.close()
+
+
+@contextmanager
+def _db_write_session(settings, household_id=None):
+    registry = HouseholdRegistry(settings)
+    household = registry.open(household_id or registry.ids()[0])
+    try:
+        with household.writing(), household.factory() as session:
+            yield session
+    finally:
+        registry.close()
+
+
+def _one_household_id(settings):
+    ids = _household_ids(settings)
+    assert len(ids) == 1
+    return ids[0]
+
+
+def _seed_demo_run_for_zone(settings, time_zone):
+    from duckets.dev.demo import seed_demo
+    from duckets.households.settings import household_today_in_zone, set_time_zone
+    from duckets.services.valuation import latest_engine_run
+
+    with _db_write_session(settings) as session:
+        seed_demo(session)
+        set_time_zone(session, time_zone)
+        run = latest_engine_run(session)
+        assert run is not None
+        run.as_of = household_today_in_zone(time_zone)
+        session.commit()
+        return run.id, run.as_of
+
+
+def test_households_create_list_remove(cli_env_empty, capsys):
+    assert main(["households", "create", "First 123456"]) == 0
+    first = capsys.readouterr().out.strip()
+    assert main(["households", "create", "Second"]) == 0
+    second = capsys.readouterr().out.strip()
+
+    assert main(["households"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"{first}  First …3456",
+        f"{second}  Second",
+    ]
+
+    first_file = cli_env_empty.data_dir / "households" / f"{first}.sqlite3"
+    assert main(["households", "remove", first]) == 2
+    out = capsys.readouterr()
+    assert out.err == (
+        "This removes the household from the list. Its file is kept, but Duckets can't "
+        "add it back until restore arrives (Plan 8). Run again with --yes.\n"
+    )
+    assert first_file.is_file()
+    assert _household_ids(cli_env_empty) == [first, second]
+
+    assert main(["households", "remove", first, "--yes"]) == 0
+    assert capsys.readouterr().out == "Removed from the list; the file is kept.\n"
+    assert first_file.is_file()
+    assert _household_ids(cli_env_empty) == [second]
+
+
+def test_household_option_needed_with_two(cli_env_empty, capsys):
+    first = _create_household(cli_env_empty, "First")
+    _create_household(cli_env_empty, "Second")
+
+    assert main(["accounts"]) == 2
+    assert capsys.readouterr().err == (
+        "Name a household with --household (see: duckets households).\n"
+    )
+
+    assert main(["accounts", "--household", first]) == 0
+    assert capsys.readouterr().out == "0 accounts to confirm.\n"
+
+
+def test_household_option_optional_with_one(cli_env, capsys):
+    registry = HouseholdRegistry(cli_env)
+    try:
+        household = registry.open(registry.ids()[0])
+        with household.writing(), household.factory() as session:
+            session.add(
+                Account(
+                    name="Registry account",
+                    account_type="BROKERAGE",
+                    tracking_mode="transactions",
+                    source="manual",
+                )
+            )
+            session.commit()
+    finally:
+        registry.close()
+
+    assert main(["accounts"]) == 0
+    output = capsys.readouterr().out
+    assert "Registry account" in output
+    assert output.endswith("1 accounts to confirm.\n")
+
+
+def test_household_option_write_targets_second_of_two(cli_env_empty, capsys):
+    first = _create_household(cli_env_empty, "First")
+    second = _create_household(cli_env_empty, "Second")
+    registry = HouseholdRegistry(cli_env_empty)
+    try:
+        for household_id, name in ((first, "First account"), (second, "Second account")):
+            household = registry.open(household_id)
+            with household.writing(), household.factory() as session:
+                session.add(
+                    Account(
+                        name=name,
+                        account_type="BROKERAGE",
+                        tracking_mode="transactions",
+                        source="manual",
+                    )
+                )
+                session.commit()
+    finally:
+        registry.close()
+
+    assert main(["accounts", "--household", second, "--confirm-all"]) == 0
+    assert capsys.readouterr().out.endswith("Confirmed 1 accounts.\n")
+
+    with _db_session(cli_env_empty, first) as session:
+        assert session.scalars(select(Account.mapping_confirmed)).one() is False
+    with _db_session(cli_env_empty, second) as session:
+        assert session.scalars(select(Account.mapping_confirmed)).one() is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["households", "remove", "{id}", "--yes"],
+        ["households", "set", "{id}", "--no-price-key"],
+    ],
+)
+def test_household_writes_reject_unlisted_valid_id(cli_env_empty, capsys, command):
+    household_id = _create_household(cli_env_empty, "Removed")
+    registry = HouseholdRegistry(cli_env_empty)
+    try:
+        registry.remove(household_id)
+    finally:
+        registry.close()
+
+    argv = [part.format(id=household_id) for part in command]
+    assert main(argv) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == "No such household.\n"
+    assert household_id not in out.out + out.err
+    assert _household_ids(cli_env_empty) == []
+
+
+@pytest.mark.parametrize("bad_id", ["../x", "ABCDEF0123456789", "0000000000000000"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["read-quicken"],
+        ["import-snapshot", "synthetic.csv"],
+        ["refresh-prices"],
+        ["accounts"],
+    ],
+)
+def test_cli_bad_household_id_fixed_message(cli_env, capsys, monkeypatch, bad_id, command):
+    monkeypatch.setenv("DUCKETS_PRICES_ENABLED", "true")
+
+    assert main([*command, "--household", bad_id]) == 2
+
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == "No such household.\n"
+    assert bad_id not in out.out + out.err
+
+
+def test_set_price_key_reads_stdin_only(cli_env, capsys, monkeypatch):
+    household_id = _one_household_id(cli_env)
+    key = "synthetic-price-key"
+
+    with pytest.raises(SystemExit) as stop:
+        main(["households", "set", household_id, "--price-key", key])
+    assert stop.value.code == 2
+    assert key not in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{key}\n"))
+    assert main(["households", "set", household_id, "--price-key-stdin"]) == 0
+    assert capsys.readouterr().out == "Price key set.\n"
+    with _db_session(cli_env) as session:
+        assert read_settings(session).finnhub_api_key == key
+
+    assert main(["households", "set", household_id, "--no-price-key"]) == 0
+    assert capsys.readouterr().out == "Price key cleared.\n"
+    with _db_session(cli_env) as session:
+        assert read_settings(session).finnhub_api_key is None
+
+
+def test_set_price_key_refuses_empty_stdin(cli_env, capsys, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\n"))
+
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                _one_household_id(cli_env),
+                "--price-key-stdin",
+            ]
+        )
+        == 2
+    )
+    assert capsys.readouterr().err == "No key on standard input.\n"
+    with _db_session(cli_env) as session:
+        assert read_settings(session).finnhub_api_key is None
+
+
+def test_set_price_key_fails_closed_when_tty_input_cannot_be_hidden(cli_env, capsys, monkeypatch):
+    from getpass import GetPassWarning
+
+    class TtyInput(io.StringIO):
+        def isatty(self):
+            return True
+
+    key = "synthetic-private-key"
+
+    def warn_then_echo(_prompt):
+        warnings.warn("terminal echo could not be disabled", GetPassWarning, stacklevel=2)
+        return key
+
+    monkeypatch.setattr(sys, "stdin", TtyInput())
+    monkeypatch.setattr("duckets.cli.getpass.getpass", warn_then_echo)
+
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                _one_household_id(cli_env),
+                "--time-zone",
+                "UTC",
+                "--price-key-stdin",
+            ]
+        )
+        == 2
+    )
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == "The key can't be typed here without showing it. Pipe it in instead.\n"
+    assert key not in out.out + out.err
+    with _db_session(cli_env) as session:
+        stored = read_settings(session)
+        assert stored.time_zone == "America/New_York"
+        assert stored.finnhub_api_key is None
+
+
+def test_set_quicken_file_never_echoed(cli_env, tmp_path, capsys):
+    path = tmp_path / "Marmoset Family" / "Private.quicken"
+    household_id = _one_household_id(cli_env)
+
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                household_id,
+                "--quicken-file",
+                str(path),
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr()
+    assert out.out == "Quicken file set.\n"
+    assert str(path) not in out.out + out.err
+    assert "Marmoset" not in out.out + out.err
+    with _db_session(cli_env) as session:
+        assert read_settings(session).quicken_path == path
+
+    assert main(["households", "set", household_id, "--no-quicken-file"]) == 0
+    assert capsys.readouterr().out == "Quicken file cleared.\n"
+    with _db_session(cli_env) as session:
+        assert read_settings(session).quicken_path is None
+
+
+def test_set_quicken_file_expanduser_failure_is_fixed(cli_env, capsys):
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                _one_household_id(cli_env),
+                "--quicken-file",
+                "~nosuchuser/Private.quicken",
+            ]
+        )
+        == 2
+    )
+    assert capsys.readouterr().err == "The Quicken file path can't be used.\n"
+    with _db_session(cli_env) as session:
+        assert read_settings(session).quicken_path is None
+
+
+def test_set_time_zone_bad_value_saves_nothing(cli_env, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("synthetic-key\n"))
+    path = tmp_path / "Private.quicken"
+
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                _one_household_id(cli_env),
+                "--time-zone",
+                "Mars/Base",
+                "--quicken-file",
+                str(path),
+                "--price-key-stdin",
+            ]
+        )
+        == 2
+    )
+    out = capsys.readouterr()
+    assert out.err == "unknown time zone\n"
+    assert str(path) not in out.out + out.err
+    assert "synthetic-key" not in out.out + out.err
+    with _db_session(cli_env) as session:
+        stored = read_settings(session)
+        assert stored.time_zone == "America/New_York"
+        assert stored.quicken_path is None
+        assert stored.finnhub_api_key is None
+
+
+def test_set_time_zone_reruns_engine_across_dates(cli_env, capsys):
+    from duckets.households.settings import household_today_in_zone
+    from duckets.models.results import EngineRun
+    from duckets.services.valuation import latest_engine_run
+
+    old_zone = "Etc/GMT+12"
+    new_zone = "Etc/GMT-14"
+    old_id, old_today = _seed_demo_run_for_zone(cli_env, old_zone)
+    assert old_today != household_today_in_zone(new_zone)
+
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                _one_household_id(cli_env),
+                "--time-zone",
+                new_zone,
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().out == "Time zone set.\n"
+
+    with _db_session(cli_env) as session:
+        runs = session.scalars(select(EngineRun).order_by(EngineRun.id)).all()
+        current = latest_engine_run(session)
+        assert len(runs) == 2
+        assert current is not None
+        assert current.id != old_id
+        assert current.as_of == household_today_in_zone(new_zone)
+
+
+def test_set_time_zone_reports_failed_rerun_and_keeps_its_summary_safe(
+    cli_env, capsys, monkeypatch
+):
+    from duckets.engine.errors import EngineError
+    from duckets.models.results import EngineRun
+    from duckets.portfolio import runner
+    from duckets.services.valuation import latest_engine_run
+
+    old_zone = "Etc/GMT+12"
+    new_zone = "Etc/GMT-14"
+    old_id, _ = _seed_demo_run_for_zone(cli_env, old_zone)
+    private = "Zanzibar 987654 /Users/marmoset/Family.quicken"
+
+    def fail(_facts):
+        raise EngineError(private)
+
+    monkeypatch.setattr(runner.engine, "run", fail)
+
+    assert (
+        main(
+            [
+                "households",
+                "set",
+                _one_household_id(cli_env),
+                "--time-zone",
+                new_zone,
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr()
+    assert out.out == (
+        "Time zone set. The numbers couldn't be recalculated; they will be on the next "
+        "Quicken read.\n"
+    )
+    assert private not in out.out + out.err
+
+    with _db_session(cli_env) as session:
+        runs = session.scalars(select(EngineRun).order_by(EngineRun.id)).all()
+        assert read_settings(session).time_zone == new_zone
+        assert latest_engine_run(session).id == old_id
+        assert runs[-1].status == "failed"
+        assert runs[-1].summary == '{"error": "EngineError"}'
+        assert all(fragment not in runs[-1].summary for fragment in ("Zanzibar", "987654"))
+
+
+def test_household_set_rejects_missing_and_conflicting_options(cli_env, capsys):
+    household_id = _one_household_id(cli_env)
+
+    with pytest.raises(SystemExit) as stop:
+        main(["households", "set", household_id])
+    assert stop.value.code == 2
+    assert capsys.readouterr().err.endswith("error: name at least one setting to change\n")
+
+    with pytest.raises(SystemExit) as stop:
+        main(
+            [
+                "households",
+                "set",
+                household_id,
+                "--quicken-file",
+                "synthetic",
+                "--no-quicken-file",
+            ]
+        )
+    assert stop.value.code == 2
+    assert capsys.readouterr().err.endswith(
+        "error: use only one of --quicken-file and --no-quicken-file\n"
+    )
+
+
+def test_commands_refuse_while_served(cli_env, capsys):
+    from duckets.dev.demo import _main as demo_main
+
+    registry = HouseholdRegistry(cli_env)
+    try:
+        household_id = registry.ids()[0]
+        commands = [
+            ["read-quicken", "--household", household_id],
+            ["import-snapshot", "synthetic.csv", "--household", household_id],
+            ["refresh-prices"],
+            ["accounts", "--household", household_id],
+            ["households", "create", "Private household"],
+            ["households", "remove", household_id, "--yes"],
+            ["households", "set", household_id, "--no-price-key"],
+            ["serve"],
+        ]
+        for argv in commands:
+            assert main(argv) == 2
+            out = capsys.readouterr()
+            assert out.out == ""
+            assert out.err == (
+                "Duckets is already running on this data folder. Stop it, then try again.\n"
+            )
+
+        assert demo_main() == 2
+        assert capsys.readouterr().err == (
+            "Duckets is already running on this data folder. Stop it, then try again.\n"
+        )
+
+        assert main(["households"]) == 0
+        assert capsys.readouterr().out == f"{household_id}  Existing household\n"
+    finally:
+        registry.close()
+
+
+def test_serve_on_an_owned_folder_prints_a_message(cli_env, capsys):
+    registry = HouseholdRegistry(cli_env)
+    try:
+        assert main(["serve"]) == 2
+    finally:
+        registry.close()
+
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == ("Duckets is already running on this data folder. Stop it, then try again.\n")
+    assert "Traceback" not in out.err
+
+
+def test_serve_invalid_settings_print_a_fixed_message(cli_env, monkeypatch, capsys):
+    monkeypatch.setenv("DUCKETS_PORT", "not-a-port")
+
+    assert main(["serve"]) == 2
+    assert capsys.readouterr().err == ("The settings are invalid; check the DUCKETS_ variables.\n")
+
+
+def test_cli_refuses_abbreviated_new_options(cli_env, capsys):
+    household_id = _one_household_id(cli_env)
+    assert main(["accounts", "--household", household_id]) == 0
+    assert capsys.readouterr().out == "0 accounts to confirm.\n"
+
+    with pytest.raises(SystemExit) as stop:
+        main(["accounts", "--house", household_id])
+
+    assert stop.value.code == 2
+    assert capsys.readouterr().err.endswith("error: unrecognized arguments\n")
 
 
 def test_serve_refuses_network_bind(capsys):
     assert main(["serve", "--host", "0.0.0.0"]) == 2
     assert "needs a password" in capsys.readouterr().err
+
+
+def test_cli_read_quicken_prints_counts_only(cli_env, tmp_path, capsys):
+    bundle = _distinctive_bundle(tmp_path)
+
+    code = main(["read-quicken", "--file", str(bundle)])
+
+    out = capsys.readouterr()
+    assert code == 0
+    assert out.out.splitlines()[0].startswith("Read Quicken:")
+    shown = (out.out + out.err).lower()
+    for secret in ("zanzibar", "quokka", "marmoset", "987654", "1234.56", "1234", "qkx"):
+        assert secret not in shown
+    assert str(bundle).lower() not in shown
+
+
+def test_cli_read_quicken_without_a_path(cli_env, capsys):
+    assert main(["read-quicken"]) == 2
+    assert "No Quicken file is set. Use --file." in capsys.readouterr().err
+
+
+def test_cli_read_quicken_expands_home_in_file(cli_env, tmp_path, monkeypatch, capsys):
+    bundle = _distinctive_bundle(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    assert main(["read-quicken", "--file", "~/" + str(bundle.relative_to(tmp_path))]) == 0
+    assert capsys.readouterr().out.splitlines()[0].startswith("Read Quicken:")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["read-quicken", "{bundle}"],
+        ["read-quicken", "--file", "{bundle}", "{bundle}"],
+        ["read-quicken", "--bundle={bundle}"],
+        ["import-snapshot", "{bundle}", "{bundle}"],
+        ["refresh-prices", "{bundle}"],
+        ["accounts", "{bundle}"],
+        ["accounts", "--opening-mode", "1", "{bundle}"],
+        ["accounts", "--opening-mode", "{bundle}", "quicken_lots"],
+        ["accounts", "--opening-mode", "1", "Zanzibar"],
+        ["accounts", "--opening-mode", "9" * 40, "quicken_lots"],
+        ["accounts", "--opening-mode", "9223372036854775808", "quicken_lots"],
+        ["accounts", "--opening-mode", "-1", "quicken_lots"],
+        ["Zanzibar", "{bundle}"],
+    ],
+)
+def test_cli_usage_errors_never_echo_arguments(cli_env, tmp_path, capsys, argv):
+    bundle = _distinctive_bundle(tmp_path)
+    argv = [part.format(bundle=bundle) for part in argv]
+
+    with pytest.raises(SystemExit) as stop:
+        main(argv)
+
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert "usage:" in err
+    assert "Traceback" not in err
+    for private in (str(bundle), bundle.name, "Marmoset", "Zanzibar", "9" * 20):
+        assert private not in err
+
+
+def test_cli_opening_mode_validates_with_a_safe_message(cli_env, capsys):
+    with pytest.raises(SystemExit) as stop:
+        main(["accounts", "--opening-mode", "1", "nonsense"])
+
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert "invalid MODE" in err
+    assert "quicken_lots" in err
+    assert "nonsense" not in err
+
+
+def test_cli_serve_usage_errors_still_exit_2(capsys):
+    with pytest.raises(SystemExit) as stop:
+        main(["serve", "--port", "not-a-port"])
+
+    assert stop.value.code == 2
+    assert "usage:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("phrase", ["expected one argument", "expected 2 arguments"])
+@pytest.mark.parametrize("command", [["read-quicken"], ["import-snapshot", "{x}"]])
+def test_cli_usage_error_ignores_trusted_looking_suffix(cli_env, tmp_path, capsys, command, phrase):
+    crafted = str(tmp_path / f"Marmoset Zanzibar {phrase}")
+    argv = [part.format(x="data.csv") for part in command] + [crafted]
+
+    with pytest.raises(SystemExit) as stop:
+        main(argv)
+
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert err.endswith("error: unrecognized arguments\n")
+    for private in (crafted, "Marmoset", "Zanzibar"):
+        assert private not in err
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["read-quicken", "--file"], "argument --file: expected one argument"),
+        (["accounts", "--opening-mode", "1"], "argument --opening-mode: expected 2 arguments"),
+        (["import-snapshot"], "the following arguments are required: file"),
+    ],
+)
+def test_cli_missing_arguments_keep_their_fixed_message(cli_env, capsys, argv, expected):
+    with pytest.raises(SystemExit) as stop:
+        main(argv)
+
+    assert stop.value.code == 2
+    assert capsys.readouterr().err.endswith(f"error: {expected}\n")
+
+
+def test_cli_ambiguous_serve_option_never_echoes_it(capsys, tmp_path):
+    crafted = f"--h={tmp_path}/Marmoset Zanzibar"
+
+    with pytest.raises(SystemExit) as stop:
+        main(["serve", crafted])
+
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert err.endswith("error: unrecognized arguments\n")
+    for private in (crafted, "Marmoset", "Zanzibar"):
+        assert private not in err
+
+
+def test_cli_opening_mode_accepts_any_int64_id(cli_env, capsys):
+    big = 10**18
+    with _db_write_session(cli_env) as session:
+        session.add(
+            Account(
+                id=big,
+                name="Test Big",
+                account_type="brokerage",
+                tracking_mode="transactions",
+                source="manual",
+            )
+        )
+        padded = Account(
+            name="Test Padded",
+            account_type="brokerage",
+            tracking_mode="transactions",
+            source="manual",
+        )
+        session.add(padded)
+        session.commit()
+        padded_id = padded.id
+
+    assert main(["accounts", "--opening-mode", str(big), "quicken_lots"]) == 0
+    assert capsys.readouterr().out == f"Account {big}: opening mode quicken_lots.\n"
+    assert main(["accounts", "--opening-mode", f"{'0' * 50}{padded_id}", "quicken_lots"]) == 0
+    assert capsys.readouterr().out == f"Account {padded_id}: opening mode quicken_lots.\n"
+    top = "9223372036854775807"
+    assert main(["accounts", "--opening-mode", top, "quicken_lots"]) == 1
+    assert capsys.readouterr().err == f"No account with id {top}.\n"
+    with pytest.raises(SystemExit) as stop:
+        main(["accounts", "--opening-mode", "9223372036854775808", "quicken_lots"])
+    assert stop.value.code == 2
+    with _db_session(cli_env) as session:
+        assert session.get(Account, big).opening_mode == "quicken_lots"
+        assert session.get(Account, padded_id).opening_mode == "quicken_lots"
+
+
+def test_cli_unexpected_error_prints_class_only(cli_env, tmp_path, capsys, monkeypatch):
+    bundle = _distinctive_bundle(tmp_path)
+
+    def boom(session, engine_run):
+        raise RuntimeError("Zanzibar 1234.56")
+
+    monkeypatch.setattr(pipeline, "reconcile", boom)
+
+    assert main(["read-quicken", "--file", str(bundle)]) == 1
+
+    out = capsys.readouterr()
+    assert out.err == "Unexpected error: RuntimeError\n"
+    assert "Zanzibar" not in out.out + out.err
+    assert "1234.56" not in out.out + out.err
+
+
+def test_cli_import_snapshot_preview_then_commit(cli_env, capsys):
+    csv = str(FIXTURES / "snapshot-basic.csv")
+
+    assert main(["import-snapshot", csv]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-1] == "Nothing was saved. Run again with --commit to save."
+    with _db_session(cli_env) as session:
+        assert session.scalar(select(func.count()).select_from(HoldingSnapshot)) == 0
+
+    assert main(["import-snapshot", csv, "--commit"]) == 0
+    assert capsys.readouterr().out.startswith("Saved: ")
+    with _db_session(cli_env) as session:
+        assert session.scalar(select(func.count()).select_from(HoldingSnapshot)) > 0
+
+
+def test_cli_import_snapshot_refuses_commit_with_errors(cli_env, capsys):
+    path = FIXTURES / "snapshot-errors.csv"
+    problems = len(parse_snapshot(path.read_text(encoding="utf-8-sig"))[1])
+
+    assert main(["import-snapshot", str(path), "--commit"]) == 1
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == f"{problems} problems:"
+    assert lines[1].startswith("line ")
+    with _db_session(cli_env) as session:
+        assert session.scalar(select(func.count()).select_from(HoldingSnapshot)) == 0
+        assert session.scalar(select(func.count()).select_from(ImportRun)) == 0
+
+
+def test_cli_refresh_prices_disabled(cli_env, capsys, monkeypatch):
+    def fail(finnhub_api_key):
+        pytest.fail("a registry was built")
+
+    monkeypatch.setattr(pipeline, "build_registry", fail)
+
+    assert main(["refresh-prices"]) == 0
+    assert capsys.readouterr().out == "Prices are turned off (DUCKETS_PRICES_ENABLED=false).\n"
+
+
+def test_cli_accounts_lists_then_confirms(cli_env, tmp_path, capsys):
+    bundle = _two_account_bundle(tmp_path)
+    assert main(["read-quicken", "--file", str(bundle)]) == 0
+    capsys.readouterr()
+
+    assert main(["accounts"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-1] == "2 accounts to confirm."
+    assert len(lines) == 3
+
+    assert main(["accounts", "--confirm-all"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "Confirmed 2 accounts."
+
+    assert main(["accounts"]) == 0
+    assert capsys.readouterr().out == "0 accounts to confirm.\n"
+
+
+def test_cli_masks_long_numbers(cli_env, tmp_path, capsys):
+    assert mask_numbers("Test 1234-5678-9012 Brokerage") == "Test …9012 Brokerage"
+    assert mask_numbers("Joint 12345") == "Joint …2345"
+    assert mask_numbers("Test 2024 Fund") == "Test 2024 Fund"
+    assert mask_numbers("IRA 98 765 4321") == "IRA …4321"
+
+    bundle = _two_account_bundle(tmp_path)
+    assert main(["read-quicken", "--file", str(bundle)]) == 0
+    capsys.readouterr()
+    assert main(["accounts"]) == 0
+    out = capsys.readouterr().out
+    assert "Test Brokerage …0010" in out
+    assert "000000700010" not in out
+
+
+def test_cli_opening_mode(cli_env, capsys):
+    with _db_write_session(cli_env) as session:
+        ledger = Account(
+            name="Test Ledger",
+            account_type="brokerage",
+            tracking_mode="transactions",
+            source="manual",
+        )
+        held = Account(
+            name="Test Held", account_type="brokerage", tracking_mode="holdings", source="manual"
+        )
+        session.add_all([ledger, held])
+        session.commit()
+        ledger_id, held_id = ledger.id, held.id
+
+    assert main(["accounts", "--opening-mode", str(ledger_id), "quicken_lots"]) == 0
+    assert capsys.readouterr().out == f"Account {ledger_id}: opening mode quicken_lots.\n"
+    assert main(["accounts", "--opening-mode", str(held_id), "quicken_lots"]) == 1
+    assert (
+        capsys.readouterr().err
+        == "An account tracked by holdings can't open from Quicken's lots.\n"
+    )
+    assert main(["accounts", "--opening-mode", "999", "quicken_lots"]) == 1
+    assert capsys.readouterr().err == "No account with id 999.\n"
+    with _db_session(cli_env) as session:
+        assert session.get(Account, ledger_id).opening_mode == "quicken_lots"
+        assert session.get(Account, held_id).opening_mode == "full_history"
+
+
+_SNAPSHOT_HEADER = (
+    "account,security,units,cost_basis,price,as_of,lot_acquired,lot_units,lot_cost_basis"
+)
+
+
+def test_cli_import_snapshot_masks_account_names(cli_env, tmp_path, capsys):
+    csv = tmp_path / "snapshot.csv"
+    csv.write_text(
+        f"{_SNAPSHOT_HEADER}\nTest Plan 000000700010,abc,10,100,12.5,2026-06-30,,,\n",
+        encoding="utf-8",
+    )
+    with _db_write_session(cli_env) as session:
+        session.add(
+            Account(
+                name="Test Plan 000000700010",
+                account_type="brokerage",
+                tracking_mode="transactions",
+                source="manual",
+            )
+        )
+        session.commit()
+
+    assert main(["import-snapshot", str(csv)]) == 1
+    refused = capsys.readouterr()
+    assert "…0010" in refused.err
+    assert "000000700010" not in refused.out + refused.err
+
+    new_csv = tmp_path / "new.csv"
+    new_csv.write_text(
+        f"{_SNAPSHOT_HEADER}\nTest Annuity 000000800020,abc,10,100,12.5,2026-06-30,,,\n",
+        encoding="utf-8",
+    )
+    assert main(["import-snapshot", str(new_csv)]) == 0
+    preview = capsys.readouterr().out
+    assert "  Test Annuity …0020 (new)" in preview
+    assert "000000800020" not in preview

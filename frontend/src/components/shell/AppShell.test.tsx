@@ -1,0 +1,102 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { AppShell } from "./AppShell";
+import { usePanel, type PanelSection } from "./PanelContext";
+
+function Page() {
+  const [detail, setDetail] = useState("Page detail");
+  usePanel([{ title: "Page notes", content: <p>{detail}</p> }]);
+  return <button onClick={() => setDetail("Updated detail")}>Update page</button>;
+}
+
+function renderShell(page = <Page />) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/h/known"]}>
+        <Routes>
+          <Route path="/h/:householdId" element={<AppShell />}>
+            <Route index element={page} />
+            <Route path="accounts" element={<h1>Accounts &amp; Imports</h1>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  vi.stubGlobal("fetch", vi.fn(async () =>
+    Response.json({ households: [{ id: "known", name: "Known household" }] }),
+  ));
+});
+
+afterEach(() => vi.unstubAllGlobals());
+
+test("links to the three available screens and disables later screens", () => {
+  renderShell();
+  const nav = within(screen.getByRole("navigation"));
+
+  expect(nav.getAllByRole("link")).toHaveLength(3);
+  expect(nav.getByRole("link", { name: "Where You Stand" }).getAttribute("href")).toBe("/h/known");
+  expect(nav.getByRole("link", { name: "Accounts & Imports" }).getAttribute("href")).toBe(
+    "/h/known/accounts",
+  );
+  expect(nav.getByRole("link", { name: "Settings" }).getAttribute("href")).toBe(
+    "/h/known/settings",
+  );
+  for (const name of ["Portfolio", "Plan", "Reports"]) {
+    const item = nav.getByRole("button", { name });
+    expect(item).toHaveProperty("disabled", true);
+    expect(item.getAttribute("title")).toBe("Coming later");
+  }
+});
+
+test("shows, updates, and clears the active page's panel sections", async () => {
+  const user = userEvent.setup();
+  renderShell();
+  const panel = within(screen.getByRole("complementary", { name: "Details" }));
+
+  expect(panel.getByRole("heading", { name: "Page notes" })).not.toBeNull();
+  expect(panel.getByText("Page detail")).not.toBeNull();
+  await user.click(screen.getByRole("button", { name: "Update page" }));
+  expect(panel.getByText("Updated detail")).not.toBeNull();
+  await user.click(screen.getByRole("link", { name: "Accounts & Imports" }));
+  expect(screen.getByRole("heading", { name: "Accounts & Imports" })).not.toBeNull();
+  expect(panel.queryByRole("heading", { name: "Page notes" })).toBeNull();
+});
+
+test("unmounting an older panel publisher does not clear newer sections", async () => {
+  const previous = [{ title: "Previous detail", content: "Previous content" }];
+  const active = [{ title: "Active detail", content: "Active content" }];
+
+  function Publish({ sections }: { sections: PanelSection[] }) {
+    usePanel(sections);
+    return null;
+  }
+
+  function OverlappingPublishers() {
+    const [showPrevious, setShowPrevious] = useState(true);
+    return (
+      <>
+        {showPrevious && <Publish sections={previous} />}
+        <Publish sections={active} />
+        <button onClick={() => setShowPrevious(false)}>Dismiss previous publisher</button>
+      </>
+    );
+  }
+
+  renderShell(<OverlappingPublishers />);
+  const panel = within(screen.getByRole("complementary", { name: "Details" }));
+  expect(panel.getByRole("heading", { name: "Active detail" })).not.toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Dismiss previous publisher" }));
+  expect(panel.getByRole("heading", { name: "Active detail" })).not.toBeNull();
+});

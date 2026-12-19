@@ -1,0 +1,672 @@
+"""The whole Quicken read, end to end, on synthetic bundles."""
+
+import json
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from sqlalchemy import func, select, text
+
+from duckets.engine.errors import EngineError
+from duckets.households import settings as household_settings
+from duckets.households.registry import HouseholdRegistry
+from duckets.households.settings import set_quicken_path
+from duckets.importers import pipeline
+from duckets.importers.pipeline import (
+    FILE_LABEL,
+    MISSING_FILE,
+    ReadResult,
+    read_quicken_now,
+    refresh_prices_now,
+    summary_lines,
+)
+from duckets.importers.quicken import importer
+from duckets.importers.quicken.importer import _Summary
+from duckets.importers.quicken.reader import QuickenEncrypted, snapshot_copy
+from duckets.models.household import Account
+from duckets.models.portfolio import Activity, HoldingSnapshot, ImportRun, Lot, Price, Security
+from duckets.models.results import EngineRun, ReconciliationRow
+from duckets.portfolio import runner
+from duckets.prices.provider import Quote
+from duckets.prices.service import PriceRefresh
+from tests.quicken.synth import (
+    SAccount,
+    SLot,
+    SLotAssignment,
+    SPosition,
+    SQuote,
+    SSecurity,
+    STxn,
+    SynthQuicken,
+    build_quicken,
+    write_encrypted_stub,
+)
+
+TODAY = date(2025, 1, 10)
+_DAY1 = date(2025, 1, 2)
+_DAY2 = date(2025, 1, 3)
+_BUNDLE = SynthQuicken(
+    accounts=(
+        SAccount("brk", "Test Brokerage", institution="Test Firm", account_number="000000700010"),
+        SAccount("cash", "Test Cash", institution="Test Firm"),
+    ),
+    securities=(SSecurity("abc", "Test Stock", "abc", 7),),
+    positions=(SPosition("pos", "brk", "abc"),),
+    transactions=(
+        STxn("buy", "brk", 3, _DAY1, -100, 10, "pos"),
+        STxn("sell", "brk", 19, _DAY2, 50, -4, "pos"),
+        STxn("div", "brk", 10, _DAY2, 5, position="pos"),
+        STxn("out", "brk", 1, _DAY2, -20, transfer="in"),
+        STxn("in", "cash", 1, _DAY2, 20, transfer="out"),
+    ),
+    lots=(SLot("lot", "pos", _DAY1, 10, 100, 6, 60),),
+    quotes=(SQuote("abc", _DAY2, 12),),
+)
+
+
+@pytest.fixture
+def bundle(tmp_path) -> Path:
+    return build_quicken(tmp_path / "Zanzibar Quokka", _BUNDLE)
+
+
+@pytest.fixture
+def household(settings):
+    registry = HouseholdRegistry(settings)
+    try:
+        opened = registry.open(registry.create("Pipeline household"))
+        yield opened
+    finally:
+        registry.close()
+
+
+@pytest.fixture
+def factory(household):
+    return household.factory
+
+
+@pytest.fixture
+def configured(settings, bundle, household):
+    settings.denylist.write_text("", encoding="utf-8")
+    with household.writing(), household.factory() as session:
+        set_quicken_path(session, bundle)
+        session.commit()
+    return settings
+
+
+def _counts(factory) -> dict[str, int]:
+    with factory() as session:
+        names = session.scalars(
+            text("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        ).all()
+        return {
+            name: session.execute(text(f'SELECT COUNT(*) FROM "{name}"')).scalar_one()
+            for name in names
+        }
+
+
+def _all_text(factory) -> str:
+    with factory() as session:
+        names = session.scalars(text("SELECT name FROM sqlite_master WHERE type = 'table'")).all()
+        cells = []
+        for name in names:
+            for row in session.execute(text(f'SELECT * FROM "{name}"')):
+                cells.extend(str(cell) for cell in row)
+    return "\n".join(cells)
+
+
+def test_pipeline_end_to_end_synthetic(configured, factory, household):
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    with factory() as session:
+        run = session.scalars(select(ImportRun)).one()
+        engine_run = session.scalars(select(EngineRun)).one()
+        rows = session.scalars(
+            select(ReconciliationRow).where(ReconciliationRow.engine_run_id == engine_run.id)
+        ).all()
+        held = session.scalars(
+            select(HoldingSnapshot)
+            .join(Security, Security.id == HoldingSnapshot.security_id)
+            .where(HoldingSnapshot.origin == "engine", Security.symbol == "abc")
+        ).one()
+        assert result.ok is True
+        assert run.status == "ok"
+        assert engine_run.status == "ok"
+        assert engine_run.as_of == TODAY
+        assert rows
+        assert {row.status for row in rows} == {"match"}
+        assert result.differences == 0
+        assert held.quantity == Decimal(6)
+        assert run.added > 0
+        assert result.message == (
+            f"Read Quicken: {run.added} added, 0 changed, 0 removed; 0 differences."
+        )
+        assert result.import_run_id == run.id
+        assert result.engine_run_id == engine_run.id
+    assert "000000700010" in configured.denylist.read_text(encoding="utf-8").split()
+
+
+def test_read_quicken_uses_household_path(settings, bundle):
+    settings.denylist.write_text("", encoding="utf-8")
+    registry = HouseholdRegistry(settings)
+    try:
+        configured = registry.open(registry.create("Configured"))
+        unconfigured = registry.open(registry.create("Unconfigured"))
+        with configured.writing(), configured.factory() as session:
+            set_quicken_path(session, bundle)
+            session.commit()
+
+        result = read_quicken_now(configured, settings, today=TODAY)
+
+        assert result.ok is True
+        with configured.factory() as session:
+            assert session.scalar(select(func.count()).select_from(Account)) > 0
+        with unconfigured.factory() as session:
+            assert session.scalar(select(func.count()).select_from(Account)) == 0
+        with pytest.raises(ValueError, match="^quicken_path is not set$"):
+            read_quicken_now(unconfigured, settings, today=TODAY)
+    finally:
+        registry.close()
+
+
+def test_read_quicken_bundle_is_not_saved(settings, factory, bundle, household):
+    from duckets.households.settings import read_settings
+
+    settings.denylist.write_text("", encoding="utf-8")
+    result = read_quicken_now(household, settings, bundle=bundle, today=TODAY)
+
+    assert result.ok is True
+    with factory() as session:
+        assert read_settings(session).quicken_path is None
+
+
+def test_read_quicken_busy_household(settings, bundle, household):
+    with ThreadPoolExecutor() as executor, household.writing():
+        future = executor.submit(
+            read_quicken_now,
+            household,
+            settings,
+            bundle=bundle,
+            today=TODAY,
+        )
+        result = future.result(timeout=1)
+
+    assert household.write_lock.locked() is False
+    assert result == ReadResult(
+        None,
+        None,
+        0,
+        "The household is busy. Try again.",
+        False,
+    )
+
+
+def test_price_key_per_household(settings, monkeypatch):
+    from duckets.households.settings import set_finnhub_api_key
+
+    keys = []
+
+    class RecordingFinnhub:
+        id = "finnhub"
+        priority = 1
+
+        def __init__(self, key):
+            keys.append(key)
+
+    def refresh_under_gate(session, provider_registry, today, **kwargs):
+        assert plain.write_lock.locked() or keyed.write_lock.locked()
+        return PriceRefresh(0, [], False)
+
+    monkeypatch.setattr(pipeline, "FinnhubProvider", RecordingFinnhub)
+    monkeypatch.setattr(pipeline, "refresh_prices", refresh_under_gate)
+    registry = HouseholdRegistry(settings.model_copy(update={"prices_enabled": True}))
+    try:
+        plain = registry.open(registry.create("Plain"))
+        keyed = registry.open(registry.create("Keyed"))
+        with keyed.writing(), keyed.factory() as session:
+            set_finnhub_api_key(session, "made-up-price-key")
+            session.commit()
+
+        refresh_prices_now(plain, registry.settings, today=TODAY)
+        refresh_prices_now(keyed, registry.settings, today=TODAY)
+
+        assert keys == ["made-up-price-key"]
+    finally:
+        registry.close()
+
+
+def test_read_quicken_uses_household_time_zone(settings, bundle, monkeypatch):
+    from duckets.households.settings import set_time_zone
+
+    settings.denylist.write_text("", encoding="utf-8")
+    zones = []
+    real_run_engine = pipeline.run_engine
+
+    def record_zone(session, today, time_zone, imported):
+        zones.append(time_zone)
+        return real_run_engine(session, today, time_zone, imported)
+
+    monkeypatch.setattr(pipeline, "run_engine", record_zone)
+    registry = HouseholdRegistry(settings)
+    try:
+        household = registry.open(registry.create("Kiritimati"))
+        with household.writing(), household.factory() as session:
+            set_time_zone(session, "Pacific/Kiritimati")
+            set_quicken_path(session, bundle)
+            session.commit()
+
+        result = read_quicken_now(household, settings, today=TODAY)
+
+        assert result.ok is True
+        assert zones == ["Pacific/Kiritimati"]
+    finally:
+        registry.close()
+
+
+def test_read_quicken_date_follows_the_bundle_read(settings, bundle, household, monkeypatch):
+    from duckets.households.settings import set_time_zone
+
+    settings.denylist.write_text("", encoding="utf-8")
+    with household.writing(), household.factory() as session:
+        set_time_zone(session, "America/New_York")
+        session.commit()
+
+    instants = [datetime(2026, 1, 2, 4, 59, tzinfo=UTC)]
+
+    class CrossingMidnight(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = instants[0]
+            return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
+
+    real_read_bundle = pipeline._read_bundle
+
+    def read_across_midnight(selected_bundle):
+        data = real_read_bundle(selected_bundle)
+        instants[0] = datetime(2026, 1, 2, 5, 1, tzinfo=UTC)
+        return data
+
+    engine_dates = []
+    real_run_engine = pipeline.run_engine
+
+    def record_date(session, today, time_zone, imported):
+        engine_dates.append(today)
+        return real_run_engine(session, today, time_zone, imported)
+
+    monkeypatch.setattr(household_settings, "datetime", CrossingMidnight)
+    monkeypatch.setattr(pipeline, "_read_bundle", read_across_midnight)
+    monkeypatch.setattr(pipeline, "run_engine", record_date)
+
+    result = read_quicken_now(household, settings, bundle=bundle)
+
+    assert result.ok is True
+    assert engine_dates == [date(2026, 1, 2)]
+
+
+def test_second_read_changes_nothing(configured, factory, household):
+    read_quicken_now(household, configured, today=TODAY)
+    with factory() as session:
+        before = (
+            session.scalar(select(func.count()).select_from(Activity)),
+            session.scalar(select(func.count()).select_from(Lot)),
+        )
+
+    second = read_quicken_now(household, configured, today=TODAY)
+
+    assert second.message == "Read Quicken: 0 added, 0 changed, 0 removed; 0 differences."
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(ImportRun)) == 2
+        assert session.scalar(select(func.count()).select_from(EngineRun)) == 2
+        assert (
+            session.scalar(select(func.count()).select_from(Activity)),
+            session.scalar(select(func.count()).select_from(Lot)),
+        ) == before
+
+
+def test_encrypted_file_message(configured, bundle, tmp_path, household):
+    write_encrypted_stub(bundle)
+    with pytest.raises(QuickenEncrypted) as raised:
+        snapshot_copy(bundle, tmp_path / "probe")
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    assert result.message == str(raised.value)
+    assert result.ok is False
+    assert result.import_run_id is None
+    assert result.engine_run_id is None
+
+
+def test_missing_file_message_has_no_path(settings, tmp_path, household):
+    missing = tmp_path / "Zanzibar Quokka" / "Absent.quicken"
+    with household.writing(), household.factory() as session:
+        set_quicken_path(session, missing)
+        session.commit()
+
+    result = read_quicken_now(household, settings, today=TODAY)
+
+    assert result.message == MISSING_FILE
+    assert "Zanzibar" not in result.message
+    assert str(missing) not in result.message
+
+
+def test_failed_read_changes_nothing(configured, factory, bundle, tmp_path, household):
+    configured.denylist.write_text("# synthetic\n123456\n", encoding="utf-8")
+    denylist_bytes = configured.denylist.read_bytes()
+    before = _counts(factory)
+
+    write_encrypted_stub(bundle)
+    read_quicken_now(household, configured, today=TODAY)
+    with household.writing(), household.factory() as session:
+        set_quicken_path(session, tmp_path / "Absent.quicken")
+        session.commit()
+    read_quicken_now(household, configured, today=TODAY)
+
+    assert _counts(factory) == before
+    assert configured.denylist.read_bytes() == denylist_bytes
+
+
+def test_failed_import_keeps_only_its_run(configured, factory, household, monkeypatch):
+    def boom(data):
+        raise ValueError("Synthetic private text")
+
+    monkeypatch.setattr(importer.mapping, "map_transactions", boom)
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    assert result.ok is False
+    assert result.message == "The import failed (ValueError); nothing was imported."
+    assert "Synthetic private text" not in _all_text(factory)
+    with factory() as session:
+        assert session.scalars(select(ImportRun.status)).all() == ["failed"]
+        assert session.scalar(select(func.count()).select_from(EngineRun)) == 0
+        assert session.scalar(select(func.count()).select_from(Account)) == 0
+
+
+def test_failed_engine_run_keeps_the_import(configured, factory, household, monkeypatch):
+    def boom(facts):
+        raise EngineError("synthetic")
+
+    monkeypatch.setattr(runner.engine, "run", boom)
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    assert result.ok is False
+    assert result.message.endswith("; the engine run failed.")
+    with factory() as session:
+        assert session.scalars(select(ImportRun.status)).all() == ["ok"]
+        assert session.scalar(select(func.count()).select_from(Activity)) > 0
+        assert session.scalars(select(EngineRun.status)).all() == ["failed"]
+        assert session.scalar(select(func.count()).select_from(ReconciliationRow)) == 0
+
+
+def test_failed_engine_run_stores_no_error_text(configured, factory, household, monkeypatch):
+    def boom(facts):
+        raise EngineError("Zanzibar 000000987654 /Users/marmoset/Family.quicken")
+
+    monkeypatch.setattr(runner.engine, "run", boom)
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    assert result.ok is False
+    with factory() as session:
+        summaries = session.scalars(select(EngineRun.summary)).all()
+        assert summaries == ['{"error": "EngineError"}']
+        assert session.scalars(select(EngineRun.status)).all() == ["failed"]
+        assert session.scalars(select(ImportRun.status)).all() == ["ok"]
+        assert session.scalar(select(func.count()).select_from(ReconciliationRow)) == 0
+    shown = result.message + "".join(summary_lines(household, result))
+    for secret in ("Zanzibar", "987654", "marmoset"):
+        assert secret not in shown
+
+
+def test_unexpected_error_commits_nothing(configured, factory, household, monkeypatch):
+    def boom(session, engine_run):
+        raise RuntimeError
+
+    monkeypatch.setattr(pipeline, "reconcile", boom)
+
+    with pytest.raises(RuntimeError):
+        read_quicken_now(household, configured, today=TODAY)
+
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(ImportRun)) == 0
+        assert session.scalar(select(func.count()).select_from(EngineRun)) == 0
+        assert session.scalar(select(func.count()).select_from(Activity)) == 0
+
+
+def test_temp_copy_removed(configured, bundle, tmp_path, household, monkeypatch):
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    read_quicken_now(household, configured, today=TODAY)
+    assert list(scratch.iterdir()) == []
+
+    def boom(connection):
+        raise RuntimeError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "read_quicken", boom)
+        with pytest.raises(RuntimeError):
+            read_quicken_now(household, configured, today=TODAY)
+    assert list(scratch.iterdir()) == []
+
+    write_encrypted_stub(bundle)
+    read_quicken_now(household, configured, today=TODAY)
+    assert list(scratch.iterdir()) == []
+
+
+def test_file_label_and_summary_hold_no_path(settings, factory, bundle, household):
+    settings.denylist.write_text("", encoding="utf-8")
+    read_quicken_now(household, settings, bundle=bundle, today=TODAY)
+
+    with factory() as session:
+        assert session.scalars(select(ImportRun.file_label)).one() == FILE_LABEL == "Quicken file"
+    stored = _all_text(factory)
+    assert "Zanzibar" not in stored
+    assert str(bundle) not in stored
+    result = read_quicken_now(household, settings, bundle=bundle, today=TODAY)
+    lines = "\n".join(summary_lines(household, result))
+    assert "Zanzibar" not in lines
+    assert str(bundle) not in lines
+
+
+def test_summary_lines_show_warnings_and_counts(configured, tmp_path, household):
+    missing_date = replace(_BUNDLE.transactions[0], day=None)
+    spec = replace(
+        _BUNDLE,
+        transactions=(missing_date, *_BUNDLE.transactions[1:]),
+        lot_assignments=(SLotAssignment("assignment", "buy", "sell", 4),),
+    )
+    warning_bundle = build_quicken(tmp_path / "warning", spec)
+    with household.writing(), household.factory() as session:
+        set_quicken_path(session, warning_bundle)
+        session.commit()
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    assert result.ok is True
+    assert summary_lines(household, result)[-2:] == [
+        "warning: transactions without a date skipped (1)",
+        "lot assignments dropped: 1",
+    ]
+
+
+def test_summary_lines_show_stored_quicken_counts_without_engine(factory, household):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    summary = _Summary(
+        warnings=["transactions without a date skipped (12345)"],
+        lot_assignments_dropped=2,
+    )
+    summary.lots.skipped = 3
+    with factory() as session:
+        run = ImportRun(
+            source="quicken",
+            started_at=created,
+            finished_at=created,
+            status="ok",
+            summary=json.dumps(asdict(summary)),
+        )
+        session.add(run)
+        session.commit()
+        run_id = run.id
+    result = ReadResult(run_id, None, 0, "Read Quicken: done.", True)
+
+    assert summary_lines(household, result) == [
+        "Read Quicken: done.",
+        "warning: transactions without a date skipped (12345)",
+        "lots skipped: 3",
+        "lot assignments dropped: 2",
+    ]
+
+
+def test_summary_lines_drop_bad_warnings_one_at_a_time(factory, household):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    summary = json.dumps(
+        {
+            "warnings": ["first warning (1)", "\ud800", 7, "last warning (1)"],
+            "lots": {"skipped": 0},
+            "lot_assignments_dropped": 0,
+        }
+    )
+    with factory() as session:
+        run = ImportRun(
+            source="quicken",
+            started_at=created,
+            finished_at=created,
+            status="ok",
+            summary=summary,
+        )
+        session.add(run)
+        session.commit()
+        run_id = run.id
+    result = ReadResult(run_id, None, 0, "Read Quicken: done.", True)
+
+    assert summary_lines(household, result) == [
+        "Read Quicken: done.",
+        "warning: first warning (1)",
+        "warning: last warning (1)",
+    ]
+
+
+def test_summary_lines_omit_zero_counts(factory, household):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    summary = json.dumps(asdict(_Summary(warnings=["only warning (1)"])))
+    with factory() as session:
+        run = ImportRun(
+            source="quicken",
+            started_at=created,
+            finished_at=created,
+            status="ok",
+            summary=summary,
+        )
+        session.add(run)
+        session.commit()
+        run_id = run.id
+    result = ReadResult(run_id, None, 0, "Read Quicken: done.", True)
+
+    assert summary_lines(household, result) == [
+        "Read Quicken: done.",
+        "warning: only warning (1)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "status", "summary"),
+    [
+        ("quicken", "ok", None),
+        ("quicken", "ok", "not json"),
+        ("quicken", "ok", "[]"),
+        ("quicken", "ok", "{}"),
+        ("quicken", "ok", '{"warnings": ["Not public"], "unused": NaN}'),
+        ("quicken", "ok", '{"unused": ' + ("9" * 5000) + "}"),
+        (
+            "quicken",
+            "ok",
+            '{"warnings": [1], "lots": {"skipped": "3"}, "lot_assignments_dropped": true}',
+        ),
+        ("quicken", "failed", '{"error": "ValueError"}'),
+        (
+            "quicken",
+            "failed",
+            '{"warnings": ["Not public"], "lots": {"skipped": 3}, "lot_assignments_dropped": 2}',
+        ),
+        ("snapshot", "ok", json.dumps(asdict(_Summary(warnings=["Not public"])))),
+    ],
+)
+def test_summary_lines_ignore_unavailable_quicken_details(
+    factory, household, source, status, summary
+):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    with factory() as session:
+        run = ImportRun(
+            source=source,
+            started_at=created,
+            finished_at=created,
+            status=status,
+            summary=summary,
+        )
+        session.add(run)
+        session.commit()
+        run_id = run.id
+    result = ReadResult(run_id, None, 0, "Read Quicken: done.", True)
+
+    assert summary_lines(household, result) == ["Read Quicken: done."]
+
+
+def test_refresh_prices_now_disabled_builds_no_registry(settings, household, monkeypatch):
+    def fail(finnhub_api_key):
+        pytest.fail("a registry was built")
+
+    monkeypatch.setattr(pipeline, "build_registry", fail)
+
+    result = refresh_prices_now(household, settings, today=TODAY)
+
+    assert result.skipped_disabled is True
+
+
+class FakeRegistry:
+    def latest(self, symbol):
+        return Quote(symbol, TODAY, Decimal("13"), "fake")
+
+    def history(self, symbol, start, end):
+        return []
+
+
+def test_refresh_prices_now_commits(configured, factory, household):
+    read_quicken_now(household, configured, today=TODAY)
+    on = configured.model_copy(update={"prices_enabled": True})
+
+    result = refresh_prices_now(household, on, today=TODAY, registry=FakeRegistry())
+
+    assert result.fetched >= 1
+    with factory() as session:
+        assert Decimal("13") in session.scalars(select(Price.close)).all()
+
+
+def test_read_with_unexpected_engine_error_stores_no_text(
+    configured, factory, household, monkeypatch
+):
+    private_text = ("Purple Kestrel", "000000700020", "/synthetic/Example.quicken")
+
+    def boom(facts):
+        raise ValueError(" ".join(private_text))
+
+    monkeypatch.setattr(runner.engine, "run", boom)
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    assert result.ok is False
+    for fragment in (*private_text, "0020", "Example.quicken"):
+        assert fragment not in result.message
+    with factory() as session:
+        import_run = session.scalars(select(ImportRun)).one()
+        engine_run = session.scalars(select(EngineRun)).one()
+        assert import_run.id == result.import_run_id == engine_run.import_run_id
+        assert import_run.status == "ok"
+        assert engine_run.id == result.engine_run_id
+        assert engine_run.status == "failed"
+        assert engine_run.summary == '{"error": "EngineError"}'
