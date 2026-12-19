@@ -17,11 +17,13 @@ Exit codes: 0 clean, 1 findings, 2 setup error.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -356,11 +358,38 @@ def check_refs(refs: Mapping[str, str], entries: Sequence[str] | None) -> list[F
     return check_denylist(texts, entries)
 
 
-def gitleaks(*args: str) -> int:
+def gitleaks(*args: str, entries: Sequence[str] | None = None) -> int:
+    """Run gitleaks with the secret redacted, then name each finding's commit, file, line and rule.
+
+    Only those fields are read from gitleaks' JSON report, never the matched text or its line.
+    """
     exe = shutil.which("gitleaks")
     if not exe:
         raise SetupError("gitleaks is not installed (brew install gitleaks)")
-    return subprocess.run([exe, *args, "--redact", "--no-banner", "--log-level", "warn"]).returncode
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp) / "gitleaks.json"
+        code = subprocess.run(
+            [exe, *args, "--redact", "--no-banner", "--log-level", "warn"]
+            + ["--report-format", "json", "--report-path", str(report)]
+        ).returncode
+        try:
+            leaks = json.loads(report.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            leaks = []
+    if not isinstance(leaks, list):
+        leaks = []
+    for leak in leaks:
+        if not isinstance(leak, dict):
+            continue
+        commit = str(leak.get("Commit") or "")[:12]
+        where = f"{commit}: " if commit else ""
+        path = str(leak.get("File") or "?")
+        if entries:
+            path = mask(path, entries)
+        line = leak.get("StartLine", "?")
+        rule = leak.get("RuleID", "?")
+        print(f"data guard: [gitleaks] {where}{path}:{line}: rule {rule}", file=sys.stderr)
+    return code
 
 
 # --- command line ----------------------------------------------------------------------------
@@ -399,7 +428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             entries = load_denylist(Path(os.environ.get("DUCKETS_DENYLIST", DEFAULT_DENYLIST)))
         if mode == "staged":
             code = _report(_check_files(staged_files(), entries), entries)
-            leaks = gitleaks("git", "--pre-commit", "--staged")
+            leaks = gitleaks("git", "--pre-commit", "--staged", entries=entries)
             return code or (1 if leaks else 0)
         if mode == "msg":
             message = Path(rest[0]).read_text(encoding="utf-8", errors="replace")
@@ -416,14 +445,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             code = _report(check_refs(refs, entries) + check_commits(shas, entries), entries)
             if not shas:
                 return code
-            leaks = gitleaks("git", f"--log-opts={' '.join(shas)} --no-walk -m")
+            leaks = gitleaks("git", f"--log-opts={' '.join(shas)} --no-walk -m", entries=entries)
             return code or (1 if leaks else 0)
         if mode == "all":
             shas = git("rev-list", "--all").decode().split()
             listing = git("for-each-ref", "--format=%(objectname) %(refname)").decode()
             refs = {name: sha for sha, name in (ln.split(" ", 1) for ln in listing.splitlines())}
             code = _report(check_refs(refs, entries) + check_commits(shas, entries), entries)
-            leaks = gitleaks("git", "--log-opts=--all --full-history -m")
+            leaks = gitleaks("git", "--log-opts=--all --full-history -m", entries=entries)
             return code or (1 if leaks else 0)
         print(f"data guard: unknown mode {mode!r}", file=sys.stderr)
         return 2
