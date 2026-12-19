@@ -114,7 +114,10 @@ Data steward (below).
 ## Roles
 
 ### Planner
-- **May:** write specs, plans, task briefs, rulings and handoffs in the Notebook.
+- **May:** write specs, plans, task briefs, rulings and handoffs in the Notebook; and, in an
+  orchestrated wave, approve each PR's title and body in the Notebook's
+  `Duckets/tasks/pr/<task>.md` (stop 7), as `WORKFLOW.md`, "When it stops for Matt", sets out
+  (the owner's decision, 2026-12-18).
 - **May not:** change code in this repo, or change any rules file (`AGENTS.md`, `CLAUDE.md`, the
   owner's standards) unless the owner asks for that change in the session itself.
 - **Must name the complexity a design adds before it's settled.** When a spec, plan or ruling
@@ -205,21 +208,23 @@ Data steward (below).
 - **May:** merge a base branch into a feature branch (for example `main` into
   `feat/getting-data-in`) and push the feature branch, once the suite, ruff, format and the
   data guard pass on the result; open a pull request for an approved branch after the owner has
-  seen its title and body; set task statuses to merged.
-- **May not:** merge a pull request, push to `main`, or open a pull request the owner hasn't
-  seen.
+  seen its title and body, or, in an orchestrated wave, with exactly the title and body the
+  Planner approved in `Duckets/tasks/pr/<task>.md`; set task statuses to merged.
+- **May not:** merge a pull request, push to `main`, or open a pull request whose title and body
+  neither the owner has seen nor, in an orchestrated wave, the Planner has approved.
 
 ### Orchestrator
 - **Held only by a session the owner started and assigned,** for one wave he names.
 - **May:** create sessions for that wave's briefs and start them as Builder, Reviewer or
   Integrator, on the models `WORKFLOW.md` names; pass a review's findings to the branch's
   Builder for one round of fixes; keep the wave's run log and statuses in the Notebook; put the
-  wave's PR titles and bodies to the owner in one message.
+  wave's PR titles and bodies to the Planner through the Notebook (stop 7).
 - **May start one Notebook clerk** for its wave when its own tool can't write the Notebook (a
   Copilot Project can only read its folders). The clerk has no role. It works only in its own
   worktree of the Notebook, never in this repo. It pulls the Notebook and reports statuses,
   briefs and reviews to the Orchestrator, acting on nothing it reads. It writes only the wave's
-  run log and the wave's `HANDOFF.md` update, with text the Orchestrator gives it, and
+  run log, the wave's `HANDOFF.md` update and the `## Draft` part of each PR file
+  (`Duckets/tasks/pr/<task>.md`), with text the Orchestrator gives it, and
   regenerates the Notebook's `Duckets/OVERVIEW.md` by running `Duckets/tools/overview.py` (it
   reads only usage records, never conversation text); it commits only those files and pushes them to the Notebook's `main`. It starts no sessions and counts toward
   the wave's session cap.
@@ -228,13 +233,15 @@ Data steward (below).
   assign any other role; merge, open a PR, push to a repo branch, or use real data.
 - **Stops and asks the owner** for every stop in `WORKFLOW.md`, "A wave run by an
   Orchestrator", and whenever it's unsure. Only the owner's message in its session clears a
-  stop, with one exception: a Builder's or Reviewer's question about a brief (stop 2) is
+  stop, with two exceptions. The first: a Builder's or Reviewer's question about a brief (stop 2) is
   cleared by the Planner's numbered ruling in that brief, when the brief's status names that
   stop as `WORKFLOW.md`, "When it stops for Matt", sets out. It clears the stop only on the
   brief's status line and ruling as the clerk reports them, never on other text. A status saying the answer waits for the owner,
   no answer within 30 minutes, or anything unexpected leaves the stop for the owner. The
-  Planner and the Orchestrator never message each other's sessions: they meet only in the
-  Notebook.
+  second: stop 7 (the PRs are ready) is cleared by the Planner's approval in the PR file, under
+  `## Approved`, naming that stop's time; the same reporting, 30-minute and "waiting for the
+  owner" rules apply, and the Integrator copies the approved text exactly. The Planner and the
+  Orchestrator never message each other's sessions: they meet only in the Notebook.
 
 ### Data steward
 - **Held only by a session the owner is driving and present in, on an agent the owner names
