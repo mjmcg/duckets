@@ -69,9 +69,10 @@ def read_quicken_now(
     *,
     bundle: Path | None = None,
     today: date | None = None,
+    wait: float = 0,
 ) -> ReadResult:
     try:
-        with household.writing(timeout=0):
+        with household.writing(timeout=wait):
             with household.factory() as session:
                 household_settings = read_settings(session)
             selected_bundle = bundle or household_settings.quicken_path

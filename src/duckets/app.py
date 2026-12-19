@@ -21,6 +21,7 @@ from duckets import __version__, web
 from duckets.api import build_router, errors
 from duckets.api.encode import respond
 from duckets.api.security import LocalOnlyMiddleware, allowed_hosts
+from duckets.households.errors import HouseholdBusy
 from duckets.households.owner import synced_folder
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import read_settings
@@ -29,6 +30,7 @@ from duckets.prices.calendar import market_open
 from duckets.settings import Settings
 
 PRICE_INTERVAL_SECONDS = 900
+BACKGROUND_WAIT_SECONDS = 30
 
 logger = logging.getLogger("duckets")
 
@@ -46,6 +48,9 @@ async def _step(state: _BackgroundState, func, *args, **kwargs):
     try:
         result = await asyncio.shield(running)
     except asyncio.CancelledError:
+        raise
+    except HouseholdBusy:
+        state.running = None
         raise
     except Exception as error:
         logger.error("Unexpected error: %s", type(error).__name__)
@@ -87,7 +92,13 @@ async def _read_households(
             if state.stop.is_set():
                 return
             continue
-        result = await _step(state, read_quicken_now, household, settings)
+        result = await _step(
+            state,
+            read_quicken_now,
+            household,
+            settings,
+            wait=BACKGROUND_WAIT_SECONDS,
+        )
         if result is not None:
             logger.info(result.message)
 
@@ -104,13 +115,18 @@ async def _refresh_households(
             return
         if household is None:
             continue
-        result = await _step(
-            state,
-            refresh_prices_now,
-            household,
-            settings,
-            stop=state.stop,
-        )
+        try:
+            result = await _step(
+                state,
+                refresh_prices_now,
+                household,
+                settings,
+                wait=BACKGROUND_WAIT_SECONDS,
+                stop=state.stop,
+            )
+        except HouseholdBusy:
+            logger.info("Prices: a household was busy; it's tried on the next pass.")
+            continue
         if result is not None:
             logger.info("Prices: %d fetched, %d failed.", result.fetched, len(result.failed))
 

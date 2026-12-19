@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from duckets import app as app_module
 from duckets.app import create_app
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import set_quicken_path
+from duckets.importers import pipeline
 from duckets.importers.pipeline import ReadResult
 from duckets.prices.service import PriceRefresh
 from duckets.settings import Settings
@@ -123,6 +125,130 @@ def test_lifespan_refreshes_household_created_during_startup_reads(settings, tmp
         release_read.set()
 
     assert set(refreshes) == {first_id, second_id}
+
+
+def test_startup_read_waits_for_a_busy_household(settings, tmp_path, monkeypatch, caplog):
+    reads = []
+
+    def synthetic_read(bundle, *_args, **_kwargs):
+        reads.append(bundle)
+        return ReadResult(1, None, 0, "Read Quicken: synthetic.", True)
+
+    monkeypatch.setattr(pipeline, "_read_quicken_locked", synthetic_read)
+    app = create_app(settings)
+    household = _household(app)
+    bundle = tmp_path / "Synthetic.quicken"
+    with household.writing(), household.factory() as session:
+        set_quicken_path(session, bundle)
+        session.commit()
+
+    state = app_module._BackgroundState(threading.Event())
+
+    try:
+        monkeypatch.setattr(app_module, "BACKGROUND_WAIT_SECONDS", 5, raising=False)
+        household.write_lock.acquire()
+        release = threading.Timer(0.2, household.write_lock.release)
+        release.start()
+        started = time.monotonic()
+        try:
+            asyncio.run(
+                app_module._read_households(
+                    state,
+                    settings,
+                    app.state.households,
+                    [household.id],
+                )
+            )
+        finally:
+            release.cancel()
+            if household.write_lock.locked():
+                household.write_lock.release()
+            release.join()
+
+        assert time.monotonic() - started >= 0.15
+        assert reads == [bundle]
+
+        reads.clear()
+        caplog.clear()
+        monkeypatch.setattr(app_module, "BACKGROUND_WAIT_SECONDS", 0.2, raising=False)
+        household.write_lock.acquire()
+        started = time.monotonic()
+        try:
+            with caplog.at_level(logging.INFO, logger="duckets"):
+                asyncio.run(
+                    app_module._read_households(
+                        state,
+                        settings,
+                        app.state.households,
+                        [household.id],
+                    )
+                )
+        finally:
+            household.write_lock.release()
+
+        assert 0.15 <= time.monotonic() - started < 1
+        assert reads == []
+        assert [
+            record.getMessage()
+            for record in caplog.records
+            if record.getMessage() == "The household is busy. Try again."
+        ] == ["The household is busy. Try again."]
+    finally:
+        app.state.households.close()
+
+
+def test_background_refresh_skips_a_busy_household(settings, monkeypatch, caplog):
+    enabled = settings.model_copy(update={"prices_enabled": True})
+    monkeypatch.setattr(app_module, "BACKGROUND_WAIT_SECONDS", 0.2, raising=False)
+    monkeypatch.setattr(
+        pipeline,
+        "refresh_prices",
+        lambda *_args, **_kwargs: PriceRefresh(1, [], False),
+    )
+    real_refresh = app_module.refresh_prices_now
+    refreshed = []
+    waits = []
+
+    def observe_refresh(household, current_settings, **kwargs):
+        wait = kwargs.get("wait")
+        waits.append(wait)
+        if wait is None:
+            raise AssertionError("background refresh wait is unbounded")
+        result = real_refresh(household, current_settings, **kwargs)
+        refreshed.append(household.id)
+        return result
+
+    monkeypatch.setattr(app_module, "refresh_prices_now", observe_refresh)
+    app = create_app(enabled)
+    busy_id = app.state.households.create("Busy refresh household")
+    next_id = app.state.households.create("Next refresh household")
+    busy = app.state.households.open(busy_id)
+    state = app_module._BackgroundState(threading.Event())
+    busy.write_lock.acquire()
+    try:
+        with caplog.at_level(logging.INFO, logger="duckets"):
+            asyncio.run(
+                app_module._refresh_households(
+                    state,
+                    enabled,
+                    app.state.households,
+                    [busy_id, next_id],
+                )
+            )
+    finally:
+        busy.write_lock.release()
+        app.state.households.close()
+
+    assert waits == [0.2, 0.2]
+    assert refreshed == [next_id]
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage() == "Prices: a household was busy; it's tried on the next pass."
+    ] == ["Prices: a household was busy; it's tried on the next pass."]
+    assert not any(
+        record.getMessage() == "Unexpected error: HouseholdBusy" for record in caplog.records
+    )
 
 
 def test_lifespan_skips_read_when_not_configured(settings, monkeypatch):
