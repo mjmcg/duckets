@@ -15,13 +15,24 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 from starlette.exceptions import HTTPException
 from starlette.staticfiles import StaticFiles
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from duckets import __version__, web
 from duckets.api import build_router, errors
 from duckets.api.access import ConfirmRequired, HouseholdLocked, needs
 from duckets.api.encode import respond
-from duckets.api.security import LocalOnlyMiddleware, allowed_hosts
+from duckets.api.limits import (
+    MAX_BODY_BYTES,
+    MAX_UPLOAD_BYTES,
+    SNAPSHOT_PATH,
+    BodyLimitMiddleware,
+)
+from duckets.api.security import (
+    LocalOnlyMiddleware,
+    RequestIntentMiddleware,
+    SecurityHeadersMiddleware,
+    allowed_hosts,
+)
 from duckets.auth.directory import DatabaseBusy, SignedOut, UserDirectory
 from duckets.auth.limits import SIGN_IN_CONCURRENCY, SignInLimiter
 from duckets.auth.sessions import SessionStore
@@ -39,6 +50,11 @@ PRICE_INTERVAL_SECONDS = 900
 BACKGROUND_WAIT_SECONDS = 30
 
 logger = logging.getLogger("duckets")
+
+
+class DucketsApp(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        return SecurityHeadersMiddleware(super().build_middleware_stack())
 
 
 @dataclass
@@ -282,7 +298,7 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
             finally:
                 await _finish_shutdown(task, state, households, directory)
 
-        app = FastAPI(
+        app = DucketsApp(
             title="Duckets",
             version=__version__,
             lifespan=lifespan,
@@ -298,7 +314,15 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
         app.state.sign_in_limiter = limiter
         app.state.confirm_limiter = SignInLimiter()
         app.state.sign_in_semaphore = asyncio.Semaphore(SIGN_IN_CONCURRENCY)
+        app.state.write_admission_lock = threading.Lock()
+        app.state.write_admissions = {}
         app.state.setup_code = setup_code
+        app.add_middleware(
+            BodyLimitMiddleware,
+            default=MAX_BODY_BYTES,
+            uploads={SNAPSHOT_PATH: MAX_UPLOAD_BYTES},
+        )
+        app.add_middleware(RequestIntentMiddleware)
         app.add_middleware(LocalOnlyMiddleware, hosts=allowed_hosts(settings))
         errors.install(app)
 

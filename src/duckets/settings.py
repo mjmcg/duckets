@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from pathlib import Path
 
 import platformdirs
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
 def _work_tree_root() -> Path | None:
@@ -24,7 +27,11 @@ class Settings(BaseSettings):
 
     data_dir: Path = Field(default_factory=lambda: Path(platformdirs.user_data_dir("duckets")))
     host: str = "127.0.0.1"
+    hosts: list[str] = Field(default_factory=list)
     port: int = 8423
+    tls_cert: Path | None = None
+    tls_key: Path | None = None
+    trusted_proxies: list[str] = Field(default_factory=list)
     prices_enabled: bool = True
     denylist: Path = Field(
         default_factory=lambda: Path.home() / ".config" / "duckets" / "denylist.txt"
@@ -46,6 +53,45 @@ class Settings(BaseSettings):
                 "household data must live outside the repository"
             )
         return value
+
+    @field_validator("hosts")
+    @classmethod
+    def _approved_hosts(cls, values: list[str]) -> list[str]:
+        normalized = []
+        for value in values:
+            if value != value.strip():
+                raise ValueError("hosts must be names without whitespace")
+            try:
+                normalized.append(str(ipaddress.ip_address(value)))
+                continue
+            except ValueError:
+                pass
+            host = value.casefold()
+            if len(host) > 253 or any(
+                _HOST_LABEL.fullmatch(label) is None for label in host.split(".")
+            ):
+                raise ValueError("hosts must contain names without a scheme or port")
+            normalized.append(host)
+        return normalized
+
+    @field_validator("trusted_proxies")
+    @classmethod
+    def _proxy_addresses(cls, values: list[str]) -> list[str]:
+        normalized = []
+        for value in values:
+            if value != value.strip():
+                raise ValueError("trusted_proxies must be exact IP addresses")
+            try:
+                normalized.append(str(ipaddress.ip_address(value)))
+            except ValueError as error:
+                raise ValueError("trusted_proxies must be exact IP addresses") from error
+        return normalized
+
+    @model_validator(mode="after")
+    def _tls_pair(self) -> Settings:
+        if (self.tls_cert is None) != (self.tls_key is None):
+            raise ValueError("tls_cert and tls_key must be configured together")
+        return self
 
     @property
     def households_dir(self) -> Path:

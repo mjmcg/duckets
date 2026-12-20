@@ -24,6 +24,7 @@ def _client(app):
     return TestClient(
         app,
         base_url="https://localhost",
+        client=("127.0.0.1", 50000),
         headers=REQUEST_HEADERS,
     )
 

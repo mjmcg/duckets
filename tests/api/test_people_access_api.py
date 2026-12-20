@@ -1284,6 +1284,63 @@ def test_role_edit_repairs_unlinked_membership(
         )
 
 
+def test_role_edit_link_failure_answers_503(
+    api_app,
+    api_client,
+    household_id,
+    hh,
+    monkeypatch,
+):
+    target_id = api_app.state.directory.create_user(
+        "link-failure@example.test",
+        "Link Failure",
+    )
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": target_id},
+        )
+        session.commit()
+
+    original_add = api_app.state.directory.add_household
+
+    def fail_link(_user_id, _household_id):
+        raise OSError("synthetic directory link failure")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(api_app.state.directory, "add_household", fail_link)
+        refused = api_client.patch(
+            f"{hh}/access/users/{target_id}",
+            json={"role": "view_only"},
+        )
+
+    assert refused.status_code == 503
+    assert refused.json()["error"]["code"] == "busy_try_again"
+    assert api_app.state.directory.household_ids(target_id) == []
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).scalar_one()
+            == "view_only"
+        )
+
+    retried = api_client.patch(
+        f"{hh}/access/users/{target_id}",
+        json={"role": "view_only"},
+    )
+    assert retried.status_code == 200
+    assert original_add(target_id, household_id) is False
+    assert api_app.state.directory.household_ids(target_id) == [household_id]
+
+
 def test_empty_role_edit_does_not_repair_unlinked_membership(
     api_app,
     api_client,
@@ -1319,6 +1376,46 @@ def test_empty_role_edit_does_not_repair_unlinked_membership(
             api_app.state.directory,
             household_id,
             target,
+        )
+
+
+def test_viewer_until_edit_restores_missing_link(
+    api_app,
+    api_client,
+    household_id,
+    hh,
+):
+    target_id = api_app.state.directory.create_user(
+        "viewer-link@example.test",
+        "Viewer Link",
+    )
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'view_only', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": target_id},
+        )
+        session.commit()
+
+    changed = api_client.patch(
+        f"{hh}/access/users/{target_id}",
+        json={"viewer_until": "2030-01-01"},
+    )
+
+    assert changed.status_code == 200
+    assert api_app.state.directory.household_ids(target_id) == [household_id]
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT viewer_until FROM membership WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).scalar_one()
+            == "2030-01-01"
         )
 
 
@@ -1411,6 +1508,70 @@ def test_role_edit_reports_missing_account_as_unknown(
                 {"user_id": missing_id},
             ).first()
             is None
+        )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({}, id="empty"),
+        pytest.param({"role": "view_only"}, id="role"),
+    ],
+)
+def test_role_edit_of_deleted_account_row_answers_404(
+    api_app,
+    api_client,
+    household_id,
+    hh,
+    monkeypatch,
+    body,
+):
+    target_id = api_app.state.directory.create_user(
+        f"deleted-edit-{len(str(body))}@example.test",
+        "Deleted Edit",
+    )
+    api_app.state.directory.delete_user(target_id)
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": target_id},
+        )
+        session.commit()
+
+    commits = []
+    original_factory = household.factory
+
+    @contextmanager
+    def record_commits():
+        with original_factory() as session:
+            original_commit = session.commit
+
+            def commit():
+                commits.append(True)
+                original_commit()
+
+            monkeypatch.setattr(session, "commit", commit)
+            yield session
+
+    monkeypatch.setattr(household, "factory", record_commits)
+    changed = api_client.patch(f"{hh}/access/users/{target_id}", json=body)
+
+    assert changed.status_code == 404
+    assert changed.json()["error"]["code"] == "unknown_user"
+    assert commits == []
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).scalar_one()
+            == "member"
         )
 
 

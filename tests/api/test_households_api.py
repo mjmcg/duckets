@@ -11,7 +11,9 @@ from typing import Annotated
 
 import pytest
 from fastapi import Depends
+from fastapi.testclient import TestClient
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from duckets import app as app_module
@@ -157,6 +159,90 @@ def test_household_list_keeps_locked_and_omits_unreadable(
             {"id": locked_id, "name": "Locked"},
         ]
     }
+
+
+def test_household_list_answers_503_when_directory_fails(
+    api_app,
+    api_client,
+    household_id,
+    monkeypatch,
+):
+    reads = 0
+
+    def fail(_user_id):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            raise SQLAlchemyError("synthetic directory read failure")
+        return []
+
+    monkeypatch.setattr(api_app.state.directory, "household_ids", fail)
+    listed = api_client.get("/api/households")
+
+    assert listed.status_code == 503
+    assert listed.json() == {
+        "error": {
+            "code": "busy_try_again",
+            "message": "Duckets is busy. Try again.",
+        }
+    }
+    assert reads == 1
+
+
+def test_household_list_answers_503_when_session_directory_read_fails(
+    api_app,
+    api_client,
+    monkeypatch,
+):
+    def fail(_user_id):
+        raise SQLAlchemyError("synthetic session directory failure")
+
+    monkeypatch.setattr(api_app.state.directory, "get", fail)
+    token = api_client.cookies.get("duckets_session")
+    test_client = TestClient(
+        api_app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+        raise_server_exceptions=False,
+    )
+    test_client.cookies.set("duckets_session", token)
+    try:
+        listed = test_client.get("/api/households")
+    finally:
+        test_client.close()
+
+    assert listed.status_code == 503
+    assert listed.json() == {
+        "error": {
+            "code": "busy_try_again",
+            "message": "Duckets is busy. Try again.",
+        }
+    }
+
+
+def test_directory_failure_is_classified_at_access_read(
+    api_app,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    from duckets.api.access import household_read_authority
+
+    user = api_app.state.directory.get(admin_user_id)
+    assert user is not None
+
+    def fail(_user_id):
+        raise SQLAlchemyError("synthetic authority directory failure")
+
+    monkeypatch.setattr(api_app.state.directory, "household_ids", fail)
+    with pytest.raises(Exception) as failure:
+        household_read_authority(
+            api_app.state.households,
+            api_app.state.directory,
+            household_id,
+            user,
+        )
+    assert type(failure.value).__name__ == "DirectoryUnavailable"
 
 
 @pytest.mark.parametrize(

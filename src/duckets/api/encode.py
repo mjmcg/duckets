@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 def _encode(value: object) -> object:
     if isinstance(value, Decimal):
-        return str(value)
+        return format(value, "f")
     if isinstance(value, (date, datetime)):
         return value.isoformat()
     if value is None or isinstance(value, (bool, int, str)):

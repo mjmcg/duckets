@@ -1,5 +1,7 @@
 """Read Quicken, refresh prices, and upload holdings snapshots."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -36,7 +38,19 @@ router = APIRouter()
 DbSession = Annotated[Session, Depends(get_session)]
 AppSettings = Annotated[Settings, Depends(get_settings)]
 OpenedHousehold = Annotated[OpenHousehold, Depends(get_household)]
-_SNAPSHOT_LIMIT = 1_048_576
+
+
+class _AdmittedHousehold:
+    def __init__(self, household: OpenHousehold, admission: deps.WriteAdmission) -> None:
+        self._household = household
+        self._admission = admission
+        self.factory = household.factory
+
+    @contextmanager
+    def writing(self, timeout: float | None = None) -> Iterator[None]:
+        with self._household.writing(timeout=timeout):
+            self._admission.release()
+            yield
 
 
 @router.post("/imports/quicken", dependencies=[needs(Need.WRITE)])
@@ -55,9 +69,22 @@ def read_quicken(household: OpenedHousehold, settings: AppSettings) -> JSONRespo
     )
 
 
-@router.post("/prices/refresh", dependencies=[needs(Need.WRITE)])
-def refresh_prices(household: OpenedHousehold, settings: AppSettings) -> JSONResponse:
-    result = refresh_prices_now(household, settings, wait=deps.WRITE_WAIT_SECONDS)
+@router.post(
+    "/prices/refresh",
+    dependencies=[needs(Need.WRITE)],
+)
+def refresh_prices(
+    request: Request, household: OpenedHousehold, settings: AppSettings
+) -> JSONResponse:
+    if not settings.prices_enabled:
+        result = refresh_prices_now(household, settings, wait=deps.WRITE_WAIT_SECONDS)
+    else:
+        admission = deps.acquire_write_admission(request, household)
+        try:
+            admitted = _AdmittedHousehold(household, admission)
+            result = refresh_prices_now(admitted, settings, wait=deps.WRITE_WAIT_SECONDS)
+        finally:
+            admission.release()
     return respond(
         {
             "fetched": result.fetched,
@@ -86,8 +113,9 @@ def _snapshot_response(session: Session, body: bytearray, commit: bool) -> JSONR
                     "message": "The snapshot has problems.",
                     "lines": [
                         {"line": error.line, "message": mask_numbers(error.message)}
-                        for error in errors
+                        for error in errors[:100]
                     ],
+                    "total": len(errors),
                 }
             },
             status=422,
@@ -126,8 +154,6 @@ async def upload_snapshot(
 ) -> JSONResponse:
     body = bytearray()
     async for chunk in request.stream():
-        if len(body) + len(chunk) > _SNAPSHOT_LIMIT:
-            return error_response(413, "too_large", "The file is larger than 1 MB.")
         body.extend(chunk)
     return await run_in_threadpool(_snapshot_response, session, body, commit)
 
