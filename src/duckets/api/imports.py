@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from duckets.api import deps
+from duckets.api.access import needs
 from duckets.api.deps import get_household, get_session, get_settings, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
@@ -25,6 +26,7 @@ from duckets.importers.snapshot import (
     preview_snapshot,
     template_csv,
 )
+from duckets.models.access import Need
 from duckets.models.portfolio import ImportRun
 from duckets.prices.service import price_status
 from duckets.settings import Settings
@@ -37,7 +39,7 @@ OpenedHousehold = Annotated[OpenHousehold, Depends(get_household)]
 _SNAPSHOT_LIMIT = 1_048_576
 
 
-@router.post("/imports/quicken")
+@router.post("/imports/quicken", dependencies=[needs(Need.WRITE)])
 def read_quicken(household: OpenedHousehold, settings: AppSettings) -> JSONResponse:
     try:
         result = read_quicken_now(household, settings)
@@ -53,7 +55,7 @@ def read_quicken(household: OpenedHousehold, settings: AppSettings) -> JSONRespo
     )
 
 
-@router.post("/prices/refresh")
+@router.post("/prices/refresh", dependencies=[needs(Need.WRITE)])
 def refresh_prices(household: OpenedHousehold, settings: AppSettings) -> JSONResponse:
     result = refresh_prices_now(household, settings, wait=deps.WRITE_WAIT_SECONDS)
     return respond(
@@ -65,7 +67,7 @@ def refresh_prices(household: OpenedHousehold, settings: AppSettings) -> JSONRes
     )
 
 
-@router.get("/prices/status")
+@router.get("/prices/status", dependencies=[needs(Need.READ)])
 def get_price_status(session: DbSession, settings: AppSettings) -> JSONResponse:
     return respond(price_status(session, today(session), enabled=settings.prices_enabled))
 
@@ -118,7 +120,7 @@ def _snapshot_response(session: Session, body: bytearray, commit: bool) -> JSONR
     )
 
 
-@router.post("/imports/snapshot")
+@router.post("/imports/snapshot", dependencies=[needs(Need.WRITE)])
 async def upload_snapshot(
     request: Request, session: DbSession, commit: bool = False
 ) -> JSONResponse:
@@ -130,7 +132,7 @@ async def upload_snapshot(
     return await run_in_threadpool(_snapshot_response, session, body, commit)
 
 
-@router.get("/imports")
+@router.get("/imports", dependencies=[needs(Need.READ)])
 def list_imports(session: DbSession) -> JSONResponse:
     import json
 
@@ -196,6 +198,6 @@ def list_imports(session: DbSession) -> JSONResponse:
     )
 
 
-@router.get("/snapshot-template")
+@router.get("/snapshot-template", dependencies=[needs(Need.READ)])
 def snapshot_template() -> Response:
     return Response(template_csv(), media_type="text/csv")

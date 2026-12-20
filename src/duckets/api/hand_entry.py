@@ -8,10 +8,12 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
+from duckets.api.access import needs
 from duckets.api.deps import get_session, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.api.inputs import DateText, DecimalText
+from duckets.models.access import Need
 from duckets.services import hand_entry as service
 
 router = APIRouter()
@@ -185,17 +187,17 @@ def _delete(session: Session, call: Callable[[], int]) -> JSONResponse:
         return error_response(409, "in_use", str(error))
 
 
-@router.get("/people")
+@router.get("/people", dependencies=[needs(Need.READ)])
 def list_people(session: DbSession) -> JSONResponse:
     return respond({"people": service.list_people(session)})
 
 
-@router.get("/people/{person_id}")
+@router.get("/people/{person_id}", dependencies=[needs(Need.READ)])
 def get_person(person_id: int, session: DbSession) -> JSONResponse:
     return respond(_lookup(lambda: service.get_person(session, person_id)))
 
 
-@router.post("/people", status_code=201)
+@router.post("/people", status_code=201, dependencies=[needs(Need.WRITE)])
 def create_person(body: _Person, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -209,7 +211,7 @@ def create_person(body: _Person, session: DbSession) -> JSONResponse:
     )
 
 
-@router.put("/people/{person_id}")
+@router.put("/people/{person_id}", dependencies=[needs(Need.WRITE)])
 def update_person(person_id: int, body: _Person, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -223,22 +225,22 @@ def update_person(person_id: int, body: _Person, session: DbSession) -> JSONResp
     )
 
 
-@router.delete("/people/{person_id}")
+@router.delete("/people/{person_id}", dependencies=[needs(Need.WRITE)])
 def delete_person(person_id: int, session: DbSession) -> JSONResponse:
     return _delete(session, lambda: service.delete_person(session, person_id))
 
 
-@router.get("/employers")
+@router.get("/employers", dependencies=[needs(Need.READ)])
 def list_employers(session: DbSession) -> JSONResponse:
     return respond({"employers": service.list_employers(session)})
 
 
-@router.get("/employers/{employer_id}")
+@router.get("/employers/{employer_id}", dependencies=[needs(Need.READ)])
 def get_employer(employer_id: int, session: DbSession) -> JSONResponse:
     return respond(_lookup(lambda: service.get_employer(session, employer_id)))
 
 
-@router.post("/employers", status_code=201)
+@router.post("/employers", status_code=201, dependencies=[needs(Need.WRITE)])
 def create_employer(body: _Employer, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -252,7 +254,7 @@ def create_employer(body: _Employer, session: DbSession) -> JSONResponse:
     )
 
 
-@router.put("/employers/{employer_id}")
+@router.put("/employers/{employer_id}", dependencies=[needs(Need.WRITE)])
 def update_employer(employer_id: int, body: _Employer, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -266,22 +268,22 @@ def update_employer(employer_id: int, body: _Employer, session: DbSession) -> JS
     )
 
 
-@router.delete("/employers/{employer_id}")
+@router.delete("/employers/{employer_id}", dependencies=[needs(Need.WRITE)])
 def delete_employer(employer_id: int, session: DbSession) -> JSONResponse:
     return _delete(session, lambda: service.delete_employer(session, employer_id))
 
 
-@router.get("/awards")
+@router.get("/awards", dependencies=[needs(Need.READ)])
 def list_awards(session: DbSession) -> JSONResponse:
     return respond({"awards": service.list_awards(session)})
 
 
-@router.get("/awards/{award_id}")
+@router.get("/awards/{award_id}", dependencies=[needs(Need.READ)])
 def get_award(award_id: int, session: DbSession) -> JSONResponse:
     return respond(_lookup(lambda: service.get_award(session, award_id)))
 
 
-@router.post("/awards", status_code=201)
+@router.post("/awards", status_code=201, dependencies=[needs(Need.WRITE)])
 def create_award(body: _Award, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -295,7 +297,7 @@ def create_award(body: _Award, session: DbSession) -> JSONResponse:
     )
 
 
-@router.put("/awards/{award_id}")
+@router.put("/awards/{award_id}", dependencies=[needs(Need.WRITE)])
 def update_award(award_id: int, body: _Award, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -309,22 +311,22 @@ def update_award(award_id: int, body: _Award, session: DbSession) -> JSONRespons
     )
 
 
-@router.delete("/awards/{award_id}")
+@router.delete("/awards/{award_id}", dependencies=[needs(Need.WRITE)])
 def delete_award(award_id: int, session: DbSession) -> JSONResponse:
     return _delete(session, lambda: service.delete_award(session, award_id))
 
 
-@router.get("/deferred-comp")
+@router.get("/deferred-comp", dependencies=[needs(Need.READ)])
 def list_deferred_comp(session: DbSession) -> JSONResponse:
     return respond({"deferred_comp": service.list_deferred_comp(session)})
 
 
-@router.get("/deferred-comp/{plan_id}")
+@router.get("/deferred-comp/{plan_id}", dependencies=[needs(Need.READ)])
 def get_deferred_comp(plan_id: int, session: DbSession) -> JSONResponse:
     return respond(_lookup(lambda: service.get_deferred_comp(session, plan_id)))
 
 
-@router.post("/deferred-comp", status_code=201)
+@router.post("/deferred-comp", status_code=201, dependencies=[needs(Need.WRITE)])
 def create_deferred_comp(body: _DeferredComp, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -338,7 +340,7 @@ def create_deferred_comp(body: _DeferredComp, session: DbSession) -> JSONRespons
     )
 
 
-@router.put("/deferred-comp/{plan_id}")
+@router.put("/deferred-comp/{plan_id}", dependencies=[needs(Need.WRITE)])
 def update_deferred_comp(plan_id: int, body: _DeferredComp, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -352,22 +354,22 @@ def update_deferred_comp(plan_id: int, body: _DeferredComp, session: DbSession) 
     )
 
 
-@router.delete("/deferred-comp/{plan_id}")
+@router.delete("/deferred-comp/{plan_id}", dependencies=[needs(Need.WRITE)])
 def delete_deferred_comp(plan_id: int, session: DbSession) -> JSONResponse:
     return _delete(session, lambda: service.delete_deferred_comp(session, plan_id))
 
 
-@router.get("/income-streams")
+@router.get("/income-streams", dependencies=[needs(Need.READ)])
 def list_income_streams(session: DbSession) -> JSONResponse:
     return respond({"income_streams": service.list_income_streams(session)})
 
 
-@router.get("/income-streams/{stream_id}")
+@router.get("/income-streams/{stream_id}", dependencies=[needs(Need.READ)])
 def get_income_stream(stream_id: int, session: DbSession) -> JSONResponse:
     return respond(_lookup(lambda: service.get_income_stream(session, stream_id)))
 
 
-@router.post("/income-streams", status_code=201)
+@router.post("/income-streams", status_code=201, dependencies=[needs(Need.WRITE)])
 def create_income_stream(body: _IncomeStream, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -381,7 +383,7 @@ def create_income_stream(body: _IncomeStream, session: DbSession) -> JSONRespons
     )
 
 
-@router.put("/income-streams/{stream_id}")
+@router.put("/income-streams/{stream_id}", dependencies=[needs(Need.WRITE)])
 def update_income_stream(stream_id: int, body: _IncomeStream, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -395,22 +397,22 @@ def update_income_stream(stream_id: int, body: _IncomeStream, session: DbSession
     )
 
 
-@router.delete("/income-streams/{stream_id}")
+@router.delete("/income-streams/{stream_id}", dependencies=[needs(Need.WRITE)])
 def delete_income_stream(stream_id: int, session: DbSession) -> JSONResponse:
     return _delete(session, lambda: service.delete_income_stream(session, stream_id))
 
 
-@router.get("/real-estate")
+@router.get("/real-estate", dependencies=[needs(Need.READ)])
 def list_real_estate(session: DbSession) -> JSONResponse:
     return respond({"real_estate": service.list_real_estate(session)})
 
 
-@router.get("/real-estate/{real_estate_id}")
+@router.get("/real-estate/{real_estate_id}", dependencies=[needs(Need.READ)])
 def get_real_estate(real_estate_id: int, session: DbSession) -> JSONResponse:
     return respond(_lookup(lambda: service.get_real_estate(session, real_estate_id)))
 
 
-@router.post("/real-estate", status_code=201)
+@router.post("/real-estate", status_code=201, dependencies=[needs(Need.WRITE)])
 def create_real_estate(body: _RealEstate, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -424,7 +426,7 @@ def create_real_estate(body: _RealEstate, session: DbSession) -> JSONResponse:
     )
 
 
-@router.put("/real-estate/{real_estate_id}")
+@router.put("/real-estate/{real_estate_id}", dependencies=[needs(Need.WRITE)])
 def update_real_estate(real_estate_id: int, body: _RealEstate, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -438,22 +440,22 @@ def update_real_estate(real_estate_id: int, body: _RealEstate, session: DbSessio
     )
 
 
-@router.delete("/real-estate/{real_estate_id}")
+@router.delete("/real-estate/{real_estate_id}", dependencies=[needs(Need.WRITE)])
 def delete_real_estate(real_estate_id: int, session: DbSession) -> JSONResponse:
     return _delete(session, lambda: service.delete_real_estate(session, real_estate_id))
 
 
-@router.get("/key-dates")
+@router.get("/key-dates", dependencies=[needs(Need.READ)])
 def list_key_dates(session: DbSession) -> JSONResponse:
     return respond({"key_dates": service.list_key_dates(session)})
 
 
-@router.get("/key-dates/{key_date_id}")
+@router.get("/key-dates/{key_date_id}", dependencies=[needs(Need.READ)])
 def get_key_date(key_date_id: int, session: DbSession) -> JSONResponse:
     return respond(_lookup(lambda: service.get_key_date(session, key_date_id)))
 
 
-@router.post("/key-dates", status_code=201)
+@router.post("/key-dates", status_code=201, dependencies=[needs(Need.WRITE)])
 def create_key_date(body: _KeyDate, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -467,7 +469,7 @@ def create_key_date(body: _KeyDate, session: DbSession) -> JSONResponse:
     )
 
 
-@router.put("/key-dates/{key_date_id}")
+@router.put("/key-dates/{key_date_id}", dependencies=[needs(Need.WRITE)])
 def update_key_date(key_date_id: int, body: _KeyDate, session: DbSession) -> JSONResponse:
     return _write(
         session,
@@ -481,12 +483,12 @@ def update_key_date(key_date_id: int, body: _KeyDate, session: DbSession) -> JSO
     )
 
 
-@router.delete("/key-dates/{key_date_id}")
+@router.delete("/key-dates/{key_date_id}", dependencies=[needs(Need.WRITE)])
 def delete_key_date(key_date_id: int, session: DbSession) -> JSONResponse:
     return _delete(session, lambda: service.delete_key_date(session, key_date_id))
 
 
-@router.put("/accounts/{account_id}/sources")
+@router.put("/accounts/{account_id}/sources", dependencies=[needs(Need.WRITE)])
 def replace_sources(account_id: int, body: _Sources, session: DbSession) -> JSONResponse:
     return _write(
         session,

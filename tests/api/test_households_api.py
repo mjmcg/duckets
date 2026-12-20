@@ -596,7 +596,12 @@ def test_background_stop_prevents_new_household_refresh(api_app, household_id, m
 def test_shutdown_drains_the_worker(settings, tmp_path, monkeypatch):
     enabled = settings.model_copy(update={"prices_enabled": True})
     app = create_app(enabled, web_dist=tmp_path / "dist")
-    household_id = app.state.households.create("Shutdown household")
+    admin_id = app.state.directory.create_user("admin@example.test", "Admin")
+    household_id = app.state.households.create(
+        "Shutdown household",
+        creator=admin_id,
+        admins=[admin_id],
+    )
     household = app.state.households.open(household_id)
     from duckets.dev.demo import seed_demo
 
@@ -670,7 +675,12 @@ def test_shutdown_drains_the_worker(settings, tmp_path, monkeypatch):
 def test_shutdown_cancellation_still_drains_and_closes(settings, tmp_path, monkeypatch):
     enabled = settings.model_copy(update={"prices_enabled": True})
     app = create_app(enabled, web_dist=tmp_path / "dist")
-    app.state.households.create("Cancelled shutdown household")
+    admin_id = app.state.directory.create_user("admin@example.test", "Admin")
+    app.state.households.create(
+        "Cancelled shutdown household",
+        creator=admin_id,
+        admins=[admin_id],
+    )
     entered = threading.Event()
     release = threading.Event()
     stops = []

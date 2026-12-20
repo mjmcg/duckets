@@ -202,7 +202,7 @@ def _list_households(settings: Settings) -> int:
 
 def _create_household(args, registry: HouseholdRegistry) -> int:
     try:
-        household_id = registry.create(args.name)
+        household_id = registry.create(args.name, creator="", admins=[])
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 2

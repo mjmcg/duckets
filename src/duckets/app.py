@@ -19,9 +19,10 @@ from starlette.types import Receive, Scope, Send
 
 from duckets import __version__, web
 from duckets.api import build_router, errors
+from duckets.api.access import ConfirmRequired, HouseholdLocked, needs
 from duckets.api.encode import respond
 from duckets.api.security import LocalOnlyMiddleware, allowed_hosts
-from duckets.auth.directory import DatabaseBusy, UserDirectory
+from duckets.auth.directory import DatabaseBusy, SignedOut, UserDirectory
 from duckets.auth.limits import SIGN_IN_CONCURRENCY, SignInLimiter
 from duckets.auth.sessions import SessionStore
 from duckets.auth.setup import SetupCode
@@ -30,6 +31,7 @@ from duckets.households.owner import synced_folder
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import read_settings
 from duckets.importers.pipeline import read_quicken_now, refresh_prices_now
+from duckets.models.access import Need, NotAllowed
 from duckets.prices.calendar import market_open
 from duckets.settings import Settings
 
@@ -214,7 +216,12 @@ async def _finish_shutdown(
 def _install_frontend(app: FastAPI, web_dist: Path) -> None:
     if not (web_dist / "index.html").is_file():
 
-        @app.get("/", response_class=PlainTextResponse, include_in_schema=False)
+        @app.get(
+            "/",
+            response_class=PlainTextResponse,
+            include_in_schema=False,
+            dependencies=[needs(Need.PUBLIC)],
+        )
         def frontend_not_built() -> str:
             return "Frontend not built. Run: npm --prefix frontend run build"
 
@@ -289,6 +296,7 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
         app.state.directory = directory
         app.state.sessions = sessions
         app.state.sign_in_limiter = limiter
+        app.state.confirm_limiter = SignInLimiter()
         app.state.sign_in_semaphore = asyncio.Semaphore(SIGN_IN_CONCURRENCY)
         app.state.setup_code = setup_code
         app.add_middleware(LocalOnlyMiddleware, hosts=allowed_hosts(settings))
@@ -298,13 +306,59 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
         async def install_database_busy(_request: Request, _error: DatabaseBusy) -> JSONResponse:
             return errors.error_response(503, "busy_try_again", "Duckets is busy. Try again.")
 
+        @app.exception_handler(SignedOut)
+        async def signed_out(_request: Request, _error: SignedOut) -> JSONResponse:
+            response = errors.error_response(
+                401,
+                "signed_out",
+                "Sign in again to continue.",
+            )
+            response.delete_cookie(
+                "duckets_session",
+                httponly=True,
+                secure=True,
+                samesite="strict",
+                path="/",
+            )
+            return response
+
+        @app.exception_handler(NotAllowed)
+        async def not_allowed(_request: Request, _error: NotAllowed) -> JSONResponse:
+            return errors.error_response(403, "not_allowed", "You can't do that.")
+
+        @app.exception_handler(ConfirmRequired)
+        async def confirm_required(
+            _request: Request,
+            _error: ConfirmRequired,
+        ) -> JSONResponse:
+            return errors.error_response(
+                403,
+                "confirm_required",
+                "Confirm it's you to continue.",
+            )
+
+        @app.exception_handler(HouseholdLocked)
+        async def household_locked(
+            _request: Request,
+            _error: HouseholdLocked,
+        ) -> JSONResponse:
+            return errors.error_response(
+                423,
+                "household_locked",
+                "Unlock the household to continue.",
+            )
+
         app.include_router(build_router())
 
-        @app.get("/api/health")
+        @app.get("/api/health", dependencies=[needs(Need.PUBLIC)])
         def health() -> JSONResponse:
             return respond({"status": "ok", "version": __version__})
 
-        @app.get("/api/health/", include_in_schema=False)
+        @app.get(
+            "/api/health/",
+            include_in_schema=False,
+            dependencies=[needs(Need.PUBLIC)],
+        )
         def health_slash(request: Request) -> RedirectResponse:
             return RedirectResponse(request.url.replace(path="/api/health"), status_code=307)
 
