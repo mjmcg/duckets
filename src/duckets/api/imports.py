@@ -1,5 +1,7 @@
 """Read Quicken, refresh prices, and upload holdings snapshots."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -38,6 +40,19 @@ AppSettings = Annotated[Settings, Depends(get_settings)]
 OpenedHousehold = Annotated[OpenHousehold, Depends(get_household)]
 
 
+class _AdmittedHousehold:
+    def __init__(self, household: OpenHousehold, admission: deps.WriteAdmission) -> None:
+        self._household = household
+        self._admission = admission
+        self.factory = household.factory
+
+    @contextmanager
+    def writing(self, timeout: float | None = None) -> Iterator[None]:
+        with self._household.writing(timeout=timeout):
+            self._admission.release()
+            yield
+
+
 @router.post("/imports/quicken", dependencies=[needs(Need.WRITE)])
 def read_quicken(household: OpenedHousehold, settings: AppSettings) -> JSONResponse:
     try:
@@ -56,10 +71,20 @@ def read_quicken(household: OpenedHousehold, settings: AppSettings) -> JSONRespo
 
 @router.post(
     "/prices/refresh",
-    dependencies=[needs(Need.WRITE), Depends(deps.admit_write)],
+    dependencies=[needs(Need.WRITE)],
 )
-def refresh_prices(household: OpenedHousehold, settings: AppSettings) -> JSONResponse:
-    result = refresh_prices_now(household, settings, wait=deps.WRITE_WAIT_SECONDS)
+def refresh_prices(
+    request: Request, household: OpenedHousehold, settings: AppSettings
+) -> JSONResponse:
+    if not settings.prices_enabled:
+        result = refresh_prices_now(household, settings, wait=deps.WRITE_WAIT_SECONDS)
+    else:
+        admission = deps.acquire_write_admission(request, household)
+        try:
+            admitted = _AdmittedHousehold(household, admission)
+            result = refresh_prices_now(admitted, settings, wait=deps.WRITE_WAIT_SECONDS)
+        finally:
+            admission.release()
     return respond(
         {
             "fetched": result.fetched,

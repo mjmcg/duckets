@@ -4,6 +4,7 @@ import logging
 import re
 from datetime import UTC, datetime
 
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -38,11 +39,23 @@ class BodyLimitMiddleware:
             (limit for pattern, limit in self.uploads if pattern.fullmatch(scope["path"])),
             None,
         )
-        limit = (
-            upload_limit if upload_limit is not None and _has_live_session(scope) else self.default
+        lengths = tuple(
+            int(length)
+            for length in Headers(scope=scope).getlist("content-length")
+            if length.isascii() and length.isdigit()
         )
-        lengths = Headers(scope=scope).getlist("content-length")
-        if any(length.isascii() and length.isdigit() and int(length) > limit for length in lengths):
+        if upload_limit is not None and any(length > upload_limit for length in lengths):
+            await self._too_large(upload_limit, scope, receive, send)
+            return
+
+        limit = self.default
+        session_checked = False
+        if upload_limit is not None and any(length > self.default for length in lengths):
+            limit = (
+                upload_limit if await run_in_threadpool(_has_live_session, scope) else self.default
+            )
+            session_checked = True
+        if any(length > limit for length in lengths):
             await self._too_large(limit, scope, receive, send)
             return
 
@@ -54,6 +67,13 @@ class BodyLimitMiddleware:
             if message["type"] != "http.request":
                 break
             size += len(message.get("body", b""))
+            if upload_limit is not None and not session_checked and size > self.default:
+                limit = (
+                    upload_limit
+                    if await run_in_threadpool(_has_live_session, scope)
+                    else self.default
+                )
+                session_checked = True
             if size > limit:
                 await self._too_large(limit, scope, receive, send)
                 return

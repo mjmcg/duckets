@@ -9,6 +9,7 @@ from pydantic import BeforeValidator
 from pydantic_core import PydanticCustomError
 
 _NUMBER_TEXT = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
+_EXPONENT_TEXT = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[eE][+-]?[0-9]+")
 
 
 def _invalid_number() -> PydanticCustomError:
@@ -21,6 +22,8 @@ def _decimal_text(value: object) -> Decimal:
     if len(value) > 40:
         raise _invalid_number()
     if _NUMBER_TEXT.fullmatch(value) is None:
+        if _EXPONENT_TEXT.fullmatch(value) is not None:
+            raise _invalid_number()
         try:
             Decimal(value)
         except InvalidOperation as error:

@@ -88,6 +88,22 @@ def test_decimal_serialized_as_string(app, client):
     }
 
 
+def test_decimal_values_round_trip_through_write_api(api_client, hh):
+    path = f"{hh}/settings/household"
+    saved = api_client.put(path, json={"concentration_threshold": "0.0000001"})
+    assert saved.status_code == 200
+    returned = saved.json()["concentration_threshold"]
+
+    read_back = api_client.get(path)
+    assert read_back.status_code == 200
+    reread = read_back.json()["concentration_threshold"]
+    resubmitted = api_client.put(path, json={"concentration_threshold": reread})
+
+    assert resubmitted.status_code == 200
+    assert returned == "0.0000001"
+    assert reread == "0.0000001"
+
+
 def test_dataclass_and_dates(app, client):
     from duckets.api.encode import respond
 
@@ -461,7 +477,10 @@ def test_validation_error_shape(app, client):
     }
 
 
-@pytest.mark.parametrize("value", ["NaN", "Infinity", "1e31", "1e-1000000000"])
+@pytest.mark.parametrize(
+    "value",
+    ["NaN", "Infinity", "1e31", "1e-1000000000", "1e9999999999999999999"],
+)
 def test_number_error_names_field_not_value(app, client, value):
     class NumberInput(BaseModel):
         amount: DecimalText

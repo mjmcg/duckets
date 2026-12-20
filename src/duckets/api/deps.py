@@ -17,6 +17,20 @@ WRITE_WAIT_SECONDS = 30
 MAX_WAITING_WRITES = 8
 
 
+class WriteAdmission:
+    def __init__(self, semaphore: threading.BoundedSemaphore) -> None:
+        self._semaphore = semaphore
+        self._release_lock = threading.Lock()
+        self._released = False
+
+    def release(self) -> None:
+        with self._release_lock:
+            if self._released:
+                return
+            self._released = True
+            self._semaphore.release()
+
+
 def get_settings(request: Request) -> Settings:
     return request.app.state.settings
 
@@ -25,7 +39,7 @@ def get_household(request: Request, household_id: str) -> OpenHousehold:
     return request.app.state.households.open(household_id)
 
 
-def _acquire_write_admission(request: Request, household: OpenHousehold):
+def acquire_write_admission(request: Request, household: OpenHousehold) -> WriteAdmission:
     state = request.app.state
     with state.write_admission_lock:
         admission = state.write_admissions.setdefault(
@@ -34,18 +48,7 @@ def _acquire_write_admission(request: Request, household: OpenHousehold):
         )
     if not admission.acquire(blocking=False):
         raise HouseholdBusy("Household is busy.")
-    return admission
-
-
-def admit_write(
-    request: Request,
-    household: Annotated[OpenHousehold, Depends(get_household)],
-) -> Iterator[None]:
-    admission = _acquire_write_admission(request, household)
-    try:
-        yield
-    finally:
-        admission.release()
+    return WriteAdmission(admission)
 
 
 def get_session(
@@ -57,7 +60,7 @@ def get_session(
             yield session
         return
 
-    admission = _acquire_write_admission(request, household)
+    admission = acquire_write_admission(request, household)
 
     admitted = False
     try:

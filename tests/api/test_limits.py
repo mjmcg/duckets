@@ -1,6 +1,7 @@
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Annotated
 
 from fastapi import Depends, Request
@@ -8,7 +9,7 @@ from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy.orm import Session
 
 from duckets.api import deps
-from duckets.api.limits import BodyLimitMiddleware
+from duckets.api.limits import MAX_UPLOAD_BYTES, SNAPSHOT_PATH, BodyLimitMiddleware
 
 BODY_LIMIT = 1_048_576
 DbSession = Annotated[Session, Depends(deps.get_session)]
@@ -77,6 +78,93 @@ def test_declared_body_limit_refused_before_receive():
     headers = dict(sent[0]["headers"])
     assert headers[b"connection"] == b"close"
     assert received == []
+
+
+def test_snapshot_session_lookup_runs_off_event_loop(monkeypatch):
+    lookup_threads = []
+    event_loop_threads = []
+    sent = []
+
+    def lookup(_scope):
+        lookup_threads.append(threading.get_ident())
+        return True
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    async def handler(_scope, forwarded, sender):
+        await forwarded()
+        await sender({"type": "http.response.start", "status": 204, "headers": []})
+        await sender({"type": "http.response.body", "body": b""})
+
+    async def request():
+        event_loop_threads.append(threading.get_ident())
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "scheme": "https",
+            "path": "/api/households/0123456789abcdef/imports/snapshot",
+            "query_string": b"",
+            "headers": [(b"content-length", str(BODY_LIMIT + 1).encode())],
+            "client": ("127.0.0.1", 50000),
+        }
+        middleware = BodyLimitMiddleware(
+            handler,
+            default=BODY_LIMIT,
+            uploads={SNAPSHOT_PATH: MAX_UPLOAD_BYTES},
+        )
+        await middleware(scope, receive, send)
+
+    monkeypatch.setattr("duckets.api.limits._has_live_session", lookup)
+    asyncio.run(request())
+
+    assert sent[0]["status"] == 204
+    assert lookup_threads
+    assert lookup_threads[0] != event_loop_threads[0]
+
+
+def test_snapshot_over_upload_limit_skips_session_lookup(monkeypatch):
+    lookup_calls = []
+    sent = []
+
+    def lookup(_scope):
+        lookup_calls.append("lookup")
+        return True
+
+    async def receive():
+        raise AssertionError("The declared over-limit body was read")
+
+    async def send(message):
+        sent.append(message)
+
+    async def handler(_scope, _receive, _send):
+        raise AssertionError("The declared over-limit handler ran")
+
+    async def request():
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "scheme": "https",
+            "path": "/api/households/0123456789abcdef/imports/snapshot",
+            "query_string": b"",
+            "headers": [(b"content-length", str(MAX_UPLOAD_BYTES + 1).encode())],
+            "client": ("127.0.0.1", 50000),
+        }
+        middleware = BodyLimitMiddleware(
+            handler,
+            default=BODY_LIMIT,
+            uploads={SNAPSHOT_PATH: MAX_UPLOAD_BYTES},
+        )
+        await middleware(scope, receive, send)
+
+    monkeypatch.setattr("duckets.api.limits._has_live_session", lookup)
+    asyncio.run(request())
+
+    assert sent[0]["status"] == 413
+    assert lookup_calls == []
 
 
 def test_body_at_limit_allowed(api_app, api_client):
@@ -239,6 +327,87 @@ def test_ninth_waiting_price_refresh_is_busy(
             refused = executor.submit(api_client.post, path).result(timeout=1)
             assert refused.status_code == 503
             assert refused.json()["error"]["code"] == "household_busy"
+
+        assert [future.result(timeout=3).status_code for future in waiting] == [200] * 8
+
+
+def test_running_price_refresh_releases_waiting_slot(
+    api_app,
+    api_client,
+    household_id,
+    hh,
+    monkeypatch,
+):
+    household = api_app.state.households.open(household_id)
+    lock = _RecordingLock()
+    refresh_started = threading.Event()
+    finish_refresh = threading.Event()
+    monkeypatch.setattr(household, "write_lock", lock)
+    monkeypatch.setattr(deps, "WRITE_WAIT_SECONDS", 10, raising=False)
+    monkeypatch.setattr(api_app.state.settings, "prices_enabled", True)
+
+    def refresh(current, _settings, *, wait):
+        with current.writing(timeout=wait):
+            refresh_started.set()
+            assert finish_refresh.wait(5)
+        return SimpleNamespace(fetched=0, failed=[], skipped_disabled=0)
+
+    def write(_session: DbSession):
+        return {"ok": True}
+
+    monkeypatch.setattr("duckets.api.imports.refresh_prices_now", refresh)
+    write_path = f"/api/households/{household_id}/test/mixed-waiting-write"
+    api_app.add_api_route(
+        "/api/households/{household_id}/test/mixed-waiting-write",
+        write,
+        methods=["POST"],
+    )
+
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        running = executor.submit(api_client.post, f"{hh}/prices/refresh")
+        assert refresh_started.wait(3)
+        waiting = [executor.submit(api_client.post, write_path) for _ in range(8)]
+        try:
+            assert lock.at_capacity.wait(3)
+            refused = executor.submit(api_client.post, write_path).result(timeout=1)
+            assert refused.status_code == 503
+            assert refused.json()["error"]["code"] == "household_busy"
+        finally:
+            finish_refresh.set()
+
+        assert running.result(timeout=3).status_code == 200
+        assert [future.result(timeout=3).status_code for future in waiting] == [200] * 8
+
+
+def test_disabled_price_refresh_does_not_take_waiting_slot(
+    api_app,
+    api_client,
+    household_id,
+    hh,
+    monkeypatch,
+):
+    household = api_app.state.households.open(household_id)
+    lock = _RecordingLock()
+    monkeypatch.setattr(household, "write_lock", lock)
+    monkeypatch.setattr(deps, "WRITE_WAIT_SECONDS", 10, raising=False)
+    monkeypatch.setattr(api_app.state.settings, "prices_enabled", False)
+
+    def write(_session: DbSession):
+        return {"ok": True}
+
+    write_path = f"/api/households/{household_id}/test/disabled-refresh-waiting-write"
+    api_app.add_api_route(
+        "/api/households/{household_id}/test/disabled-refresh-waiting-write",
+        write,
+        methods=["POST"],
+    )
+
+    with ThreadPoolExecutor(max_workers=9) as executor:
+        with household.writing():
+            waiting = [executor.submit(api_client.post, write_path) for _ in range(8)]
+            assert lock.at_capacity.wait(3)
+            refresh = executor.submit(api_client.post, f"{hh}/prices/refresh").result(timeout=1)
+            assert refresh.status_code == 200
 
         assert [future.result(timeout=3).status_code for future in waiting] == [200] * 8
 
