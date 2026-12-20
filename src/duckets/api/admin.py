@@ -125,7 +125,8 @@ def remove_user(request: Request, user_id: str) -> Response:
         delete_account(
             request.app.state.households,
             request.app.state.directory,
-            user_id,
+            approver=request.state.principal.user_id,
+            user_id=user_id,
         )
     except UnknownUser:
         return error_response(404, "unknown_user", "No such person.")

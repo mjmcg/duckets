@@ -11,7 +11,7 @@ from sqlalchemy import text
 from starlette.requests import Request
 
 from duckets.app import create_app
-from duckets.households.errors import HouseholdBusy
+from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
 from duckets.households.registry import HouseholdRegistry
 from duckets.services.people_access import delete_account, set_admin
 from tests.api.conftest import _signed_client
@@ -282,6 +282,18 @@ def test_reset_needs_trust_in_every_target_household(settings, tmp_path):
         )
         target_id = app.state.directory.create_user("reset-target@example.test", "Target")
         app.state.directory.add_household(target_id, household_id)
+        household = app.state.households.open(household_id)
+        with household.factory() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO membership (user_id, role, viewer_until, created_at)
+                    VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                    """
+                ),
+                {"user_id": target_id},
+            )
+            session.commit()
         untrusted_id = app.state.directory.create_user(
             "untrusted-admin@example.test",
             "Untrusted Admin",
@@ -301,6 +313,145 @@ def test_reset_needs_trust_in_every_target_household(settings, tmp_path):
                 )
         finally:
             untrusted.close()
+
+
+def test_reset_admin_target_checks_every_registered_household(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        admin_id = app.state.directory.find("admin@example.test").id
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        app.state.households.create(
+            "First Admin target household",
+            creator=admin_id,
+            admins=[admin_id],
+        )
+        second_id = app.state.households.create(
+            "Second Admin target household",
+            creator=admin_id,
+            admins=[admin_id],
+        )
+        target_id = app.state.directory.create_user("all-households@example.test", "All")
+        set_admin(
+            app.state.households,
+            app.state.directory,
+            approver=admin_id,
+            user_id=target_id,
+            value=True,
+        )
+        second = app.state.households.open(second_id)
+        with second.factory() as session:
+            session.execute(
+                text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": admin_id},
+            )
+            session.commit()
+
+        response = admin.post(f"/api/admin/users/{target_id}/reset")
+
+        assert response.status_code == 403
+        assert response.json()["error"]["code"] == "not_allowed"
+        with app.state.directory.read() as connection:
+            assert connection.exec_driver_sql("SELECT COUNT(*) FROM reset_token").scalar_one() == 0
+
+
+def test_reset_checks_target_households_found_only_in_install_trust(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        admin_id = app.state.directory.find("admin@example.test").id
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        first_id = app.state.households.create(
+            "Directory target household",
+            creator=admin_id,
+            admins=[admin_id],
+        )
+        second_id = app.state.households.create(
+            "Trust-only target household",
+            creator=admin_id,
+            admins=[admin_id],
+        )
+        target_id = app.state.directory.create_user("trust-scope@example.test", "Trust Scope")
+        app.state.directory.add_household(target_id, first_id)
+        first = app.state.households.open(first_id)
+        with first.factory() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO membership (user_id, role, viewer_until, created_at)
+                    VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                    """
+                ),
+                {"user_id": target_id},
+            )
+            session.commit()
+        second = app.state.households.open(second_id)
+        with second.factory() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO install_admin (user_id, added_at)
+                    VALUES (:user_id, '2026-12-20T00:00:00+00:00')
+                    """
+                ),
+                {"user_id": target_id},
+            )
+            session.execute(
+                text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": admin_id},
+            )
+            session.commit()
+
+        response = admin.post(f"/api/admin/users/{target_id}/reset")
+
+        assert response.status_code == 403
+        assert response.json()["error"]["code"] == "not_allowed"
+
+
+def test_reset_reports_an_unreadable_target_household_as_unavailable(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        admin_id = app.state.directory.find("admin@example.test").id
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        household_id = app.state.households.create(
+            "Unreadable reset household",
+            creator=admin_id,
+            admins=[admin_id],
+        )
+        target_id = app.state.directory.create_user("unreadable-reset@example.test", "Unreadable")
+        app.state.directory.add_household(target_id, household_id)
+        household = app.state.households.open(household_id)
+        with household.factory() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO membership (user_id, role, viewer_until, created_at)
+                    VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                    """
+                ),
+                {"user_id": target_id},
+            )
+            session.commit()
+        original_open = app.state.households.open
+
+        def refuse_target(current_id):
+            if current_id == household_id:
+                raise HouseholdUnavailable("synthetic reset read failure")
+            return original_open(current_id)
+
+        monkeypatch.setattr(app.state.households, "open", refuse_target)
+
+        response = admin.post(f"/api/admin/users/{target_id}/reset")
+
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "household_unavailable"
+        with app.state.directory.read() as connection:
+            assert connection.exec_driver_sql("SELECT COUNT(*) FROM reset_token").scalar_one() == 0
 
 
 @pytest.mark.parametrize("loss", ["demote", "delete"])
@@ -343,7 +494,12 @@ def test_reset_dies_when_its_issuer_loses_authority(settings, tmp_path, loss):
                 value=False,
             )
         else:
-            delete_account(app.state.households, app.state.directory, admin_id)
+            delete_account(
+                app.state.households,
+                app.state.directory,
+                approver=replacement_id,
+                user_id=admin_id,
+            )
 
         with _client(app) as anonymous:
             assert anonymous.get(f"/api/auth/reset/{token}").status_code == 404
@@ -375,7 +531,7 @@ def test_reset_expiry_is_checked_after_the_writer_wait(settings, tmp_path, monke
 
         monkeypatch.setattr(app.state.directory, "transaction", observe_transaction)
         monkeypatch.setattr(
-            "duckets.services.people_access.hash_password",
+            "duckets.api.auth.hash_password",
             lambda _password: "synthetic-hash",
         )
         pool = ThreadPoolExecutor(max_workers=1)
@@ -399,6 +555,48 @@ def test_reset_expiry_is_checked_after_the_writer_wait(settings, tmp_path, monke
                 threading.Event().wait(0.6)
 
             assert future.result(timeout=3).status_code == 404
+        finally:
+            pool.shutdown()
+
+
+def test_reset_releases_the_argon_permit_before_waiting_for_the_install_writer(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        target_id = app.state.directory.create_user(
+            "reset-permit@example.test",
+            "Reset Permit",
+        )
+        reset = admin.post(f"/api/admin/users/{target_id}/reset")
+        token = reset.json()["link"].removeprefix("/reset/")
+        app.state.sign_in_semaphore = asyncio.Semaphore(1)
+        original_transaction = app.state.directory.transaction
+        attempted = threading.Event()
+
+        @contextmanager
+        def observe_transaction():
+            attempted.set()
+            with original_transaction() as connection:
+                yield connection
+
+        monkeypatch.setattr(app.state.directory, "transaction", observe_transaction)
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            with original_transaction():
+                future = pool.submit(
+                    admin.post,
+                    f"/api/auth/reset/{token}",
+                    json={"password": "Reset-permit-secret-8472!"},
+                )
+                assert attempted.wait(2)
+                assert not app.state.sign_in_semaphore.locked()
+
+            assert future.result(timeout=3).status_code == 200
         finally:
             pool.shutdown()
 

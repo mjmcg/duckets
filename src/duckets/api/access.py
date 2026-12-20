@@ -7,7 +7,6 @@ from typing import cast
 
 from fastapi import Depends, Request
 from fastapi.params import Depends as DependsParam
-from sqlalchemy import text
 
 from duckets.auth.directory import SignedOut, User
 from duckets.auth.sessions import SessionRecord
@@ -15,6 +14,7 @@ from duckets.households.errors import UnknownHousehold
 from duckets.households.settings import household_today
 from duckets.households.store import valid_id
 from duckets.models.access import Need, NotAllowed, Principal, Role
+from duckets.services.people_access import effective_household_authority
 
 logger = logging.getLogger("duckets")
 _ignored_directory_entries: set[tuple[str, str]] = set()
@@ -75,45 +75,21 @@ class _AccessRequirement:
 
         household = request.app.state.households.open(household_id)
         with household.factory() as session:
-            membership = (
-                session.execute(
-                    text(
-                        """
-                        SELECT role, viewer_until
-                        FROM membership
-                        WHERE user_id = :user_id
-                        """
-                    ),
-                    {"user_id": user.id},
-                )
-                .mappings()
-                .first()
+            authority = effective_household_authority(
+                session,
+                request.app.state.directory,
+                household_id,
+                user,
             )
-            trusted_admin = session.execute(
-                text(
-                    """
-                    SELECT 1
-                    FROM install_admin
-                    WHERE user_id = :user_id
-                    """
-                ),
-                {"user_id": user.id},
-            ).first()
-
-            if user.is_admin:
-                if trusted_admin is None:
-                    raise UnknownHousehold("Unknown household.")
-                role = Role(membership["role"]) if membership is not None else None
-            else:
-                if membership is None:
+            if not authority.is_admin:
+                if authority.role is None:
                     key = (user.id, household_id)
-                    if key not in _ignored_directory_entries:
+                    if authority.has_directory_link and key not in _ignored_directory_entries:
                         logger.warning("Ignored a directory entry with no membership.")
                         _ignored_directory_entries.add(key)
                     raise UnknownHousehold("Unknown household.")
-                role = Role(membership["role"])
-                if role is Role.VIEW_ONLY and membership["viewer_until"] is not None:
-                    viewer_until = membership["viewer_until"]
+                if authority.role is Role.VIEW_ONLY and authority.viewer_until is not None:
+                    viewer_until = authority.viewer_until
                     if isinstance(viewer_until, str):
                         viewer_until = datetime.fromisoformat(viewer_until).date()
                     if viewer_until < household_today(session):
@@ -122,10 +98,10 @@ class _AccessRequirement:
         principal = Principal(
             user_id=user.id,
             session_id=record.id,
-            is_admin=user.is_admin,
-            role=role,
+            is_admin=authority.is_admin,
+            role=authority.role,
         )
-        if not user.is_admin and not _permits(role, self.duckets_need):
+        if not authority.is_admin and not _permits(authority.role, self.duckets_need):
             raise NotAllowed()
         request.state.principal = principal
         return principal

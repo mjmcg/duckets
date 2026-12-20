@@ -132,10 +132,15 @@ class UserDirectory:
         email: str,
         display_name: str,
         password: str | None = None,
+        *,
+        password_hash: str | None = None,
     ) -> str:
         email = _email_key(email)
         display_name = _display_name(display_name)
-        password_hash = hash_password(password) if password is not None else None
+        if password is not None and password_hash is not None:
+            raise ValueError("Choose one prepared password or raw password.")
+        if password is not None:
+            password_hash = hash_password(password)
         with self._transaction() as connection:
             if (
                 connection.exec_driver_sql("SELECT 1 FROM user WHERE email = ?", (email,)).scalar()
@@ -321,7 +326,7 @@ class UserDirectory:
                     raise LastAdmin()
             connection.exec_driver_sql("DELETE FROM user WHERE id = ?", (user_id,))
 
-    def add_household(self, user_id: str, household_id: str) -> None:
+    def add_household(self, user_id: str, household_id: str) -> bool:
         if not valid_id(household_id):
             raise InvalidHouseholdId()
         with self._transaction() as connection:
@@ -330,10 +335,11 @@ class UserDirectory:
                 is None
             ):
                 raise UnknownUser()
-            connection.exec_driver_sql(
+            inserted = connection.exec_driver_sql(
                 "INSERT OR IGNORE INTO user_household (user_id, household_id) VALUES (?, ?)",
                 (user_id, household_id),
             )
+            return inserted.rowcount == 1
 
     def remove_household(self, user_id: str, household_id: str) -> None:
         if not valid_id(household_id):

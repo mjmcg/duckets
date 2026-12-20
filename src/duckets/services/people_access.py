@@ -19,10 +19,10 @@ from duckets.auth.directory import (
     InvalidEmail,
     LastAdmin,
     UnknownUser,
+    User,
     UserDirectory,
     validated_email_key,
 )
-from duckets.auth.passwords import hash_password
 from duckets.auth.sessions import SessionRecord, SessionStore
 from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
 from duckets.households.registry import HouseholdRegistry
@@ -109,6 +109,63 @@ class AdminInviteGrant:
     expires_at: datetime
 
 
+@dataclass(frozen=True)
+class HouseholdAuthority:
+    is_admin: bool
+    role: Role | None
+    viewer_until: date | str | None
+    has_directory_link: bool
+
+
+def effective_household_authority(
+    session: Session,
+    directory: UserDirectory,
+    household_id: str,
+    user: User,
+) -> HouseholdAuthority:
+    membership = (
+        session.execute(
+            text(
+                """
+                SELECT role, viewer_until
+                FROM membership
+                WHERE user_id = :user_id
+                """
+            ),
+            {"user_id": user.id},
+        )
+        .mappings()
+        .first()
+    )
+    trusted_admin = (
+        session.execute(
+            text(
+                """
+                SELECT 1
+                FROM install_admin
+                WHERE user_id = :user_id
+                """
+            ),
+            {"user_id": user.id},
+        ).first()
+        is not None
+    )
+    has_directory_link = household_id in directory.household_ids(user.id)
+    effective_admin = user.is_admin and trusted_admin
+    if membership is None or (not user.is_admin and not has_directory_link):
+        role = None
+        viewer_until = None
+    else:
+        role = Role(membership["role"])
+        viewer_until = membership["viewer_until"]
+    return HouseholdAuthority(
+        is_admin=effective_admin,
+        role=role,
+        viewer_until=viewer_until,
+        has_directory_link=has_directory_link,
+    )
+
+
 def create_admin_invite(
     directory: UserDirectory,
     approver: str,
@@ -183,7 +240,7 @@ def accept_admin_invite(
     *,
     signed_user_id: str | None,
     display_name: str | None,
-    password: str | None,
+    password_hash: str | None,
 ) -> tuple[str, bool]:
     invite = read_admin_invite(directory, token)
     approver = directory.get(invite.created_by)
@@ -198,10 +255,14 @@ def accept_admin_invite(
     else:
         if signed_user_id is not None:
             raise SignInFirst()
-        if display_name is None or password is None:
+        if display_name is None or password_hash is None:
             raise InvalidAccessInput("Enter a display name and password.")
         try:
-            user_id = directory.create_user(invite.email, display_name, password)
+            user_id = directory.create_user(
+                invite.email,
+                display_name,
+                password_hash=password_hash,
+            )
         except EmailTaken:
             raise SignInFirst() from None
         created = True
@@ -221,7 +282,7 @@ def accept_admin_invite(
             )
             if consumed.rowcount != 1:
                 raise InvalidInvite()
-            connection.exec_driver_sql(
+            updated = connection.exec_driver_sql(
                 """
                 UPDATE user
                 SET is_admin = 1, updated_at = ?
@@ -229,6 +290,8 @@ def accept_admin_invite(
                 """,
                 (now, user_id),
             )
+            if updated.rowcount != 1:
+                raise UnknownUser()
 
         _grant_admin_trust(
             registry,
@@ -506,11 +569,16 @@ def _remove_admin_trust(
 def delete_account(
     registry: HouseholdRegistry,
     directory: UserDirectory,
+    *,
+    approver: str,
     user_id: str,
 ) -> None:
     user = directory.get(user_id)
     if user is None:
         raise UnknownUser()
+    with directory.read() as connection:
+        if not _admin_trusted_for_target(registry, connection, approver, user_id):
+            raise NotAllowed()
     if user.is_admin and directory.admin_count() <= 1:
         raise LastAdmin()
     try:
@@ -679,7 +747,7 @@ def accept_household_invite(
     *,
     signed_user_id: str | None,
     display_name: str | None,
-    password: str | None,
+    password_hash: str | None,
 ) -> tuple[str, bool]:
     invite = read_household_invite(registry, token)
     existing = directory.find(invite.email)
@@ -691,105 +759,21 @@ def accept_household_invite(
     else:
         if signed_user_id is not None:
             raise SignInFirst()
-        if display_name is None or password is None:
+        if display_name is None or password_hash is None:
             raise InvalidAccessInput("Enter a display name and password.")
         try:
-            user_id = directory.create_user(invite.email, display_name, password)
+            user_id = directory.create_user(
+                invite.email,
+                display_name,
+                password_hash=password_hash,
+            )
         except EmailTaken:
             raise SignInFirst() from None
         created = True
 
-    link_existed = invite.household_id in directory.household_ids(user_id)
     link_added = False
-    try:
-        directory.add_household(user_id, invite.household_id)
-        link_added = not link_existed
-        household = registry.open(invite.household_id)
-        with household.writing(timeout=30), household.factory() as session:
-            creator = directory.get(invite.created_by)
-            creator_admin = False
-            if creator is not None:
-                creator_admin = (
-                    creator.is_admin
-                    and session.execute(
-                        text(
-                            """
-                        SELECT 1
-                        FROM install_admin
-                        WHERE user_id = :user_id
-                        """
-                        ),
-                        {"user_id": creator.id},
-                    ).first()
-                    is not None
-                )
-            creator_owner = (
-                creator is not None
-                and invite.household_id in directory.household_ids(creator.id)
-                and session.execute(
-                    text(
-                        """
-                    SELECT 1
-                    FROM membership
-                    WHERE user_id = :user_id AND role = 'owner'
-                    """
-                    ),
-                    {"user_id": invite.created_by},
-                ).first()
-                is not None
-            )
-            if not creator_admin and (invite.role is Role.OWNER or not creator_owner):
-                raise NotAllowed()
-            if (
-                invite.role is Role.VIEW_ONLY
-                and invite.viewer_until is not None
-                and invite.viewer_until < household_today(session)
-            ):
-                raise InvalidAccessInput("The Viewer end date can't be in the past.")
 
-            membership = session.execute(
-                text("SELECT 1 FROM membership WHERE user_id = :user_id"),
-                {"user_id": user_id},
-            ).first()
-            accepted_user = directory.get(user_id)
-            if membership is not None or (accepted_user is not None and accepted_user.is_admin):
-                raise AlreadyInHousehold()
-            consumed = session.execute(
-                text(
-                    """
-                    UPDATE invite
-                    SET used_at = :used_at
-                    WHERE id = :id AND used_at IS NULL
-                      AND code_hash = :code_hash
-                      AND expires_at > :now
-                    """
-                ),
-                {
-                    "used_at": _stamp(datetime.now(UTC)),
-                    "id": invite.invite_id,
-                    "code_hash": token_hash(_split_household_invite(token)[1]),
-                    "now": _stamp(datetime.now(UTC)),
-                },
-            )
-            if consumed.rowcount != 1:
-                raise InvalidInvite()
-            session.execute(
-                text(
-                    """
-                    INSERT INTO membership
-                        (user_id, role, viewer_until, created_at)
-                    VALUES (:user_id, :role, :viewer_until, :created_at)
-                    """
-                ),
-                {
-                    "user_id": user_id,
-                    "role": invite.role.value,
-                    "viewer_until": _day(invite.viewer_until),
-                    "created_at": _stamp(datetime.now(UTC)),
-                },
-            )
-            session.commit()
-    except BaseException as error:
+    def clean_failed_acceptance(error: BaseException) -> None:
         cleanup_errors = []
         if created:
             try:
@@ -806,6 +790,85 @@ def accept_household_invite(
                 "invite acceptance failed and directory cleanup failed",
                 [error, *cleanup_errors],
             ) from None
+
+    cleanup_handled = False
+    try:
+        household = registry.open(invite.household_id)
+        with household.writing(timeout=30), household.factory() as session:
+            try:
+                link_added = directory.add_household(user_id, invite.household_id)
+                creator = directory.get(invite.created_by)
+                creator_authority = (
+                    effective_household_authority(
+                        session,
+                        directory,
+                        invite.household_id,
+                        creator,
+                    )
+                    if creator is not None
+                    else None
+                )
+                if creator_authority is None or (
+                    not creator_authority.is_admin
+                    and (invite.role is Role.OWNER or creator_authority.role is not Role.OWNER)
+                ):
+                    raise NotAllowed()
+                if (
+                    invite.role is Role.VIEW_ONLY
+                    and invite.viewer_until is not None
+                    and invite.viewer_until < household_today(session)
+                ):
+                    raise InvalidAccessInput("The Viewer end date can't be in the past.")
+
+                membership = session.execute(
+                    text("SELECT 1 FROM membership WHERE user_id = :user_id"),
+                    {"user_id": user_id},
+                ).first()
+                accepted_user = directory.get(user_id)
+                if membership is not None or (accepted_user is not None and accepted_user.is_admin):
+                    raise AlreadyInHousehold()
+                consumed = session.execute(
+                    text(
+                        """
+                        UPDATE invite
+                        SET used_at = :used_at
+                        WHERE id = :id AND used_at IS NULL
+                          AND code_hash = :code_hash
+                          AND expires_at > :now
+                        """
+                    ),
+                    {
+                        "used_at": _stamp(datetime.now(UTC)),
+                        "id": invite.invite_id,
+                        "code_hash": token_hash(_split_household_invite(token)[1]),
+                        "now": _stamp(datetime.now(UTC)),
+                    },
+                )
+                if consumed.rowcount != 1:
+                    raise InvalidInvite()
+                session.execute(
+                    text(
+                        """
+                        INSERT INTO membership
+                            (user_id, role, viewer_until, created_at)
+                        VALUES (:user_id, :role, :viewer_until, :created_at)
+                        """
+                    ),
+                    {
+                        "user_id": user_id,
+                        "role": invite.role.value,
+                        "viewer_until": _day(invite.viewer_until),
+                        "created_at": _stamp(datetime.now(UTC)),
+                    },
+                )
+                session.commit()
+            except BaseException as error:
+                cleanup_handled = True
+                clean_failed_acceptance(error)
+                raise
+    except BaseException as error:
+        if not cleanup_handled:
+            clean_failed_acceptance(error)
         raise
     return user_id, created
 
@@ -1070,10 +1133,9 @@ def finish_reset(
     registry: HouseholdRegistry,
     sessions: SessionStore,
     token: str,
-    password: str,
+    password_hash: str,
     device: str,
 ) -> tuple[str, str, SessionRecord]:
-    password_hash = hash_password(password)
     new_token = secrets.token_urlsafe(32)
     session_id = secrets.token_hex(8)
     device = device.strip()[:100] or "Unknown browser"
@@ -1137,42 +1199,80 @@ def finish_reset(
     return new_token, row["user_id"], record
 
 
+def _admin_trusted_for_target(
+    registry: HouseholdRegistry,
+    connection: Connection,
+    issuer: str,
+    target: str,
+) -> bool:
+    issuer_is_admin = connection.exec_driver_sql(
+        "SELECT is_admin FROM user WHERE id = ?",
+        (issuer,),
+    ).scalar_one_or_none()
+    target_is_admin = connection.exec_driver_sql(
+        "SELECT is_admin FROM user WHERE id = ?",
+        (target,),
+    ).scalar_one_or_none()
+    if not issuer_is_admin or target_is_admin is None:
+        return False
+    trusted = True
+    try:
+        for household_id in registry.ids():
+            if not registry.is_unlocked(household_id):
+                raise HouseholdUnavailable("Household is unavailable.")
+            household = registry.open(household_id)
+            with household.factory() as session:
+                target_present = bool(target_is_admin) or (
+                    session.execute(
+                        text(
+                            """
+                            SELECT 1
+                            FROM membership
+                            WHERE user_id = :user_id
+                            """
+                        ),
+                        {"user_id": target},
+                    ).first()
+                    is not None
+                    or session.execute(
+                        text(
+                            """
+                            SELECT 1
+                            FROM install_admin
+                            WHERE user_id = :user_id
+                            """
+                        ),
+                        {"user_id": target},
+                    ).first()
+                    is not None
+                )
+                issuer_trusted = (
+                    session.execute(
+                        text(
+                            """
+                            SELECT 1
+                            FROM install_admin
+                            WHERE user_id = :user_id
+                            """
+                        ),
+                        {"user_id": issuer},
+                    ).first()
+                    is not None
+                )
+                if target_present and not issuer_trusted:
+                    trusted = False
+    except (OSError, SQLAlchemyError, UnknownHousehold):
+        raise HouseholdUnavailable("Household is unavailable.") from None
+    return trusted
+
+
 def _reset_issuer_trusted(
     registry: HouseholdRegistry,
     connection: Connection,
     issuer: str,
     target: str,
 ) -> bool:
-    is_admin = connection.exec_driver_sql(
-        "SELECT is_admin FROM user WHERE id = ?",
-        (issuer,),
-    ).scalar_one_or_none()
-    if not is_admin:
-        return False
-    household_ids = [
-        row[0]
-        for row in connection.exec_driver_sql(
-            "SELECT household_id FROM user_household WHERE user_id = ?",
-            (target,),
-        ).all()
-    ]
-    for household_id in household_ids:
-        if not registry.is_unlocked(household_id):
-            return False
-        try:
-            household = registry.open(household_id)
-        except (HouseholdUnavailable, UnknownHousehold):
-            return False
-        with household.factory() as session:
-            if (
-                session.execute(
-                    text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
-                    {"user_id": issuer},
-                ).first()
-                is None
-            ):
-                return False
-    return True
+    return _admin_trusted_for_target(registry, connection, issuer, target)
 
 
 def session_user_id(directory: UserDirectory, session_id: str) -> str | None:

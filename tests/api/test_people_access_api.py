@@ -1,9 +1,15 @@
+import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
 
+from duckets.api import auth as auth_api
 from duckets.auth.directory import DatabaseBusy
+from duckets.households.errors import HouseholdBusy
 from duckets.services.people_access import set_admin
 from tests.api.conftest import _signed_client
 
@@ -38,6 +44,84 @@ def test_owner_cannot_change_an_owner(api_app, client_as, hh, admin_user_id):
     assert admin_response.json()["error"]["code"] == "unknown_user"
 
 
+def test_owner_cannot_manage_a_trusted_admin_with_a_member_row(
+    api_app,
+    api_client,
+    client_as,
+    hh,
+    household_id,
+    admin_user_id,
+):
+    owner = client_as("owner")
+    api_app.state.directory.add_household(admin_user_id, household_id)
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": admin_user_id},
+        )
+        session.commit()
+    admin_session_id = api_app.state.sessions.list(admin_user_id)[0].id
+
+    responses = (
+        owner.patch(
+            f"{hh}/access/users/{admin_user_id}",
+            json={"role": "view_only"},
+        ),
+        owner.delete(f"{hh}/access/users/{admin_user_id}"),
+        owner.get(f"{hh}/access/users/{admin_user_id}/sessions"),
+        owner.delete(f"{hh}/access/sessions/{admin_session_id}"),
+    )
+
+    assert [response.status_code for response in responses] == [404, 404, 404, 404]
+    assert (
+        api_app.state.sessions.lookup(
+            api_client.cookies["duckets_session"],
+            datetime.now(UTC),
+        )
+        is not None
+    )
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": admin_user_id},
+            ).scalar_one()
+            == "member"
+        )
+        assert (
+            session.execute(
+                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": admin_user_id},
+            ).first()
+            is not None
+        )
+
+
+def test_owner_cannot_remove_another_owner(client_as, hh, api_app):
+    acting_owner = client_as("owner")
+    target = client_as("owner")
+
+    response = acting_owner.delete(f"{hh}/access/users/{target.user_id}")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "unknown_user"
+    household = api_app.state.households.open(hh.rsplit("/", 1)[1])
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": target.user_id},
+            ).scalar_one()
+            == "owner"
+        )
+
+
 def test_owner_cannot_make_a_member_an_owner(client_as, hh):
     owner = client_as("owner")
     member = client_as("member")
@@ -62,6 +146,110 @@ def test_get_users_lists_people_and_trusted_admin(api_client, hh, admin_user_id)
             "viewer_until": None,
         }
     ]
+
+
+def test_household_link_add_reports_ownership(api_app, household_id):
+    user_id = api_app.state.directory.create_user("link-report@example.test", "Link Report")
+
+    assert api_app.state.directory.add_household(user_id, household_id) is True
+    assert api_app.state.directory.add_household(user_id, household_id) is False
+
+
+def test_admin_without_local_trust_uses_their_owner_membership_to_issue_invites(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    hh,
+):
+    backup_id = api_app.state.directory.create_user("issuer-backup@example.test", "Backup")
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=backup_id,
+        value=True,
+    )
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'owner', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": admin_user_id},
+        )
+        session.execute(
+            text("DELETE FROM install_admin WHERE user_id = :user_id"),
+            {"user_id": admin_user_id},
+        )
+        session.commit()
+
+    member = api_client.post(
+        f"{hh}/access/invites",
+        json={"email": "owner-effective@example.test", "role": "member"},
+    )
+    owner = api_client.post(
+        f"{hh}/access/invites",
+        json={"email": "owner-effective-admin@example.test", "role": "owner"},
+    )
+
+    assert member.status_code == 201
+    assert owner.status_code == 403
+    assert owner.json()["error"]["code"] == "not_allowed"
+
+
+def test_invite_redeems_under_the_creators_effective_owner_membership(
+    api_app,
+    api_client,
+    anon_client,
+    admin_user_id,
+    household_id,
+    hh,
+):
+    invited = api_client.post(
+        f"{hh}/access/invites",
+        json={"email": "effective-redeem@example.test", "role": "member"},
+    )
+    assert invited.status_code == 201
+    token = invited.json()["link"].removeprefix("/invite/")
+    backup_id = api_app.state.directory.create_user("redeem-backup@example.test", "Backup")
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=backup_id,
+        value=True,
+    )
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'owner', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": admin_user_id},
+        )
+        session.execute(
+            text("DELETE FROM install_admin WHERE user_id = :user_id"),
+            {"user_id": admin_user_id},
+        )
+        session.commit()
+
+    accepted = anon_client.post(
+        f"/api/auth/invite/{token}",
+        json={
+            "display_name": "Effective Redeemer",
+            "password": "Effective-redeem-secret-8472!",
+        },
+    )
+
+    assert accepted.status_code == 201
+    assert api_app.state.directory.find("effective-redeem@example.test") is not None
 
 
 def test_invite_once_expires_and_matches_email(api_app, anon_client, client_as, hh):
@@ -228,6 +416,270 @@ def test_invite_signup_uses_argon_admission(
 
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "busy_try_again"
+
+
+def test_invite_acceptance_releases_the_argon_permit_before_waiting_for_a_writer(
+    api_app,
+    api_client,
+    anon_client,
+    hh,
+    monkeypatch,
+):
+    created = api_client.post(
+        f"{hh}/access/invites",
+        json={"email": "permit-release@example.test", "role": "member"},
+    )
+    token = created.json()["link"].removeprefix("/invite/")
+    api_app.state.sign_in_semaphore = asyncio.Semaphore(1)
+    household = api_app.state.households.open(hh.rsplit("/", 1)[1])
+    original_writing = household.writing
+    attempted = threading.Event()
+
+    @contextmanager
+    def observe_wait(*args, **kwargs):
+        attempted.set()
+        with original_writing(*args, **kwargs):
+            yield
+
+    monkeypatch.setattr(household, "writing", observe_wait)
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        with original_writing():
+            future = pool.submit(
+                anon_client.post,
+                f"/api/auth/invite/{token}",
+                json={
+                    "display_name": "Permit Release",
+                    "password": "Permit-release-secret-8472!",
+                },
+            )
+            assert attempted.wait(2)
+            assert not api_app.state.sign_in_semaphore.locked()
+
+        assert future.result(timeout=3).status_code == 201
+    finally:
+        pool.shutdown()
+
+
+def test_invite_acceptance_keeps_database_work_off_the_event_loop(
+    api_app,
+    api_client,
+    anon_client,
+    hh,
+    monkeypatch,
+):
+    created = api_client.post(
+        f"{hh}/access/invites",
+        json={"email": "off-loop@example.test", "role": "member"},
+    )
+    token = created.json()["link"].removeprefix("/invite/")
+    observed = []
+
+    def off_loop(name, function):
+        def call(*args, **kwargs):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                observed.append(name)
+                return function(*args, **kwargs)
+            raise AssertionError(f"{name} ran on the event-loop thread")
+
+        return call
+
+    monkeypatch.setattr(
+        auth_api,
+        "signed_in",
+        off_loop("signed_in", auth_api.signed_in),
+    )
+    monkeypatch.setattr(
+        auth_api,
+        "accept_household_invite",
+        off_loop("accept_household_invite", auth_api.accept_household_invite),
+    )
+    monkeypatch.setattr(
+        api_app.state.sessions,
+        "start",
+        off_loop("session.start", api_app.state.sessions.start),
+    )
+
+    accepted = anon_client.post(
+        f"/api/auth/invite/{token}",
+        json={
+            "display_name": "Off Loop",
+            "password": "Off-loop-secret-8472!",
+        },
+    )
+
+    assert accepted.status_code == 201
+    assert observed == ["signed_in", "accept_household_invite", "session.start"]
+
+
+def test_double_household_invite_acceptance_keeps_its_one_link(
+    api_app,
+    client_as,
+    hh,
+    monkeypatch,
+):
+    owner = client_as("owner")
+    target_id = api_app.state.directory.create_user("double-invite@example.test", "Double Invite")
+    created = owner.post(
+        f"{hh}/access/invites",
+        json={"email": "double-invite@example.test", "role": "member"},
+    )
+    token = created.json()["link"].removeprefix("/invite/")
+    first = _signed_client(api_app, target_id)
+    second = _signed_client(api_app, target_id)
+    household_id = hh.rsplit("/", 1)[1]
+    household = api_app.state.households.open(household_id)
+    original_writing = household.writing
+    original_add = api_app.state.directory.add_household
+    active_writers = 0
+    add_inside_writer = []
+    state_lock = threading.Lock()
+
+    @contextmanager
+    def observe_writing(*args, **kwargs):
+        nonlocal active_writers
+        with original_writing(*args, **kwargs):
+            with state_lock:
+                active_writers += 1
+            try:
+                yield
+            finally:
+                with state_lock:
+                    active_writers -= 1
+
+    def observe_add(*args, **kwargs):
+        with state_lock:
+            add_inside_writer.append(active_writers > 0)
+        return original_add(*args, **kwargs)
+
+    monkeypatch.setattr(household, "writing", observe_writing)
+    monkeypatch.setattr(api_app.state.directory, "add_household", observe_add)
+    barrier = threading.Barrier(2)
+
+    def submit(client):
+        barrier.wait()
+        return client.post(f"/api/auth/invite/{token}", json={})
+
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        futures = [pool.submit(submit, first), pool.submit(submit, second)]
+        responses = [future.result(timeout=3) for future in futures]
+    finally:
+        pool.shutdown()
+        first.close()
+        second.close()
+
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    assert add_inside_writer == [True, True]
+    assert api_app.state.directory.household_ids(target_id) == [household_id]
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT 1 FROM membership WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).first()
+            is not None
+        )
+
+
+def test_failed_double_accept_cleans_its_link_before_releasing_the_writer(
+    api_app,
+    client_as,
+    hh,
+    monkeypatch,
+):
+    owner = client_as("owner")
+    target_id = api_app.state.directory.create_user(
+        "failed-double-invite@example.test",
+        "Failed Double",
+    )
+    created = owner.post(
+        f"{hh}/access/invites",
+        json={"email": "failed-double-invite@example.test", "role": "member"},
+    )
+    token = created.json()["link"].removeprefix("/invite/")
+    first = _signed_client(api_app, target_id)
+    second = _signed_client(api_app, target_id)
+    household_id = hh.rsplit("/", 1)[1]
+    household = api_app.state.households.open(household_id)
+    original_factory = household.factory
+    original_writing = household.writing
+    original_remove = api_app.state.directory.remove_household
+    active_writers = 0
+    cleanup_inside_writer = []
+    failed_commit = False
+    commit_attempted = threading.Event()
+    release_commit = threading.Event()
+    second_done = threading.Event()
+    state_lock = threading.Lock()
+
+    @contextmanager
+    def observe_writing(*args, **kwargs):
+        nonlocal active_writers
+        with original_writing(*args, **kwargs):
+            with state_lock:
+                active_writers += 1
+            try:
+                yield
+            finally:
+                with state_lock:
+                    active_writers -= 1
+
+    @contextmanager
+    def fail_first_commit():
+        with original_factory() as session:
+            original_commit = session.commit
+
+            def commit():
+                nonlocal failed_commit
+                with state_lock:
+                    fail = not failed_commit
+                    failed_commit = True
+                if fail:
+                    commit_attempted.set()
+                    assert release_commit.wait(2)
+                    raise HouseholdBusy("synthetic first accept failure")
+                original_commit()
+
+            monkeypatch.setattr(session, "commit", commit)
+            yield session
+
+    def observe_remove(*args, **kwargs):
+        with state_lock:
+            inside_writer = active_writers > 0
+            cleanup_inside_writer.append(inside_writer)
+        if not inside_writer:
+            second_done.wait(2)
+        return original_remove(*args, **kwargs)
+
+    monkeypatch.setattr(household, "writing", observe_writing)
+    monkeypatch.setattr(household, "factory", fail_first_commit)
+    monkeypatch.setattr(api_app.state.directory, "remove_household", observe_remove)
+
+    def submit_second():
+        try:
+            return second.post(f"/api/auth/invite/{token}", json={})
+        finally:
+            second_done.set()
+
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        first_future = pool.submit(first.post, f"/api/auth/invite/{token}", json={})
+        assert commit_attempted.wait(2)
+        second_future = pool.submit(submit_second)
+        release_commit.set()
+        responses = [first_future.result(timeout=3), second_future.result(timeout=3)]
+    finally:
+        release_commit.set()
+        pool.shutdown()
+        first.close()
+        second.close()
+
+    assert sorted(response.status_code for response in responses) == [200, 503]
+    assert cleanup_inside_writer == [True]
+    assert api_app.state.directory.household_ids(target_id) == [household_id]
 
 
 def test_household_invite_acceptance_retries_after_directory_busy(

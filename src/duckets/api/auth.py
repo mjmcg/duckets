@@ -24,7 +24,7 @@ from duckets.auth.directory import (
     email_key,
 )
 from duckets.auth.limits import TooManyAttempts
-from duckets.auth.passwords import WeakPassword
+from duckets.auth.passwords import WeakPassword, hash_password
 from duckets.auth.sessions import SessionRecord
 from duckets.auth.setup import start_first_user
 from duckets.models.access import Need
@@ -344,29 +344,32 @@ async def accept_invite(
     token: str,
     body: _InviteAccept,
 ) -> JSONResponse:
-    current = signed_in(request)
     try:
+        current = await run_in_threadpool(signed_in, request)
+        password_hash = (
+            await _run_argon(request, hash_password, body.password)
+            if body.password is not None
+            else None
+        )
         if token.startswith("admin."):
-            user_id, created = await _run_argon(
-                request,
+            user_id, created = await run_in_threadpool(
                 accept_admin_invite,
                 request.app.state.households,
                 request.app.state.directory,
                 token,
                 signed_user_id=current[2].id if current is not None else None,
                 display_name=body.display_name,
-                password=body.password,
+                password_hash=password_hash,
             )
         else:
-            user_id, created = await _run_argon(
-                request,
+            user_id, created = await run_in_threadpool(
                 accept_household_invite,
                 request.app.state.households,
                 request.app.state.directory,
                 token,
                 signed_user_id=current[2].id if current is not None else None,
                 display_name=body.display_name,
-                password=body.password,
+                password_hash=password_hash,
             )
     except TimeoutError:
         return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
@@ -398,7 +401,8 @@ async def accept_invite(
         return error_response(422, error.code, _PASSWORD_MESSAGES[error.code])
     response = respond({"id": user_id}, status=201 if created else 200)
     if created:
-        session_token, _record = request.app.state.sessions.start(
+        session_token, _record = await run_in_threadpool(
+            request.app.state.sessions.start,
             user_id,
             kind="browser",
             device=_device(request),
@@ -427,13 +431,13 @@ def read_reset_token(request: Request, token: str) -> JSONResponse:
 @router.post("/reset/{token}", dependencies=[needs(Need.PUBLIC)])
 async def finish_reset(request: Request, token: str, body: _ResetPassword) -> JSONResponse:
     try:
-        session_token, user_id, _record = await _run_argon(
-            request,
+        password_hash = await _run_argon(request, hash_password, body.password)
+        session_token, user_id, _record = await run_in_threadpool(
             finish_password_reset,
             request.app.state.households,
             request.app.state.sessions,
             token,
-            body.password,
+            password_hash,
             _device(request),
         )
     except TimeoutError:

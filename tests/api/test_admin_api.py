@@ -2,10 +2,17 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
+import pytest
 from sqlalchemy import text
 
+from duckets.auth.directory import LastAdmin, UnknownUser
 from duckets.households.errors import HouseholdBusy
-from duckets.services.people_access import set_admin
+from duckets.services.people_access import (
+    accept_admin_invite,
+    delete_account,
+    read_admin_invite,
+    set_admin,
+)
 
 
 def test_only_admin_creates_household(api_app, api_client, client_as, admin_user_id):
@@ -284,6 +291,58 @@ def test_admin_invite_compensates_partial_household_trust(
     assert second.status_code == 201
 
 
+def test_admin_invite_rejects_an_account_update_that_matches_no_user(
+    api_app,
+    api_client,
+    household_id,
+    monkeypatch,
+):
+    target_id = api_app.state.directory.create_user(
+        "admin-race@example.test",
+        "Admin Race",
+    )
+    invited = api_client.post(
+        "/api/admin/invites",
+        json={"email": "admin-race@example.test", "admin": True},
+    )
+    token = invited.json()["link"].removeprefix("/invite/")
+    original_find = api_app.state.directory.find
+    original_delete = api_app.state.directory.delete_user
+    deleted = False
+
+    def find_then_delete(email):
+        nonlocal deleted
+        user = original_find(email)
+        if user is not None and user.id == target_id and not deleted:
+            original_delete(target_id)
+            deleted = True
+        return user
+
+    monkeypatch.setattr(api_app.state.directory, "find", find_then_delete)
+
+    with pytest.raises(UnknownUser):
+        accept_admin_invite(
+            api_app.state.households,
+            api_app.state.directory,
+            token,
+            signed_user_id=target_id,
+            display_name=None,
+            password_hash=None,
+        )
+
+    assert api_app.state.directory.get(target_id) is None
+    assert read_admin_invite(api_app.state.directory, token).email == "admin-race@example.test"
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).first()
+            is None
+        )
+
+
 def test_admin_account_delete_removes_every_link_and_session(
     api_app,
     api_client,
@@ -316,6 +375,65 @@ def test_admin_account_delete_removes_every_link_and_session(
             ).first()
             is None
         )
+
+
+def test_admin_account_delete_requires_trust_in_every_target_household(
+    api_app,
+    api_client,
+    client_as,
+    admin_user_id,
+    household_id,
+):
+    target = client_as("member")
+    second_id = api_app.state.households.create(
+        "Second deletion authority household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    backup_id = api_app.state.directory.create_user("delete-backup@example.test", "Backup")
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=backup_id,
+        value=True,
+    )
+    api_app.state.directory.add_household(target.user_id, second_id)
+    second = api_app.state.households.open(second_id)
+    with second.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": target.user_id},
+        )
+        session.execute(
+            text("DELETE FROM install_admin WHERE user_id = :user_id"),
+            {"user_id": admin_user_id},
+        )
+        session.commit()
+
+    response = api_client.delete(f"/api/admin/users/{target.user_id}")
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "not_allowed"
+    assert api_app.state.directory.get(target.user_id) is not None
+    assert api_app.state.directory.household_ids(target.user_id) == sorted(
+        [household_id, second_id]
+    )
+    for current_id in (household_id, second_id):
+        household = api_app.state.households.open(current_id)
+        with household.factory() as session:
+            assert (
+                session.execute(
+                    text("SELECT 1 FROM membership WHERE user_id = :user_id"),
+                    {"user_id": target.user_id},
+                ).first()
+                is not None
+            )
 
 
 def test_admin_account_delete_does_not_hold_install_write_while_waiting_for_household(
@@ -462,9 +580,16 @@ def test_admin_account_delete_keeps_a_households_last_trusted_admin(
     assert removed.status_code == 204
 
     response = api_client.delete(f"/api/admin/users/{target_id}")
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "last_admin"
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "not_allowed"
     assert api_app.state.directory.get(target_id) is not None
+    with pytest.raises(LastAdmin):
+        delete_account(
+            api_app.state.households,
+            api_app.state.directory,
+            approver=target_id,
+            user_id=target_id,
+        )
 
 
 def test_admin_account_delete_preflights_last_trust_in_every_household(
@@ -502,8 +627,15 @@ def test_admin_account_delete_preflights_last_trust_in_every_household(
 
     response = api_client.delete(f"/api/admin/users/{target_id}")
 
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "last_admin"
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "not_allowed"
+    with pytest.raises(LastAdmin):
+        delete_account(
+            api_app.state.households,
+            api_app.state.directory,
+            approver=target_id,
+            user_id=target_id,
+        )
     for current_id in (household_id, second_id):
         household = api_app.state.households.open(current_id)
         with household.factory() as session:
