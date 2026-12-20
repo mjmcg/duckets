@@ -27,7 +27,7 @@ from tests.api.conftest import sign_in_admin
 REQUEST_HEADER = {"X-Duckets-Request": "1"}
 SNAPSHOT = "/imports/snapshot"
 QUICKEN = "/imports/quicken"
-LIMIT = 1_048_576
+UPLOAD_LIMIT = 10_485_760
 
 
 @pytest.fixture
@@ -253,7 +253,7 @@ def test_snapshot_refused_is_409_masked(api_client, api_db, demo_ids, commit, hh
 
 def test_snapshot_too_large(api_app, api_client, hh):
     async def content():
-        yield b"#" * LIMIT
+        yield b"#" * UPLOAD_LIMIT
         yield b"\n"
         pytest.fail("The upload was read past the size limit")
 
@@ -269,11 +269,17 @@ def test_snapshot_too_large(api_app, api_client, hh):
     response = asyncio.run(upload())
     assert response.status_code == 413
     assert response.json() == {
-        "error": {"code": "too_large", "message": "The file is larger than 1 MB."}
+        "error": {
+            "code": "body_too_large",
+            "message": "The request body is larger than 10 MB.",
+        }
     }
 
     header = f"{TEMPLATE_HEADER}\n#".encode()
-    response = api_client.post(f"{hh}{SNAPSHOT}", content=header + b"x" * (LIMIT - len(header)))
+    response = api_client.post(
+        f"{hh}{SNAPSHOT}",
+        content=header + b"x" * (9 * 1_048_576 - len(header)),
+    )
     assert response.status_code == 200
     assert response.json() == {"accounts": [], "added": 0, "changed": 0, "removed": 0}
 

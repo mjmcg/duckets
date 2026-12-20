@@ -1,10 +1,11 @@
 """Error responses shared by the API and request middleware."""
 
+import logging
 from collections.abc import Mapping
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.exceptions import HTTPException
 
 from duckets.households.errors import (
@@ -16,6 +17,8 @@ from duckets.households.errors import (
 from duckets.households.store import HouseholdListError
 from duckets.text import mask_numbers
 
+logger = logging.getLogger("duckets")
+
 
 def error_response(
     status: int, code: str, message: str, *, headers: Mapping[str, str] | None = None
@@ -23,6 +26,11 @@ def error_response(
     return JSONResponse(
         {"error": {"code": code, "message": message}}, status_code=status, headers=headers
     )
+
+
+def unexpected_error_response(error: Exception) -> PlainTextResponse:
+    logger.error("Unexpected error: %s", type(error).__name__)
+    return PlainTextResponse("Internal Server Error", status_code=500)
 
 
 def install(app: FastAPI) -> None:
@@ -33,7 +41,18 @@ def install(app: FastAPI) -> None:
         return error_response(status, code, mask_numbers(str(error.detail)), headers=error.headers)
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error(_request: Request, _error: RequestValidationError) -> JSONResponse:
+    async def validation_error(_request: Request, error: RequestValidationError) -> JSONResponse:
+        for detail in error.errors():
+            if detail["type"] != "invalid_number":
+                continue
+            field = next(
+                (str(part) for part in reversed(detail["loc"]) if isinstance(part, str)),
+                None,
+            )
+            response = {"code": "invalid_number", "message": "The request isn't valid."}
+            if field is not None:
+                response["field"] = field
+            return JSONResponse({"error": response}, status_code=422)
         return error_response(422, "invalid", "The request isn't valid.")
 
     @app.exception_handler(ValueError)
@@ -58,3 +77,7 @@ def install(app: FastAPI) -> None:
     @app.exception_handler(HouseholdNameTaken)
     async def household_name_taken(_request: Request, error: HouseholdNameTaken) -> JSONResponse:
         return error_response(409, "household_name_taken", str(error))
+
+    @app.exception_handler(Exception)
+    async def unexpected_error(_request: Request, error: Exception) -> PlainTextResponse:
+        return unexpected_error_response(error)

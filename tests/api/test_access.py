@@ -14,6 +14,7 @@ def _client_for(app, user_id: str) -> TestClient:
     client = TestClient(
         app,
         base_url="https://localhost",
+        client=("127.0.0.1", 50000),
         headers={"X-Duckets-Request": "1"},
     )
     client.cookies.set("duckets_session", token)
@@ -287,7 +288,11 @@ def test_head_and_options_never_run_a_handler(api_app):
         methods=["GET"],
         dependencies=[needs(Need.PUBLIC)],
     )
-    with TestClient(api_app, base_url="https://localhost") as client:
+    with TestClient(
+        api_app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+    ) as client:
         assert client.request("HEAD", "/api/head-probe").status_code == 405
         assert client.options("/api/head-probe").status_code == 405
     assert calls == 0

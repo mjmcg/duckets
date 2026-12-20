@@ -1,21 +1,47 @@
 """Request input types shared by write routes."""
 
+import re
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Annotated
 
 from pydantic import BeforeValidator
+from pydantic_core import PydanticCustomError
+
+_NUMBER_TEXT = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+
+
+def _invalid_number() -> PydanticCustomError:
+    return PydanticCustomError("invalid_number", "A valid number is required.")
 
 
 def _decimal_text(value: object) -> Decimal:
     if not isinstance(value, str):
         raise ValueError("A decimal must be sent as a string.")
+    if len(value) > 40:
+        raise _invalid_number()
+    if _NUMBER_TEXT.fullmatch(value) is None:
+        try:
+            parsed = Decimal(value)
+        except InvalidOperation as error:
+            raise ValueError("A decimal string is required.") from error
+        if not parsed.is_finite():
+            raise ValueError("A decimal must be finite.")
+        raise _invalid_number()
     try:
         decimal = Decimal(value)
     except InvalidOperation as error:
         raise ValueError("A decimal string is required.") from error
     if not decimal.is_finite():
         raise ValueError("A decimal must be finite.")
+    if not -30 <= decimal.adjusted() <= 30:
+        raise _invalid_number()
+    digits = decimal.as_tuple().digits
+    significant_digits = len(digits)
+    while significant_digits > 1 and digits[significant_digits - 1] == 0:
+        significant_digits -= 1
+    if significant_digits > 28:
+        raise _invalid_number()
     return decimal
 
 

@@ -93,7 +93,7 @@ def test_lifespan_reads_when_configured(settings, tmp_path, monkeypatch):
         set_quicken_path(session, tmp_path / "Absent.quicken")
         session.commit()
 
-    with TestClient(app):
+    with TestClient(app, client=("127.0.0.1", 50000)):
         assert recorder.prices.wait(5)
 
     assert recorder.calls[:2] == ["read", "prices"]
@@ -368,7 +368,7 @@ def test_lifespan_skips_read_when_not_configured(settings, monkeypatch):
 
     app = create_app(settings)
     _household(app)
-    with TestClient(app):
+    with TestClient(app, client=("127.0.0.1", 50000)):
         assert recorder.prices.wait(5)
 
     assert "read" not in recorder.calls
@@ -380,7 +380,7 @@ def test_lifespan_refreshes_prices_only_while_open(settings, monkeypatch):
     _install(monkeypatch, closed, open_market=False)
     first_app = create_app(settings)
     _household(first_app, "Closed market household")
-    with TestClient(first_app):
+    with TestClient(first_app, client=("127.0.0.1", 50000)):
         assert closed.prices.wait(5)
         threading.Event().wait(0.2)
     assert closed.calls.count("prices") == 1
@@ -389,7 +389,7 @@ def test_lifespan_refreshes_prices_only_while_open(settings, monkeypatch):
     _install(monkeypatch, opened, open_market=True)
     second_app = create_app(settings)
     _household(second_app, "Open market household")
-    with TestClient(second_app):
+    with TestClient(second_app, client=("127.0.0.1", 50000)):
         assert opened.prices.wait(5)
     assert opened.calls.count("prices") >= 3
 
@@ -404,7 +404,7 @@ def test_lifespan_logs_error_class_only(settings, tmp_path, monkeypatch, caplog)
         session.commit()
 
     with caplog.at_level(logging.INFO, logger="duckets"):
-        with TestClient(app):
+        with TestClient(app, client=("127.0.0.1", 50000)):
             assert recorder.prices.wait(5)
 
     assert "Unexpected error: RuntimeError" in caplog.text
@@ -414,7 +414,11 @@ def test_lifespan_logs_error_class_only(settings, tmp_path, monkeypatch, caplog)
 
 def test_setup_code_never_in_a_response_or_log(settings, tmp_path, caplog, capsys):
     app = create_app(settings, web_dist=tmp_path / "dist")
-    with TestClient(app, base_url="https://localhost") as client:
+    with TestClient(
+        app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+    ) as client:
         code = app.state.setup_code.code
         formatted = app.state.setup_code.formatted
         responses = [
@@ -461,7 +465,11 @@ def test_scrub_removes_duckets_variables_of_any_case(monkeypatch):
 
 def test_health(settings):
     app = create_app(settings)
-    client = TestClient(app, base_url="http://127.0.0.1:8423")
+    client = TestClient(
+        app,
+        base_url="http://127.0.0.1:8423",
+        client=("127.0.0.1", 50000),
+    )
     try:
         response = client.get("/api/health")
         assert response.status_code == 200

@@ -1,9 +1,11 @@
 import io
+import ssl
 import sys
 import warnings
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import func, select
@@ -596,9 +598,52 @@ def test_cli_refuses_abbreviated_new_options(cli_env, capsys):
     assert capsys.readouterr().err.endswith("error: unrecognized arguments\n")
 
 
-def test_serve_refuses_network_bind(capsys):
-    assert main(["serve", "--host", "0.0.0.0"]) == 2
-    assert "needs a password" in capsys.readouterr().err
+@pytest.mark.parametrize(
+    ("host", "has_users", "trusted_proxies", "tls"),
+    [
+        ("0.0.0.0", False, None, False),
+        ("0.0.0.0", True, None, False),
+        ("127.0.0.1", False, '["127.0.0.2"]', False),
+        ("0.0.0.0", False, None, True),
+    ],
+)
+def test_serve_refuses_network_without_users_or_tls(
+    host,
+    has_users,
+    trusted_proxies,
+    tls,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    closed = []
+    directory = SimpleNamespace(
+        has_users=lambda: has_users,
+        close=lambda: closed.append("directory"),
+    )
+    households = SimpleNamespace(close=lambda: closed.append("households"))
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=households),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+    if trusted_proxies is not None:
+        monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", trusted_proxies)
+    if tls:
+        monkeypatch.setenv("DUCKETS_TLS_CERT", "/tmp/duckets-cert.pem")
+        monkeypatch.setenv("DUCKETS_TLS_KEY", "/tmp/duckets-key.pem")
+
+    assert main(["serve", "--host", host]) == 2
+    assert capsys.readouterr().err == (
+        "Duckets only listens on this computer until someone can sign in and HTTPS is set up "
+        "(DUCKETS_TLS_CERT and DUCKETS_TLS_KEY, or DUCKETS_TRUSTED_PROXIES).\n"
+    )
+    assert set(closed) == {"directory", "households"}
+    assert calls == []
 
 
 @pytest.mark.parametrize("port", ["0", "99999"])
@@ -642,6 +687,78 @@ def test_serve_prints_localhost(host, monkeypatch, capsys):
             },
         )
     ]
+
+
+def test_serve_prints_the_bound_loopback_address(monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    application = object()
+    monkeypatch.setattr(app_module, "create_app", lambda settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    assert main(["serve", "--host", "127.0.0.2", "--port", "9123"]) == 0
+    assert capsys.readouterr().out == "Duckets is running at http://127.0.0.2:9123\n"
+    assert calls[0][1]["host"] == "127.0.0.2"
+
+
+def test_serve_network_with_tls_uses_tls13(monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    monkeypatch.setenv("DUCKETS_TLS_CERT", "/tmp/duckets-cert.pem")
+    monkeypatch.setenv("DUCKETS_TLS_KEY", "/tmp/duckets-key.pem")
+    directory = SimpleNamespace(has_users=lambda: True)
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    assert main(["serve", "--host", "0.0.0.0", "--port", "9123"]) == 0
+    options = calls[0][1]
+    assert options["ssl_certfile"] == Path("/tmp/duckets-cert.pem")
+    assert options["ssl_keyfile"] == Path("/tmp/duckets-key.pem")
+    context = options["ssl_context_factory"](
+        SimpleNamespace(),
+        lambda: ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
+    )
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_3
+    assert "Duckets is running at https://" in capsys.readouterr().out
+
+
+def test_serve_trusted_proxy_passes_exact_forwarders(monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+    directory = SimpleNamespace(has_users=lambda: True)
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    assert main(["serve"]) == 0
+    assert calls == [
+        (
+            application,
+            {
+                "host": "127.0.0.1",
+                "port": 8423,
+                "access_log": False,
+                "proxy_headers": True,
+                "forwarded_allow_ips": ["127.0.0.2"],
+            },
+        )
+    ]
+    capsys.readouterr()
 
 
 def test_cli_read_quicken_prints_counts_only(cli_env, tmp_path, capsys):

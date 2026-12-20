@@ -1,5 +1,6 @@
 """Shared dependencies for API routes."""
 
+import threading
 from collections.abc import Iterator
 from datetime import date
 from typing import Annotated
@@ -7,11 +8,13 @@ from typing import Annotated
 from fastapi import Depends, Request
 from sqlalchemy.orm import Session
 
+from duckets.households.errors import HouseholdBusy
 from duckets.households.registry import OpenHousehold
 from duckets.households.settings import household_today
 from duckets.settings import Settings
 
 WRITE_WAIT_SECONDS = 30
+MAX_WAITING_WRITES = 8
 
 
 def get_settings(request: Request) -> Settings:
@@ -26,17 +29,30 @@ def get_session(
     request: Request,
     household: Annotated[OpenHousehold, Depends(get_household)],
 ) -> Iterator[Session]:
-    gate = (
-        household.writing(timeout=WRITE_WAIT_SECONDS)
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"}
-        else None
-    )
-    if gate is None:
+    if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
         with household.factory() as session:
             yield session
         return
-    with gate, household.factory() as session:
-        yield session
+
+    state = request.app.state
+    with state.write_admission_lock:
+        admission = state.write_admissions.setdefault(
+            household.id,
+            threading.BoundedSemaphore(MAX_WAITING_WRITES),
+        )
+    if not admission.acquire(blocking=False):
+        raise HouseholdBusy("Household is busy.")
+
+    admitted = False
+    try:
+        with household.writing(timeout=WRITE_WAIT_SECONDS):
+            admission.release()
+            admitted = True
+            with household.factory() as session:
+                yield session
+    finally:
+        if not admitted:
+            admission.release()
 
 
 def today(session: Session) -> date:

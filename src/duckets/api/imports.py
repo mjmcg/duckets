@@ -36,7 +36,6 @@ router = APIRouter()
 DbSession = Annotated[Session, Depends(get_session)]
 AppSettings = Annotated[Settings, Depends(get_settings)]
 OpenedHousehold = Annotated[OpenHousehold, Depends(get_household)]
-_SNAPSHOT_LIMIT = 1_048_576
 
 
 @router.post("/imports/quicken", dependencies=[needs(Need.WRITE)])
@@ -126,8 +125,6 @@ async def upload_snapshot(
 ) -> JSONResponse:
     body = bytearray()
     async for chunk in request.stream():
-        if len(body) + len(chunk) > _SNAPSHOT_LIMIT:
-            return error_response(413, "too_large", "The file is larger than 1 MB.")
         body.extend(chunk)
     return await run_in_threadpool(_snapshot_response, session, body, commit)
 

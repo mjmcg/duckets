@@ -12,6 +12,7 @@ from typing import Annotated
 import pytest
 from fastapi import Depends
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from duckets import app as app_module
@@ -156,6 +157,33 @@ def test_household_list_keeps_locked_and_omits_unreadable(
         "households": [
             {"id": locked_id, "name": "Locked"},
         ]
+    }
+
+
+def test_household_list_answers_503_when_directory_fails(
+    api_app,
+    api_client,
+    household_id,
+    monkeypatch,
+):
+    reads = 0
+
+    def fail(_user_id):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return []
+        raise SQLAlchemyError("synthetic directory read failure")
+
+    monkeypatch.setattr(api_app.state.directory, "household_ids", fail)
+    listed = api_client.get("/api/households")
+
+    assert listed.status_code == 503
+    assert listed.json() == {
+        "error": {
+            "code": "household_unavailable",
+            "message": "This household can't be opened.",
+        }
     }
 
 

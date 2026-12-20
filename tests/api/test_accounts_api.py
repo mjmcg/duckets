@@ -338,7 +338,11 @@ def test_threshold_bounds(api_client, api_db, hh):
 
 
 def test_mutations_need_header(api_app, api_db, demo_ids, hh):
-    client = TestClient(api_app, base_url="http://127.0.0.1:8423")
+    client = TestClient(
+        api_app,
+        base_url="http://127.0.0.1:8423",
+        client=("127.0.0.1", 50000),
+    )
     try:
         response = client.patch(f"{hh}/accounts/{demo_ids.checking}", json={"is_included": False})
     finally:

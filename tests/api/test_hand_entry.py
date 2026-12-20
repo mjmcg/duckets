@@ -701,7 +701,11 @@ def test_derived_key_dates_hidden(api_client, api_db, hh):
 
 def test_mutations_need_header(api_app, api_db, hh):
     before = list(api_db.scalars(select(Person.id)))
-    with TestClient(api_app, base_url="http://127.0.0.1:8423") as client:
+    with TestClient(
+        api_app,
+        base_url="http://127.0.0.1:8423",
+        client=("127.0.0.1", 50000),
+    ) as client:
         _json(client.post(f"{hh}/people", json=PERSON), 403)
     assert list(api_db.scalars(select(Person.id))) == before
 

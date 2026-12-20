@@ -6,6 +6,7 @@ import argparse
 import getpass
 import ipaddress
 import re
+import ssl
 import sys
 import warnings
 from pathlib import Path
@@ -28,7 +29,10 @@ from duckets.settings import Settings
 from duckets.text import _LONG_NUMBER as _LONG_NUMBER
 from duckets.text import mask_numbers
 
-NETWORK_REFUSED = "Serving on the network needs a password, which isn't available yet."
+NETWORK_REFUSED = (
+    "Duckets only listens on this computer until someone can sign in and HTTPS is set up "
+    "(DUCKETS_TLS_CERT and DUCKETS_TLS_KEY, or DUCKETS_TRUSTED_PROXIES)."
+)
 DATA_FOLDER_BUSY = "Duckets is already running on this data folder. Stop it, then try again."
 HOUSEHOLD_NEEDED = "Name a household with --household (see: duckets households)."
 NO_HOUSEHOLD = "No such household."
@@ -326,6 +330,20 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+def _tls_context_factory(_config, default_factory):
+    context = default_factory()
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    return context
+
+
+def _serve_host(host: str) -> str:
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        return "localhost"
+    if ":" in host:
+        return f"[{host}]"
+    return host
+
+
 def _usage_error(parser: argparse.ArgumentParser, message: str) -> None:
     parser.print_usage(sys.stderr)
     parser.exit(2, f"{parser.prog}: error: {message}\n")
@@ -396,9 +414,6 @@ def _serve(args) -> int:
     if not 1 <= settings.port <= 65535:
         print("The settings are invalid; check the DUCKETS_ variables.", file=sys.stderr)
         return 2
-    if not _is_loopback(settings.host):
-        print(NETWORK_REFUSED, file=sys.stderr)
-        return 2
     try:
         import uvicorn
 
@@ -414,14 +429,36 @@ def _serve(args) -> int:
     except OSError as error:
         print(f"The data folder can't be used ({error.strerror}).", file=sys.stderr)
         return 2
-    print(f"Duckets is running at http://localhost:{settings.port}", flush=True)
-    uvicorn.run(
-        app,
-        host=settings.host,
-        port=settings.port,
-        access_log=False,
-        proxy_headers=False,
+    network_exposed = not _is_loopback(settings.host) or bool(settings.trusted_proxies)
+    protected = settings.tls_cert is not None or bool(settings.trusted_proxies)
+    if network_exposed and not (app.state.directory.has_users() and protected):
+        try:
+            app.state.households.close()
+        finally:
+            app.state.directory.close()
+        print(NETWORK_REFUSED, file=sys.stderr)
+        return 2
+
+    scheme = "https" if settings.tls_cert is not None else "http"
+    print(
+        f"Duckets is running at {scheme}://{_serve_host(settings.host)}:{settings.port}",
+        flush=True,
     )
+    options = {
+        "host": settings.host,
+        "port": settings.port,
+        "access_log": False,
+        "proxy_headers": bool(settings.trusted_proxies),
+    }
+    if settings.trusted_proxies:
+        options["forwarded_allow_ips"] = settings.trusted_proxies
+    if settings.tls_cert is not None:
+        options.update(
+            ssl_certfile=settings.tls_cert,
+            ssl_keyfile=settings.tls_key,
+            ssl_context_factory=_tls_context_factory,
+        )
+    uvicorn.run(app, **options)
     return 0
 
 

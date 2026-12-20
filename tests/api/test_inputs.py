@@ -14,3 +14,29 @@ def test_decimal_text_refuses_non_finite_and_non_text():
     for value in ("NaN", "sNaN", "Infinity", "-Infinity", "abc", "", 0.5, 1, True):
         with pytest.raises(ValidationError):
             adapter.validate_python(value)
+
+
+@pytest.mark.parametrize("value", ["1e-1000000000", "1e31"])
+def test_huge_exponent_refused(value):
+    with pytest.raises(ValidationError, match="valid number"):
+        TypeAdapter(DecimalText).validate_python(value)
+
+
+def test_long_decimal_refused():
+    with pytest.raises(ValidationError, match="valid number"):
+        TypeAdapter(DecimalText).validate_python("1" * 41)
+
+
+@pytest.mark.parametrize("value", ["1_000", " 1", "1 ", "١"])
+def test_decimal_text_requires_plain_ascii_number(value):
+    with pytest.raises(ValidationError, match="valid number"):
+        TypeAdapter(DecimalText).validate_python(value)
+
+
+def test_decimal_text_caps_significant_digits_but_not_trailing_zeros():
+    adapter = TypeAdapter(DecimalText)
+    assert adapter.validate_python("1234567890123456789012345678.000") == Decimal(
+        "1234567890123456789012345678"
+    )
+    with pytest.raises(ValidationError, match="valid number"):
+        adapter.validate_python("12345678901234567890123456789")
