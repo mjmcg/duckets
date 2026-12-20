@@ -121,7 +121,11 @@ def test_oversized_email_keys_share_one_entry():
 
     boundary_over_limiter = SignInLimiter()
     for index in range(5):
-        boundary_over_limiter.failed(f"{index}{'x' * 254}", f"203.0.113.{index}", now)
+        boundary_over_limiter.failed(
+            f"{index}{'x' * 254}",
+            f"203.0.113.{index}",
+            now,
+        )
     with pytest.raises(TooManyAttempts):
         boundary_over_limiter.check("fresh" + "x" * 250, "203.0.113.10", now)
     assert len(boundary_over_limiter._emails) == 1

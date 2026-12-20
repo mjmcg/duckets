@@ -1,10 +1,12 @@
 """Household people, roles, invites and session controls."""
 
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from duckets.api.access import needs, requires_confirm
@@ -12,7 +14,7 @@ from duckets.api.deps import get_session
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.api.inputs import DateText
-from duckets.auth.directory import LastAdmin
+from duckets.auth.directory import DatabaseBusy, LastAdmin, UnknownUser
 from duckets.models.access import Need, NotAllowed, Principal
 from duckets.services.people_access import (
     AlreadyInHousehold,
@@ -29,6 +31,7 @@ from duckets.services.people_access import (
 
 router = APIRouter(prefix="/access")
 DbSession = Annotated[Session, Depends(get_session)]
+logger = logging.getLogger("duckets")
 
 
 class _Input(BaseModel):
@@ -110,23 +113,58 @@ def change_household_user(
     body: _UserChange,
     session: DbSession,
 ) -> JSONResponse:
+    link_added = False
     try:
-        change_user(
+        role_supplied = "role" in body.model_fields_set
+        had_membership = change_user(
             session,
             request.state.principal,
             user_id,
             role_value=body.role,
-            role_supplied="role" in body.model_fields_set,
+            role_supplied=role_supplied,
             viewer_until=body.viewer_until,
             viewer_until_supplied="viewer_until" in body.model_fields_set,
         )
-    except UnknownPerson:
+        household_id = request.path_params["household_id"]
+        link_needed = (
+            role_supplied and household_id not in request.app.state.directory.household_ids(user_id)
+        )
+        if link_needed and had_membership:
+            session.commit()
+        if link_needed:
+            link_added = request.app.state.directory.add_household(
+                user_id,
+                household_id,
+            )
+        if not link_needed or not had_membership:
+            session.commit()
+    except (UnknownPerson, UnknownUser):
+        session.rollback()
         return error_response(404, "unknown_user", "No such person.")
     except InvalidAccessInput as error:
         return error_response(422, error.code, error.message)
     except NotAllowed:
         return error_response(403, "not_allowed", "You can't do that.")
-    session.commit()
+    except BaseException as error:
+        cleanup_errors = []
+        try:
+            session.rollback()
+        except BaseException as cleanup_error:
+            cleanup_errors.append(cleanup_error)
+        if link_added:
+            try:
+                request.app.state.directory.remove_household(
+                    user_id,
+                    request.path_params["household_id"],
+                )
+            except BaseException as cleanup_error:
+                cleanup_errors.append(cleanup_error)
+        if cleanup_errors:
+            raise BaseExceptionGroup(
+                "role commit failed and transaction cleanup failed",
+                [error, *cleanup_errors],
+            ) from None
+        raise
     return respond({"id": user_id})
 
 
@@ -145,7 +183,6 @@ def remove_user(
             request.app.state.directory,
             request.state.principal,
             user_id,
-            request.path_params["household_id"],
         )
     except UnknownPerson:
         return error_response(404, "unknown_user", "No such person.")
@@ -154,6 +191,13 @@ def remove_user(
     except NotAllowed:
         return error_response(403, "not_allowed", "You can't do that.")
     session.commit()
+    try:
+        request.app.state.directory.remove_household(
+            user_id,
+            request.path_params["household_id"],
+        )
+    except (DatabaseBusy, OSError, SQLAlchemyError) as error:
+        logger.warning("Skipped directory-link cleanup: %s", type(error).__name__)
     return Response(status_code=204)
 
 

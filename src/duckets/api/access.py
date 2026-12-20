@@ -8,13 +8,17 @@ from typing import cast
 from fastapi import Depends, Request
 from fastapi.params import Depends as DependsParam
 
-from duckets.auth.directory import SignedOut, User
+from duckets.auth.directory import SignedOut, User, UserDirectory
 from duckets.auth.sessions import SessionRecord
 from duckets.households.errors import UnknownHousehold
+from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import household_today
 from duckets.households.store import valid_id
 from duckets.models.access import Need, NotAllowed, Principal, Role
-from duckets.services.people_access import effective_household_authority
+from duckets.services.people_access import (
+    HouseholdAuthority,
+    effective_household_authority,
+)
 
 logger = logging.getLogger("duckets")
 _ignored_directory_entries: set[tuple[str, str]] = set()
@@ -54,6 +58,7 @@ class _AccessRequirement:
             role=None,
         )
         request.state.auth_record = record
+        request.state.auth_user = user
 
         if self.duckets_need is Need.SIGNED_IN:
             request.state.principal = principal
@@ -67,33 +72,12 @@ class _AccessRequirement:
         household_id = cast(str | None, request.path_params.get("household_id"))
         if household_id is None or not valid_id(household_id):
             raise UnknownHousehold("Unknown household.")
-        if not user.is_admin:
-            if household_id not in request.app.state.directory.household_ids(user.id):
-                raise UnknownHousehold("Unknown household.")
-        if not request.app.state.households.is_unlocked(household_id):
-            raise HouseholdLocked()
-
-        household = request.app.state.households.open(household_id)
-        with household.factory() as session:
-            authority = effective_household_authority(
-                session,
-                request.app.state.directory,
-                household_id,
-                user,
-            )
-            if not authority.is_admin:
-                if authority.role is None:
-                    key = (user.id, household_id)
-                    if authority.has_directory_link and key not in _ignored_directory_entries:
-                        logger.warning("Ignored a directory entry with no membership.")
-                        _ignored_directory_entries.add(key)
-                    raise UnknownHousehold("Unknown household.")
-                if authority.role is Role.VIEW_ONLY and authority.viewer_until is not None:
-                    viewer_until = authority.viewer_until
-                    if isinstance(viewer_until, str):
-                        viewer_until = datetime.fromisoformat(viewer_until).date()
-                    if viewer_until < household_today(session):
-                        raise UnknownHousehold("Unknown household.")
+        authority = household_read_authority(
+            request.app.state.households,
+            request.app.state.directory,
+            household_id,
+            user,
+        )
 
         principal = Principal(
             user_id=user.id,
@@ -127,6 +111,41 @@ def signed_in(request: Request) -> tuple[str, SessionRecord, User] | None:
         request.app.state.sessions.end(record.id)
         return None
     return token, record, user
+
+
+def household_read_authority(
+    registry: HouseholdRegistry,
+    directory: UserDirectory,
+    household_id: str,
+    user: User,
+) -> HouseholdAuthority:
+    if not user.is_admin and household_id not in directory.household_ids(user.id):
+        raise UnknownHousehold("Unknown household.")
+    if not registry.is_unlocked(household_id):
+        raise HouseholdLocked()
+
+    household = registry.open(household_id)
+    with household.factory() as session:
+        authority = effective_household_authority(
+            session,
+            directory,
+            household_id,
+            user,
+        )
+        if not authority.is_admin:
+            if authority.role is None:
+                key = (user.id, household_id)
+                if authority.has_directory_link and key not in _ignored_directory_entries:
+                    logger.warning("Ignored a directory entry with no membership.")
+                    _ignored_directory_entries.add(key)
+                raise UnknownHousehold("Unknown household.")
+            if authority.role is Role.VIEW_ONLY and authority.viewer_until is not None:
+                viewer_until = authority.viewer_until
+                if isinstance(viewer_until, str):
+                    viewer_until = datetime.fromisoformat(viewer_until).date()
+                if viewer_until < household_today(session):
+                    raise UnknownHousehold("Unknown household.")
+    return authority
 
 
 def _permits(role: Role, level: Need) -> bool:

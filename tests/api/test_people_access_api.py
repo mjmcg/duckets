@@ -8,9 +8,11 @@ import pytest
 from sqlalchemy import text
 
 from duckets.api import auth as auth_api
+from duckets.api.access import household_read_authority
 from duckets.auth.directory import DatabaseBusy, UnknownUser
-from duckets.households.errors import HouseholdBusy
-from duckets.services.people_access import set_admin
+from duckets.households.errors import HouseholdBusy, UnknownHousehold
+from duckets.models.access import Principal
+from duckets.services.people_access import remove_household_user, set_admin
 from tests.api.conftest import _signed_client
 
 
@@ -200,6 +202,53 @@ def test_admin_without_local_trust_uses_their_owner_membership_to_issue_invites(
     assert member.status_code == 201
     assert owner.status_code == 403
     assert owner.json()["error"]["code"] == "not_allowed"
+
+
+def test_household_invite_replaces_leftover_membership_without_link(
+    api_app,
+    client_as,
+    hh,
+    household_id,
+):
+    target_id = api_app.state.directory.create_user(
+        "leftover-membership@example.test",
+        "Leftover Membership",
+    )
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'owner', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": target_id},
+        )
+        session.commit()
+    owner = client_as("owner")
+    invited = owner.post(
+        f"{hh}/access/invites",
+        json={"email": "leftover-membership@example.test", "role": "member"},
+    )
+    assert invited.status_code == 201
+    token = invited.json()["link"].removeprefix("/invite/")
+    target = _signed_client(api_app, target_id)
+    try:
+        accepted = target.post(f"/api/auth/invite/{token}", json={})
+    finally:
+        target.close()
+
+    assert accepted.status_code == 200
+    assert api_app.state.directory.household_ids(target_id) == [household_id]
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).scalar_one()
+            == "member"
+        )
 
 
 def test_admin_membership_without_directory_link_is_unknown(
@@ -765,7 +814,7 @@ def test_double_household_invite_acceptance_keeps_its_one_link(
         second.close()
 
     assert sorted(response.status_code for response in responses) == [200, 409]
-    assert add_inside_writer == [True, True]
+    assert add_inside_writer == [True]
     assert api_app.state.directory.household_ids(target_id) == [household_id]
     with household.factory() as session:
         assert (
@@ -1083,6 +1132,372 @@ def test_revocations_take_effect_next_request(
     household_id = hh.rsplit("/", 1)[1]
     assert household_id not in api_app.state.directory.household_ids(user_id)
     assert api_app.state.directory.get(user_id) is not None
+
+
+def test_new_membership_link_tracks_household_commit(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    hh,
+    monkeypatch,
+):
+    target_id = api_app.state.directory.create_user("commit-link@example.test", "Commit Link")
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    household = api_app.state.households.open(household_id)
+    original_factory = household.factory
+    link_at_commit = []
+    failed = False
+
+    @contextmanager
+    def fail_commit_once():
+        with original_factory() as session:
+            original_commit = session.commit
+
+            def commit():
+                nonlocal failed
+                link_at_commit.append(
+                    household_id in api_app.state.directory.household_ids(target_id)
+                )
+                if not failed:
+                    failed = True
+                    raise HouseholdBusy("synthetic role commit failure")
+                original_commit()
+
+            monkeypatch.setattr(session, "commit", commit)
+            yield session
+
+    monkeypatch.setattr(household, "factory", fail_commit_once)
+
+    refused = api_client.patch(
+        f"{hh}/access/users/{target_id}",
+        json={"role": "member"},
+    )
+    assert refused.status_code == 503
+    assert household_id not in api_app.state.directory.household_ids(target_id)
+
+    accepted = api_client.patch(
+        f"{hh}/access/users/{target_id}",
+        json={"role": "member"},
+    )
+
+    assert accepted.status_code == 200
+    assert link_at_commit == [True, True]
+    assert api_app.state.directory.household_ids(target_id) == [household_id]
+
+
+def test_role_edit_repairs_unlinked_membership(
+    api_app,
+    api_client,
+    household_id,
+    hh,
+    monkeypatch,
+):
+    target_id = api_app.state.directory.create_user("unlinked-edit@example.test", "Unlinked Edit")
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": target_id},
+        )
+        session.commit()
+    original_factory = household.factory
+    link_at_commit = []
+    access_at_commit = []
+    failed = False
+
+    @contextmanager
+    def fail_commit_once():
+        with original_factory() as session:
+            original_commit = session.commit
+
+            def commit():
+                nonlocal failed
+                link_at_commit.append(
+                    household_id in api_app.state.directory.household_ids(target_id)
+                )
+                target = api_app.state.directory.get(target_id)
+                assert target is not None
+                try:
+                    household_read_authority(
+                        api_app.state.households,
+                        api_app.state.directory,
+                        household_id,
+                        target,
+                    )
+                except UnknownHousehold:
+                    access_at_commit.append(False)
+                else:
+                    access_at_commit.append(True)
+                if not failed:
+                    failed = True
+                    raise HouseholdBusy("synthetic linked role edit failure")
+                original_commit()
+
+            monkeypatch.setattr(session, "commit", commit)
+            yield session
+
+    monkeypatch.setattr(household, "factory", fail_commit_once)
+
+    refused = api_client.patch(
+        f"{hh}/access/users/{target_id}",
+        json={"role": "view_only"},
+    )
+    assert refused.status_code == 503
+    assert household_id not in api_app.state.directory.household_ids(target_id)
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).scalar_one()
+            == "member"
+        )
+
+    changed = api_client.patch(
+        f"{hh}/access/users/{target_id}",
+        json={"role": "view_only"},
+    )
+
+    assert changed.status_code == 200
+    assert link_at_commit == [False, False]
+    assert access_at_commit == [False, False]
+    assert api_app.state.directory.household_ids(target_id) == [household_id]
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).scalar_one()
+            == "view_only"
+        )
+
+
+def test_empty_role_edit_does_not_repair_unlinked_membership(
+    api_app,
+    api_client,
+    household_id,
+    hh,
+):
+    target_id = api_app.state.directory.create_user("empty-edit@example.test", "Empty Edit")
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": target_id},
+        )
+        session.commit()
+
+    changed = api_client.patch(
+        f"{hh}/access/users/{target_id}",
+        json={},
+    )
+
+    assert changed.status_code == 200
+    assert api_app.state.directory.household_ids(target_id) == []
+    target = api_app.state.directory.get(target_id)
+    assert target is not None
+    with pytest.raises(UnknownHousehold):
+        household_read_authority(
+            api_app.state.households,
+            api_app.state.directory,
+            household_id,
+            target,
+        )
+
+
+def test_failed_role_edit_preserves_existing_link(
+    api_app,
+    api_client,
+    household_id,
+    hh,
+    monkeypatch,
+):
+    target_id = api_app.state.directory.create_user(
+        "preserve-linked-edit@example.test",
+        "Preserve Linked Edit",
+    )
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": target_id},
+        )
+        session.commit()
+    api_app.state.directory.add_household(target_id, household_id)
+    original_factory = household.factory
+
+    @contextmanager
+    def fail_commit():
+        with original_factory() as session:
+
+            def fail():
+                raise HouseholdBusy("synthetic linked role edit failure")
+
+            monkeypatch.setattr(session, "commit", fail)
+            yield session
+
+    monkeypatch.setattr(household, "factory", fail_commit)
+
+    refused = api_client.patch(
+        f"{hh}/access/users/{target_id}",
+        json={"role": "view_only"},
+    )
+
+    assert refused.status_code == 503
+    assert api_app.state.directory.household_ids(target_id) == [household_id]
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).scalar_one()
+            == "member"
+        )
+
+
+def test_role_edit_reports_missing_account_as_unknown(
+    api_app,
+    api_client,
+    household_id,
+    hh,
+):
+    missing_id = "deadbeefdeadbeef"
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO install_admin (user_id, added_at)
+                VALUES (:user_id, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": missing_id},
+        )
+        session.commit()
+
+    changed = api_client.patch(
+        f"{hh}/access/users/{missing_id}",
+        json={"role": "member"},
+    )
+
+    assert changed.status_code == 404
+    assert changed.json()["error"]["code"] == "unknown_user"
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT 1 FROM membership WHERE user_id = :user_id"),
+                {"user_id": missing_id},
+            ).first()
+            is None
+        )
+
+
+def test_membership_removal_drops_link_after_commit_and_tolerates_failure(
+    api_app,
+    client_as,
+    household_id,
+    hh,
+    monkeypatch,
+):
+    owner = client_as("owner")
+    target = client_as("member")
+    household = api_app.state.households.open(household_id)
+    removed_after_commit = []
+
+    def fail_remove(user_id, current_household_id):
+        with household.factory() as session:
+            membership_exists = (
+                session.execute(
+                    text("SELECT 1 FROM membership WHERE user_id = :user_id"),
+                    {"user_id": user_id},
+                ).first()
+                is not None
+            )
+        removed_after_commit.append(not membership_exists)
+        raise DatabaseBusy("synthetic link cleanup failure")
+
+    monkeypatch.setattr(api_app.state.directory, "remove_household", fail_remove)
+
+    removed = owner.delete(f"{hh}/access/users/{target.user_id}")
+
+    assert removed.status_code == 204
+    assert removed_after_commit == [True]
+    assert household_id in api_app.state.directory.household_ids(target.user_id)
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT 1 FROM membership WHERE user_id = :user_id"),
+                {"user_id": target.user_id},
+            ).first()
+            is None
+        )
+
+
+def test_household_removal_does_not_count_nonadmin_trust_row_as_live(
+    api_app,
+    admin_user_id,
+    household_id,
+):
+    target_id = api_app.state.directory.create_user("stale-remove@example.test", "Stale Remove")
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO install_admin (user_id, added_at)
+                VALUES (:user_id, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": target_id},
+        )
+        session.execute(
+            text("DELETE FROM install_admin WHERE user_id = :user_id"),
+            {"user_id": admin_user_id},
+        )
+        session.commit()
+        remove_household_user(
+            session,
+            api_app.state.directory,
+            Principal(
+                user_id=admin_user_id,
+                session_id="synthetic-admin-session",
+                is_admin=True,
+                role=None,
+            ),
+            target_id,
+        )
+        session.commit()
+
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).first()
+            is None
+        )
 
 
 def test_owner_can_end_a_household_users_install_session(

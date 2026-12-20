@@ -105,6 +105,7 @@ class AdminInviteDetails:
 
 @dataclass(frozen=True)
 class AdminInviteGrant:
+    id: str
     token: str
     expires_at: datetime
 
@@ -166,6 +167,19 @@ def effective_household_authority(
     )
 
 
+def _removes_last_live_admin(
+    session: Session,
+    directory: UserDirectory,
+    user_id: str,
+) -> bool:
+    live_admins = []
+    for row in session.execute(text("SELECT user_id FROM install_admin")).all():
+        user = directory.get(row[0])
+        if user is not None and user.is_admin:
+            live_admins.append(user.id)
+    return user_id in live_admins and len(live_admins) <= 1
+
+
 def create_admin_invite(
     directory: UserDirectory,
     approver: str,
@@ -179,6 +193,7 @@ def create_admin_invite(
     if existing is not None and existing.is_admin:
         raise AlreadyInHousehold()
     now = datetime.now(UTC)
+    invite_id = secrets.token_hex(8)
     code = secrets.token_urlsafe(32)
     expires_at = now + _TOKEN_LIFETIME
     with directory.transaction() as connection:
@@ -189,14 +204,28 @@ def create_admin_invite(
             VALUES (?, ?, ?, ?, ?, NULL)
             """,
             (
-                secrets.token_hex(8),
+                invite_id,
                 token_hash(code),
                 email_value,
                 approver,
                 _stamp(expires_at),
             ),
         )
-    return AdminInviteGrant(f"admin.{code}", expires_at)
+    return AdminInviteGrant(invite_id, f"admin.{code}", expires_at)
+
+
+def revoke_admin_invite(directory: UserDirectory, invite_id: str) -> bool:
+    with directory.transaction() as connection:
+        now = _stamp(datetime.now(UTC))
+        result = connection.exec_driver_sql(
+            """
+            UPDATE admin_invite
+            SET used_at = ?
+            WHERE id = ? AND used_at IS NULL AND expires_at > ?
+            """,
+            (now, invite_id, now),
+        )
+    return result.rowcount == 1
 
 
 def read_admin_invite(
@@ -414,6 +443,7 @@ def _grant_admin_trust(
             stack.enter_context(household.writing(timeout=30))
         sessions = [stack.enter_context(household.factory()) for household in households]
         added = []
+        removed = []
         try:
             with directory.transaction() as connection:
                 if (
@@ -424,6 +454,12 @@ def _grant_admin_trust(
                     != 1
                 ):
                     raise NotAllowed()
+                target_admin = connection.exec_driver_sql(
+                    "SELECT is_admin FROM user WHERE id = ?",
+                    (user_id,),
+                ).scalar_one_or_none()
+                if target_admin is None:
+                    raise UnknownUser()
                 trusted = []
                 for household_session in sessions:
                     if (
@@ -436,6 +472,7 @@ def _grant_admin_trust(
                         trusted.append(household_session)
                 finish(connection)
                 added_at = _stamp(datetime.now(UTC))
+                trusted_sessions = set(trusted)
                 for household_session in trusted:
                     inserted = household_session.execute(
                         text(
@@ -448,7 +485,30 @@ def _grant_admin_trust(
                     )
                     if inserted.rowcount == 1:
                         added.append(household_session)
+                if not target_admin:
+                    for household_session in sessions:
+                        if household_session in trusted_sessions:
+                            continue
+                        old_added_at = household_session.execute(
+                            text(
+                                """
+                                SELECT added_at
+                                FROM install_admin
+                                WHERE user_id = :user_id
+                                """
+                            ),
+                            {"user_id": user_id},
+                        ).scalar_one_or_none()
+                        if old_added_at is None:
+                            continue
+                        household_session.execute(
+                            text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                            {"user_id": user_id},
+                        )
+                        removed.append((household_session, old_added_at))
                 for household_session in added:
+                    household_session.commit()
+                for household_session, _old_added_at in removed:
                     household_session.commit()
         except BaseException as error:
             cleanup_errors = []
@@ -458,6 +518,21 @@ def _grant_admin_trust(
                     household_session.execute(
                         text("DELETE FROM install_admin WHERE user_id = :user_id"),
                         {"user_id": user_id},
+                    )
+                    household_session.commit()
+                except BaseException as cleanup_error:
+                    cleanup_errors.append(cleanup_error)
+            for household_session, old_added_at in reversed(removed):
+                try:
+                    household_session.rollback()
+                    household_session.execute(
+                        text(
+                            """
+                            INSERT OR IGNORE INTO install_admin (user_id, added_at)
+                            VALUES (:user_id, :added_at)
+                            """
+                        ),
+                        {"user_id": user_id, "added_at": old_added_at},
                     )
                     household_session.commit()
                 except BaseException as cleanup_error:
@@ -480,6 +555,24 @@ def _remove_admin_trust(
     households = [registry.open(household_id) for household_id in registry.ids()]
     if any(not registry.is_unlocked(household.id) for household in households):
         raise HouseholdsLocked()
+    with directory.read() as connection:
+        target_admin = connection.exec_driver_sql(
+            "SELECT is_admin FROM user WHERE id = ?",
+            (user_id,),
+        ).scalar_one_or_none()
+        if target_admin is None:
+            raise UnknownUser()
+        if (
+            target_admin
+            and approver != user_id
+            and not _admin_trusted_for_target(
+                registry,
+                connection,
+                approver,
+                user_id,
+            )
+        ):
+            raise NotAllowed()
     with ExitStack() as stack:
         for household in households:
             stack.enter_context(household.writing(timeout=30))
@@ -521,11 +614,10 @@ def _remove_admin_trust(
                     ).scalar_one_or_none()
                     if added_at is None:
                         continue
-                    if (
-                        household_session.execute(
-                            text("SELECT COUNT(*) FROM install_admin")
-                        ).scalar_one()
-                        <= 1
+                    if _removes_last_live_admin(
+                        household_session,
+                        directory,
+                        user_id,
                     ):
                         raise LastAdmin()
                     household_session.execute(
@@ -579,33 +671,23 @@ def delete_account(
     with directory.read() as connection:
         if not _admin_trusted_for_target(registry, connection, approver, user_id):
             raise NotAllowed()
+        scope_ids = _target_household_ids(
+            registry,
+            connection,
+            user_id,
+            user.is_admin,
+        )
     if user.is_admin and directory.admin_count() <= 1:
         raise LastAdmin()
     try:
-        households = [registry.open(household_id) for household_id in registry.ids()]
-        for household in households:
+        scope_households = [registry.open(household_id) for household_id in scope_ids]
+        for household in scope_households:
             with household.factory() as session:
-                trusted_admin = session.execute(
-                    text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
-                    {"user_id": user_id},
-                ).first()
-                if (
-                    trusted_admin is not None
-                    and session.execute(text("SELECT COUNT(*) FROM install_admin")).scalar_one()
-                    <= 1
-                ):
+                if _removes_last_live_admin(session, directory, user_id):
                     raise LastAdmin()
-        for household in households:
+        for household in scope_households:
             with household.writing(timeout=30), household.factory() as session:
-                trusted_admin = session.execute(
-                    text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
-                    {"user_id": user_id},
-                ).first()
-                if (
-                    trusted_admin is not None
-                    and session.execute(text("SELECT COUNT(*) FROM install_admin")).scalar_one()
-                    <= 1
-                ):
+                if _removes_last_live_admin(session, directory, user_id):
                     raise LastAdmin()
                 session.execute(
                     text("DELETE FROM membership WHERE user_id = :user_id"),
@@ -814,6 +896,30 @@ def accept_household_invite(
         household = registry.open(invite.household_id)
         with household.writing(timeout=30), household.factory() as session:
             try:
+                accepted_user = directory.get(user_id)
+                if accepted_user is None:
+                    raise UnknownUser()
+                accepted_authority = effective_household_authority(
+                    session,
+                    directory,
+                    invite.household_id,
+                    accepted_user,
+                )
+                if accepted_authority.is_admin or accepted_authority.role is not None:
+                    raise AlreadyInHousehold()
+                if (
+                    not accepted_authority.has_directory_link
+                    and session.execute(
+                        text("SELECT 1 FROM membership WHERE user_id = :user_id"),
+                        {"user_id": user_id},
+                    ).first()
+                    is not None
+                ):
+                    session.execute(
+                        text("DELETE FROM membership WHERE user_id = :user_id"),
+                        {"user_id": user_id},
+                    )
+                    session.commit()
                 link_added = directory.add_household(user_id, invite.household_id)
                 creator = directory.get(invite.created_by)
                 creator_authority = (
@@ -838,21 +944,6 @@ def accept_household_invite(
                 ):
                     raise InvalidAccessInput("The Viewer end date can't be in the past.")
 
-                accepted_user = directory.get(user_id)
-                accepted_authority = (
-                    effective_household_authority(
-                        session,
-                        directory,
-                        invite.household_id,
-                        accepted_user,
-                    )
-                    if accepted_user is not None
-                    else None
-                )
-                if accepted_authority is not None and (
-                    accepted_authority.is_admin or accepted_authority.role is not None
-                ):
-                    raise AlreadyInHousehold()
                 consumed = session.execute(
                     text(
                         """
@@ -916,7 +1007,7 @@ def change_user(
     role_supplied: bool,
     viewer_until: date | None,
     viewer_until_supplied: bool,
-) -> None:
+) -> bool:
     membership = (
         session.execute(
             text(
@@ -993,6 +1084,7 @@ def change_user(
             "created_at": _stamp(datetime.now(UTC)),
         },
     )
+    return membership is not None
 
 
 def remove_household_user(
@@ -1000,7 +1092,6 @@ def remove_household_user(
     directory: UserDirectory,
     principal: Principal,
     user_id: str,
-    household_id: str,
 ) -> str:
     membership = session.execute(
         text("SELECT role FROM membership WHERE user_id = :user_id"),
@@ -1017,10 +1108,12 @@ def remove_household_user(
             raise UnknownPerson()
         if membership not in {Role.MEMBER.value, Role.VIEW_ONLY.value}:
             raise UnknownPerson()
-    elif trusted_admin is not None:
-        trusted_admins = session.execute(text("SELECT COUNT(*) FROM install_admin")).scalar_one()
-        if trusted_admins <= 1:
-            raise LastAdmin()
+    elif trusted_admin is not None and _removes_last_live_admin(
+        session,
+        directory,
+        user_id,
+    ):
+        raise LastAdmin()
     session.execute(
         text("DELETE FROM membership WHERE user_id = :user_id"),
         {"user_id": user_id},
@@ -1030,7 +1123,6 @@ def remove_household_user(
             text("DELETE FROM install_admin WHERE user_id = :user_id"),
             {"user_id": user_id},
         )
-    directory.remove_household(user_id, household_id)
     return user_id
 
 
@@ -1241,16 +1333,12 @@ def _admin_trusted_for_target(
     ).scalar_one_or_none()
     if not issuer_is_admin or target_is_admin is None:
         return False
-    if target_is_admin:
-        household_ids = registry.ids()
-    else:
-        household_ids = [
-            row[0]
-            for row in connection.exec_driver_sql(
-                "SELECT household_id FROM user_household WHERE user_id = ?",
-                (target,),
-            ).all()
-        ]
+    household_ids = _target_household_ids(
+        registry,
+        connection,
+        target,
+        bool(target_is_admin),
+    )
     trusted = True
     try:
         for household_id in household_ids:
@@ -1276,6 +1364,26 @@ def _admin_trusted_for_target(
     except (OSError, SQLAlchemyError, UnknownHousehold):
         raise HouseholdUnavailable("Household is unavailable.") from None
     return trusted
+
+
+def _target_household_ids(
+    registry: HouseholdRegistry,
+    connection: Connection,
+    target: str,
+    target_is_admin: bool,
+) -> list[str]:
+    registered_ids = registry.ids()
+    if target_is_admin:
+        return registered_ids
+    registered = set(registered_ids)
+    return [
+        row[0]
+        for row in connection.exec_driver_sql(
+            "SELECT household_id FROM user_household WHERE user_id = ?",
+            (target,),
+        ).all()
+        if row[0] in registered
+    ]
 
 
 def _reset_issuer_trusted(

@@ -24,6 +24,7 @@ from duckets.households.store import valid_id, valid_name
 from duckets.settings import Settings
 
 INSTALL_MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations_install"
+MAX_EMAIL_LENGTH = 254
 _USER_ID = re.compile(r"[0-9a-f]{16}")
 
 
@@ -265,12 +266,21 @@ class UserDirectory:
                 raise UnknownUser()
             if expected_hash is not _NO_EXPECTED_HASH and row[0] != expected_hash:
                 raise CredentialChanged()
+            changed_at = _timestamp()
             result = connection.exec_driver_sql(
                 "UPDATE user SET password_hash = ?, updated_at = ? WHERE id = ?",
-                (password_hash, _timestamp(), user_id),
+                (password_hash, changed_at, user_id),
             )
             if result.rowcount != 1:
                 raise UnknownUser()
+            connection.exec_driver_sql(
+                """
+                UPDATE reset_token
+                SET used_at = ?
+                WHERE user_id = ? AND used_at IS NULL
+                """,
+                (changed_at, user_id),
+            )
             if except_session is not None:
                 connection.exec_driver_sql(
                     "DELETE FROM session WHERE user_id = ? AND id != ?",
@@ -443,7 +453,7 @@ def _email_key(value: object) -> str:
         raise InvalidEmail()
     key = email_key(value)
     if (
-        len(key) > 254
+        len(key) > MAX_EMAIL_LENGTH
         or key.count("@") != 1
         or not all(key.split("@"))
         or any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in key)
