@@ -8,7 +8,7 @@ from duckets.api.access import needs, requires_confirm
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.auth.directory import LastAdmin, UnknownUser
-from duckets.models.access import Need
+from duckets.models.access import Need, NotAllowed
 from duckets.services.people_access import (
     AlreadyInHousehold,
     HouseholdsLocked,
@@ -146,9 +146,20 @@ def reset_user(request: Request, user_id: str) -> JSONResponse:
             "Use your recovery key to reset your own sign-in.",
         )
     try:
-        grant = create_reset(request.app.state.directory, user_id)
+        grant = create_reset(
+            request.app.state.households,
+            request.app.state.directory,
+            request.state.principal.user_id,
+            user_id,
+        )
     except UnknownUser:
         return error_response(404, "unknown_user", "No such person.")
+    except NotAllowed:
+        return error_response(
+            403,
+            "not_allowed",
+            "Every household must trust this Duckets Admin.",
+        )
     return respond(
         {
             "link": f"/reset/{grant.token}",

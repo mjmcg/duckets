@@ -42,6 +42,7 @@ from duckets.services.people_access import (
     read_reset,
 )
 from duckets.services.people_access import finish_reset as finish_password_reset
+from duckets.text import mask_numbers
 
 router = APIRouter(prefix="/auth")
 
@@ -330,7 +331,7 @@ def read_invite(request: Request, token: str) -> JSONResponse:
         return error_response(404, "invite_invalid", "That invite is no longer valid.")
     return respond(
         {
-            "household_name": invite.household_name,
+            "household_name": mask_numbers(invite.household_name),
             "email": invite.email,
             "role": invite.role,
         }
@@ -338,7 +339,7 @@ def read_invite(request: Request, token: str) -> JSONResponse:
 
 
 @router.post("/invite/{token}", dependencies=[needs(Need.PUBLIC)])
-def accept_invite(
+async def accept_invite(
     request: Request,
     token: str,
     body: _InviteAccept,
@@ -346,7 +347,9 @@ def accept_invite(
     current = signed_in(request)
     try:
         if token.startswith("admin."):
-            user_id, created = accept_admin_invite(
+            user_id, created = await _run_argon(
+                request,
+                accept_admin_invite,
                 request.app.state.households,
                 request.app.state.directory,
                 token,
@@ -355,7 +358,9 @@ def accept_invite(
                 password=body.password,
             )
         else:
-            user_id, created = accept_household_invite(
+            user_id, created = await _run_argon(
+                request,
+                accept_household_invite,
                 request.app.state.households,
                 request.app.state.directory,
                 token,
@@ -363,6 +368,8 @@ def accept_invite(
                 display_name=body.display_name,
                 password=body.password,
             )
+    except TimeoutError:
+        return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
     except InvalidInvite:
         return error_response(404, "invite_invalid", "That invite is no longer valid.")
     except SignInFirst:
@@ -385,6 +392,8 @@ def accept_invite(
         )
     except InvalidAccessInput as error:
         return error_response(422, error.code, error.message)
+    except (InvalidEmail, InvalidDisplayName):
+        return error_response(422, "invalid", "The request isn't valid.")
     except WeakPassword as error:
         return error_response(422, error.code, _PASSWORD_MESSAGES[error.code])
     response = respond({"id": user_id}, status=201 if created else 200)
@@ -401,12 +410,15 @@ def accept_invite(
 @router.get("/reset/{token}", dependencies=[needs(Need.PUBLIC)])
 def read_reset_token(request: Request, token: str) -> JSONResponse:
     try:
-        grant = read_reset(request.app.state.directory, token)
+        grant = read_reset(
+            request.app.state.households,
+            request.app.state.directory,
+            token,
+        )
     except InvalidReset:
         return error_response(404, "reset_invalid", "That reset link is no longer valid.")
     return respond(
         {
-            "email": grant.email,
             "expires_at": grant.expires_at,
         }
     )
@@ -418,6 +430,7 @@ async def finish_reset(request: Request, token: str, body: _ResetPassword) -> JS
         session_token, user_id, _record = await _run_argon(
             request,
             finish_password_reset,
+            request.app.state.households,
             request.app.state.sessions,
             token,
             body.password,

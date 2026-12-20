@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -40,12 +40,23 @@ def _add_member(app, user_id: str, household_id: str, role: str) -> None:
         session.commit()
 
 
-def _declared_levels(route: APIRoute) -> list[str]:
+def _declared_levels(route) -> list[str]:
     return [
         level.value
         for dependency in route.dependant.dependencies
         if (level := getattr(dependency.call, "duckets_need", None)) is not None
     ]
+
+
+def _effective_api_routes(app):
+    routes = []
+    for route in app.routes:
+        contexts = getattr(route, "effective_route_contexts", None)
+        if contexts is not None:
+            routes.extend(context for context in contexts() if context.path.startswith("/api/"))
+        elif isinstance(route, APIRoute) and route.path.startswith("/api/"):
+            routes.append(route)
+    return routes
 
 
 def test_every_route_declares_access(api_app):
@@ -56,16 +67,16 @@ def test_every_route_declares_access(api_app):
         ("POST", "/api/auth/reset/{token}"),
     }
 
-    for route in api_app.routes:
-        if not isinstance(route, APIRoute):
-            continue
+    routes = _effective_api_routes(api_app)
+    assert len(routes) >= 80
+    for route in routes:
         levels = _declared_levels(route)
         assert len(levels) == 1, f"{route.path} declares {levels}"
         assert not route.methods & {"HEAD", "OPTIONS"}, route.path
         level = levels[0]
         for method in {"POST", "PUT", "PATCH", "DELETE"} & route.methods:
-            assert level not in {"read"} or (method, route.path) in public_writes
-            assert level not in {"public"} or (method, route.path) in public_writes
+            assert level != "read", f"{method} {route.path} is only READ"
+            assert level != "public" or (method, route.path) in public_writes
 
 
 def test_access_migrations_create_role_and_token_tables(api_app, household_id):
@@ -105,6 +116,12 @@ def test_member_of_a_cannot_read_b(api_app):
             "code": "unknown_household",
             "message": "No such household.",
         }
+        unknown = client.get("/api/households/0000000000000000/accounts")
+        assert (response.status_code, response.json(), response.headers) == (
+            unknown.status_code,
+            unknown.json(),
+            unknown.headers,
+        )
     finally:
         client.close()
 
@@ -154,11 +171,38 @@ def test_sensitive_actions_need_recent_confirm(api_app, admin_user_id):
     client.close()
 
 
+def test_sensitive_action_confirm_expires_at_the_boundary(api_app, admin_user_id):
+    client = _client_for(api_app, admin_user_id)
+    record = api_app.state.sessions.list(admin_user_id)[0]
+    api_app.state.sessions.confirm(record.id, datetime.now(UTC) - timedelta(minutes=29))
+    assert (
+        client.post("/api/households", json={"name": "Recently confirmed household"}).status_code
+        == 201
+    )
+
+    api_app.state.sessions.confirm(record.id, datetime.now(UTC) - timedelta(minutes=31))
+    response = client.post("/api/households", json={"name": "Stale confirmation household"})
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "confirm_required"
+    client.close()
+
+
 def test_view_only_cannot_write(client_as, hh):
     response = client_as("view_only").put(
         f"{hh}/settings/household",
         json={"time_zone": "Europe/London"},
     )
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "not_allowed"
+
+
+def test_member_cannot_change_household_settings(client_as, hh):
+    response = client_as("member").put(
+        f"{hh}/settings/household",
+        json={"time_zone": "Europe/London"},
+    )
+
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "not_allowed"
 

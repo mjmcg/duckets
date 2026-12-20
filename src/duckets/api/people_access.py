@@ -12,6 +12,7 @@ from duckets.api.deps import get_session
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.api.inputs import DateText
+from duckets.auth.directory import LastAdmin
 from duckets.models.access import Need, NotAllowed, Principal
 from duckets.services.people_access import (
     AlreadyInHousehold,
@@ -83,6 +84,7 @@ def invite_user(
     session.commit()
     return respond(
         {
+            "id": grant.id,
             "link": f"/invite/{grant.token}",
             "expires_at": grant.expires_at,
         },
@@ -147,6 +149,8 @@ def remove_user(
         )
     except UnknownPerson:
         return error_response(404, "unknown_user", "No such person.")
+    except LastAdmin:
+        return error_response(409, "last_admin", "Keep at least one trusted Duckets Admin.")
     except NotAllowed:
         return error_response(403, "not_allowed", "You can't do that.")
     session.commit()
@@ -160,7 +164,12 @@ def list_user_sessions(
     session: DbSession,
 ) -> JSONResponse:
     try:
-        ensure_household_user(session, request.app.state.directory, user_id)
+        ensure_household_user(
+            session,
+            request.app.state.directory,
+            request.state.principal,
+            user_id,
+        )
     except UnknownPerson:
         return error_response(404, "unknown_user", "No such person.")
     return respond(
@@ -190,7 +199,12 @@ def end_household_user_session(
     if user_id is None:
         return error_response(404, "unknown_session", "No such session.")
     try:
-        ensure_household_user(session, request.app.state.directory, user_id)
+        ensure_household_user(
+            session,
+            request.app.state.directory,
+            request.state.principal,
+            user_id,
+        )
     except UnknownPerson:
         return error_response(404, "unknown_session", "No such session.")
     request.app.state.sessions.end(session_id)

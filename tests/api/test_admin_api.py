@@ -1,7 +1,10 @@
-import pytest
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+
 from sqlalchemy import text
 
-from duckets.auth.directory import DatabaseBusy
+from duckets.households.errors import HouseholdBusy
 from duckets.services.people_access import set_admin
 
 
@@ -124,6 +127,163 @@ def test_admin_invite_creates_admin_in_trusted_households(
         )
 
 
+def test_admin_promotion_compensates_partial_household_trust(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    second_id = api_app.state.households.create(
+        "Second trusted household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    third_id = api_app.state.households.create(
+        "Third trusted household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    target_id = api_app.state.directory.create_user("promotion@example.test", "Promotion")
+    first_household = api_app.state.households.open(household_id)
+    with first_household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO install_admin (user_id, added_at)
+                VALUES (:user_id, '2026-12-20')
+                """
+            ),
+            {"user_id": target_id},
+        )
+        session.commit()
+    third_household = api_app.state.households.open(third_id)
+    original_factory = third_household.factory
+    failed = False
+
+    @contextmanager
+    def fail_commit_once():
+        with original_factory() as session:
+            original_commit = session.commit
+
+            def commit():
+                nonlocal failed
+                if not failed:
+                    failed = True
+                    raise HouseholdBusy("synthetic promotion failure")
+                original_commit()
+
+            monkeypatch.setattr(session, "commit", commit)
+            yield session
+
+    monkeypatch.setattr(third_household, "factory", fail_commit_once)
+    refused = api_client.patch(
+        f"/api/admin/users/{target_id}",
+        json={"admin": True},
+    )
+    assert refused.status_code == 503
+    assert api_app.state.directory.get(target_id).is_admin is False
+    for current_id, expected in (
+        (household_id, True),
+        (second_id, False),
+        (third_id, False),
+    ):
+        household = api_app.state.households.open(current_id)
+        with household.factory() as session:
+            assert (
+                session.execute(
+                    text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                    {"user_id": target_id},
+                ).first()
+                is not None
+            ) is expected
+
+    accepted = api_client.patch(
+        f"/api/admin/users/{target_id}",
+        json={"admin": True},
+    )
+    assert accepted.status_code == 200
+
+
+def test_admin_invite_compensates_partial_household_trust(
+    api_app,
+    api_client,
+    anon_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    for name in ("Second invite household", "Third invite household"):
+        api_app.state.households.create(
+            name,
+            creator=admin_user_id,
+            admins=[admin_user_id],
+        )
+    invited = api_client.post(
+        "/api/admin/invites",
+        json={"email": "admin-retry@example.test", "admin": True},
+    )
+    token = invited.json()["link"].removeprefix("/invite/")
+    third_household = api_app.state.households.open(api_app.state.households.ids()[-1])
+    original_factory = third_household.factory
+    original_create = api_app.state.directory.create_user
+    created_ids = []
+    failed = False
+
+    def record_created(*args, **kwargs):
+        user_id = original_create(*args, **kwargs)
+        created_ids.append(user_id)
+        return user_id
+
+    @contextmanager
+    def fail_commit_once():
+        with original_factory() as session:
+            original_commit = session.commit
+
+            def commit():
+                nonlocal failed
+                if not failed:
+                    failed = True
+                    raise HouseholdBusy("synthetic Admin invite failure")
+                original_commit()
+
+            monkeypatch.setattr(session, "commit", commit)
+            yield session
+
+    monkeypatch.setattr(api_app.state.directory, "create_user", record_created)
+    monkeypatch.setattr(third_household, "factory", fail_commit_once)
+    first = anon_client.post(
+        f"/api/auth/invite/{token}",
+        json={
+            "display_name": "Admin Retry",
+            "password": "Admin-retry-secret-8472!",
+        },
+    )
+    assert first.status_code == 503
+    assert len(created_ids) == 1
+    assert api_app.state.directory.get(created_ids[0]) is None
+    assert anon_client.get(f"/api/auth/invite/{token}").status_code == 200
+    for current_id in api_app.state.households.ids():
+        household = api_app.state.households.open(current_id)
+        with household.factory() as session:
+            assert (
+                session.execute(
+                    text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                    {"user_id": created_ids[0]},
+                ).first()
+                is None
+            )
+
+    second = anon_client.post(
+        f"/api/auth/invite/{token}",
+        json={
+            "display_name": "Admin Retry",
+            "password": "Admin-retry-secret-8472!",
+        },
+    )
+    assert second.status_code == 201
+
+
 def test_admin_account_delete_removes_every_link_and_session(
     api_app,
     api_client,
@@ -158,16 +318,138 @@ def test_admin_account_delete_removes_every_link_and_session(
         )
 
 
-def test_admin_account_delete_holds_the_last_admin_check(
+def test_admin_account_delete_does_not_hold_install_write_while_waiting_for_household(
+    api_app,
+    api_client,
+    client_as,
+    hh,
+    monkeypatch,
+):
+    target = client_as("member")
+    household = api_app.state.households.open(hh.rsplit("/", 1)[1])
+    original_writing = household.writing
+    attempted = threading.Event()
+
+    @contextmanager
+    def observe_wait(*args, **kwargs):
+        attempted.set()
+        with original_writing(*args, **kwargs):
+            yield
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        with household.writing():
+            monkeypatch.setattr(household, "writing", observe_wait)
+            future = pool.submit(api_client.delete, f"/api/admin/users/{target.user_id}")
+            assert attempted.wait(2)
+            concurrent_id = api_app.state.directory.create_user(
+                "concurrent-directory@example.test",
+                "Concurrent Directory",
+            )
+
+        assert future.result(timeout=3).status_code == 204
+        assert api_app.state.directory.get(concurrent_id) is not None
+        assert api_app.state.directory.get(target.user_id) is None
+    finally:
+        pool.shutdown()
+
+
+def test_admin_account_delete_retries_a_storage_failure(
+    api_app,
+    api_client,
+    client_as,
+    admin_user_id,
+    household_id,
+    hh,
+    monkeypatch,
+):
+    target = client_as("member")
+    second_id = api_app.state.households.create(
+        "Second deletion household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    api_app.state.directory.add_household(target.user_id, second_id)
+    second_household = api_app.state.households.open(second_id)
+    with second_household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-20')
+                """
+            ),
+            {"user_id": target.user_id},
+        )
+        session.commit()
+    original_factory = second_household.factory
+    failed = False
+
+    @contextmanager
+    def fail_commit_once():
+        with original_factory() as session:
+            original_commit = session.commit
+
+            def commit():
+                nonlocal failed
+                if not failed:
+                    failed = True
+                    raise OSError("synthetic household storage failure")
+                original_commit()
+
+            monkeypatch.setattr(session, "commit", commit)
+            yield session
+
+    monkeypatch.setattr(second_household, "factory", fail_commit_once)
+    first = api_client.delete(f"/api/admin/users/{target.user_id}")
+    assert first.status_code == 503
+    assert first.json()["error"]["code"] == "household_unavailable"
+    assert api_app.state.directory.get(target.user_id) is not None
+    assert api_app.state.directory.household_ids(target.user_id) == sorted(
+        [household_id, second_id]
+    )
+
+    second = api_client.delete(f"/api/admin/users/{target.user_id}")
+    assert second.status_code == 204
+    assert api_app.state.directory.get(target.user_id) is None
+
+
+def test_demoting_the_households_last_trusted_admin_is_refused(
     api_app,
     api_client,
     admin_user_id,
     household_id,
-    monkeypatch,
+    hh,
+):
+    target_id = api_app.state.directory.create_user("sole-trust@example.test", "Sole Trust")
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    removed = api_client.delete(f"{hh}/access/users/{admin_user_id}")
+    assert removed.status_code == 204
+
+    refused = api_client.patch(
+        f"/api/admin/users/{target_id}",
+        json={"admin": False},
+    )
+    assert refused.status_code == 409
+    assert refused.json()["error"]["code"] == "last_admin"
+    assert api_app.state.directory.get(target_id).is_admin is True
+
+
+def test_admin_account_delete_keeps_a_households_last_trusted_admin(
+    api_app,
+    api_client,
+    admin_user_id,
+    hh,
 ):
     target_id = api_app.state.directory.create_user(
-        "delete-race@example.test",
-        "Delete Race",
+        "delete-trust@example.test",
+        "Delete Trust",
     )
     set_admin(
         api_app.state.households,
@@ -176,24 +458,62 @@ def test_admin_account_delete_holds_the_last_admin_check(
         user_id=target_id,
         value=True,
     )
-    original_open = api_app.state.households.open
-    probed = False
+    removed = api_client.delete(f"{hh}/access/users/{admin_user_id}")
+    assert removed.status_code == 204
 
-    def probe_before_open(household_id):
-        nonlocal probed
-        if not probed:
-            probed = True
-            with pytest.raises(DatabaseBusy):
-                api_app.state.directory.set_admin(admin_user_id, False)
-        return original_open(household_id)
+    response = api_client.delete(f"/api/admin/users/{target_id}")
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "last_admin"
+    assert api_app.state.directory.get(target_id) is not None
 
-    monkeypatch.setattr(api_app.state.households, "open", probe_before_open)
+
+def test_admin_account_delete_preflights_last_trust_in_every_household(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    hh,
+):
+    target_id = api_app.state.directory.create_user(
+        "preflight-trust@example.test",
+        "Preflight Trust",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    second_id = api_app.state.households.create(
+        "Sole trust household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    removed = api_client.delete(f"/api/households/{second_id}/access/users/{admin_user_id}")
+    assert removed.status_code == 204
+
     response = api_client.delete(f"/api/admin/users/{target_id}")
 
-    assert response.status_code == 204
-    assert probed is True
-    assert api_app.state.directory.get(target_id) is None
-    assert api_app.state.directory.get(admin_user_id).is_admin is True
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "last_admin"
+    for current_id in (household_id, second_id):
+        household = api_app.state.households.open(current_id)
+        with household.factory() as session:
+            assert (
+                session.execute(
+                    text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                    {"user_id": target_id},
+                ).first()
+                is not None
+            )
 
 
 def test_admin_cannot_reset_their_own_sign_in(api_client, admin_user_id):

@@ -143,7 +143,7 @@ def household_settings(session: DbSession) -> JSONResponse:
     return respond(_household_settings_response(session))
 
 
-@router.put("/settings/household", dependencies=[needs(Need.WRITE)])
+@router.put("/settings/household", dependencies=[needs(Need.OWNER)])
 def set_household_settings(settings: _HouseholdSettings, session: DbSession) -> JSONResponse:
     if "concentration_threshold" in settings.model_fields_set:
         accounts.set_concentration_threshold(session, settings.concentration_threshold)

@@ -3,7 +3,7 @@ import hashlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,6 +13,8 @@ from starlette.requests import Request
 from duckets.app import create_app
 from duckets.households.errors import HouseholdBusy
 from duckets.households.registry import HouseholdRegistry
+from duckets.services.people_access import delete_account, set_admin
+from tests.api.conftest import _signed_client
 
 REQUEST_HEADERS = {"X-Duckets-Request": "1"}
 PASSWORD = "A-very-uncommon-secret-57391!"
@@ -192,11 +194,43 @@ def test_confirm_sets_the_session_and_uses_its_own_limiter(settings, tmp_path):
         assert app.state.sessions.list(user.id)[0].confirmed_at is not None
 
 
+def test_confirm_failures_accumulate_without_blocking_another_user(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        user_id = app.state.directory.create_user(
+            "confirm-target@example.test",
+            "Confirm Target",
+            "Confirm-target-secret-8472!",
+        )
+        target = _signed_client(app, user_id)
+        try:
+            for _attempt in range(5):
+                assert (
+                    target.post(
+                        "/api/auth/confirm",
+                        json={"password": "wrong-confirm-secret"},
+                    ).status_code
+                    == 401
+                )
+            assert (
+                target.post(
+                    "/api/auth/confirm",
+                    json={"password": "Confirm-target-secret-8472!"},
+                ).status_code
+                == 429
+            )
+            assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        finally:
+            target.close()
+
+
 def test_reset_token_hashed_and_single_use(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as admin:
         assert _setup(admin, app.state.setup_code).status_code == 201
         assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        admin_id = app.state.directory.find("admin@example.test").id
         user_id = app.state.directory.create_user("reset@example.test", "Reset User")
         app.state.directory.set_password(user_id, "Old-uncommon-secret-57391!")
         _token, old_session = app.state.sessions.start(
@@ -209,14 +243,17 @@ def test_reset_token_hashed_and_single_use(settings, tmp_path):
         assert reset.status_code == 201
         token = reset.json()["link"].removeprefix("/reset/")
         with app.state.directory.read() as connection:
-            stored = connection.exec_driver_sql(
-                "SELECT token_hash FROM reset_token WHERE user_id = ?",
+            stored, created_by = connection.exec_driver_sql(
+                "SELECT token_hash, created_by FROM reset_token WHERE user_id = ?",
                 (user_id,),
-            ).scalar_one()
+            ).one()
         assert stored == hashlib.sha256(token.encode()).hexdigest()
+        assert created_by == admin_id
 
         admin.cookies.clear()
-        assert admin.get(f"/api/auth/reset/{token}").status_code == 200
+        preview = admin.get(f"/api/auth/reset/{token}")
+        assert preview.status_code == 200
+        assert preview.json() == {"expires_at": reset.json()["expires_at"]}
         finished = admin.post(
             f"/api/auth/reset/{token}",
             json={"password": "New-uncommon-secret-8472!"},
@@ -230,6 +267,140 @@ def test_reset_token_hashed_and_single_use(settings, tmp_path):
             ).status_code
             == 404
         )
+
+
+def test_reset_needs_trust_in_every_target_household(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        admin_id = app.state.directory.find("admin@example.test").id
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        household_id = app.state.households.create(
+            "Reset target household",
+            creator=admin_id,
+            admins=[admin_id],
+        )
+        target_id = app.state.directory.create_user("reset-target@example.test", "Target")
+        app.state.directory.add_household(target_id, household_id)
+        untrusted_id = app.state.directory.create_user(
+            "untrusted-admin@example.test",
+            "Untrusted Admin",
+            "Untrusted-admin-secret-8472!",
+        )
+        app.state.directory.set_admin(untrusted_id, True)
+        untrusted = _signed_client(app, untrusted_id)
+        try:
+            response = untrusted.post(
+                f"/api/admin/users/{target_id}/reset",
+            )
+            assert response.status_code == 403
+            assert response.json()["error"]["code"] == "not_allowed"
+            with app.state.directory.read() as connection:
+                assert (
+                    connection.exec_driver_sql("SELECT COUNT(*) FROM reset_token").scalar_one() == 0
+                )
+        finally:
+            untrusted.close()
+
+
+@pytest.mark.parametrize("loss", ["demote", "delete"])
+def test_reset_dies_when_its_issuer_loses_authority(settings, tmp_path, loss):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        admin_id = app.state.directory.find("admin@example.test").id
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        household_id = app.state.households.create(
+            "Reset authority household",
+            creator=admin_id,
+            admins=[admin_id],
+        )
+        target_id = app.state.directory.create_user(
+            "authority-target@example.test",
+            "Authority Target",
+        )
+        app.state.directory.add_household(target_id, household_id)
+        reset = admin.post(f"/api/admin/users/{target_id}/reset")
+        assert reset.status_code == 201
+        token = reset.json()["link"].removeprefix("/reset/")
+        replacement_id = app.state.directory.create_user(
+            "replacement@example.test",
+            "Replacement Admin",
+        )
+        set_admin(
+            app.state.households,
+            app.state.directory,
+            approver=admin_id,
+            user_id=replacement_id,
+            value=True,
+        )
+        if loss == "demote":
+            set_admin(
+                app.state.households,
+                app.state.directory,
+                approver=replacement_id,
+                user_id=admin_id,
+                value=False,
+            )
+        else:
+            delete_account(app.state.households, app.state.directory, admin_id)
+
+        with _client(app) as anonymous:
+            assert anonymous.get(f"/api/auth/reset/{token}").status_code == 404
+            assert (
+                anonymous.post(
+                    f"/api/auth/reset/{token}",
+                    json={"password": "Unused-reset-secret-8472!"},
+                ).status_code
+                == 404
+            )
+
+
+def test_reset_expiry_is_checked_after_the_writer_wait(settings, tmp_path, monkeypatch):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user("expiry-target@example.test", "Expiry Target")
+        reset = admin.post(f"/api/admin/users/{user_id}/reset")
+        token = reset.json()["link"].removeprefix("/reset/")
+        original_transaction = app.state.directory.transaction
+        attempted = threading.Event()
+
+        @contextmanager
+        def observe_transaction():
+            attempted.set()
+            with original_transaction() as connection:
+                yield connection
+
+        monkeypatch.setattr(app.state.directory, "transaction", observe_transaction)
+        monkeypatch.setattr(
+            "duckets.services.people_access.hash_password",
+            lambda _password: "synthetic-hash",
+        )
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            with original_transaction() as connection:
+                connection.exec_driver_sql(
+                    "UPDATE reset_token SET expires_at = ? WHERE token_hash = ?",
+                    (
+                        (datetime.now(UTC) + timedelta(seconds=0.5)).isoformat(
+                            timespec="microseconds"
+                        ),
+                        hashlib.sha256(token.encode()).hexdigest(),
+                    ),
+                )
+                future = pool.submit(
+                    admin.post,
+                    f"/api/auth/reset/{token}",
+                    json={"password": "New-expiry-secret-8472!"},
+                )
+                assert attempted.wait(2)
+                threading.Event().wait(0.6)
+
+            assert future.result(timeout=3).status_code == 404
+        finally:
+            pool.shutdown()
 
 
 def test_reset_link_replaces_sign_in(settings, tmp_path):

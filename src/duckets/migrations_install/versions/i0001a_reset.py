@@ -18,10 +18,12 @@ def upgrade() -> None:
         "reset_token",
         sa.Column("id", sa.String(16), primary_key=True),
         sa.Column("user_id", sa.String(16), nullable=False),
+        sa.Column("created_by", sa.String(16), nullable=False),
         sa.Column("token_hash", sa.String(64), nullable=False, unique=True),
         sa.Column("expires_at", sa.String(32), nullable=False),
         sa.Column("used_at", sa.String(32), nullable=True),
         sa.ForeignKeyConstraint(["user_id"], ["user.id"], ondelete="CASCADE"),
+        sa.ForeignKeyConstraint(["created_by"], ["user.id"], ondelete="CASCADE"),
         sa.CheckConstraint(
             "length(id) = 16 AND id NOT GLOB '*[^0-9a-f]*'",
             name="id",
