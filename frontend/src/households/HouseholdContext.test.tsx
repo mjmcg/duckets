@@ -1,4 +1,4 @@
-import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { notifyManager, onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
@@ -278,6 +278,63 @@ test("the list shows a loading state until it is ready", async () => {
     request.resolve(householdResponse([{ id: "known", name: "Known" }]));
   });
   expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
+});
+
+test("an unlisted id waits for a list refresh before not found", async () => {
+  const refresh = deferred<Response>();
+  vi.stubGlobal("fetch", vi.fn(() => refresh.promise));
+  const listed = { id: "aaaaaaaaaaaaaaaa", name: "Listed" };
+
+  renderLayout("/h/bbbbbbbbbbbbbbbb", undefined, [listed]);
+
+  expect(screen.getByText("Loading…")).not.toBeNull();
+  expect(screen.queryByRole("heading", { name: "No such household" })).toBeNull();
+  await act(async () => {
+    refresh.resolve(householdResponse([listed]));
+  });
+  expect(await screen.findByRole("heading", { name: "No such household" })).not.toBeNull();
+});
+
+test("an unlisted id while offline shows the can't-read panel", async () => {
+  const refresh = deferred<Response>();
+  const fetch = vi.fn(() => refresh.promise);
+  vi.stubGlobal("fetch", fetch);
+  onlineManager.setOnline(false);
+
+  const listed = { id: "aaaaaaaaaaaaaaaa", name: "Listed" };
+  const missing = { id: "bbbbbbbbbbbbbbbb", name: "New household" };
+  renderLayout("/h/bbbbbbbbbbbbbbbb", undefined, [listed]);
+
+  expect(screen.getByText("Duckets can't read the household list.")).not.toBeNull();
+  expect(screen.getByRole("button", { name: "Try again" })).toHaveProperty("disabled", true);
+  expect(screen.queryByRole("heading", { name: "No such household" })).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+
+  act(() => onlineManager.setOnline(true));
+  expect(await screen.findByText("Loading…")).not.toBeNull();
+  await act(async () => {
+    refresh.resolve(householdResponse([listed, missing]));
+  });
+  expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
+});
+
+test("a listed household stays visible when its list refresh pauses offline", async () => {
+  const listed = { id: "aaaaaaaaaaaaaaaa", name: "Listed" };
+  const fetch = vi.fn(async () => householdResponse([listed]));
+  vi.stubGlobal("fetch", fetch);
+  const queryClient = renderLayout("/h/aaaaaaaaaaaaaaaa");
+
+  expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
+  await act(async () => {
+    onlineManager.setOnline(false);
+    await queryClient.refetchQueries({ queryKey: ["households"] });
+    // Let React Query deliver the paused state to the layout before checking the DOM.
+    await new Promise<void>((resolve) => notifyManager.schedule(resolve));
+  });
+
+  expect(queryClient.getQueryState(["households"])?.fetchStatus).toBe("paused");
+  expect(screen.queryByText("Duckets can't read the household list.")).toBeNull();
+  expect(screen.getByRole("heading", { name: "Household page" })).not.toBeNull();
 });
 
 test("opening a household stores only its id", async () => {

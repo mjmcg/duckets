@@ -63,7 +63,9 @@ export function HouseholdLayout() {
   }, [query.isError, query.isSuccess]);
 
   if (
-    (query.isError || (listFailed && query.fetchStatus !== "idle")) &&
+    (query.isError ||
+      query.fetchStatus === "paused" ||
+      (listFailed && query.fetchStatus !== "idle")) &&
     (!query.data || !listed)
   ) {
     return (
@@ -80,7 +82,9 @@ export function HouseholdLayout() {
     );
   }
 
-  if (query.isPending) return <p>Loading…</p>;
+  if (query.isPending || (!listed && query.fetchStatus === "fetching")) {
+    return <p>Loading…</p>;
+  }
 
   if (!listed) {
     return (

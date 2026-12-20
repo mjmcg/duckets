@@ -14,15 +14,16 @@ function normalizedName(name: string): string {
   return name.normalize("NFC").toLowerCase();
 }
 
+function isHouseholdId(id: unknown): id is string {
+  return typeof id === "string" && /^[0-9a-f]{16}$/.test(id);
+}
+
 function createdHouseholdId(payload: unknown): string {
   if (
     typeof payload === "object" &&
     payload !== null &&
     "id" in payload &&
-    typeof payload.id === "string" &&
-    payload.id !== "" &&
-    payload.id !== "." &&
-    payload.id !== ".."
+    isHouseholdId(payload.id)
   ) {
     return payload.id;
   }
@@ -78,9 +79,10 @@ export function CreateHousehold() {
       return;
     }
 
-    const listedIds = households === undefined
+    const cachedHouseholds = queryClient.getQueryData<HouseholdList>(["households"])?.households;
+    const listedIds = cachedHouseholds === undefined
       ? null
-      : new Set(households.map(({ id }) => id));
+      : new Set(cachedHouseholds.map(({ id }) => id));
     sendingRef.current = true;
     setSending(true);
     setError(null);
@@ -104,19 +106,22 @@ export function CreateHousehold() {
         await queryClient.cancelQueries({ queryKey: ["households"] });
         if (listedIds === null) {
           finishWithError("The household couldn't be created. Try again.");
+          void queryClient.invalidateQueries({ queryKey: ["households"] });
           return;
         }
         const list = await queryClient.fetchQuery<HouseholdList>({
           queryKey: ["households"],
           queryFn: () => api.get<HouseholdList>("/api/households"),
           staleTime: 0,
+          networkMode: "always",
+          retry: false,
         });
         const created = list.households.filter(
           (household) =>
             !listedIds.has(household.id) &&
             normalizedName(household.name) === normalizedName(trimmedName),
         );
-        if (activeRef.current && created.length === 1) {
+        if (activeRef.current && created.length === 1 && isHouseholdId(created[0].id)) {
           navigate(householdPath(created[0].id));
         } else {
           finishWithError("The household couldn't be created. Try again.");
@@ -128,7 +133,7 @@ export function CreateHousehold() {
     }
 
     await queryClient.cancelQueries({ queryKey: ["households"] });
-    await queryClient.invalidateQueries({
+    void queryClient.invalidateQueries({
       queryKey: ["households"],
       refetchType: "all",
     });
