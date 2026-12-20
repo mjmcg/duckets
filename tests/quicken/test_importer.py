@@ -970,6 +970,43 @@ def test_a_kept_category_with_a_deleted_parent_imports_without_the_parent(sessio
     assert category.parent_id is None
 
 
+def test_a_category_parent_cycle_fails_without_hanging_the_import(session, tmp_path):
+    import signal
+
+    from duckets.models.portfolio import Category
+    from tests.quicken.synth import SCategory, SLine
+
+    spec = SynthQuicken(
+        accounts=(SAccount("checking", "Synthetic Checking", type_name="CHECKING"),),
+        categories=(
+            SCategory("one", "One", parent="two"),
+            SCategory("two", "Two", parent="one"),
+        ),
+        transactions=(
+            STxn(
+                "purchase",
+                "checking",
+                1,
+                _DAY,
+                amount=-10,
+                lines=(SLine(Decimal("-10.00"), "one"),),
+            ),
+        ),
+    )
+
+    previous = signal.signal(signal.SIGALRM, lambda *_args: (_ for _ in ()).throw(TimeoutError()))
+    signal.setitimer(signal.ITIMER_REAL, 1)
+    try:
+        run = _import(session, tmp_path, spec)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+    assert run.status == "failed"
+    assert json.loads(run.summary) == {"error": "ValueError"}
+    assert session.scalars(select(Category)).first() is None
+
+
 def test_import_quicken_without_today_is_a_type_error(session, tmp_path):
     data = _read(tmp_path, SynthQuicken(accounts=(_ACCOUNT,)))
 

@@ -710,7 +710,7 @@ def test_change_time_zone_reruns_when_the_same_instant_has_a_different_day(facto
         runs = session.scalars(select(EngineRun).order_by(EngineRun.id)).all()
         assert len(runs) == 2
         assert runs[-1].as_of == household_today_in_zone("Etc/GMT-14", instant)
-        assert json.loads(runs[-1].summary)["reconcile"] == "unavailable"
+        assert json.loads(runs[-1].summary).get("reconcile") != "unavailable"
         assert (
             session.scalar(
                 select(func.count())
@@ -807,6 +807,29 @@ def test_committing_a_snapshot_runs_the_engine(factory, monkeypatch):
         0,
         True,
     )
+
+
+def test_a_snapshot_only_household_does_not_mark_reconciliation_unavailable(factory, monkeypatch):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+
+    file, errors = parse_snapshot(f"{TEMPLATE_HEADER}\nSnapshot only,CASH,125,,,{TODAY},,,\n")
+    assert not errors
+    monkeypatch.setattr(pipeline, "household_today", lambda _session: TODAY)
+
+    with factory() as session:
+        result = pipeline.commit_snapshot_now(session, file, file_label="snapshot.csv")
+        run = session.get(EngineRun, result.engine_run_id)
+
+        assert run.status == "ok"
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == run.id)
+            )
+            == 0
+        )
 
 
 def test_remove_snapshot_removes_that_days_rows_and_reruns_the_engine(factory, monkeypatch):

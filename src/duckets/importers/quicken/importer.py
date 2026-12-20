@@ -362,8 +362,12 @@ def _categories(session: Session, data: QuickenData, unfiltered: QuickenData) ->
     for record in data.categories:
         if record.pk not in selected_pks:
             continue
+        ancestors = {record.pk}
         parent_pk = record.parent_pk
         while parent_pk is not None:
+            if parent_pk in ancestors:
+                raise ValueError("category parent cycle")
+            ancestors.add(parent_pk)
             parent = records.get(parent_pk)
             if parent is None:
                 break
