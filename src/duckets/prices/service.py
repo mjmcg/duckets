@@ -9,7 +9,6 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from duckets.db.types import utcnow
-from duckets.households.settings import household_today
 from duckets.models.employer import Employer, EquityAward
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, Price, Security
@@ -60,7 +59,7 @@ def current_price(session: Session, security_id: int, today: date) -> PricePoint
     )
 
 
-def _held_symbols(session: Session) -> dict[int, str]:
+def _held_symbols(session: Session, today: date) -> dict[int, str]:
     latest = (
         select(
             HoldingSnapshot.account_id,
@@ -89,7 +88,8 @@ def _held_symbols(session: Session) -> dict[int, str]:
         # Quantity is stored as text, so a scaled zero must be compared as a Decimal.
         if requested and holding.quantity:
             symbols[security_id] = requested
-    today = household_today(session)
+    from duckets.services.equity import _sum_exact
+
     award_rows = session.execute(
         select(EquityAward, Security.id, Security.quote_symbol, Security.symbol)
         .join(Employer, Employer.security_id == Security.id)
@@ -100,9 +100,11 @@ def _held_symbols(session: Session) -> dict[int, str]:
     for award, security_id, quote_symbol, symbol in award_rows:
         if award.expires is not None and award.expires < today:
             continue
-        scheduled = sum((tranche.units for tranche in award.tranches), Decimal(0))
+        unscheduled = _sum_exact(
+            [award.units, *(tranche.units.copy_negate() for tranche in award.tranches)]
+        )
         has_unreleased = any(tranche.status in ("unvested", "vested") for tranche in award.tranches)
-        if not has_unreleased and award.units <= scheduled:
+        if not has_unreleased and unscheduled <= Decimal(0):
             continue
         requested = quote_symbol or symbol
         if requested:
@@ -156,7 +158,7 @@ def refresh_prices(
     if not enabled:
         return PriceRefresh(0, [], True)
 
-    symbols = _held_symbols(session)
+    symbols = _held_symbols(session, today)
     if registry is None:
         return PriceRefresh(0, sorted(set(symbols.values())), False)
 
@@ -204,7 +206,7 @@ class PriceStatus:
 def price_status(session: Session, today: date, *, enabled: bool) -> PriceStatus:
     """Summarize stored prices without refreshing or flushing pending changes."""
     with session.no_autoflush:
-        symbols = _held_symbols(session)
+        symbols = _held_symbols(session, today)
         last_refreshed = session.scalar(
             select(func.max(Price.fetched_at)).where(Price.provider.in_(("yahoo", "finnhub")))
         )

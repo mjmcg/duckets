@@ -523,7 +523,33 @@ def remove_snapshot(session: Session, account_id: int, day: date) -> int:
         if len(parts) == 3 and parts[-2] == day.isoformat():
             lots.append(lot)
 
-    for row in (*holdings, *lots):
+    prices = []
+    removed_security_ids = {
+        holding.security_id for holding in holdings if holding.security_id is not None
+    }
+    for security_id in removed_security_ids:
+        shared = session.scalar(
+            select(HoldingSnapshot.id)
+            .where(
+                HoldingSnapshot.account_id != account_id,
+                HoldingSnapshot.security_id == security_id,
+                HoldingSnapshot.date == day,
+                HoldingSnapshot.origin == "snapshot",
+            )
+            .limit(1)
+        )
+        if shared is None:
+            price = session.scalar(
+                select(Price).where(
+                    Price.security_id == security_id,
+                    Price.date == day,
+                    Price.provider == "snapshot",
+                )
+            )
+            if price is not None:
+                prices.append(price)
+
+    for row in (*holdings, *lots, *prices):
         session.delete(row)
     session.flush()
     return len(lots)

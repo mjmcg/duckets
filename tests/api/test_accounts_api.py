@@ -375,6 +375,14 @@ def test_removing_a_day_with_no_snapshot_is_404(api_client, demo_ids, hh):
     assert response.json()["error"]["code"] == "nothing_to_remove"
 
 
+@pytest.mark.parametrize("account_id", [2**63, -(2**63) - 1])
+def test_removing_a_snapshot_with_an_out_of_range_account_id_is_404(api_client, account_id, hh):
+    response = api_client.delete(f"{hh}/accounts/{account_id}/snapshots/2026-01-01")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "nothing_to_remove"
+
+
 def test_account_service_leaves_commit_to_caller(api_db, demo_ids):
     from duckets.services.accounts import set_concentration_threshold, update_account
 

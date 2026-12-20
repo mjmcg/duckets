@@ -353,26 +353,24 @@ def _categories(session: Session, data: QuickenData, unfiltered: QuickenData) ->
         entry.category_pk for entry in unfiltered.entries if entry.category_pk is not None
     }
     left_out_only_pks = all_used_category_pks - kept_category_pks
-    selected_pks = {
-        record.pk
-        for record in data.categories
-        if record.pk not in left_out_only_pks or record.guid in existing
-    }
     records = {record.pk: record for record in data.categories}
-    for record in data.categories:
-        if record.pk not in selected_pks:
-            continue
-        ancestors = {record.pk}
-        parent_pk = record.parent_pk
-        while parent_pk is not None:
-            if parent_pk in ancestors:
-                raise ValueError("category parent cycle")
-            ancestors.add(parent_pk)
-            parent = records.get(parent_pk)
-            if parent is None:
+    selected_pks = {
+        pk
+        for pk in left_out_only_pks
+        if (record := records.get(pk)) is not None and record.guid in existing
+    }
+    complete_pks: set[int] = set()
+    for seed_pk in kept_category_pks:
+        pk: int | None = seed_pk
+        path: set[int] = set()
+        while pk is not None and pk not in complete_pks and pk not in path:
+            record = records.get(pk)
+            if record is None:
                 break
-            selected_pks.add(parent_pk)
-            parent_pk = parent.parent_pk
+            path.add(pk)
+            pk = record.parent_pk
+        selected_pks.update(path)
+        complete_pks.update(path)
 
     categories: dict[int, Category] = {}
     for record in data.categories:

@@ -363,8 +363,15 @@ def test_remove_snapshot_leaves_quicken_rows_and_other_days_alone(session, basic
     account = session.scalars(select(Account).where(Account.name == "Example Workplace Plan")).one()
     security = session.scalars(select(Security).where(Security.symbol == "ABC")).one()
     other_day = AS_OF - timedelta(days=1)
+    manual_price = Price(
+        security_id=security.id,
+        date=AS_OF,
+        provider="manual",
+        close=Decimal("13"),
+    )
     session.add_all(
         (
+            manual_price,
             HoldingSnapshot(
                 account_id=account.id,
                 security_id=security.id,
@@ -399,7 +406,7 @@ def test_remove_snapshot_leaves_quicken_rows_and_other_days_alone(session, basic
                 cost_basis=Decimal("110"),
                 origin="quicken",
                 source="quicken",
-                source_ref=f"quicken|{AS_OF.isoformat()}",
+                source_ref=f"Example Workplace Plan|abc|{AS_OF.isoformat()}|99",
             ),
         )
     )
@@ -420,6 +427,29 @@ def test_remove_snapshot_leaves_quicken_rows_and_other_days_alone(session, basic
         session.scalars(select(Lot.source_ref).where(Lot.source == "snapshot")).one()
         == f"Example Workplace Plan|abc|{other_day.isoformat()}|1"
     )
+    assert session.scalars(
+        select(Price.provider).where(Price.security_id == security.id, Price.date == AS_OF)
+    ).all() == ["manual"]
+
+
+def test_remove_snapshot_keeps_a_price_used_by_another_snapshot(session, basic_text):
+    from duckets.importers.snapshot import commit_snapshot, parse_snapshot, remove_snapshot
+
+    file, errors = parse_snapshot(basic_text + "Other Snapshot,abc,5,50,12.5,2026-06-30,,,\n")
+    assert not errors
+    commit_snapshot(session, file, file_label="first.csv")
+    account = session.scalars(select(Account).where(Account.name == "Example Workplace Plan")).one()
+    security = session.scalars(select(Security).where(Security.symbol == "ABC")).one()
+
+    remove_snapshot(session, account.id, AS_OF)
+
+    assert session.scalars(
+        select(Price).where(
+            Price.security_id == security.id,
+            Price.date == AS_OF,
+            Price.provider == "snapshot",
+        )
+    ).one().close == Decimal("12.5")
 
 
 def test_a_row_now_without_lots_removes_its_lots(session, basic_text):

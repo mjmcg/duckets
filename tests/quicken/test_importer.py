@@ -970,7 +970,77 @@ def test_a_kept_category_with_a_deleted_parent_imports_without_the_parent(sessio
     assert category.parent_id is None
 
 
-def test_a_category_parent_cycle_fails_without_hanging_the_import(session, tmp_path):
+def test_a_parent_used_only_below_a_left_out_account_is_not_imported(session, tmp_path):
+    from duckets.models.portfolio import Category
+    from tests.quicken.synth import SCategory, SLine
+
+    spec = SynthQuicken(
+        accounts=(
+            SAccount("dollar", "Synthetic Dollar", type_name="CHECKING"),
+            SAccount(
+                "foreign",
+                "Synthetic Foreign",
+                type_name="CHECKING",
+                currency="GBP",
+            ),
+        ),
+        categories=(
+            SCategory("parent", "Parent"),
+            SCategory("child", "Child", parent="parent"),
+        ),
+        transactions=(
+            STxn("dollar-cash", "dollar", 1, _DAY, amount=10),
+            STxn(
+                "foreign-purchase",
+                "foreign",
+                1,
+                _DAY,
+                amount=-10,
+                lines=(SLine(Decimal("-10.00"), "child"),),
+            ),
+        ),
+    )
+
+    _summary(_import(session, tmp_path, spec))
+
+    assert session.scalars(select(Category)).first() is None
+
+
+def test_an_existing_category_used_only_by_a_left_out_account_is_updated(session, tmp_path):
+    from duckets.models.portfolio import Category
+    from tests.quicken.synth import SCategory, SLine
+
+    session.add(Category(source="quicken", source_ref="foreign", name="Old name"))
+    session.flush()
+    spec = SynthQuicken(
+        accounts=(
+            SAccount(
+                "foreign",
+                "Synthetic Foreign",
+                type_name="CHECKING",
+                currency="GBP",
+            ),
+        ),
+        categories=(SCategory("foreign", "New name"),),
+        transactions=(
+            STxn(
+                "purchase",
+                "foreign",
+                1,
+                _DAY,
+                amount=-10,
+                lines=(SLine(Decimal("-10.00"), "foreign"),),
+            ),
+        ),
+    )
+
+    _summary(_import(session, tmp_path, spec))
+
+    category = _by_ref(session, Category)["foreign"]
+    assert category.name == "New name"
+
+
+def test_a_category_parent_cycle_imports_without_hanging(session, tmp_path):
     import signal
 
     from duckets.models.portfolio import Category
@@ -1002,9 +1072,10 @@ def test_a_category_parent_cycle_fails_without_hanging_the_import(session, tmp_p
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
 
-    assert run.status == "failed"
-    assert json.loads(run.summary) == {"error": "ValueError"}
-    assert session.scalars(select(Category)).first() is None
+    _summary(run)
+    categories = _by_ref(session, Category)
+    assert categories["one"].parent_id == categories["two"].id
+    assert categories["two"].parent_id == categories["one"].id
 
 
 def test_import_quicken_without_today_is_a_type_error(session, tmp_path):

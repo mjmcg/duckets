@@ -721,6 +721,51 @@ def test_change_time_zone_reruns_when_the_same_instant_has_a_different_day(facto
         )
 
 
+def test_time_zone_rerun_reconciles_current_quicken_accounts(factory):
+    from duckets.dev.demo import seed_demo
+    from duckets.households.settings import household_today_in_zone, set_time_zone
+
+    instant = datetime(2026, 1, 2, 12, tzinfo=UTC)
+    old_zone = "Etc/GMT+12"
+    new_zone = "Etc/GMT-14"
+    new_today = household_today_in_zone(new_zone, instant)
+    with factory() as session:
+        ids = seed_demo(session)
+        set_time_zone(session, old_zone)
+        account = session.get(Account, ids.joint_brokerage)
+        account.tracking_mode = "transactions"
+        imported = ImportRun(
+            source="quicken",
+            started_at=instant,
+            finished_at=instant,
+            status="ok",
+        )
+        session.add(imported)
+        session.flush()
+        session.add(
+            HoldingSnapshot(
+                account_id=account.id,
+                date=new_today,
+                origin="quicken",
+                quantity=Decimal("1"),
+            )
+        )
+
+        assert pipeline.change_time_zone(session, new_zone, now=instant) is True
+        run = session.scalars(select(EngineRun).order_by(EngineRun.id.desc())).first()
+        assert run is not None
+        assert run.as_of == new_today
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == run.id)
+            )
+            > 0
+        )
+
+
 def test_change_time_zone_does_not_rerun_for_a_stale_run_on_the_same_day(factory):
     from duckets.dev.demo import seed_demo
     from duckets.households.settings import set_time_zone
@@ -829,6 +874,41 @@ def test_a_snapshot_only_household_does_not_mark_reconciliation_unavailable(fact
                 .where(ReconciliationRow.engine_run_id == run.id)
             )
             == 0
+        )
+
+
+def test_holdings_mode_quicken_snapshots_are_not_reconciliation_eligible(factory):
+    with factory() as session:
+        account = Account(
+            name="Stale holdings",
+            account_type="BROKERAGE",
+            source="manual",
+            tracking_mode="holdings",
+        )
+        run = EngineRun(
+            started_at=datetime(2025, 1, 10, tzinfo=UTC),
+            as_of=TODAY,
+            status="ok",
+        )
+        session.add_all((account, run))
+        session.flush()
+        session.add(
+            HoldingSnapshot(
+                account_id=account.id,
+                date=TODAY - timedelta(days=1),
+                origin="quicken",
+                quantity=Decimal("1"),
+            )
+        )
+
+        pipeline._reconcile_after_rerun(session, run)
+
+        assert json.loads(run.summary or "{}").get("reconcile") != "unavailable"
+        assert (
+            session.scalars(
+                select(ReconciliationRow).where(ReconciliationRow.engine_run_id == run.id)
+            ).first()
+            is None
         )
 
 

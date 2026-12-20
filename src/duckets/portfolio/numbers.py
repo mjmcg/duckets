@@ -80,6 +80,7 @@ def reconcile(session: Session, engine_run: EngineRun) -> list[ReconciliationRow
             HoldingSnapshot.origin == "quicken",
         )
         .group_by(HoldingSnapshot.account_id)
+        .having(func.max(HoldingSnapshot.date) == engine_run.as_of)
         .subquery()
     )
     snapshots = session.scalars(

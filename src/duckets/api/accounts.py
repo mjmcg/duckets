@@ -16,6 +16,7 @@ from duckets.households.settings import read_settings
 from duckets.importers.pipeline import change_time_zone, remove_snapshot_now
 from duckets.models.household import reorder_buckets
 from duckets.services import accounts
+from duckets.services.accounts import _sqlite_id
 
 router = APIRouter()
 DbSession = Annotated[Session, Depends(get_session)]
@@ -84,6 +85,12 @@ def update_account(account_id: int, patch: _AccountPatch, session: DbSession) ->
 
 @router.delete("/accounts/{account_id}/snapshots/{day}")
 def remove_account_snapshot(account_id: int, day: date, session: DbSession) -> JSONResponse:
+    if not _sqlite_id(account_id):
+        return error_response(
+            404,
+            "nothing_to_remove",
+            "No snapshot for that account on that day.",
+        )
     try:
         result = remove_snapshot_now(session, account_id, day)
     except LookupError:
