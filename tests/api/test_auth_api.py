@@ -230,21 +230,20 @@ def test_sign_in_rate_limit_response_has_retry_after(settings, tmp_path):
     assert limited.json()["error"]["code"] == "too_many_attempts"
 
 
-def test_sign_in_rate_limit_uses_canonical_email_keys(settings, tmp_path):
+def test_sign_in_rate_limit_uses_shared_email_key(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         assert _setup(client, app.state.setup_code).status_code == 201
         client.post("/api/auth/sign-out")
         user_id = app.state.directory.create_user("café@example.test", "Unicode User")
         app.state.directory.set_password(user_id, PASSWORD)
-        composed = "café@example.test"
-        decomposed = "cafe\u0301@example.test"
+        variants = (" CAFÉ@example.test ", "\tcafé@EXAMPLE.TEST\r\n")
 
         for index in range(5):
             response = client.post(
                 "/api/auth/sign-in",
                 json={
-                    "email": composed if index % 2 == 0 else decomposed,
+                    "email": variants[index % 2],
                     "password": "wrong-password",
                 },
             )
@@ -252,7 +251,7 @@ def test_sign_in_rate_limit_uses_canonical_email_keys(settings, tmp_path):
 
         limited = client.post(
             "/api/auth/sign-in",
-            json={"email": decomposed, "password": "wrong-password"},
+            json={"email": variants[1], "password": "wrong-password"},
         )
     assert limited.status_code == 429
 
@@ -397,19 +396,50 @@ def test_password_change_rechecks_the_calling_session(settings, tmp_path, monkey
         monkeypatch.setattr(directory, "verify_password_snapshot", delayed_snapshot)
         body = {
             "current": PASSWORD,
-            "new": "Another-uncommon-secret-8472!",
+            "new": "Requested-new-secret-8472!",
         }
         with ThreadPoolExecutor(max_workers=1) as pool:
             pending = pool.submit(client.post, "/api/auth/password", json=body)
             assert verified.wait(5)
+            directory.set_password(user.id, "Concurrent-new-secret-9473!")
             app.state.sessions.end(calling_session.id)
             release.set()
             response = pending.result(timeout=5)
 
         assert response.status_code == 401
         assert response.json()["error"]["code"] == "signed_out"
-        assert directory.verify_password(user.id, PASSWORD)
-        assert not directory.verify_password(user.id, "Another-uncommon-secret-8472!")
+        assert directory.verify_password(user.id, "Concurrent-new-secret-9473!")
+        assert not directory.verify_password(user.id, "Requested-new-secret-8472!")
+        now = datetime.now(UTC)
+        for _attempt in range(4):
+            app.state.sign_in_limiter.failed(user.email, "testclient", now)
+        app.state.sign_in_limiter.check(user.email, "testclient", now)
+
+
+def test_read_survives_a_writer_lock_and_busy_write_is_503(settings, tmp_path):
+    import sqlite3
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        assert _setup(client, app.state.setup_code).status_code == 201
+        with sqlite3.connect(settings.install_db_path, isolation_level=None) as database:
+            database.execute("BEGIN IMMEDIATE")
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    state = pool.submit(client.get, "/api/auth/state").result(timeout=0.75)
+                    signed_out = pool.submit(client.post, "/api/auth/sign-out").result(timeout=2)
+            finally:
+                database.execute("ROLLBACK")
+
+        assert state.status_code == 200
+        assert signed_out.status_code == 503
+        assert signed_out.json() == {
+            "error": {
+                "code": "busy_try_again",
+                "message": "Duckets is busy. Try again.",
+            }
+        }
+        assert client.get("/api/auth/state").json()["signed_in"] is True
 
 
 def test_sign_in_database_reads_do_not_block_other_requests(settings, tmp_path, monkeypatch):

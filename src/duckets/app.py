@@ -21,7 +21,7 @@ from duckets import __version__, web
 from duckets.api import build_router, errors
 from duckets.api.encode import respond
 from duckets.api.security import LocalOnlyMiddleware, allowed_hosts
-from duckets.auth.directory import UserDirectory
+from duckets.auth.directory import DatabaseBusy, UserDirectory
 from duckets.auth.limits import SIGN_IN_CONCURRENCY, SignInLimiter
 from duckets.auth.sessions import SessionStore
 from duckets.auth.setup import SetupCode
@@ -254,6 +254,7 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
     try:
         directory = UserDirectory(settings)
         sessions = SessionStore(directory)
+        sessions.purge_expired(datetime.now(UTC))
         limiter = SignInLimiter()
         setup_code = SetupCode() if not directory.has_users() else None
         sync_kind = synced_folder(settings.data_dir, Path.home())
@@ -292,6 +293,11 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
         app.state.setup_code = setup_code
         app.add_middleware(LocalOnlyMiddleware, hosts=allowed_hosts(settings))
         errors.install(app)
+
+        @app.exception_handler(DatabaseBusy)
+        async def install_database_busy(_request: Request, _error: DatabaseBusy) -> JSONResponse:
+            return errors.error_response(503, "busy_try_again", "Duckets is busy. Try again.")
+
         app.include_router(build_router())
 
         @app.get("/api/health")

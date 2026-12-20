@@ -87,7 +87,7 @@ def test_user_and_household_directory_validation(settings):
         directory.close()
 
 
-def test_email_keys_are_normalised_and_capped(settings):
+def test_email_keys_are_stripped_casefolded_and_capped(settings):
     from duckets.auth.directory import InvalidEmail, UserDirectory
 
     directory = UserDirectory(settings)
@@ -95,7 +95,8 @@ def test_email_keys_are_normalised_and_capped(settings):
         composed = "café@example.test"
         user_id = directory.create_user(composed, "A person")
         decomposed = unicodedata.normalize("NFD", composed)
-        assert directory.find(decomposed).id == user_id
+        assert directory.find(" CAFÉ@EXAMPLE.TEST ").id == user_id
+        assert directory.find(decomposed) is None
 
         accepted = "a" * 252 + "@b"
         assert len(accepted) == 254

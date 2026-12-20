@@ -35,4 +35,4 @@ def test_setup_code_accepts_lowercase_spaces_and_dashes(monkeypatch):
     monkeypatch.setattr(setup.secrets, "choice", lambda _alphabet: next(choices))
     code = setup.SetupCode()
 
-    assert code.check(" a1b2 - c3d4 - e5f6 ") is True
+    assert code.check("\t\n a1b2 - c3d4 - e5f6 \r\n") is True

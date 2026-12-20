@@ -92,6 +92,41 @@ def test_concurrent_session_touches_do_not_lock(settings):
         directory.close()
 
 
+def test_session_lookup_does_not_wait_for_the_writer_lock(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        store = SessionStore(directory)
+        token, record = store.start(user_id, kind="browser", device="Test browser")
+        locked = threading.Event()
+        release = threading.Event()
+
+        def hold_writer():
+            with sqlite3.connect(settings.install_db_path, isolation_level=None) as database:
+                database.execute("BEGIN IMMEDIATE")
+                locked.set()
+                try:
+                    assert release.wait(5)
+                finally:
+                    database.execute("ROLLBACK")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writer = pool.submit(hold_writer)
+            assert locked.wait(5)
+            reader = pool.submit(store.lookup, token, record.started_at + timedelta(seconds=1))
+            try:
+                looked_up = reader.result(timeout=0.75)
+            finally:
+                release.set()
+                writer.result(timeout=5)
+
+        assert looked_up == record
+    finally:
+        directory.close()
+
+
 def test_session_start_does_not_lock_against_lookups(settings):
     from duckets.auth.sessions import SessionStore
 
@@ -154,7 +189,7 @@ def test_session_touch_updates_at_most_once_a_minute(settings):
         directory.close()
 
 
-def test_lookup_prunes_other_expired_sessions(settings):
+def test_expired_sessions_are_purged_in_their_own_write(settings):
     from duckets.auth.sessions import SessionStore
 
     directory = _directory(settings)
@@ -166,6 +201,7 @@ def test_lookup_prunes_other_expired_sessions(settings):
         active_token, active = store.start(active_id, kind="browser", device="Active")
         assert store.lookup(active_token, active.started_at + timedelta(hours=6)) is not None
         assert store.lookup(active_token, active.started_at + timedelta(hours=12)) is not None
+        store.purge_expired(active.started_at + timedelta(hours=12))
 
         with sqlite3.connect(settings.install_db_path) as database:
             abandoned_rows = database.execute(

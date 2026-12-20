@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import unicodedata
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Request
@@ -21,6 +20,7 @@ from duckets.auth.directory import (
     SetupComplete,
     SignedOut,
     User,
+    email_key,
 )
 from duckets.auth.limits import TooManyAttempts
 from duckets.auth.passwords import WeakPassword
@@ -112,11 +112,11 @@ async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
     arrival = datetime.now(UTC)
     directory = request.app.state.directory
     user = await run_in_threadpool(directory.find, body.email)
-    email_key = unicodedata.normalize("NFC", body.email.strip().casefold())[:254]
+    key = email_key(body.email)
     address = _address(request)
     limiter = request.app.state.sign_in_limiter
     try:
-        limiter.check(email_key, address, arrival)
+        limiter.check(key, address, arrival)
     except TooManyAttempts as error:
         return _limited(error)
 
@@ -126,7 +126,7 @@ async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
             directory.verify_password_snapshot,
             user.id if user is not None else None,
             body.password,
-            admission=lambda: limiter.check(email_key, address, datetime.now(UTC)),
+            admission=lambda: limiter.check(key, address, datetime.now(UTC)),
         )
     except TooManyAttempts as error:
         return _limited(error)
@@ -134,7 +134,7 @@ async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
         return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
 
     if not verified:
-        limiter.failed(email_key, address, datetime.now(UTC))
+        limiter.failed(key, address, datetime.now(UTC))
         return _sign_in_failed()
 
     try:
@@ -146,9 +146,9 @@ async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
             expected_password_hash=expected_hash,
         )
     except CredentialChanged:
-        limiter.failed(email_key, address, datetime.now(UTC))
+        limiter.failed(key, address, datetime.now(UTC))
         return _sign_in_failed()
-    limiter.succeeded(email_key)
+    limiter.succeeded(key)
     response = respond({"id": user.id})
     _set_cookie(response, token)
     return response
@@ -193,12 +193,13 @@ async def password(request: Request, body: _Password) -> Response:
     arrival = datetime.now(UTC)
     limiter = request.app.state.sign_in_limiter
     address = _address(request)
+    key = email_key(user.email)
 
     if user.has_password:
         if body.current is None:
             return error_response(422, "current_password_required", "Enter the current password.")
         try:
-            limiter.check(user.email, address, arrival)
+            limiter.check(key, address, arrival)
         except TooManyAttempts as error:
             return _limited(error)
         try:
@@ -207,16 +208,16 @@ async def password(request: Request, body: _Password) -> Response:
                 directory.verify_password_snapshot,
                 user.id,
                 body.current,
-                admission=lambda: limiter.check(user.email, address, datetime.now(UTC)),
+                admission=lambda: limiter.check(key, address, datetime.now(UTC)),
             )
         except TooManyAttempts as error:
             return _limited(error)
         except TimeoutError:
             return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
         if not verified:
-            limiter.failed(user.email, address, datetime.now(UTC))
+            limiter.failed(key, address, datetime.now(UTC))
             return _sign_in_failed()
-        limiter.succeeded(user.email)
+        limiter.succeeded(key)
     else:
         expected_hash = None
 
@@ -232,7 +233,7 @@ async def password(request: Request, body: _Password) -> Response:
     except TimeoutError:
         return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
     except CredentialChanged:
-        limiter.failed(user.email, address, datetime.now(UTC))
+        limiter.failed(key, address, datetime.now(UTC))
         return _sign_in_failed()
     except SignedOut:
         return _signed_out()

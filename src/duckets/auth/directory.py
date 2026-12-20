@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import sqlite3
 import stat
 import unicodedata
 from collections.abc import Iterator
@@ -16,6 +17,7 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import URL, Connection, Engine, create_engine, event
+from sqlalchemy.exc import OperationalError
 
 from duckets.auth.passwords import hash_password, verify_password_hash
 from duckets.households.store import valid_id, valid_name
@@ -57,6 +59,10 @@ class SignedOut(Exception):
     code = "signed_out"
 
 
+class DatabaseBusy(Exception):
+    code = "busy_try_again"
+
+
 class InvalidHouseholdId(Exception):
     code = "invalid_household"
 
@@ -93,14 +99,19 @@ class UserDirectory:
             driver = connection.connection.driver_connection
             driver.execute("PRAGMA foreign_keys=OFF")
             try:
-                with connection.begin():
-                    config.attributes["connection"] = connection
-                    command.upgrade(config, "head")
-                    broken = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
-                    if broken:
-                        raise RuntimeError(
-                            f"install migration left {len(broken)} row(s) pointing at missing rows"
-                        )
+                connection.info["duckets_write"] = True
+                try:
+                    with connection.begin():
+                        config.attributes["connection"] = connection
+                        command.upgrade(config, "head")
+                        broken = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+                        if broken:
+                            raise RuntimeError(
+                                "install migration left "
+                                f"{len(broken)} row(s) pointing at missing rows"
+                            )
+                finally:
+                    connection.info.pop("duckets_write", None)
             finally:
                 driver.execute("PRAGMA foreign_keys=ON")
 
@@ -214,13 +225,6 @@ class UserDirectory:
     ) -> None:
         password_hash = hash_password(password)
         with self._transaction() as connection:
-            row = connection.exec_driver_sql(
-                "SELECT password_hash FROM user WHERE id = ?", (user_id,)
-            ).first()
-            if row is None:
-                raise UnknownUser()
-            if expected_hash is not _NO_EXPECTED_HASH and row[0] != expected_hash:
-                raise CredentialChanged()
             if except_session is not None:
                 exists = connection.exec_driver_sql(
                     "SELECT 1 FROM session WHERE id = ? AND user_id = ?",
@@ -228,6 +232,13 @@ class UserDirectory:
                 ).scalar()
                 if exists is None:
                     raise SignedOut()
+            row = connection.exec_driver_sql(
+                "SELECT password_hash FROM user WHERE id = ?", (user_id,)
+            ).first()
+            if row is None:
+                raise UnknownUser()
+            if expected_hash is not _NO_EXPECTED_HASH and row[0] != expected_hash:
+                raise CredentialChanged()
             result = connection.exec_driver_sql(
                 "UPDATE user SET password_hash = ?, updated_at = ? WHERE id = ?",
                 (password_hash, _timestamp(), user_id),
@@ -315,12 +326,29 @@ class UserDirectory:
             yield connection
 
     @contextmanager
+    def read(self) -> Iterator[Connection]:
+        with self._read() as connection:
+            yield connection
+
+    @contextmanager
     def _transaction(self) -> Iterator[Connection]:
         engine = self._engine
         if engine is None:
             raise RuntimeError("user directory is closed")
-        with engine.begin() as connection:
-            yield connection
+        try:
+            with engine.connect() as connection:
+                connection.info["duckets_write"] = True
+                try:
+                    with connection.begin():
+                        yield connection
+                finally:
+                    connection.info.pop("duckets_write", None)
+        except OperationalError as error:
+            if isinstance(error.orig, sqlite3.OperationalError) and (
+                "locked" in str(error.orig).casefold() or "busy" in str(error.orig).casefold()
+            ):
+                raise DatabaseBusy() from None
+            raise
 
     @contextmanager
     def _read(self) -> Iterator[Connection]:
@@ -356,11 +384,13 @@ def _install_engine(path: Path) -> Engine:
         dbapi_connection.isolation_level = None
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA busy_timeout=1000")
         cursor.close()
 
     @event.listens_for(engine, "begin")
     def _begin(connection):
-        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        if connection.info.get("duckets_write"):
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
 
     return engine
 
@@ -368,7 +398,7 @@ def _install_engine(path: Path) -> Engine:
 def _email_key(value: object) -> str:
     if not isinstance(value, str):
         raise InvalidEmail()
-    key = unicodedata.normalize("NFC", unicodedata.normalize("NFC", value.strip()).casefold())
+    key = email_key(value)
     if (
         len(key) > 254
         or key.count("@") != 1
@@ -377,6 +407,10 @@ def _email_key(value: object) -> str:
     ):
         raise InvalidEmail()
     return key
+
+
+def email_key(value: str) -> str:
+    return value.strip().casefold()
 
 
 def _display_name(value: object) -> str:

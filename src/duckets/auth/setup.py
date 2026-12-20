@@ -37,7 +37,7 @@ class SetupCode:
     def check(self, candidate: object) -> bool:
         if not self.active or not isinstance(candidate, str):
             return False
-        normalized = candidate.replace(" ", "").replace("-", "")
+        normalized = candidate.strip().replace(" ", "").replace("-", "")
         if (
             len(normalized) == _CODE_LENGTH
             and normalized.isascii()

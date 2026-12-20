@@ -135,38 +135,55 @@ class SessionStore:
         absolute_cutoff = _stamp(now - _ABSOLUTE_LIFETIME)
         idle_cutoff = _stamp(now - _IDLE_LIFETIME)
         touch_cutoff = _stamp(now - _LAST_USED_INTERVAL)
+        with self.directory.read() as connection:
+            row = _lookup_session(
+                connection,
+                token_hash,
+                absolute_cutoff=absolute_cutoff,
+                idle_cutoff=idle_cutoff,
+            )
+        if row is None:
+            return None
+
+        record = _record(row)
+        if record.last_used_at > now - _LAST_USED_INTERVAL:
+            return record
+
+        # A touch is throttled to once a minute, so idle expiry may be early by at most a minute.
         with self.directory.transaction() as connection:
-            # A touch is throttled to once a minute, so idle expiry may be early
-            # by at most a minute.
+            connection.exec_driver_sql(
+                """
+                UPDATE session
+                SET last_used_at = ?
+                WHERE token_hash = ?
+                  AND last_used_at <= ?
+                  AND started_at > ?
+                  AND last_used_at > ?
+                """,
+                (_stamp(now), token_hash, touch_cutoff, absolute_cutoff, idle_cutoff),
+            )
+        with self.directory.read() as connection:
+            row = _lookup_session(
+                connection,
+                token_hash,
+                absolute_cutoff=absolute_cutoff,
+                idle_cutoff=idle_cutoff,
+            )
+        return _record(row) if row is not None else None
+
+    def purge_expired(self, now: datetime) -> None:
+        now = _utc(now)
+        with self.directory.transaction() as connection:
             connection.exec_driver_sql(
                 """
                 DELETE FROM session
                 WHERE started_at <= ? OR last_used_at <= ?
                 """,
-                (absolute_cutoff, idle_cutoff),
+                (
+                    _stamp(now - _ABSOLUTE_LIFETIME),
+                    _stamp(now - _IDLE_LIFETIME),
+                ),
             )
-            row = (
-                connection.exec_driver_sql(
-                    """
-                    UPDATE session
-                    SET last_used_at = ?
-                    WHERE token_hash = ? AND last_used_at <= ?
-                    RETURNING *
-                    """,
-                    (_stamp(now), token_hash, touch_cutoff),
-                )
-                .mappings()
-                .first()
-            )
-            if row is None:
-                row = (
-                    connection.exec_driver_sql(
-                        "SELECT * FROM session WHERE token_hash = ?", (token_hash,)
-                    )
-                    .mappings()
-                    .first()
-                )
-        return _record(row) if row is not None else None
 
     def end(self, session_id: str) -> None:
         with self.directory.transaction() as connection:
@@ -187,28 +204,22 @@ class SessionStore:
 
     def list(self, user_id: str) -> list[SessionRecord]:
         now = datetime.now(UTC)
-        with self.directory.transaction() as connection:
-            connection.exec_driver_sql(
-                """
-                DELETE FROM session
-                WHERE user_id = ?
-                  AND (started_at <= ? OR last_used_at <= ?)
-                """,
-                (
-                    user_id,
-                    _stamp(now - _ABSOLUTE_LIFETIME),
-                    _stamp(now - _IDLE_LIFETIME),
-                ),
-            )
+        with self.directory.read() as connection:
             rows = (
                 connection.exec_driver_sql(
                     """
                 SELECT *
                 FROM session
                 WHERE user_id = ?
+                  AND started_at > ?
+                  AND last_used_at > ?
                 ORDER BY started_at DESC, rowid DESC
                 """,
-                    (user_id,),
+                    (
+                        user_id,
+                        _stamp(now - _ABSOLUTE_LIFETIME),
+                        _stamp(now - _IDLE_LIFETIME),
+                    ),
                 )
                 .mappings()
                 .all()
@@ -235,6 +246,29 @@ def _token_hash(token: str) -> str:
 
 def _stamp(value: datetime) -> str:
     return _utc(value).isoformat(timespec="microseconds")
+
+
+def _lookup_session(
+    connection: Connection,
+    token_hash: str,
+    *,
+    absolute_cutoff: str,
+    idle_cutoff: str,
+) -> RowMapping | None:
+    return (
+        connection.exec_driver_sql(
+            """
+            SELECT *
+            FROM session
+            WHERE token_hash = ?
+              AND started_at > ?
+              AND last_used_at > ?
+            """,
+            (token_hash, absolute_cutoff, idle_cutoff),
+        )
+        .mappings()
+        .first()
+    )
 
 
 def _utc(value: datetime) -> datetime:
