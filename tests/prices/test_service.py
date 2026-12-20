@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -436,7 +436,7 @@ def test_award_remainder_rounding_matches_valuation(session, award_units, tranch
     assert registry.latest_requests == (["ACME"] if requested else [])
 
 
-def test_award_expiry_uses_the_callers_household_day(session):
+def test_award_expiry_uses_the_callers_household_day(session, monkeypatch):
     security = _security(session, "acme", quote_symbol="ACME")
     employer = Employer(name="Synthetic employer", security_id=security.id)
     person = Person(
@@ -461,11 +461,16 @@ def test_award_expiry_uses_the_callers_household_day(session):
         )
     )
     session.commit()
+    tomorrow = MONDAY + timedelta(days=1)
+    monkeypatch.setattr(service, "household_today", lambda _session: tomorrow, raising=False)
     registry = FakeRegistry(latest=Quote("ACME", MONDAY, Decimal("12.5"), "yahoo"))
 
     assert refresh_prices(session, registry, MONDAY, enabled=True).fetched == 1
     assert registry.latest_requests == ["ACME"]
     assert service.price_status(session, MONDAY, enabled=True).securities == 1
+    assert refresh_prices(session, registry, tomorrow, enabled=True).fetched == 0
+    assert registry.latest_requests == ["ACME"]
+    assert service.price_status(session, tomorrow, enabled=True).securities == 0
 
 
 def test_no_registry_fails_every_symbol(session, held_security):

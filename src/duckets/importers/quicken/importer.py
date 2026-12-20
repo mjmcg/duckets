@@ -371,6 +371,17 @@ def _categories(session: Session, data: QuickenData, unfiltered: QuickenData) ->
             pk = record.parent_pk
         selected_pks.update(path)
         complete_pks.update(path)
+    for seed_pk in selected_pks.copy():
+        pk = seed_pk
+        path = set()
+        while pk is not None and pk not in complete_pks and pk not in path:
+            record = records.get(pk)
+            if record is None or record.guid not in existing:
+                break
+            path.add(pk)
+            pk = record.parent_pk
+        selected_pks.update(path)
+        complete_pks.update(path)
 
     categories: dict[int, Category] = {}
     for record in data.categories:

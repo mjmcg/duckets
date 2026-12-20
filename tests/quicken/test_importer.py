@@ -1040,6 +1040,69 @@ def test_an_existing_category_used_only_by_a_left_out_account_is_updated(session
     assert category.name == "New name"
 
 
+def test_existing_category_tree_stays_linked_when_only_left_out_lines_remain(session, tmp_path):
+    from duckets.models.portfolio import Category
+    from tests.quicken.synth import SCategory, SLine
+
+    first = SynthQuicken(
+        accounts=(SAccount("dollar", "Synthetic Dollar", type_name="CHECKING"),),
+        categories=(
+            SCategory("parent", "Parent"),
+            SCategory("child", "Child", parent="parent"),
+        ),
+        transactions=(
+            STxn(
+                "purchase",
+                "dollar",
+                1,
+                _DAY,
+                amount=-10,
+                lines=(SLine(Decimal("-10.00"), "child"),),
+            ),
+        ),
+    )
+    _summary(_import(session, tmp_path / "first", first))
+    original = _by_ref(session, Category)
+    parent_id = original["parent"].id
+    child_id = original["child"].id
+
+    second = SynthQuicken(
+        accounts=(
+            SAccount("dollar", "Synthetic Dollar", type_name="CHECKING"),
+            SAccount(
+                "foreign",
+                "Synthetic Foreign",
+                type_name="CHECKING",
+                currency="GBP",
+            ),
+        ),
+        categories=(
+            SCategory("parent", "Renamed parent"),
+            SCategory("child", "Renamed child", parent="parent"),
+        ),
+        transactions=(
+            STxn("dollar-cash", "dollar", 1, _DAY, amount=10),
+            STxn(
+                "foreign-purchase",
+                "foreign",
+                1,
+                _DAY,
+                amount=-10,
+                lines=(SLine(Decimal("-10.00"), "child"),),
+            ),
+        ),
+    )
+
+    _summary(_import(session, tmp_path / "second", second))
+
+    categories = _by_ref(session, Category)
+    assert categories["parent"].id == parent_id
+    assert categories["parent"].name == "Renamed parent"
+    assert categories["child"].id == child_id
+    assert categories["child"].name == "Renamed child"
+    assert categories["child"].parent_id == parent_id
+
+
 def test_a_category_parent_cycle_imports_without_hanging(session, tmp_path):
     import signal
 

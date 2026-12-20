@@ -766,6 +766,53 @@ def test_time_zone_rerun_reconciles_current_quicken_accounts(factory):
         )
 
 
+def test_time_zone_rerun_does_not_mark_future_quicken_snapshots_unavailable(factory):
+    from duckets.dev.demo import seed_demo
+    from duckets.households.settings import household_today_in_zone, set_time_zone
+
+    instant = datetime(2026, 1, 2, 12, tzinfo=UTC)
+    old_zone = "Etc/GMT-14"
+    new_zone = "Etc/GMT+12"
+    future_day = household_today_in_zone(old_zone, instant)
+    new_today = household_today_in_zone(new_zone, instant)
+    assert future_day > new_today
+    with factory() as session:
+        ids = seed_demo(session)
+        set_time_zone(session, old_zone)
+        account = session.get(Account, ids.joint_brokerage)
+        account.tracking_mode = "transactions"
+        imported = ImportRun(
+            source="quicken",
+            started_at=instant,
+            finished_at=instant,
+            status="ok",
+        )
+        session.add(imported)
+        session.flush()
+        session.add(
+            HoldingSnapshot(
+                account_id=account.id,
+                date=future_day,
+                origin="quicken",
+                quantity=Decimal("1"),
+            )
+        )
+
+        assert pipeline.change_time_zone(session, new_zone, now=instant) is True
+        run = session.scalars(select(EngineRun).order_by(EngineRun.id.desc())).first()
+        assert run is not None
+        assert run.as_of == new_today
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == run.id)
+            )
+            == 0
+        )
+
+
 def test_change_time_zone_does_not_rerun_for_a_stale_run_on_the_same_day(factory):
     from duckets.dev.demo import seed_demo
     from duckets.households.settings import set_time_zone

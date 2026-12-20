@@ -166,6 +166,8 @@ def _reconcile_after_rerun(session: Session, engine_run: EngineRun) -> None:
     session.execute(
         delete(ReconciliationRow).where(ReconciliationRow.engine_run_id == engine_run.id)
     )
+    if latest_quicken_day > engine_run.as_of:
+        return
     summary = json.loads(engine_run.summary or "{}")
     if not isinstance(summary, dict):
         raise ValueError("engine summary is not an object")
