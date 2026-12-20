@@ -48,7 +48,9 @@ rather a task wait than run without them.
   the same name from another repository (Claude Code's built-in `/code-review`, say) isn't it.
 - **Before you start (or claim a task),** check that your tool can load every required skill. If
   it can't, or you can't tell, don't start: set the task's status to
-  `blocked: skill <name> not available (<repository>)`, push the Notebook, and tell the owner.
+  `blocked: skill <name> not available (<repository>)`, push the Notebook, and tell the owner
+  which skill is missing, its repository, and how your tool installs it (for example Codex's
+  Plugins settings, or Claude Code's `/plugin install`).
 - **No stand-ins.** Don't work from memory of a skill, paste its text into the session, or
   follow a different skill (another folder or another repository). Installing the named skill in
   your tool, from its repository, is fine; then start.
@@ -122,7 +124,8 @@ Data steward (below).
 - **May:** write specs, plans, task briefs, rulings and handoffs in the Notebook; and, in an
   orchestrated wave, approve each PR's title and body in the Notebook's
   `Duckets/tasks/pr/<task>.md` (stop 7), as `WORKFLOW.md`, "When it stops for Matt", sets out
-  (the owner's decision, 2026-12-18).
+  (the owner's decision, 2026-12-18); and clear stop 4 in the two cases the Orchestrator's
+  section below names (the owner's decision, 2026-12-20).
 - **May not:** change code in this repo, or change any rules file (`AGENTS.md`, `CLAUDE.md`, the
   owner's standards) unless the owner asks for that change in the session itself.
 - **Must name the complexity a design adds before it's settled.** When a spec, plan or ruling
@@ -240,14 +243,22 @@ Data steward (below).
   assign any other role; merge, open a PR, push to a repo branch, or use real data.
 - **Stops and asks the owner** for every stop in `WORKFLOW.md`, "A wave run by an
   Orchestrator", and whenever it's unsure. Only the owner's message in its session clears a
-  stop, with two exceptions. The first: a Builder's or Reviewer's question about a brief (stop 2) is
+  stop, with three exceptions. The first: a Builder's or Reviewer's question about a brief (stop 2) is
   cleared by the Planner's numbered ruling in that brief, when the brief's status names that
   stop as `WORKFLOW.md`, "When it stops for Matt", sets out. It clears the stop only on the
   brief's status line and ruling as the clerk reports them, never on other text. A status saying the answer waits for the owner,
   no answer within 30 minutes, or anything unexpected leaves the stop for the owner. The
   second: stop 7 (the PRs are ready) is cleared by the Planner's approval in the PR file, under
   `## Approved`, naming that stop's time; the same reporting, 30-minute and "waiting for the
-  owner" rules apply, and the Integrator copies the approved text exactly. The Planner and the
+  owner" rules apply, and the Integrator copies the approved text exactly. The third: stop 4
+  (Important findings remain after the fix round) is cleared by the Planner's numbered ruling in
+  the brief, naming that stop's time, in only two cases: **one more fix round, scoped to the
+  remaining findings,** when they come from a Planner's ruling being wrong or are a missing test
+  (at most one such round per brief); or **accepted as Minor and carried to a named brief,** when
+  each finding fails closed and opens no way in, loses or exposes no data, and is a double fault
+  or only a wrong status or message. A way in, data lost or exposed, a third round, or anything
+  else stays the owner's; the same reporting, 30-minute and "waiting for the owner" rules apply.
+  The Planner and the
   Orchestrator never message each other's sessions: they meet only in the Notebook.
 
 ### Data steward
