@@ -64,6 +64,14 @@ export function CreateHousehold() {
     return "The household couldn't be created. Try again.";
   }
 
+  function retryRecovery(failureCount: number, error: Error): boolean {
+    if (!onlineManager.isOnline()) return false;
+    const retry = queryClient.getDefaultOptions().queries?.retry ?? 3;
+    if (retry === true) return true;
+    if (typeof retry === "number") return failureCount < retry;
+    return typeof retry === "function" && retry(failureCount, error);
+  }
+
   async function createHousehold(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (sendingRef.current) return;
@@ -112,7 +120,7 @@ export function CreateHousehold() {
               queryFn: () => api.get<HouseholdList>("/api/households"),
               staleTime: 0,
               networkMode: "always",
-              ...(onlineManager.isOnline() ? {} : { retry: 0 }),
+              retry: retryRecovery,
             })
             .catch(() => undefined);
           return;
@@ -122,7 +130,7 @@ export function CreateHousehold() {
           queryFn: () => api.get<HouseholdList>("/api/households"),
           staleTime: 0,
           networkMode: "always",
-          ...(onlineManager.isOnline() ? {} : { retry: 0 }),
+          retry: retryRecovery,
         });
         const created = list.households.filter(
           (household) =>
