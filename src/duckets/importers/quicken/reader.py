@@ -51,7 +51,7 @@ class QAccount:
     guid: str = field(repr=False)
     name: str = field(repr=False)
     type_name: str
-    currency: str
+    currency: object
     closed: bool
     account_number: str | None = field(repr=False)
     institution: str | None = field(repr=False)

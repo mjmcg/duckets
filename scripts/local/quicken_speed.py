@@ -150,7 +150,12 @@ def _benchmark(folder: Path, years: int) -> list[str]:
         with household.writing(), household.factory() as session:
             started = perf_counter()
             imported = import_quicken(
-                session, data, file_label=pipeline.FILE_LABEL, read_at=read_at, denylist=None
+                session,
+                data,
+                file_label=pipeline.FILE_LABEL,
+                read_at=read_at,
+                denylist=None,
+                today=today,
             )
             import_seconds = perf_counter() - started
             if imported.status != "ok":

@@ -37,7 +37,7 @@ _NON_CASH_TYPES = {2, 13, 14, 15, 16, 17, 23}
 _ZERO = Decimal(0)
 _BATCH_SIZE = 400
 EXISTING_ACCOUNT_CURRENCY_MESSAGE = (
-    "An account already in Duckets is now in another currency; "
+    "An account already in Duckets isn't in US dollars in this file; "
     "the read stopped and nothing changed."
 )
 
@@ -79,11 +79,7 @@ class _Summary:
 
 
 def _filter_non_usd_accounts(session: Session, data: QuickenData) -> tuple[QuickenData, int]:
-    kept_accounts = [
-        account
-        for account in data.accounts
-        if (account.currency or "").strip().upper() in {"", "USD"}
-    ]
+    kept_accounts = [account for account in data.accounts if _is_usd_currency(account.currency)]
     omitted_accounts = [account for account in data.accounts if account not in kept_accounts]
     if not omitted_accounts:
         return data, 0
@@ -132,6 +128,10 @@ def _filter_non_usd_accounts(session: Session, data: QuickenData) -> tuple[Quick
         ),
         len(omitted_accounts),
     )
+
+
+def _is_usd_currency(value: object) -> bool:
+    return value is None or isinstance(value, str) and value.strip().upper() in {"", "USD"}
 
 
 def _by_ref[T: Provenance](session: Session, model: type[T]) -> dict[str | None, T]:
@@ -344,10 +344,49 @@ def _prices(
     session.flush()
 
 
-def _categories(session: Session, data: QuickenData) -> dict[str, int]:
+def _categories(session: Session, data: QuickenData, unfiltered: QuickenData) -> dict[str, int]:
     existing = _by_ref(session, Category)
+    kept_category_pks = {
+        entry.category_pk for entry in data.entries if entry.category_pk is not None
+    }
+    all_used_category_pks = {
+        entry.category_pk for entry in unfiltered.entries if entry.category_pk is not None
+    }
+    left_out_only_pks = all_used_category_pks - kept_category_pks
+    records = {record.pk: record for record in data.categories}
+    selected_pks = {
+        pk
+        for pk in left_out_only_pks
+        if (record := records.get(pk)) is not None and record.guid in existing
+    }
+    complete_pks: set[int] = set()
+    for seed_pk in kept_category_pks:
+        pk: int | None = seed_pk
+        path: set[int] = set()
+        while pk is not None and pk not in complete_pks and pk not in path:
+            record = records.get(pk)
+            if record is None:
+                break
+            path.add(pk)
+            pk = record.parent_pk
+        selected_pks.update(path)
+        complete_pks.update(path)
+    for seed_pk in selected_pks.copy():
+        pk = seed_pk
+        path = set()
+        while pk is not None and pk not in complete_pks and pk not in path:
+            record = records.get(pk)
+            if record is None or record.guid not in existing:
+                break
+            path.add(pk)
+            pk = record.parent_pk
+        selected_pks.update(path)
+        complete_pks.update(path)
+
     categories: dict[int, Category] = {}
     for record in data.categories:
+        if record.pk not in selected_pks:
+            continue
         row = existing.get(record.guid)
         if row is None:
             row = Category(source=_SOURCE, source_ref=record.guid, name=record.name)
@@ -357,9 +396,15 @@ def _categories(session: Session, data: QuickenData) -> dict[str, int]:
         categories[record.pk] = row
     session.flush()
     for record in data.categories:
+        if record.pk not in selected_pks:
+            continue
         parent = categories.get(record.parent_pk) if record.parent_pk is not None else None
         categories[record.pk].parent_id = parent.id if parent is not None else None
-    return {record.guid: categories[record.pk].id for record in data.categories}
+    return {
+        record.guid: categories[record.pk].id
+        for record in data.categories
+        if record.pk in categories
+    }
 
 
 def _tags(session: Session, drafts: list[mapping.ActivityDraft]) -> dict[str, Tag]:
@@ -595,7 +640,10 @@ def _snapshots(
     for txn in data.transactions:
         if (
             txn.day is not None
-            and ((txn.units is not None and txn.units != 0) or txn.day <= day)
+            and (
+                txn.day <= day
+                or (txn.position_pk is not None and txn.units is not None and txn.units != 0)
+            )
             and txn.amount is not None
             and txn.ztype not in _NON_CASH_TYPES
         ):
@@ -623,6 +671,7 @@ def _snapshots(
 def _store(
     session: Session,
     data: QuickenData,
+    unfiltered: QuickenData,
     read_at: datetime,
     today: date,
     summary: _Summary,
@@ -635,7 +684,7 @@ def _store(
     _prices(session, data, securities, read_at, summary.prices)
 
     drafts, summary.warnings = mapping.map_transactions(data)
-    category_ids = _categories(session, data)
+    category_ids = _categories(session, data, unfiltered)
     activities, removed_activities, added_activities, changed_activities = _activities(
         session, drafts, account_ids, security_ids, category_ids
     )
@@ -664,7 +713,7 @@ def import_quicken(
     file_label: str,
     read_at: datetime,
     denylist: Path | None,
-    today: date | None = None,
+    today: date,
 ) -> ImportRun:
     """Import within a savepoint and leave commit or rollback to the caller.
 
@@ -689,9 +738,10 @@ def import_quicken(
     try:
         if denylist_error is not None:
             raise denylist_error
+        unfiltered = data
         data, omitted_accounts = _filter_non_usd_accounts(session, data)
         with session.begin_nested():
-            _store(session, data, read_at, today or read_at.date(), summary)
+            _store(session, data, unfiltered, read_at, today, summary)
             if omitted_accounts:
                 noun = "account" if omitted_accounts == 1 else "accounts"
                 verb = "was" if omitted_accounts == 1 else "were"

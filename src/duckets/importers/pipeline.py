@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from duckets.households.errors import HouseholdBusy
@@ -38,7 +38,8 @@ from duckets.importers.quicken.reader import (
     read_quicken,
     snapshot_copy,
 )
-from duckets.importers.snapshot import SnapshotFile, commit_snapshot
+from duckets.importers.snapshot import SnapshotFile, commit_snapshot, remove_snapshot
+from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, ImportRun
 from duckets.models.results import EngineDiagnostic, EngineRun, ReconciliationRow
 from duckets.portfolio.numbers import reconcile
@@ -64,7 +65,7 @@ class ReadResult:
 
 @dataclass(frozen=True)
 class SnapshotResult:
-    import_run_id: int
+    import_run_id: int | None
     engine_run_id: int
     added: int
     changed: int
@@ -96,7 +97,7 @@ def change_time_zone(session: Session, value: str, now: datetime | None = None) 
     )
     rerun = run_engine(session, today, value, imported)
     if rerun.status == "ok":
-        reconcile(session, rerun)
+        _reconcile_after_rerun(session, rerun)
         return True
     else:
         rerun.summary = json.dumps({"error": "EngineError"})
@@ -116,11 +117,7 @@ def commit_snapshot_now(session: Session, file: SnapshotFile, *, file_label: str
     today = household_today(session)
     engine_run = run_engine(session, today, read_settings(session).time_zone, run)
     if engine_run.status == "ok":
-        latest_quicken_day = session.scalar(
-            select(func.max(HoldingSnapshot.date)).where(HoldingSnapshot.origin == "quicken")
-        )
-        if latest_quicken_day == engine_run.as_of:
-            reconcile(session, engine_run)
+        _reconcile_after_rerun(session, engine_run)
     else:
         engine_run.summary = json.dumps({"error": "EngineError"})
     return SnapshotResult(
@@ -131,6 +128,51 @@ def commit_snapshot_now(session: Session, file: SnapshotFile, *, file_label: str
         run.removed,
         engine_run.status == "ok",
     )
+
+
+def remove_snapshot_now(session: Session, account_id: int, day: date) -> SnapshotResult:
+    """Remove a snapshot day and recalculate it in the caller's transaction."""
+    removed = remove_snapshot(session, account_id, day)
+    today = household_today(session)
+    engine_run = run_engine(session, today, read_settings(session).time_zone)
+    if engine_run.status == "ok":
+        _reconcile_after_rerun(session, engine_run)
+    else:
+        engine_run.summary = json.dumps({"error": "EngineError"})
+    return SnapshotResult(
+        None,
+        engine_run.id,
+        0,
+        0,
+        removed,
+        engine_run.status == "ok",
+    )
+
+
+def _reconcile_after_rerun(session: Session, engine_run: EngineRun) -> None:
+    latest_quicken_day = session.scalar(
+        select(func.max(HoldingSnapshot.date))
+        .join(Account, Account.id == HoldingSnapshot.account_id)
+        .where(
+            Account.is_included.is_(True),
+            Account.tracking_mode == "transactions",
+            HoldingSnapshot.origin == "quicken",
+        )
+    )
+    if latest_quicken_day is None or latest_quicken_day == engine_run.as_of:
+        reconcile(session, engine_run)
+        return
+
+    session.execute(
+        delete(ReconciliationRow).where(ReconciliationRow.engine_run_id == engine_run.id)
+    )
+    if latest_quicken_day > engine_run.as_of:
+        return
+    summary = json.loads(engine_run.summary or "{}")
+    if not isinstance(summary, dict):
+        raise ValueError("engine summary is not an object")
+    summary["reconcile"] = "unavailable"
+    engine_run.summary = json.dumps(summary)
 
 
 def read_quicken_now(

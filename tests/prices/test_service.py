@@ -1,10 +1,10 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 from sqlalchemy import select
 
-from duckets.models.employer import Employer, EquityAward
+from duckets.models.employer import AwardTranche, Employer, EquityAward
 from duckets.models.household import Account, Person
 from duckets.models.portfolio import HoldingSnapshot, Price, Security
 from duckets.prices import service
@@ -272,7 +272,7 @@ def test_a_price_dated_after_today_is_ignored(session, held_security):
     )
 
 
-def test_award_stock_without_a_holding_is_refreshed_and_counted_in_status(session):
+def test_an_award_with_unreleased_units_still_adds_its_employers_stock(session):
     award_security = _security(session, "acme", quote_symbol="ACME")
     unused_security = _security(session, "unused")
     employer = Employer(name="Synthetic employer", security_id=award_security.id)
@@ -308,6 +308,169 @@ def test_award_stock_without_a_holding_is_refreshed_and_counted_in_status(sessio
     status = service.price_status(session, MONDAY, enabled=True)
     assert status.enabled is True
     assert (status.securities, status.current, status.not_current) == (1, 1, ())
+
+
+def test_fully_released_awards_do_not_add_their_employers_stock(session):
+    security = _security(session, "acme", quote_symbol="ACME")
+    employer = Employer(name="Synthetic employer", security_id=security.id)
+    person = Person(
+        household_id=1,
+        name="Synthetic person",
+        birth_date=date(1980, 1, 2),
+        planned_retirement=None,
+    )
+    session.add_all((employer, person))
+    session.flush()
+    session.add(
+        EquityAward(
+            person_id=person.id,
+            employer_id=employer.id,
+            award_type="rsu",
+            grant_date=date(2025, 1, 2),
+            units=Decimal("10"),
+            strike=None,
+            expires=None,
+            notes=None,
+            source="manual",
+            tranches=[
+                AwardTranche(
+                    vest_date=date(2025, 2, 1),
+                    units=Decimal("4"),
+                    status="released",
+                ),
+                AwardTranche(
+                    vest_date=date(2025, 3, 1),
+                    units=Decimal("3"),
+                    status="exercised",
+                ),
+                AwardTranche(
+                    vest_date=date(2025, 4, 1),
+                    units=Decimal("3"),
+                    status="forfeited",
+                ),
+            ],
+        )
+    )
+    session.commit()
+    registry = FakeRegistry()
+
+    assert refresh_prices(session, registry, MONDAY, enabled=True) == PriceRefresh(0, [], False)
+    assert registry.latest_requests == []
+    assert service.price_status(session, MONDAY, enabled=True).securities == 0
+
+
+def test_an_expired_award_does_not_add_its_employers_stock(session):
+    security = _security(session, "acme", quote_symbol="ACME")
+    employer = Employer(name="Synthetic employer", security_id=security.id)
+    person = Person(
+        household_id=1,
+        name="Synthetic person",
+        birth_date=date(1980, 1, 2),
+        planned_retirement=None,
+    )
+    session.add_all((employer, person))
+    session.flush()
+    session.add(
+        EquityAward(
+            person_id=person.id,
+            employer_id=employer.id,
+            award_type="option",
+            grant_date=date(1990, 1, 2),
+            units=Decimal("10"),
+            strike=Decimal("1"),
+            expires=date(2000, 1, 2),
+            notes=None,
+            source="manual",
+        )
+    )
+    session.commit()
+    registry = FakeRegistry()
+
+    assert refresh_prices(session, registry, MONDAY, enabled=True).failed == []
+    assert registry.latest_requests == []
+
+
+@pytest.mark.parametrize(
+    ("award_units", "tranche_units", "requested"),
+    [
+        ("1", "0.99999999999999999999999999999", True),
+        ("1.0000000000000000000000000001", "1.0000000000000000000000000001", False),
+    ],
+)
+def test_award_remainder_rounding_matches_valuation(session, award_units, tranche_units, requested):
+    security = _security(session, "acme", quote_symbol="ACME")
+    employer = Employer(name="Synthetic employer", security_id=security.id)
+    person = Person(
+        household_id=1,
+        name="Synthetic person",
+        birth_date=date(1980, 1, 2),
+        planned_retirement=None,
+    )
+    session.add_all((employer, person))
+    session.flush()
+    session.add(
+        EquityAward(
+            person_id=person.id,
+            employer_id=employer.id,
+            award_type="rsu",
+            grant_date=date(2025, 1, 2),
+            units=Decimal(award_units),
+            strike=None,
+            expires=None,
+            notes=None,
+            source="manual",
+            tranches=[
+                AwardTranche(
+                    vest_date=date(2025, 2, 1),
+                    units=Decimal(tranche_units),
+                    status="released",
+                )
+            ],
+        )
+    )
+    session.commit()
+    registry = FakeRegistry()
+
+    refresh_prices(session, registry, MONDAY, enabled=True)
+
+    assert registry.latest_requests == (["ACME"] if requested else [])
+
+
+def test_award_expiry_uses_the_callers_household_day(session, monkeypatch):
+    security = _security(session, "acme", quote_symbol="ACME")
+    employer = Employer(name="Synthetic employer", security_id=security.id)
+    person = Person(
+        household_id=1,
+        name="Synthetic person",
+        birth_date=date(1980, 1, 2),
+        planned_retirement=None,
+    )
+    session.add_all((employer, person))
+    session.flush()
+    session.add(
+        EquityAward(
+            person_id=person.id,
+            employer_id=employer.id,
+            award_type="option",
+            grant_date=date(2025, 1, 2),
+            units=Decimal("10"),
+            strike=Decimal("1"),
+            expires=MONDAY,
+            notes=None,
+            source="manual",
+        )
+    )
+    session.commit()
+    tomorrow = MONDAY + timedelta(days=1)
+    monkeypatch.setattr(service, "household_today", lambda _session: tomorrow, raising=False)
+    registry = FakeRegistry(latest=Quote("ACME", MONDAY, Decimal("12.5"), "yahoo"))
+
+    assert refresh_prices(session, registry, MONDAY, enabled=True).fetched == 1
+    assert registry.latest_requests == ["ACME"]
+    assert service.price_status(session, MONDAY, enabled=True).securities == 1
+    assert refresh_prices(session, registry, tomorrow, enabled=True).fetched == 0
+    assert registry.latest_requests == ["ACME"]
+    assert service.price_status(session, tomorrow, enabled=True).securities == 0
 
 
 def test_no_registry_fails_every_symbol(session, held_security):

@@ -86,6 +86,18 @@ def test_match(session, account, securities, engine_run):
     )
 
 
+def test_reconcile_skips_an_excluded_accounts_snapshot(session, securities, engine_run):
+    from duckets.portfolio.numbers import reconcile
+
+    excluded = _account(session, "Excluded", tracking_mode="transactions")
+    excluded.is_included = False
+    (security, *_) = securities
+    _holding(session, excluded, security, "quicken", "10")
+    _holding(session, excluded, security, "engine", "9")
+
+    assert reconcile(session, engine_run) == []
+
+
 @pytest.mark.parametrize(
     ("units", "cost"),
     [("10.000000001", "100.004"), ("10.000001", "100.01")],
@@ -219,7 +231,7 @@ def test_holdings_accounts_skipped(session, securities, engine_run):
     assert reconcile(session, engine_run) == []
 
 
-def test_older_quicken_dates_ignored(session, account, securities, engine_run):
+def test_reconcile_uses_only_accounts_current_on_as_of(session, account, securities, engine_run):
     from duckets.portfolio.numbers import reconcile
 
     earlier = _account(session, "Test earlier")
@@ -235,7 +247,6 @@ def test_older_quicken_dates_ignored(session, account, securities, engine_run):
     rows = reconcile(session, engine_run)
     assert [(row.account_id, row.security_id, row.quicken_units, row.status) for row in rows] == [
         (account.id, vti.id, Decimal("10"), "match"),
-        (earlier.id, vti.id, Decimal("20"), "match"),
     ]
 
 

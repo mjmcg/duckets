@@ -413,7 +413,7 @@ def test_an_existing_account_that_turns_non_usd_stops_the_read(
     stopped = read_quicken_now(household, configured, bundle=foreign, today=TODAY)
 
     message = (
-        "An account already in Duckets is now in another currency; "
+        "An account already in Duckets isn't in US dollars in this file; "
         "the read stopped and nothing changed."
     )
     assert stopped.ok is False
@@ -710,6 +710,107 @@ def test_change_time_zone_reruns_when_the_same_instant_has_a_different_day(facto
         runs = session.scalars(select(EngineRun).order_by(EngineRun.id)).all()
         assert len(runs) == 2
         assert runs[-1].as_of == household_today_in_zone("Etc/GMT-14", instant)
+        assert json.loads(runs[-1].summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == runs[-1].id)
+            )
+            == 0
+        )
+
+
+def test_time_zone_rerun_reconciles_current_quicken_accounts(factory):
+    from duckets.dev.demo import seed_demo
+    from duckets.households.settings import household_today_in_zone, set_time_zone
+
+    instant = datetime(2026, 1, 2, 12, tzinfo=UTC)
+    old_zone = "Etc/GMT+12"
+    new_zone = "Etc/GMT-14"
+    new_today = household_today_in_zone(new_zone, instant)
+    with factory() as session:
+        ids = seed_demo(session)
+        set_time_zone(session, old_zone)
+        account = session.get(Account, ids.joint_brokerage)
+        account.tracking_mode = "transactions"
+        imported = ImportRun(
+            source="quicken",
+            started_at=instant,
+            finished_at=instant,
+            status="ok",
+        )
+        session.add(imported)
+        session.flush()
+        session.add(
+            HoldingSnapshot(
+                account_id=account.id,
+                date=new_today,
+                origin="quicken",
+                quantity=Decimal("1"),
+            )
+        )
+
+        assert pipeline.change_time_zone(session, new_zone, now=instant) is True
+        run = session.scalars(select(EngineRun).order_by(EngineRun.id.desc())).first()
+        assert run is not None
+        assert run.as_of == new_today
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == run.id)
+            )
+            > 0
+        )
+
+
+def test_time_zone_rerun_does_not_mark_future_quicken_snapshots_unavailable(factory):
+    from duckets.dev.demo import seed_demo
+    from duckets.households.settings import household_today_in_zone, set_time_zone
+
+    instant = datetime(2026, 1, 2, 12, tzinfo=UTC)
+    old_zone = "Etc/GMT-14"
+    new_zone = "Etc/GMT+12"
+    future_day = household_today_in_zone(old_zone, instant)
+    new_today = household_today_in_zone(new_zone, instant)
+    assert future_day > new_today
+    with factory() as session:
+        ids = seed_demo(session)
+        set_time_zone(session, old_zone)
+        account = session.get(Account, ids.joint_brokerage)
+        account.tracking_mode = "transactions"
+        imported = ImportRun(
+            source="quicken",
+            started_at=instant,
+            finished_at=instant,
+            status="ok",
+        )
+        session.add(imported)
+        session.flush()
+        session.add(
+            HoldingSnapshot(
+                account_id=account.id,
+                date=future_day,
+                origin="quicken",
+                quantity=Decimal("1"),
+            )
+        )
+
+        assert pipeline.change_time_zone(session, new_zone, now=instant) is True
+        run = session.scalars(select(EngineRun).order_by(EngineRun.id.desc())).first()
+        assert run is not None
+        assert run.as_of == new_today
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == run.id)
+            )
+            == 0
+        )
 
 
 def test_change_time_zone_does_not_rerun_for_a_stale_run_on_the_same_day(factory):
@@ -800,13 +901,122 @@ def test_committing_a_snapshot_runs_the_engine(factory, monkeypatch):
     )
 
 
-def test_snapshot_commit_reconciles_only_when_the_quicken_day_matches(
+def test_a_snapshot_only_household_does_not_mark_reconciliation_unavailable(factory, monkeypatch):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+
+    file, errors = parse_snapshot(f"{TEMPLATE_HEADER}\nSnapshot only,CASH,125,,,{TODAY},,,\n")
+    assert not errors
+    monkeypatch.setattr(pipeline, "household_today", lambda _session: TODAY)
+
+    with factory() as session:
+        result = pipeline.commit_snapshot_now(session, file, file_label="snapshot.csv")
+        run = session.get(EngineRun, result.engine_run_id)
+
+        assert run.status == "ok"
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == run.id)
+            )
+            == 0
+        )
+
+
+def test_holdings_mode_quicken_snapshots_are_not_reconciliation_eligible(factory):
+    with factory() as session:
+        account = Account(
+            name="Stale holdings",
+            account_type="BROKERAGE",
+            source="manual",
+            tracking_mode="holdings",
+        )
+        run = EngineRun(
+            started_at=datetime(2025, 1, 10, tzinfo=UTC),
+            as_of=TODAY,
+            status="ok",
+        )
+        session.add_all((account, run))
+        session.flush()
+        session.add(
+            HoldingSnapshot(
+                account_id=account.id,
+                date=TODAY - timedelta(days=1),
+                origin="quicken",
+                quantity=Decimal("1"),
+            )
+        )
+
+        pipeline._reconcile_after_rerun(session, run)
+
+        assert json.loads(run.summary or "{}").get("reconcile") != "unavailable"
+        assert (
+            session.scalars(
+                select(ReconciliationRow).where(ReconciliationRow.engine_run_id == run.id)
+            ).first()
+            is None
+        )
+
+
+def test_remove_snapshot_removes_that_days_rows_and_reruns_the_engine(factory, monkeypatch):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+
+    file, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\n"
+        f"Snapshot only,VTI,10,100,2,{TODAY.isoformat()},,,\n"
+        f"Snapshot only,VTI,,,,{TODAY.isoformat()},{_DAY1.isoformat()},10,100\n"
+    )
+    assert not errors
+    monkeypatch.setattr(pipeline, "household_today", lambda _session: TODAY)
+
+    with factory() as session:
+        committed = pipeline.commit_snapshot_now(session, file, file_label="snapshot.csv")
+        account = session.scalars(select(Account).where(Account.name == "Snapshot only")).one()
+        session.commit()
+
+    with factory() as session:
+        removed = pipeline.remove_snapshot_now(session, account.id, TODAY)
+        assert removed == pipeline.SnapshotResult(
+            None,
+            removed.engine_run_id,
+            0,
+            0,
+            1,
+            True,
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(HoldingSnapshot)
+                .where(
+                    HoldingSnapshot.account_id == account.id,
+                    HoldingSnapshot.date == TODAY,
+                    HoldingSnapshot.origin == "snapshot",
+                )
+            )
+            == 0
+        )
+        assert session.scalars(select(Lot).where(Lot.account_id == account.id)).first() is None
+        assert session.get(EngineRun, removed.engine_run_id).import_run_id is None
+        session.commit()
+
+    assert committed.engine_run_id != removed.engine_run_id
+
+
+def test_one_included_account_behind_marks_reconciliation_unavailable(
     configured, factory, household, monkeypatch
 ):
     from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+    from duckets.services.insights import insights
+    from duckets.services.standing import where_you_stand
 
     next_day = TODAY + timedelta(days=1)
     assert read_quicken_now(household, configured, today=TODAY).ok
+    with factory() as session:
+        cash = session.scalars(select(Account).where(Account.source_ref == "cash")).one()
+        cash.is_included = False
+        session.commit()
     file, errors = parse_snapshot(
         f"{TEMPLATE_HEADER}\nSnapshot only,CASH,125,,,{next_day.isoformat()},,,\n"
     )
@@ -821,6 +1031,15 @@ def test_snapshot_commit_reconciles_only_when_the_quicken_day_matches(
             .where(ReconciliationRow.engine_run_id == stale.engine_run_id)
         )
         assert stale_rows == 0
+        stale_run = session.get(EngineRun, stale.engine_run_id)
+        assert json.loads(stale_run.summary)["reconcile"] == "unavailable"
+        assert "accounts" in json.loads(stale_run.summary)
+        item = {
+            insight.key: insight
+            for insight in insights(session, next_day, where_you_stand(session, next_day))
+        }["reconcile:unavailable"]
+        assert (item.kind, item.severity) == ("reconciliation", "warn")
+        assert item.title == "Reconciliation is unavailable until the next Quicken read."
         session.commit()
 
     assert read_quicken_now(household, configured, today=next_day).ok
@@ -832,6 +1051,83 @@ def test_snapshot_commit_reconciles_only_when_the_quicken_day_matches(
                 select(func.count())
                 .select_from(ReconciliationRow)
                 .where(ReconciliationRow.engine_run_id == matching.engine_run_id)
+            )
+            > 0
+        )
+        assert (
+            json.loads(session.get(EngineRun, matching.engine_run_id).summary).get("reconcile")
+            != "unavailable"
+        )
+
+
+def test_a_newer_snapshot_for_an_excluded_account_does_not_block_reconciliation(
+    configured, factory, household, monkeypatch
+):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+
+    assert read_quicken_now(household, configured, today=TODAY).ok
+    with factory() as session:
+        excluded = session.scalars(select(Account).where(Account.source_ref == "cash")).one()
+        excluded.is_included = False
+        for snapshot in session.scalars(
+            select(HoldingSnapshot).where(
+                HoldingSnapshot.account_id == excluded.id,
+                HoldingSnapshot.origin == "quicken",
+            )
+        ):
+            snapshot.date = TODAY + timedelta(days=1)
+        session.commit()
+    file, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\nSnapshot only,CASH,125,,,{TODAY.isoformat()},,,\n"
+    )
+    assert not errors
+    monkeypatch.setattr(pipeline, "household_today", lambda _session: TODAY)
+
+    with factory() as session:
+        result = pipeline.commit_snapshot_now(session, file, file_label="snapshot.csv")
+        run = session.get(EngineRun, result.engine_run_id)
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == run.id)
+            )
+            > 0
+        )
+
+
+def test_an_account_deleted_in_quicken_does_not_block_reconciliation(
+    configured, factory, household, monkeypatch
+):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+
+    assert read_quicken_now(household, configured, today=TODAY).ok
+    with factory() as session:
+        deleted = session.scalars(select(Account).where(Account.source_ref == "cash")).one()
+        for snapshot in session.scalars(
+            select(HoldingSnapshot).where(
+                HoldingSnapshot.account_id == deleted.id,
+                HoldingSnapshot.origin == "quicken",
+            )
+        ):
+            snapshot.date = TODAY - timedelta(days=1)
+        session.commit()
+    file, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\nSnapshot only,CASH,125,,,{TODAY.isoformat()},,,\n"
+    )
+    assert not errors
+    monkeypatch.setattr(pipeline, "household_today", lambda _session: TODAY)
+
+    with factory() as session:
+        result = pipeline.commit_snapshot_now(session, file, file_label="snapshot.csv")
+        run = session.get(EngineRun, result.engine_run_id)
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == run.id)
             )
             > 0
         )
