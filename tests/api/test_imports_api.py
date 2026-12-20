@@ -6,7 +6,6 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
-from fastapi.testclient import TestClient
 from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
@@ -23,8 +22,8 @@ from duckets.models.portfolio import HoldingSnapshot, ImportRun
 from duckets.models.results import EngineRun
 from duckets.portfolio import runner
 from duckets.prices.service import PriceRefresh
+from tests.api.conftest import sign_in_admin
 
-LOCAL_URL = "http://127.0.0.1:8423"
 REQUEST_HEADER = {"X-Duckets-Request": "1"}
 SNAPSHOT = "/imports/snapshot"
 QUICKEN = "/imports/quicken"
@@ -34,17 +33,22 @@ LIMIT = 1_048_576
 @pytest.fixture
 def quicken_client(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
-    household_id = app.state.households.create("Quicken household")
+    client, admin_id = sign_in_admin(app)
+    household_id = app.state.households.create(
+        "Quicken household",
+        creator=admin_id,
+        admins=[admin_id],
+    )
     household = app.state.households.open(household_id)
     with household.writing(), household.factory() as session:
         set_quicken_path(session, tmp_path / "fake.quicken")
         session.commit()
-    client = TestClient(app, base_url=LOCAL_URL, headers=REQUEST_HEADER)
     client.household = household
     client.hh = f"/api/households/{household_id}"
     yield client
     client.close()
     app.state.households.close()
+    app.state.directory.close()
 
 
 def _snapshot(account="Joint brokerage", units="120"):
@@ -254,8 +258,11 @@ def test_snapshot_too_large(api_app, api_client, hh):
         pytest.fail("The upload was read past the size limit")
 
     async def upload():
+        cookie = api_client.cookies.get("duckets_session")
         async with AsyncClient(
-            transport=ASGITransport(app=api_app), base_url=LOCAL_URL, headers=REQUEST_HEADER
+            transport=ASGITransport(app=api_app),
+            base_url="https://localhost",
+            headers={**REQUEST_HEADER, "Cookie": f"duckets_session={cookie}"},
         ) as client:
             return await client.post(f"{hh}{SNAPSHOT}", content=content())
 

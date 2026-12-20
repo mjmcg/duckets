@@ -1,0 +1,206 @@
+"""Household people, roles, invites and session controls."""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy.orm import Session
+
+from duckets.api.access import needs, requires_confirm
+from duckets.api.deps import get_session
+from duckets.api.encode import respond
+from duckets.api.errors import error_response
+from duckets.api.inputs import DateText
+from duckets.models.access import Need, NotAllowed, Principal
+from duckets.services.people_access import (
+    AlreadyInHousehold,
+    InvalidAccessInput,
+    UnknownPerson,
+    change_user,
+    create_invite,
+    ensure_household_user,
+    list_people,
+    remove_household_user,
+    remove_invite,
+    session_user_id,
+)
+
+router = APIRouter(prefix="/access")
+DbSession = Annotated[Session, Depends(get_session)]
+
+
+class _Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _Invite(_Input):
+    email: str
+    role: str
+    viewer_until: DateText | None = None
+
+
+class _UserChange(_Input):
+    role: str | None = None
+    viewer_until: DateText | None = None
+
+
+@router.get("/users", dependencies=[needs(Need.READ)])
+def get_users(request: Request, session: DbSession) -> JSONResponse:
+    return respond({"users": list_people(session, request.app.state.directory)})
+
+
+@router.post(
+    "/invites",
+    dependencies=[needs(Need.OWNER), requires_confirm()],
+)
+def invite_user(
+    request: Request,
+    body: _Invite,
+    session: DbSession,
+) -> JSONResponse:
+    principal: Principal = request.state.principal
+    try:
+        grant = create_invite(
+            session,
+            request.app.state.directory,
+            request.path_params["household_id"],
+            principal,
+            body.email,
+            body.role,
+            body.viewer_until,
+        )
+    except AlreadyInHousehold:
+        return error_response(
+            409,
+            "already_in_household",
+            "That person already belongs to this household.",
+        )
+    except InvalidAccessInput as error:
+        return error_response(422, error.code, error.message)
+    except NotAllowed:
+        return error_response(403, "not_allowed", "You can't do that.")
+    session.commit()
+    return respond(
+        {
+            "link": f"/invite/{grant.token}",
+            "expires_at": grant.expires_at,
+        },
+        status=201,
+    )
+
+
+@router.delete("/invites/{invite_id}", dependencies=[needs(Need.OWNER)])
+def delete_invite(invite_id: str, session: DbSession) -> Response:
+    if not remove_invite(session, invite_id):
+        return error_response(404, "unknown_invite", "No such invite.")
+    session.commit()
+    return Response(status_code=204)
+
+
+@router.patch(
+    "/users/{user_id}",
+    dependencies=[needs(Need.OWNER), requires_confirm()],
+)
+def change_household_user(
+    request: Request,
+    user_id: str,
+    body: _UserChange,
+    session: DbSession,
+) -> JSONResponse:
+    try:
+        change_user(
+            session,
+            request.state.principal,
+            user_id,
+            role_value=body.role,
+            role_supplied="role" in body.model_fields_set,
+            viewer_until=body.viewer_until,
+            viewer_until_supplied="viewer_until" in body.model_fields_set,
+        )
+    except UnknownPerson:
+        return error_response(404, "unknown_user", "No such person.")
+    except InvalidAccessInput as error:
+        return error_response(422, error.code, error.message)
+    except NotAllowed:
+        return error_response(403, "not_allowed", "You can't do that.")
+    session.commit()
+    return respond({"id": user_id})
+
+
+@router.delete(
+    "/users/{user_id}",
+    dependencies=[needs(Need.OWNER), requires_confirm()],
+)
+def remove_user(
+    request: Request,
+    user_id: str,
+    session: DbSession,
+) -> Response:
+    try:
+        remove_household_user(
+            session,
+            request.app.state.directory,
+            request.state.principal,
+            user_id,
+            request.path_params["household_id"],
+        )
+    except UnknownPerson:
+        return error_response(404, "unknown_user", "No such person.")
+    except NotAllowed:
+        return error_response(403, "not_allowed", "You can't do that.")
+    session.commit()
+    return Response(status_code=204)
+
+
+@router.get("/users/{user_id}/sessions", dependencies=[needs(Need.OWNER)])
+def list_user_sessions(
+    request: Request,
+    user_id: str,
+    session: DbSession,
+) -> JSONResponse:
+    try:
+        ensure_household_user(session, request.app.state.directory, user_id)
+    except UnknownPerson:
+        return error_response(404, "unknown_user", "No such person.")
+    return respond(
+        {
+            "sessions": [
+                {
+                    "id": record.id,
+                    "kind": record.kind,
+                    "device": record.device,
+                    "started_at": record.started_at,
+                    "last_used_at": record.last_used_at,
+                    "confirmed_at": record.confirmed_at,
+                }
+                for record in request.app.state.sessions.list(user_id)
+            ]
+        }
+    )
+
+
+@router.delete("/sessions/{session_id}", dependencies=[needs(Need.OWNER)])
+def end_household_user_session(
+    request: Request,
+    session_id: str,
+    session: DbSession,
+) -> Response:
+    user_id = session_user_id(request.app.state.directory, session_id)
+    if user_id is None:
+        return error_response(404, "unknown_session", "No such session.")
+    try:
+        ensure_household_user(session, request.app.state.directory, user_id)
+    except UnknownPerson:
+        return error_response(404, "unknown_session", "No such session.")
+    request.app.state.sessions.end(session_id)
+    response = Response(status_code=204)
+    if session_id == request.state.principal.session_id:
+        response.delete_cookie(
+            "duckets_session",
+            httponly=True,
+            secure=True,
+            samesite="strict",
+            path="/",
+        )
+    return response

@@ -62,8 +62,25 @@ def _install(monkeypatch, recorder, *, open_market=False, interval=0.01):
     monkeypatch.setattr(app_module, "PRICE_INTERVAL_SECONDS", interval)
 
 
+def _admin(app):
+    user = app.state.directory.find("admin@example.test")
+    return (
+        user.id
+        if user is not None
+        else app.state.directory.create_user(
+            "admin@example.test",
+            "Admin",
+        )
+    )
+
+
 def _household(app, name="Example household"):
-    household_id = app.state.households.create(name)
+    admin_id = _admin(app)
+    household_id = app.state.households.create(
+        name,
+        creator=admin_id,
+        admins=[admin_id],
+    )
     return app.state.households.open(household_id)
 
 
@@ -106,7 +123,12 @@ def test_lifespan_refreshes_household_created_during_startup_reads(settings, tmp
     monkeypatch.setattr(app_module, "read_quicken_now", read)
     monkeypatch.setattr(app_module, "refresh_prices_now", refresh)
     app = create_app(settings)
-    first_id = app.state.households.create("First startup household")
+    admin_id = _admin(app)
+    first_id = app.state.households.create(
+        "First startup household",
+        creator=admin_id,
+        admins=[admin_id],
+    )
     first = app.state.households.open(first_id)
     with first.writing(), first.factory() as session:
         set_quicken_path(session, tmp_path / "Absent.quicken")
@@ -116,7 +138,10 @@ def test_lifespan_refreshes_household_created_during_startup_reads(settings, tmp
         async with app.router.lifespan_context(app):
             assert await asyncio.to_thread(read_started.wait, 5)
             second_id = await asyncio.to_thread(
-                app.state.households.create, "Second startup household"
+                app.state.households.create,
+                "Second startup household",
+                creator=admin_id,
+                admins=[admin_id],
             )
             release_read.set()
             assert await asyncio.to_thread(refreshed_both.wait, 5)
@@ -297,8 +322,17 @@ def test_background_refresh_skips_a_busy_household(settings, monkeypatch, caplog
 
     monkeypatch.setattr(app_module, "refresh_prices_now", observe_refresh)
     app = create_app(enabled)
-    busy_id = app.state.households.create("Busy refresh household")
-    next_id = app.state.households.create("Next refresh household")
+    admin_id = _admin(app)
+    busy_id = app.state.households.create(
+        "Busy refresh household",
+        creator=admin_id,
+        admins=[admin_id],
+    )
+    next_id = app.state.households.create(
+        "Next refresh household",
+        creator=admin_id,
+        admins=[admin_id],
+    )
     busy = app.state.households.open(busy_id)
     state = app_module._BackgroundState(threading.Event())
     busy.write_lock.acquire()

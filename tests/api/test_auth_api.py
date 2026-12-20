@@ -1,13 +1,18 @@
 import asyncio
+import hashlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 from starlette.requests import Request
 
 from duckets.app import create_app
+from duckets.households.errors import HouseholdBusy
+from duckets.households.registry import HouseholdRegistry
 
 REQUEST_HEADERS = {"X-Duckets-Request": "1"}
 PASSWORD = "A-very-uncommon-secret-57391!"
@@ -71,6 +76,205 @@ def test_setup_refused_once_a_user_exists(settings, tmp_path):
         assert refused.status_code == 409
         assert refused.json()["error"]["code"] == "setup_complete"
         assert app.state.directory.has_users() is True
+
+
+def test_setup_adopts_existing_households(settings, tmp_path):
+    registry = HouseholdRegistry(settings)
+    first = registry.create("First existing household")
+    second = registry.create("Second existing household")
+    registry.close()
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        response = _setup(client, app.state.setup_code)
+        assert response.status_code == 201
+        user_id = response.json()["id"]
+
+        for household_id in (first, second):
+            household = app.state.households.open(household_id)
+            with household.factory() as session:
+                assert (
+                    session.execute(
+                        text("SELECT user_id FROM install_admin WHERE user_id = :user_id"),
+                        {"user_id": user_id},
+                    ).scalar_one()
+                    == user_id
+                )
+
+
+def test_setup_refuses_if_an_existing_household_cannot_open(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    from duckets.households.errors import HouseholdUnavailable
+
+    registry = HouseholdRegistry(settings)
+    first = registry.create("First existing household")
+    second = registry.create("Second existing household")
+    registry.close()
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    original_open = app.state.households.open
+
+    def fail_second(household_id):
+        if household_id == second:
+            raise HouseholdUnavailable("synthetic setup refusal")
+        return original_open(household_id)
+
+    monkeypatch.setattr(app.state.households, "open", fail_second)
+    with _client(app) as client:
+        response = _setup(client, app.state.setup_code)
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "household_unavailable"
+        assert app.state.directory.has_users() is False
+        assert first != second
+
+
+def test_setup_rolls_back_other_households_if_an_adoption_write_fails(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    registry = HouseholdRegistry(settings)
+    first = registry.create("First existing household")
+    second = registry.create("Second existing household")
+    registry.close()
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    second_household = app.state.households.open(second)
+    original_factory = second_household.factory
+    failed = False
+
+    @contextmanager
+    def fail_commit_once():
+        with original_factory() as session:
+            original_commit = session.commit
+
+            def commit():
+                nonlocal failed
+                if not failed:
+                    failed = True
+                    raise HouseholdBusy("synthetic adoption failure")
+                original_commit()
+
+            monkeypatch.setattr(session, "commit", commit)
+            yield session
+
+    monkeypatch.setattr(second_household, "factory", fail_commit_once)
+    with _client(app) as client:
+        response = _setup(client, app.state.setup_code)
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "household_busy"
+        assert app.state.directory.has_users() is False
+
+        for household_id in (first, second):
+            household = app.state.households.open(household_id)
+            with household.factory() as session:
+                assert session.execute(text("SELECT user_id FROM install_admin")).all() == []
+
+
+def test_confirm_sets_the_session_and_uses_its_own_limiter(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        assert _setup(client, app.state.setup_code).status_code == 201
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        wrong = client.post("/api/auth/confirm", json={"password": "wrong-password"})
+        assert wrong.status_code == 401
+        assert app.state.sessions.list(user.id)[0].confirmed_at is None
+
+        for _attempt in range(5):
+            app.state.sign_in_limiter.failed(user.email, "testclient", datetime.now(UTC))
+
+        confirmed = client.post("/api/auth/confirm", json={"password": PASSWORD})
+        assert confirmed.status_code == 204
+        assert app.state.sessions.list(user.id)[0].confirmed_at is not None
+
+
+def test_reset_token_hashed_and_single_use(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user("reset@example.test", "Reset User")
+        app.state.directory.set_password(user_id, "Old-uncommon-secret-57391!")
+        _token, old_session = app.state.sessions.start(
+            user_id,
+            kind="browser",
+            device="Old browser",
+        )
+
+        reset = admin.post(f"/api/admin/users/{user_id}/reset")
+        assert reset.status_code == 201
+        token = reset.json()["link"].removeprefix("/reset/")
+        with app.state.directory.read() as connection:
+            stored = connection.exec_driver_sql(
+                "SELECT token_hash FROM reset_token WHERE user_id = ?",
+                (user_id,),
+            ).scalar_one()
+        assert stored == hashlib.sha256(token.encode()).hexdigest()
+
+        admin.cookies.clear()
+        assert admin.get(f"/api/auth/reset/{token}").status_code == 200
+        finished = admin.post(
+            f"/api/auth/reset/{token}",
+            json={"password": "New-uncommon-secret-8472!"},
+        )
+        assert finished.status_code == 200
+        assert old_session.id not in {session.id for session in app.state.sessions.list(user_id)}
+        assert (
+            admin.post(
+                f"/api/auth/reset/{token}",
+                json={"password": "Another-uncommon-secret-9473!"},
+            ).status_code
+            == 404
+        )
+
+
+def test_reset_link_replaces_sign_in(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user("replace@example.test", "Replace User")
+        app.state.directory.set_password(user_id, "Old-replace-secret-57391!")
+        old_token, _record = app.state.sessions.start(
+            user_id,
+            kind="browser",
+            device="Old browser",
+        )
+        with _client(app) as old_client:
+            old_client.cookies.set("duckets_session", old_token)
+            assert old_client.get("/api/auth/me").status_code == 200
+
+            reset = admin.post(f"/api/admin/users/{user_id}/reset")
+            token = reset.json()["link"].removeprefix("/reset/")
+            admin.cookies.clear()
+            finished = admin.post(
+                f"/api/auth/reset/{token}",
+                json={"password": "New-replace-secret-8472!"},
+            )
+            assert finished.status_code == 200
+            assert admin.get("/api/auth/me").status_code == 200
+            assert old_client.get("/api/auth/me").status_code == 401
+
+            old_password = old_client.post(
+                "/api/auth/sign-in",
+                json={
+                    "email": "replace@example.test",
+                    "password": "Old-replace-secret-57391!",
+                },
+            )
+            assert old_password.status_code == 401
+            new_password = old_client.post(
+                "/api/auth/sign-in",
+                json={
+                    "email": "replace@example.test",
+                    "password": "New-replace-secret-8472!",
+                },
+            )
+            assert new_password.status_code == 200
 
 
 def test_unknown_and_wrong_password_answer_alike(settings, tmp_path, monkeypatch):
@@ -164,6 +368,7 @@ def test_sessions_and_password_change_are_private(settings, tmp_path):
             assert len(sessions) == 2
             assert sum(session["current"] for session in sessions) == 1
 
+            assert first.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
             wrong = first.post(
                 "/api/auth/password",
                 json={"current": "wrong-password", "new": "Another-uncommon-secret-8472!"},
@@ -382,6 +587,7 @@ def test_password_change_rechecks_the_calling_session(settings, tmp_path, monkey
         directory = app.state.directory
         user = directory.find("admin@example.test")
         assert user is not None
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
         calling_session = app.state.sessions.list(user.id)[0]
         verified = threading.Event()
         release = threading.Event()
@@ -477,6 +683,7 @@ def test_password_hashing_does_not_block_other_requests(settings, tmp_path, monk
     with _client(app) as client:
         assert _setup(client, app.state.setup_code).status_code == 201
         directory = app.state.directory
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
         original_set_password = directory.set_password
         hashing_started = threading.Event()
         release_hashing = threading.Event()

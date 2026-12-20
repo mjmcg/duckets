@@ -1,0 +1,158 @@
+"""Install-wide Duckets Admin routes."""
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict
+
+from duckets.api.access import needs, requires_confirm
+from duckets.api.encode import respond
+from duckets.api.errors import error_response
+from duckets.auth.directory import LastAdmin, UnknownUser
+from duckets.models.access import Need
+from duckets.services.people_access import (
+    AlreadyInHousehold,
+    HouseholdsLocked,
+    InvalidAccessInput,
+    create_admin_invite,
+    create_reset,
+    delete_account,
+    set_admin,
+)
+
+router = APIRouter(prefix="/admin")
+
+
+class _Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _AdminUpdate(_Input):
+    admin: bool
+
+
+class _AdminInvite(_Input):
+    email: str
+    admin: bool
+
+
+@router.get("/users", dependencies=[needs(Need.ADMIN)])
+def list_users(request: Request) -> JSONResponse:
+    directory = request.app.state.directory
+    return respond(
+        {
+            "users": [
+                {
+                    "id": user.id,
+                    "email": user.email,
+                    "display_name": user.display_name,
+                    "is_admin": user.is_admin,
+                    "households": directory.household_ids(user.id),
+                }
+                for user in directory.list_users()
+            ]
+        }
+    )
+
+
+@router.post(
+    "/invites",
+    dependencies=[needs(Need.ADMIN), requires_confirm()],
+)
+def invite_admin(request: Request, body: _AdminInvite) -> JSONResponse:
+    if not body.admin:
+        return error_response(422, "invalid", "Choose Duckets Admin for an Admin invite.")
+    try:
+        grant = create_admin_invite(
+            request.app.state.directory,
+            request.state.principal.user_id,
+            body.email,
+        )
+    except AlreadyInHousehold:
+        return error_response(
+            409,
+            "already_in_household",
+            "That person is already a Duckets Admin.",
+        )
+    except InvalidAccessInput as error:
+        return error_response(422, error.code, error.message)
+    return respond(
+        {
+            "link": f"/invite/{grant.token}",
+            "expires_at": grant.expires_at,
+        },
+        status=201,
+    )
+
+
+@router.patch(
+    "/users/{user_id}",
+    dependencies=[needs(Need.ADMIN), requires_confirm()],
+)
+def change_admin(request: Request, user_id: str, body: _AdminUpdate) -> JSONResponse:
+    try:
+        set_admin(
+            request.app.state.households,
+            request.app.state.directory,
+            approver=request.state.principal.user_id,
+            user_id=user_id,
+            value=body.admin,
+        )
+    except UnknownUser:
+        return error_response(404, "unknown_user", "No such person.")
+    except LastAdmin:
+        return error_response(409, "last_admin", "Keep at least one Duckets Admin.")
+    except HouseholdsLocked:
+        return error_response(
+            409,
+            "households_locked",
+            "Unlock every household before making a Duckets Admin.",
+        )
+    return respond({"id": user_id, "admin": body.admin})
+
+
+@router.delete(
+    "/users/{user_id}",
+    dependencies=[needs(Need.ADMIN), requires_confirm()],
+)
+def remove_user(request: Request, user_id: str) -> Response:
+    if user_id == request.state.principal.user_id:
+        return error_response(
+            409,
+            "cannot_delete_self",
+            "You can't delete the account you're signed in with.",
+        )
+    try:
+        delete_account(
+            request.app.state.households,
+            request.app.state.directory,
+            user_id,
+        )
+    except UnknownUser:
+        return error_response(404, "unknown_user", "No such person.")
+    except LastAdmin:
+        return error_response(409, "last_admin", "Keep at least one Duckets Admin.")
+    return Response(status_code=204)
+
+
+@router.post(
+    "/users/{user_id}/reset",
+    dependencies=[needs(Need.ADMIN), requires_confirm()],
+)
+def reset_user(request: Request, user_id: str) -> JSONResponse:
+    if user_id == request.state.principal.user_id:
+        return error_response(
+            409,
+            "use_recovery",
+            "Use your recovery key to reset your own sign-in.",
+        )
+    try:
+        grant = create_reset(request.app.state.directory, user_id)
+    except UnknownUser:
+        return error_response(404, "unknown_user", "No such person.")
+    return respond(
+        {
+            "link": f"/reset/{grant.token}",
+            "expires_at": grant.expires_at,
+        },
+        status=201,
+    )

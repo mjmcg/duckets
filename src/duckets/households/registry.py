@@ -9,14 +9,15 @@ import secrets
 import stat
 import threading
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from weakref import WeakSet
 
 from alembic.script import ScriptDirectory
-from sqlalchemy import Engine, event
+from sqlalchemy import Engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from duckets.db.engine import (
@@ -113,15 +114,27 @@ class HouseholdRegistry:
                 raise
             self._owner = owner
 
-    def create(self, name: str) -> str:
+    def create(
+        self,
+        name: str,
+        *,
+        creator: str = "",
+        admins: Sequence[str] = (),
+    ) -> str:
         try:
-            return self._create(name)
+            return self._create(name, creator=creator, admins=admins)
         except OSError as error:
             failure_type = type(error).__name__
         logger.warning("Household creation failed: %s", failure_type)
         raise HouseholdUnavailable("Household is unavailable.") from None
 
-    def _create(self, name: str) -> str:
+    def _create(
+        self,
+        name: str,
+        *,
+        creator: str,
+        admins: Sequence[str],
+    ) -> str:
         with self._state_changed:
             self._wait_for_close()
             self._require_writable()
@@ -176,6 +189,20 @@ class HouseholdRegistry:
                             raise RuntimeError("household migration did not create its row")
                         household.name = name
                         household.uid = household_id
+                        admin_ids = list(dict.fromkeys(admins)) or ([creator] if creator else [])
+                        if not all(valid_id(user_id) for user_id in admin_ids):
+                            raise ValueError("invalid Admin id")
+                        now = datetime.now(UTC).isoformat(timespec="microseconds")
+                        if admin_ids:
+                            session.execute(
+                                text(
+                                    """
+                                    INSERT INTO install_admin (user_id, added_at)
+                                    VALUES (:user_id, :added_at)
+                                    """
+                                ),
+                                [{"user_id": user_id, "added_at": now} for user_id in admin_ids],
+                            )
                         session.commit()
                     engine.dispose()
                     engine = None

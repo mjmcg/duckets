@@ -127,9 +127,15 @@ class UserDirectory:
                 connection.exec_driver_sql("SELECT EXISTS (SELECT 1 FROM user)").scalar_one()
             )
 
-    def create_user(self, email: str, display_name: str) -> str:
+    def create_user(
+        self,
+        email: str,
+        display_name: str,
+        password: str | None = None,
+    ) -> str:
         email = _email_key(email)
         display_name = _display_name(display_name)
+        password_hash = hash_password(password) if password is not None else None
         with self._transaction() as connection:
             if (
                 connection.exec_driver_sql("SELECT 1 FROM user WHERE email = ?", (email,)).scalar()
@@ -145,9 +151,9 @@ class UserDirectory:
                 """
                 INSERT INTO user
                     (id, email, display_name, password_hash, is_admin, created_at, updated_at)
-                VALUES (?, ?, ?, NULL, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (user_id, email, display_name, int(first), now, now),
+                (user_id, email, display_name, password_hash, int(first), now, now),
             )
             return user_id
 
@@ -214,6 +220,21 @@ class UserDirectory:
                 .first()
             )
         return _user(row) if row is not None else None
+
+    def list_users(self) -> list[User]:
+        with self._read() as connection:
+            rows = (
+                connection.exec_driver_sql("SELECT * FROM user ORDER BY email, id").mappings().all()
+            )
+        return [_user(row) for row in rows]
+
+    def admin_count(self) -> int:
+        with self._read() as connection:
+            return int(
+                connection.exec_driver_sql(
+                    "SELECT COUNT(*) FROM user WHERE is_admin = 1"
+                ).scalar_one()
+            )
 
     def set_password(
         self,
@@ -283,6 +304,22 @@ class UserDirectory:
                 "UPDATE user SET is_admin = ?, updated_at = ? WHERE id = ?",
                 (int(value), _timestamp(), user_id),
             )
+
+    def delete_user(self, user_id: str) -> None:
+        with self._transaction() as connection:
+            row = connection.exec_driver_sql(
+                "SELECT is_admin FROM user WHERE id = ?",
+                (user_id,),
+            ).first()
+            if row is None:
+                raise UnknownUser()
+            if row[0]:
+                admins = connection.exec_driver_sql(
+                    "SELECT COUNT(*) FROM user WHERE is_admin = 1"
+                ).scalar_one()
+                if admins <= 1:
+                    raise LastAdmin()
+            connection.exec_driver_sql("DELETE FROM user WHERE id = ?", (user_id,))
 
     def add_household(self, user_id: str, household_id: str) -> None:
         if not valid_id(household_id):
@@ -411,6 +448,10 @@ def _email_key(value: object) -> str:
 
 def email_key(value: str) -> str:
     return value.strip().casefold()
+
+
+def validated_email_key(value: object) -> str:
+    return _email_key(value)
 
 
 def _display_name(value: object) -> str:

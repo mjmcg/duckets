@@ -77,7 +77,7 @@ def test_alembic_env_needs_a_db_argument(tmp_path, monkeypatch, capfd):
         lambda _self, text, *args: messages.append(text % args if args else str(text)),
     )
     alembic_main(["-x", f"db={scratch}", "current"])
-    assert messages[-1].startswith("0009")
+    assert messages[-1].startswith("0010")
 
 
 def test_upgrade_with_rows_present(settings):

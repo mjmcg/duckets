@@ -8,12 +8,14 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from duckets.api.access import needs
 from duckets.api.deps import get_session, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.api.inputs import DecimalText
 from duckets.households.settings import read_settings
 from duckets.importers.pipeline import change_time_zone, remove_snapshot_now
+from duckets.models.access import Need
 from duckets.models.household import reorder_buckets
 from duckets.services import accounts
 from duckets.services.accounts import _sqlite_id
@@ -59,12 +61,12 @@ class _HouseholdSettings(_Input):
     time_zone: str = Field(default=None)
 
 
-@router.get("/accounts")
+@router.get("/accounts", dependencies=[needs(Need.READ)])
 def list_accounts(session: DbSession) -> JSONResponse:
     return respond({"accounts": accounts.list_accounts(session, today(session))})
 
 
-@router.patch("/accounts/{account_id}")
+@router.patch("/accounts/{account_id}", dependencies=[needs(Need.WRITE)])
 def update_account(account_id: int, patch: _AccountPatch, session: DbSession) -> JSONResponse:
     changes = patch.model_dump(exclude_unset=True, exclude={"name", "owners"})
     if "name" in patch.model_fields_set:
@@ -83,7 +85,10 @@ def update_account(account_id: int, patch: _AccountPatch, session: DbSession) ->
     return respond(row)
 
 
-@router.delete("/accounts/{account_id}/snapshots/{day}")
+@router.delete(
+    "/accounts/{account_id}/snapshots/{day}",
+    dependencies=[needs(Need.WRITE)],
+)
 def remove_account_snapshot(account_id: int, day: date, session: DbSession) -> JSONResponse:
     if not _sqlite_id(account_id):
         return error_response(
@@ -103,12 +108,12 @@ def remove_account_snapshot(account_id: int, day: date, session: DbSession) -> J
     return respond({"removed": result.removed, "recalculated": result.recalculated})
 
 
-@router.get("/securities")
+@router.get("/securities", dependencies=[needs(Need.READ)])
 def list_securities(session: DbSession) -> JSONResponse:
     return respond({"securities": accounts.list_securities(session)})
 
 
-@router.patch("/securities/{security_id}")
+@router.patch("/securities/{security_id}", dependencies=[needs(Need.WRITE)])
 def update_security(security_id: int, patch: _SecurityPatch, session: DbSession) -> JSONResponse:
     try:
         row = accounts.update_security(session, security_id, {"name": patch.name})
@@ -118,14 +123,14 @@ def update_security(security_id: int, patch: _SecurityPatch, session: DbSession)
     return respond(row)
 
 
-@router.post("/accounts/confirm")
+@router.post("/accounts/confirm", dependencies=[needs(Need.WRITE)])
 def confirm_accounts(confirm: _Confirm, session: DbSession) -> JSONResponse:
     count = accounts.confirm_accounts(session, confirm.account_ids)
     session.commit()
     return respond({"confirmed": count})
 
 
-@router.put("/buckets/order")
+@router.put("/buckets/order", dependencies=[needs(Need.WRITE)])
 def set_bucket_order(order: _BucketOrder, session: DbSession) -> JSONResponse:
     reorder_buckets(session, order.keys)
     keys = accounts.bucket_order(session)
@@ -133,12 +138,12 @@ def set_bucket_order(order: _BucketOrder, session: DbSession) -> JSONResponse:
     return respond({"keys": keys})
 
 
-@router.get("/settings/household")
+@router.get("/settings/household", dependencies=[needs(Need.READ)])
 def household_settings(session: DbSession) -> JSONResponse:
     return respond(_household_settings_response(session))
 
 
-@router.put("/settings/household")
+@router.put("/settings/household", dependencies=[needs(Need.WRITE)])
 def set_household_settings(settings: _HouseholdSettings, session: DbSession) -> JSONResponse:
     if "concentration_threshold" in settings.model_fields_set:
         accounts.set_concentration_threshold(session, settings.concentration_threshold)

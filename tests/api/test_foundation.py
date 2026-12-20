@@ -121,7 +121,12 @@ def test_float_refused():
 def test_today_leaves_the_request_session_idle(app):
     from duckets.api.deps import today
 
-    household_id = app.state.households.create("Today household")
+    admin_id = app.state.directory.create_user("admin@example.test", "Admin")
+    household_id = app.state.households.create(
+        "Today household",
+        creator=admin_id,
+        admins=[admin_id],
+    )
     household = app.state.households.open(household_id)
     with household.factory() as session:
         assert not session.in_transaction()
@@ -142,7 +147,12 @@ def test_request_dependencies_use_settings_and_close_session(settings, web_dist,
 
     monkeypatch.setattr(household_settings, "datetime", FixedDatetime)
     app = create_app(settings, web_dist=web_dist)
-    household_id = app.state.households.create("Dependency household")
+    admin_id = app.state.directory.create_user("admin@example.test", "Admin")
+    household_id = app.state.households.create(
+        "Dependency household",
+        creator=admin_id,
+        admins=[admin_id],
+    )
     household = app.state.households.open(household_id)
     with household.writing(), household.factory() as session:
         household_settings.set_time_zone(session, "America/Los_Angeles")
