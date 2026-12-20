@@ -8,11 +8,9 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
-from sqlalchemy.orm import Session
 from starlette.requests import Request
 
 from duckets.app import create_app
-from duckets.auth.directory import DatabaseBusy
 from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
 from duckets.households.registry import HouseholdRegistry
 from duckets.services.people_access import delete_account, set_admin
@@ -1412,37 +1410,94 @@ def test_reset_accepts_a_passkey(settings, tmp_path):
         assert admin.get("/api/auth/me").json()["id"] == user_id
 
 
-def test_invite_accepts_a_passkey(settings, tmp_path):
+def test_household_password_invite_can_add_and_use_a_passkey(
+    api_app,
+    signed_in_client,
+    anon_client,
+    household_id,
+):
     from tests.auth.software_authenticator import SoftwareAuthenticator
 
-    app = create_app(settings, web_dist=tmp_path / "dist")
-    with _client(app) as admin:
-        assert _setup(admin, app.state.setup_code).status_code == 201
-        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
-        invited = admin.post(
-            "/api/admin/invites",
-            json={"email": "passkey-admin@example.test", "admin": True},
-        )
-        assert invited.status_code == 201
-        token = invited.json()["link"].removeprefix("/invite/")
-        admin.cookies.clear()
-        options = admin.post(f"/api/auth/invite/{token}/passkey-options")
-        assert options.status_code == 200
-        authenticator = SoftwareAuthenticator()
-        accepted = admin.post(
-            f"/api/auth/invite/{token}",
-            json={
-                "display_name": "Passkey Admin",
-                "challenge_id": options.json()["challenge_id"],
-                "passkey": authenticator.register(
-                    options.json(),
-                    origin="https://localhost",
-                ),
-            },
-        )
+    invited = signed_in_client.post(
+        f"/api/households/{household_id}/access/invites",
+        json={"email": "password-invite@example.test", "role": "member"},
+    )
+    assert invited.status_code == 201
+    token = invited.json()["link"].removeprefix("/invite/")
 
-        assert accepted.status_code == 201
-        assert app.state.directory.find("passkey-admin@example.test").has_password is False
+    removed_options = anon_client.post(f"/api/auth/invite/{token}/passkey-options")
+    assert removed_options.status_code == 404
+
+    password = "Password-invite-secret-8472!"
+    accepted = anon_client.post(
+        f"/api/auth/invite/{token}",
+        json={"display_name": "Password Invite", "password": password},
+    )
+    assert accepted.status_code == 201
+    user = api_app.state.directory.find("password-invite@example.test")
+    assert user is not None
+    assert anon_client.post("/api/auth/confirm", json={"password": password}).status_code == 204
+
+    authenticator = SoftwareAuthenticator()
+    add_options = anon_client.post("/api/auth/passkeys/options")
+    assert add_options.status_code == 200
+    added = anon_client.post(
+        "/api/auth/passkeys",
+        json={
+            "challenge_id": add_options.json()["challenge_id"],
+            "name": "Invitee passkey",
+            "passkey": authenticator.register(
+                add_options.json(),
+                origin="https://localhost",
+            ),
+        },
+    )
+    assert added.status_code == 201
+
+    anon_client.cookies.clear()
+    sign_in_options = anon_client.post("/api/auth/passkey/sign-in/options")
+    signed_in = anon_client.post(
+        "/api/auth/passkey/sign-in",
+        json={
+            "challenge_id": sign_in_options.json()["challenge_id"],
+            "passkey": authenticator.authenticate(
+                sign_in_options.json(),
+                origin="https://localhost",
+            ),
+        },
+    )
+    assert signed_in.status_code == 200
+    assert anon_client.get("/api/auth/me").json()["id"] == user.id
+
+
+@pytest.mark.parametrize("kind", ("household", "admin"))
+def test_invite_rejects_passkey_field(
+    signed_in_client,
+    anon_client,
+    household_id,
+    kind,
+):
+    if kind == "admin":
+        invited = signed_in_client.post(
+            "/api/admin/invites",
+            json={"email": "admin-passkey-field@example.test", "admin": True},
+        )
+    else:
+        invited = signed_in_client.post(
+            f"/api/households/{household_id}/access/invites",
+            json={"email": "household-passkey-field@example.test", "role": "member"},
+        )
+    assert invited.status_code == 201
+    token = invited.json()["link"].removeprefix("/invite/")
+
+    refused = anon_client.post(
+        f"/api/auth/invite/{token}",
+        json={"display_name": "Passkey Field", "passkey": {}},
+    )
+
+    assert refused.status_code == 422
+    assert refused.json()["error"]["code"] == "invalid"
+    assert anon_client.get(f"/api/auth/invite/{token}").status_code == 200
 
 
 def test_admin_reset_clears_old_passkeys_and_totp(settings, tmp_path):
@@ -1498,119 +1553,6 @@ def test_admin_reset_clears_old_passkeys_and_totp(settings, tmp_path):
         assert finished.status_code == 200
         assert app.state.directory.list_passkeys(user_id) == []
         assert app.state.directory.totp_on(user_id) is False
-
-
-def test_existing_invite_account_cannot_enroll_a_passkey(settings, tmp_path):
-    app = create_app(settings, web_dist=tmp_path / "dist")
-    with _client(app) as admin:
-        assert _setup(admin, app.state.setup_code).status_code == 201
-        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
-        user_id = app.state.directory.create_user(
-            "existing-invite@example.test",
-            "Existing Invite",
-            "Existing-invite-secret-8472!",
-        )
-        invited = admin.post(
-            "/api/admin/invites",
-            json={"email": "existing-invite@example.test", "admin": True},
-        )
-        token = invited.json()["link"].removeprefix("/invite/")
-        target = _signed_client(app, user_id)
-        try:
-            refused = target.post(f"/api/auth/invite/{token}/passkey-options")
-        finally:
-            target.close()
-
-        assert refused.status_code == 409
-        assert app.state.directory.list_passkeys(user_id) == []
-
-
-def test_rejected_passkey_invite_removes_provisional_identity(
-    settings,
-    tmp_path,
-    monkeypatch,
-):
-    from duckets.models.access import NotAllowed
-    from tests.auth.software_authenticator import SoftwareAuthenticator
-
-    app = create_app(settings, web_dist=tmp_path / "dist")
-    with _client(app) as admin:
-        assert _setup(admin, app.state.setup_code).status_code == 201
-        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
-        invited = admin.post(
-            "/api/admin/invites",
-            json={"email": "rejected-passkey@example.test", "admin": True},
-        )
-        token = invited.json()["link"].removeprefix("/invite/")
-        admin.cookies.clear()
-        options = admin.post(f"/api/auth/invite/{token}/passkey-options")
-        authenticator = SoftwareAuthenticator()
-        observed_passkeys = []
-
-        def reject_acceptance(*args, **kwargs):
-            user = app.state.directory.find("rejected-passkey@example.test")
-            assert user is not None
-            observed_passkeys.extend(app.state.directory.list_passkeys(user.id))
-            raise NotAllowed()
-
-        monkeypatch.setattr("duckets.api.auth.accept_admin_invite", reject_acceptance)
-        refused = admin.post(
-            f"/api/auth/invite/{token}",
-            json={
-                "display_name": "Rejected Passkey",
-                "challenge_id": options.json()["challenge_id"],
-                "passkey": authenticator.register(
-                    options.json(),
-                    origin="https://localhost",
-                ),
-            },
-        )
-
-        assert refused.status_code == 403
-        assert observed_passkeys == []
-        assert app.state.directory.find("rejected-passkey@example.test") is None
-
-
-def test_passkey_invite_database_failure_removes_provisional_identity(
-    settings,
-    tmp_path,
-    monkeypatch,
-):
-    from duckets.auth.directory import DatabaseBusy
-    from tests.auth.software_authenticator import SoftwareAuthenticator
-
-    app = create_app(settings, web_dist=tmp_path / "dist")
-    with _client(app) as admin:
-        assert _setup(admin, app.state.setup_code).status_code == 201
-        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
-        invited = admin.post(
-            "/api/admin/invites",
-            json={"email": "busy-passkey@example.test", "admin": True},
-        )
-        token = invited.json()["link"].removeprefix("/invite/")
-        admin.cookies.clear()
-        options = admin.post(f"/api/auth/invite/{token}/passkey-options")
-        authenticator = SoftwareAuthenticator()
-
-        def busy_acceptance(*args, **kwargs):
-            raise DatabaseBusy()
-
-        monkeypatch.setattr("duckets.api.auth.accept_admin_invite", busy_acceptance)
-        refused = admin.post(
-            f"/api/auth/invite/{token}",
-            json={
-                "display_name": "Busy Passkey",
-                "challenge_id": options.json()["challenge_id"],
-                "passkey": authenticator.register(
-                    options.json(),
-                    origin="https://localhost",
-                ),
-            },
-        )
-
-        assert refused.status_code == 503
-        assert refused.json()["error"]["code"] == "busy_try_again"
-        assert app.state.directory.find("busy-passkey@example.test") is None
 
 
 def test_password_removal_revokes_sessions_and_reset_links(settings, tmp_path):
@@ -1789,174 +1731,3 @@ def test_reset_decoder_error_is_a_safe_failure(settings, tmp_path):
 
         assert refused.status_code == 401
         assert admin.get(f"/api/auth/reset/{token}").status_code == 200
-
-
-def test_invite_challenge_is_bound_to_its_request_host(settings, tmp_path):
-    from tests.auth.software_authenticator import SoftwareAuthenticator
-
-    host_settings = settings.model_copy(update={"host": "passkeys.example.test"})
-    app = create_app(host_settings, web_dist=tmp_path / "dist")
-    with _client(app) as admin:
-        assert _setup(admin, app.state.setup_code).status_code == 201
-        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
-        invited = admin.post(
-            "/api/admin/invites",
-            json={"email": "moved-invite@example.test", "admin": True},
-        )
-        token = invited.json()["link"].removeprefix("/invite/")
-        admin.cookies.clear()
-        options = admin.post(f"/api/auth/invite/{token}/passkey-options")
-        authenticator = SoftwareAuthenticator()
-
-        refused = admin.post(
-            f"/api/auth/invite/{token}",
-            headers={"Host": "passkeys.example.test"},
-            json={
-                "display_name": "Moved Invite",
-                "challenge_id": options.json()["challenge_id"],
-                "passkey": authenticator.register(
-                    options.json(),
-                    origin="https://localhost",
-                ),
-            },
-        )
-        user = app.state.directory.find("moved-invite@example.test")
-
-    assert refused.status_code == 401
-    assert refused.json()["error"]["code"] == "passkey_failed"
-    assert user is None
-
-
-def test_invite_decoder_error_is_a_safe_failure(settings, tmp_path):
-    from tests.auth.software_authenticator import SoftwareAuthenticator
-
-    app = create_app(settings, web_dist=tmp_path / "dist")
-    with _client(app) as admin:
-        assert _setup(admin, app.state.setup_code).status_code == 201
-        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
-        invited = admin.post(
-            "/api/admin/invites",
-            json={"email": "invalid-invite@example.test", "admin": True},
-        )
-        token = invited.json()["link"].removeprefix("/invite/")
-        admin.cookies.clear()
-        options = admin.post(f"/api/auth/invite/{token}/passkey-options")
-        authenticator = SoftwareAuthenticator()
-        credential = authenticator.register(options.json(), origin="https://localhost")
-
-        refused = admin.post(
-            f"/api/auth/invite/{token}",
-            json={
-                "display_name": "Invalid Invite",
-                "challenge_id": options.json()["challenge_id"],
-                "passkey": _invalid_client_data(credential),
-            },
-        )
-
-        assert refused.status_code == 401
-        assert admin.get(f"/api/auth/invite/{token}").status_code == 200
-        assert app.state.directory.find("invalid-invite@example.test") is None
-
-
-def test_household_invite_passkey_stays_inactive_until_commit(
-    api_app,
-    signed_in_client,
-    anon_client,
-    household_id,
-    monkeypatch,
-):
-    from tests.auth.software_authenticator import SoftwareAuthenticator
-
-    invited = signed_in_client.post(
-        f"/api/households/{household_id}/access/invites",
-        json={"email": "inactive-passkey@example.test", "role": "member"},
-    )
-    assert invited.status_code == 201
-    token = invited.json()["link"].removeprefix("/invite/")
-    options = anon_client.post(f"/api/auth/invite/{token}/passkey-options")
-    authenticator = SoftwareAuthenticator()
-    credential = authenticator.register(options.json(), origin="https://localhost")
-
-    def fail_before_commit(session):
-        user = api_app.state.directory.find("inactive-passkey@example.test")
-        assert user is not None
-        assert api_app.state.directory.list_passkeys(user.id) == []
-        raise DatabaseBusy()
-
-    monkeypatch.setattr(Session, "commit", fail_before_commit)
-    refused = anon_client.post(
-        f"/api/auth/invite/{token}",
-        json={
-            "display_name": "Inactive Passkey",
-            "challenge_id": options.json()["challenge_id"],
-            "passkey": credential,
-        },
-    )
-
-    assert refused.status_code == 503
-    assert api_app.state.directory.find("inactive-passkey@example.test") is None
-    sign_in_options = anon_client.post("/api/auth/passkey/sign-in/options")
-    refused_sign_in = anon_client.post(
-        "/api/auth/passkey/sign-in",
-        json={
-            "challenge_id": sign_in_options.json()["challenge_id"],
-            "passkey": authenticator.authenticate(
-                sign_in_options.json(),
-                origin="https://localhost",
-            ),
-        },
-    )
-    assert refused_sign_in.status_code == 401
-
-
-def test_household_invite_passkey_activation_failure_can_retry(
-    api_app,
-    signed_in_client,
-    anon_client,
-    household_id,
-    monkeypatch,
-):
-    from tests.auth.software_authenticator import SoftwareAuthenticator
-
-    invited = signed_in_client.post(
-        f"/api/households/{household_id}/access/invites",
-        json={"email": "retry-passkey@example.test", "role": "member"},
-    )
-    token = invited.json()["link"].removeprefix("/invite/")
-    options = anon_client.post(f"/api/auth/invite/{token}/passkey-options")
-    authenticator = SoftwareAuthenticator()
-    body = {
-        "display_name": "Retry Passkey",
-        "challenge_id": options.json()["challenge_id"],
-        "passkey": authenticator.register(options.json(), origin="https://localhost"),
-    }
-    original_activate = api_app.state.directory.activate_passkeys
-    failures = 0
-
-    def fail_once(user_id):
-        nonlocal failures
-        if failures == 0:
-            failures += 1
-            raise DatabaseBusy()
-        return original_activate(user_id)
-
-    monkeypatch.setattr(api_app.state.directory, "activate_passkeys", fail_once)
-    first = anon_client.post(f"/api/auth/invite/{token}", json=body)
-    assert first.status_code == 503
-    user = api_app.state.directory.find("retry-passkey@example.test")
-    assert user is not None
-    assert api_app.state.directory.list_passkeys(user.id) == []
-
-    household = api_app.state.households.open(household_id)
-    with household.factory() as session:
-        membership = session.execute(
-            text("SELECT 1 FROM membership WHERE user_id = :user_id"),
-            {"user_id": user.id},
-        ).first()
-    assert membership is not None
-
-    retried = anon_client.post(f"/api/auth/invite/{token}", json=body)
-
-    assert retried.status_code == 200
-    assert len(api_app.state.directory.list_passkeys(user.id)) == 1
-    assert anon_client.get("/api/auth/me").status_code == 200

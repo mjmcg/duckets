@@ -68,7 +68,6 @@ def test_every_route_declares_access(api_app):
         ("POST", "/api/auth/passkey/sign-in/options"),
         ("POST", "/api/auth/passkey/sign-in"),
         ("POST", "/api/auth/invite/{token}"),
-        ("POST", "/api/auth/invite/{token}/passkey-options"),
         ("POST", "/api/auth/reset/{token}"),
         ("POST", "/api/auth/reset/{token}/passkey-options"),
     }

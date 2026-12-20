@@ -852,7 +852,7 @@ def test_ceremony_purpose_user_and_subject_are_bound(monkeypatch):
     assert (
         store.take_challenge(
             identifier,
-            purpose="invite",
+            purpose="add-passkey",
             user_id="0123456789abcdef",
             subject="reset-token",
         )

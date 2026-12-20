@@ -59,7 +59,6 @@ from duckets.services.people_access import (
     accept_admin_invite,
     accept_household_invite,
     invite_signup_needed,
-    pending_passkey_invite_activation,
     read_admin_invite,
     read_household_invite,
     read_reset,
@@ -115,8 +114,6 @@ class _ResetPassword(_Input):
 class _InviteAccept(_Input):
     display_name: str | None = None
     password: str | None = None
-    challenge_id: str | None = None
-    passkey: dict[str, Any] | None = None
 
 
 class _SetupPasskeyOptions(_Input):
@@ -890,42 +887,9 @@ async def accept_invite(
     token: str,
     body: _InviteAccept,
 ) -> JSONResponse:
-    created_passkey_user = None
-    provisional_accepted = False
     try:
-        if not token.startswith("admin."):
-            recovery_user_id = await run_in_threadpool(
-                pending_passkey_invite_activation,
-                request.app.state.households,
-                request.app.state.directory,
-                token,
-            )
-            if recovery_user_id is not None:
-                await run_in_threadpool(
-                    request.app.state.directory.activate_passkeys,
-                    recovery_user_id,
-                )
-                session_token, _record = await run_in_threadpool(
-                    request.app.state.sessions.start,
-                    recovery_user_id,
-                    kind="browser",
-                    device=_device(request),
-                )
-                response = respond({"id": recovery_user_id})
-                _set_cookie(response, session_token)
-                return response
         current = await run_in_threadpool(signed_in, request)
         signed_user_id = current[2].id if current is not None else None
-        invite_challenge = (
-            ceremonies.take_challenge(
-                body.challenge_id or "",
-                purpose="invite",
-                user_id=signed_user_id,
-                subject=token,
-            )
-            if body.passkey is not None
-            else None
-        )
         needs_signup = await run_in_threadpool(
             invite_signup_needed,
             request.app.state.households,
@@ -933,40 +897,8 @@ async def accept_invite(
             token,
             current[2].id if current is not None else None,
         )
-        passkey = None
         password_hash = None
-        if not needs_signup and body.passkey is not None:
-            return error_response(
-                409,
-                "passkey_not_needed",
-                "Sign in to accept this invite; add passkeys from your security page.",
-            )
-        if needs_signup and body.password is not None and body.passkey is not None:
-            return error_response(422, "invalid", "Choose a password or a passkey.")
-        if needs_signup and body.passkey is not None:
-            if invite_challenge is None or not _challenge_matches_request(
-                request, invite_challenge
-            ):
-                return _passkey_failed()
-            try:
-                passkey = verify_registration(
-                    invite_challenge,
-                    body.passkey,
-                    user_id="",
-                    name="Invite passkey",
-                    active=False,
-                )
-            except (WebAuthnException, ValueError):
-                return _passkey_failed()
-            invite_email = _invite_email(request, token)
-            created_passkey_user = await run_in_threadpool(
-                request.app.state.directory.create_user_with_passkey,
-                invite_email,
-                body.display_name,
-                passkey,
-            )
-            signed_user_id = created_passkey_user
-        elif needs_signup and body.password is not None:
+        if needs_signup and body.password is not None:
             password_hash = await _run_argon(request, hash_password, body.password)
         if token.startswith("admin."):
             user_id, created = await run_in_threadpool(
@@ -977,7 +909,6 @@ async def accept_invite(
                 signed_user_id=signed_user_id,
                 display_name=body.display_name,
                 password_hash=password_hash,
-                activate_passkey=created_passkey_user is not None,
             )
         else:
             user_id, created = await run_in_threadpool(
@@ -988,12 +919,6 @@ async def accept_invite(
                 signed_user_id=signed_user_id,
                 display_name=body.display_name,
                 password_hash=password_hash,
-            )
-        provisional_accepted = created_passkey_user is not None
-        if created_passkey_user is not None and not token.startswith("admin."):
-            await run_in_threadpool(
-                request.app.state.directory.activate_passkeys,
-                user_id,
             )
     except TimeoutError:
         return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
@@ -1027,20 +952,15 @@ async def accept_invite(
         )
     except InvalidAccessInput as error:
         return error_response(422, error.code, error.message)
-    except (InvalidEmail, InvalidDisplayName, InvalidPasskeyName):
+    except (InvalidEmail, InvalidDisplayName):
         return error_response(422, "invalid", "The request isn't valid.")
     except WeakPassword as error:
         return error_response(422, error.code, _PASSWORD_MESSAGES[error.code])
-    except (WebAuthnException, PasskeyTaken):
-        return _passkey_failed()
-    finally:
-        if created_passkey_user is not None and not provisional_accepted:
-            await _discard_invite_user(request, created_passkey_user)
     response = respond(
         {"id": user_id},
-        status=201 if created or created_passkey_user is not None else 200,
+        status=201 if created else 200,
     )
-    if created or created_passkey_user is not None:
+    if created:
         session_token, _record = await run_in_threadpool(
             request.app.state.sessions.start,
             user_id,
@@ -1049,52 +969,6 @@ async def accept_invite(
         )
         _set_cookie(response, session_token)
     return response
-
-
-@router.post("/invite/{token}/passkey-options", dependencies=[needs(Need.PUBLIC)])
-async def invite_passkey_options(request: Request, token: str) -> JSONResponse:
-    try:
-        current = await run_in_threadpool(signed_in, request)
-        signed_user_id = current[2].id if current is not None else None
-        needs_signup = await run_in_threadpool(
-            invite_signup_needed,
-            request.app.state.households,
-            request.app.state.directory,
-            token,
-            signed_user_id,
-        )
-        if not needs_signup:
-            return error_response(
-                409,
-                "passkey_not_needed",
-                "Sign in to accept this invite; add passkeys from your security page.",
-            )
-        email = _invite_email(request, token)
-    except InvalidInvite:
-        return error_response(404, "invite_invalid", "That invite is no longer valid.")
-    except SignInFirst:
-        return error_response(
-            409,
-            "sign_in_first",
-            "Sign in as the invited email before accepting.",
-        )
-    try:
-        rp_id, origin = relying_party(request)
-    except PasskeysNeedAName:
-        return _passkeys_need_a_name()
-    return respond(
-        registration_options(
-            rp_id=rp_id,
-            origin=origin,
-            purpose="invite",
-            user_name=email,
-            display_name=email,
-            user_id=signed_user_id,
-            signed_user_id=signed_user_id,
-            subject=token,
-            existing=(),
-        )
-    )
 
 
 @router.get("/reset/{token}", dependencies=[needs(Need.PUBLIC)])
@@ -1346,17 +1220,6 @@ def _challenge_matches_request(request: Request, challenge) -> bool:
         return relying_party(request) == (challenge.rp_id, challenge.origin)
     except PasskeysNeedAName:
         return False
-
-
-def _invite_email(request: Request, token: str) -> str:
-    if token.startswith("admin."):
-        return read_admin_invite(request.app.state.directory, token).email
-    return read_household_invite(request.app.state.households, token).email
-
-
-async def _discard_invite_user(request: Request, user_id: str | None) -> None:
-    if user_id is not None:
-        await run_in_threadpool(request.app.state.directory.delete_user, user_id)
 
 
 def _device(request: Request) -> str:

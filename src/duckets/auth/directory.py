@@ -331,48 +331,6 @@ class UserDirectory:
         verified, _stored = self.verify_password_snapshot(user_id, password)
         return verified
 
-    def create_user_with_passkey(
-        self,
-        email: str,
-        display_name: str,
-        passkey: Passkey,
-    ) -> str:
-        email_value = _email_key(email)
-        display_name_value = _display_name(display_name)
-        with self._transaction() as connection:
-            if (
-                connection.exec_driver_sql(
-                    "SELECT 1 FROM user WHERE email = ?",
-                    (email_value,),
-                ).scalar()
-                is not None
-            ):
-                raise EmailTaken()
-            user_id = _new_user_id(connection)
-            now = _timestamp()
-            connection.exec_driver_sql(
-                """
-                INSERT INTO user
-                    (id, email, display_name, password_hash, is_admin, created_at, updated_at)
-                VALUES (?, ?, ?, NULL, ?, ?, ?)
-                """,
-                (
-                    user_id,
-                    email_value,
-                    display_name_value,
-                    int(
-                        connection.exec_driver_sql(
-                            "SELECT EXISTS (SELECT 1 FROM user)"
-                        ).scalar_one()
-                        == 0
-                    ),
-                    now,
-                    now,
-                ),
-            )
-            self._insert_passkey(connection, user_id, passkey)
-            return user_id
-
     def list_passkeys(self, user_id: str) -> list[Passkey]:
         with self._read() as connection:
             rows = (
@@ -389,15 +347,6 @@ class UserDirectory:
                 .all()
             )
         return [_passkey(row) for row in rows]
-
-    def has_inactive_passkeys(self, user_id: str) -> bool:
-        with self._read() as connection:
-            return bool(
-                connection.exec_driver_sql(
-                    "SELECT EXISTS (SELECT 1 FROM passkey WHERE user_id = ? AND active = 0)",
-                    (user_id,),
-                ).scalar_one()
-            )
 
     def get_passkey(self, passkey_id: bytes) -> Passkey | None:
         with self._read() as connection:
@@ -727,21 +676,6 @@ class UserDirectory:
                 int(passkey.active),
             ),
         )
-
-    def activate_passkeys(self, user_id: str) -> None:
-        with self._transaction() as connection:
-            if (
-                connection.exec_driver_sql(
-                    "SELECT 1 FROM user WHERE id = ?",
-                    (user_id,),
-                ).scalar()
-                is None
-            ):
-                raise UnknownUser()
-            connection.exec_driver_sql(
-                "UPDATE passkey SET active = 1 WHERE user_id = ?",
-                (user_id,),
-            )
 
     def set_admin(self, user_id: str, value: bool) -> None:
         with self._transaction() as connection:
