@@ -1,0 +1,343 @@
+"""Passkey verification and bounded, in-memory WebAuthn ceremonies."""
+
+from __future__ import annotations
+
+import ipaddress
+import logging
+import secrets
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from urllib.parse import urlsplit
+
+import webauthn
+from webauthn.helpers import options_to_json_dict, parse_authentication_credential_json
+from webauthn.helpers.cose import COSEAlgorithmIdentifier
+from webauthn.helpers.structs import (
+    AuthenticatorSelectionCriteria,
+    PublicKeyCredentialDescriptor,
+    ResidentKeyRequirement,
+    UserVerificationRequirement,
+)
+
+_LIFETIME = timedelta(minutes=5)
+_MAX_PENDING = 1_000
+
+logger = logging.getLogger("duckets")
+
+
+class PasskeysNeedAName(Exception):
+    code = "passkeys_need_a_name"
+
+
+class SignCountRegression(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Passkey:
+    id: bytes
+    user_id: str
+    public_key: bytes
+    sign_count: int
+    prf: bool
+    prf_salt: bytes
+    name: str
+    created_at: datetime
+    last_used_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class Challenge:
+    purpose: str
+    challenge: bytes
+    rp_id: str
+    origin: str
+    user_id: str | None
+    subject: str | None
+    expires_at: datetime
+
+
+@dataclass
+class SignInTicket:
+    user_id: str
+    email: str
+    expected_password_hash: str | None
+    expires_at: datetime
+    failures: int = 0
+
+
+class CeremonyStore:
+    def __init__(self, limit: int = _MAX_PENDING) -> None:
+        if limit < 1:
+            raise ValueError("Ceremony store limit must be positive.")
+        self.limit = limit
+        self._entries: OrderedDict[str, Challenge | SignInTicket] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def create_challenge(
+        self,
+        *,
+        purpose: str,
+        challenge: bytes,
+        rp_id: str,
+        origin: str,
+        user_id: str | None = None,
+        subject: str | None = None,
+    ) -> str:
+        challenge_id = secrets.token_urlsafe(32)
+        entry = Challenge(
+            purpose=purpose,
+            challenge=challenge,
+            rp_id=rp_id,
+            origin=origin,
+            user_id=user_id,
+            subject=subject,
+            expires_at=now() + _LIFETIME,
+        )
+        self._put(challenge_id, entry)
+        return challenge_id
+
+    def take_challenge(
+        self,
+        challenge_id: str,
+        *,
+        purpose: str,
+        user_id: str | None = None,
+        subject: str | None = None,
+    ) -> Challenge | None:
+        with self._lock:
+            self._purge()
+            entry = self._entries.pop(challenge_id, None)
+        if not isinstance(entry, Challenge):
+            return None
+        if entry.purpose != purpose or entry.user_id != user_id or entry.subject != subject:
+            return None
+        return entry
+
+    def create_ticket(
+        self,
+        *,
+        user_id: str,
+        email: str,
+        expected_password_hash: str | None,
+    ) -> str:
+        ticket_id = secrets.token_urlsafe(32)
+        self._put(
+            ticket_id,
+            SignInTicket(
+                user_id=user_id,
+                email=email,
+                expected_password_hash=expected_password_hash,
+                expires_at=now() + _LIFETIME,
+            ),
+        )
+        return ticket_id
+
+    def read_ticket(self, ticket_id: str) -> SignInTicket | None:
+        with self._lock:
+            self._purge()
+            entry = self._entries.get(ticket_id)
+        return entry if isinstance(entry, SignInTicket) else None
+
+    def failed_ticket(self, ticket_id: str) -> bool:
+        """Count a wrong code and return True when its ticket has been consumed."""
+        with self._lock:
+            self._purge()
+            entry = self._entries.get(ticket_id)
+            if not isinstance(entry, SignInTicket):
+                return True
+            entry.failures += 1
+            if entry.failures >= 5:
+                del self._entries[ticket_id]
+                return True
+            return False
+
+    def consume_ticket(self, ticket_id: str) -> SignInTicket | None:
+        with self._lock:
+            self._purge()
+            entry = self._entries.pop(ticket_id, None)
+        return entry if isinstance(entry, SignInTicket) else None
+
+    def _put(self, key: str, entry: Challenge | SignInTicket) -> None:
+        with self._lock:
+            self._purge()
+            while len(self._entries) >= self.limit:
+                self._entries.popitem(last=False)
+            self._entries[key] = entry
+
+    def _purge(self) -> None:
+        current = now()
+        for key, entry in list(self._entries.items()):
+            if entry.expires_at <= current:
+                del self._entries[key]
+
+
+ceremonies = CeremonyStore()
+
+
+def now() -> datetime:
+    return datetime.now(UTC)
+
+
+def relying_party(request) -> tuple[str, str]:
+    raw_host = request.headers.get("host", "")
+    try:
+        parsed = urlsplit(f"//{raw_host}")
+        port = parsed.port
+    except ValueError:
+        raise PasskeysNeedAName() from None
+    hostname = parsed.hostname
+    if (
+        not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or hostname.endswith(".")
+        or parsed.netloc != raw_host
+        or (port is None and raw_host.endswith(":"))
+    ):
+        raise PasskeysNeedAName()
+    rp_id = hostname.lower()
+    try:
+        ipaddress.ip_address(rp_id)
+    except ValueError:
+        pass
+    else:
+        raise PasskeysNeedAName()
+    origin = f"{request.url.scheme.lower()}://{raw_host.lower()}"
+    return rp_id, origin
+
+
+def registration_options(
+    *,
+    rp_id: str,
+    origin: str,
+    purpose: str,
+    user_name: str,
+    display_name: str | None = None,
+    user_id: str | bytes | None = None,
+    subject: str | None = None,
+    signed_user_id: str | None = None,
+    existing: tuple[Passkey, ...] = (),
+) -> dict[str, Any]:
+    if isinstance(user_id, str):
+        handle = user_id.encode("ascii")
+    elif isinstance(user_id, bytes):
+        handle = user_id
+    else:
+        handle = secrets.token_bytes(32)
+    challenge = secrets.token_bytes(32)
+    options = webauthn.generate_registration_options(
+        rp_id=rp_id,
+        rp_name="Duckets",
+        user_name=user_name,
+        user_display_name=display_name or user_name,
+        user_id=handle,
+        challenge=challenge,
+        authenticator_selection=AuthenticatorSelectionCriteria(
+            resident_key=ResidentKeyRequirement.REQUIRED,
+            require_resident_key=True,
+            user_verification=UserVerificationRequirement.REQUIRED,
+        ),
+        exclude_credentials=[PublicKeyCredentialDescriptor(id=passkey.id) for passkey in existing],
+        supported_pub_key_algs=[COSEAlgorithmIdentifier.ECDSA_SHA_256],
+    )
+    payload = options_to_json_dict(options)
+    payload["extensions"] = {"prf": {}}
+    payload["challenge_id"] = ceremonies.create_challenge(
+        purpose=purpose,
+        challenge=challenge,
+        rp_id=rp_id,
+        origin=origin,
+        user_id=signed_user_id,
+        subject=subject,
+    )
+    return payload
+
+
+def authentication_options(
+    *,
+    rp_id: str,
+    origin: str,
+    purpose: str,
+    user_id: str | None = None,
+    existing: tuple[Passkey, ...] = (),
+) -> dict[str, Any]:
+    challenge = secrets.token_bytes(32)
+    options = webauthn.generate_authentication_options(
+        rp_id=rp_id,
+        challenge=challenge,
+        allow_credentials=[PublicKeyCredentialDescriptor(id=passkey.id) for passkey in existing],
+        user_verification=UserVerificationRequirement.REQUIRED,
+    )
+    payload = options_to_json_dict(options)
+    payload["challenge_id"] = ceremonies.create_challenge(
+        purpose=purpose,
+        challenge=challenge,
+        rp_id=rp_id,
+        origin=origin,
+        user_id=user_id,
+    )
+    return payload
+
+
+def verify_registration(
+    challenge: Challenge,
+    credential: dict[str, Any],
+    *,
+    user_id: str,
+    name: str,
+) -> Passkey:
+    verified = webauthn.verify_registration_response(
+        credential=credential,
+        expected_challenge=challenge.challenge,
+        expected_rp_id=challenge.rp_id,
+        expected_origin=challenge.origin,
+        require_user_verification=True,
+    )
+    extensions = credential.get("clientExtensionResults")
+    prf = (
+        isinstance(extensions, dict)
+        and isinstance(extensions.get("prf"), dict)
+        and extensions["prf"].get("enabled") is True
+    )
+    return Passkey(
+        id=verified.credential_id,
+        user_id=user_id,
+        public_key=verified.credential_public_key,
+        sign_count=verified.sign_count,
+        prf=prf,
+        prf_salt=secrets.token_bytes(32),
+        name=name,
+        created_at=now(),
+    )
+
+
+def credential_id(credential: dict[str, Any]) -> bytes:
+    return parse_authentication_credential_json(credential).raw_id
+
+
+def verify_authentication(
+    challenge: Challenge,
+    credential: dict[str, Any],
+    passkey: Passkey,
+) -> int:
+    verified = webauthn.verify_authentication_response(
+        credential=credential,
+        expected_challenge=challenge.challenge,
+        expected_rp_id=challenge.rp_id,
+        expected_origin=challenge.origin,
+        credential_public_key=passkey.public_key,
+        credential_current_sign_count=0,
+        require_user_verification=True,
+    )
+    new_count = verified.new_sign_count
+    if not (new_count == passkey.sign_count == 0) and new_count <= passkey.sign_count:
+        logger.warning("A passkey's sign count went backwards.")
+        raise SignCountRegression()
+    return new_count

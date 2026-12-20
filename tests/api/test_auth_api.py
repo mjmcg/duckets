@@ -1352,3 +1352,142 @@ def test_device_name_recognises_mobile_browser_tokens(user_agent, device):
         }
     )
     assert _device(request) == device
+
+
+def test_reset_accepts_a_passkey(settings, tmp_path):
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user(
+            "reset-passkey@example.test",
+            "Reset Passkey",
+            "Old-reset-secret-57391!",
+        )
+        reset = admin.post(f"/api/admin/users/{user_id}/reset")
+        token = reset.json()["link"].removeprefix("/reset/")
+        options = admin.post(f"/api/auth/reset/{token}/passkey-options")
+        assert options.status_code == 200
+        authenticator = SoftwareAuthenticator()
+        finished = admin.post(
+            f"/api/auth/reset/{token}",
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+        assert finished.status_code == 200
+        with app.state.directory.read() as connection:
+            password_hash = connection.exec_driver_sql(
+                "SELECT password_hash FROM user WHERE id = ?",
+                (user_id,),
+            ).scalar_one()
+        assert password_hash is None
+        admin.cookies.clear()
+        sign_in_options = admin.post("/api/auth/passkey/sign-in/options")
+        signed_in = admin.post(
+            "/api/auth/passkey/sign-in",
+            json={
+                "challenge_id": sign_in_options.json()["challenge_id"],
+                "passkey": authenticator.authenticate(
+                    sign_in_options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+        assert signed_in.status_code == 200
+        assert admin.get("/api/auth/me").json()["id"] == user_id
+
+
+def test_invite_accepts_a_passkey(settings, tmp_path):
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        invited = admin.post(
+            "/api/admin/invites",
+            json={"email": "passkey-admin@example.test", "admin": True},
+        )
+        assert invited.status_code == 201
+        token = invited.json()["link"].removeprefix("/invite/")
+        admin.cookies.clear()
+        options = admin.post(f"/api/auth/invite/{token}/passkey-options")
+        assert options.status_code == 200
+        authenticator = SoftwareAuthenticator()
+        accepted = admin.post(
+            f"/api/auth/invite/{token}",
+            json={
+                "display_name": "Passkey Admin",
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+        assert accepted.status_code == 201
+        assert app.state.directory.find("passkey-admin@example.test").has_password is False
+
+
+def test_admin_reset_clears_old_passkeys_and_totp(settings, tmp_path):
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user(
+            "old-credentials@example.test",
+            "Old Credentials",
+            "Old-credentials-secret-57391!",
+        )
+        target = _signed_client(app, user_id)
+        try:
+            options = target.post("/api/auth/passkeys/options")
+            authenticator = SoftwareAuthenticator()
+            assert (
+                target.post(
+                    "/api/auth/passkeys",
+                    json={
+                        "challenge_id": options.json()["challenge_id"],
+                        "name": "Old passkey",
+                        "passkey": authenticator.register(
+                            options.json(),
+                            origin="https://localhost",
+                        ),
+                    },
+                ).status_code
+                == 201
+            )
+        finally:
+            target.close()
+        from duckets.auth.totp import new_secret
+
+        secret = new_secret()
+        with app.state.directory.transaction() as connection:
+            connection.exec_driver_sql(
+                """
+                INSERT INTO totp_credential (user_id, secret, last_step)
+                VALUES (?, ?, 0)
+                """,
+                (user_id, secret),
+            )
+        reset = admin.post(f"/api/admin/users/{user_id}/reset")
+        token = reset.json()["link"].removeprefix("/reset/")
+        finished = admin.post(
+            f"/api/auth/reset/{token}",
+            json={"password": "New-reset-secret-8472!"},
+        )
+
+        assert finished.status_code == 200
+        assert app.state.directory.list_passkeys(user_id) == []
+        assert app.state.directory.totp_on(user_id) is False

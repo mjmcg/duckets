@@ -1,0 +1,441 @@
+import hashlib
+import logging
+from datetime import UTC, datetime, timedelta
+
+from fastapi.testclient import TestClient
+
+from duckets.app import create_app
+from tests.auth.software_authenticator import SoftwareAuthenticator
+
+REQUEST_HEADERS = {"X-Duckets-Request": "1"}
+PASSWORD = "A-very-uncommon-secret-57391!"
+
+
+def _client(app, base_url="https://localhost") -> TestClient:
+    return TestClient(app, base_url=base_url, headers=REQUEST_HEADERS)
+
+
+def _setup(client: TestClient, code) -> None:
+    response = client.post(
+        "/api/auth/setup",
+        json={
+            "code": code.code,
+            "email": "admin@example.test",
+            "display_name": "Test Admin",
+            "password": PASSWORD,
+        },
+    )
+    assert response.status_code == 201
+
+
+def _register(
+    client: TestClient,
+    *,
+    name="Synthetic passkey",
+    prf_enabled=True,
+    origin="https://localhost",
+) -> SoftwareAuthenticator:
+    options = client.post("/api/auth/passkeys/options")
+    assert options.status_code == 200
+    authenticator = SoftwareAuthenticator()
+    registered = client.post(
+        "/api/auth/passkeys",
+        json={
+            "challenge_id": options.json()["challenge_id"],
+            "name": name,
+            "passkey": authenticator.register(
+                options.json(),
+                origin=origin,
+                prf_enabled=prf_enabled,
+            ),
+        },
+    )
+    assert registered.status_code == 201
+    return authenticator
+
+
+def test_passkey_sign_in_round_trip(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = _register(client)
+        client.post("/api/auth/sign-out")
+
+        options = client.post("/api/auth/passkey/sign-in/options")
+        assert options.status_code == 200
+        signed_in = client.post(
+            "/api/auth/passkey/sign-in",
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.authenticate(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+        assert signed_in.status_code == 200
+        assert client.get("/api/auth/me").status_code == 200
+
+
+def test_passkey_for_another_host_refused(settings, tmp_path):
+    host_settings = settings.model_copy(update={"host": "passkeys.example.test"})
+    app = create_app(host_settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = _register(client)
+        client.post("/api/auth/sign-out")
+
+        options = client.post(
+            "/api/auth/passkey/sign-in/options",
+            headers={"Host": "passkeys.example.test"},
+        )
+        refused = client.post(
+            "/api/auth/passkey/sign-in",
+            headers={"Host": "passkeys.example.test"},
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.authenticate(
+                    options.json(),
+                    origin="https://passkeys.example.test",
+                ),
+            },
+        )
+
+    assert refused.status_code == 401
+    assert refused.json()["error"]["code"] == "sign_in_failed"
+
+
+def test_challenge_cannot_move_between_approved_hosts(settings, tmp_path):
+    host_settings = settings.model_copy(update={"host": "passkeys.example.test"})
+    app = create_app(host_settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = _register(client)
+        client.post("/api/auth/sign-out")
+        options = client.post("/api/auth/passkey/sign-in/options")
+
+        moved = client.post(
+            "/api/auth/passkey/sign-in",
+            headers={"Host": "passkeys.example.test"},
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.authenticate(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+    assert moved.status_code == 401
+    assert moved.json()["error"]["code"] == "sign_in_failed"
+
+
+def test_challenge_single_use_and_expires(settings, tmp_path, monkeypatch):
+    from duckets.auth import passkeys
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr(passkeys, "now", lambda: clock[0])
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = _register(client)
+        client.post("/api/auth/sign-out")
+
+        first_options = client.post("/api/auth/passkey/sign-in/options")
+        first_body = {
+            "challenge_id": first_options.json()["challenge_id"],
+            "passkey": authenticator.authenticate(
+                first_options.json(),
+                origin="https://localhost",
+            ),
+        }
+        assert client.post("/api/auth/passkey/sign-in", json=first_body).status_code == 200
+        assert client.post("/api/auth/passkey/sign-in", json=first_body).status_code == 401
+
+        expired_options = client.post("/api/auth/passkey/sign-in/options")
+        expired_body = {
+            "challenge_id": expired_options.json()["challenge_id"],
+            "passkey": authenticator.authenticate(
+                expired_options.json(),
+                origin="https://localhost",
+            ),
+        }
+        clock[0] += timedelta(minutes=5, microseconds=1)
+        assert client.post("/api/auth/passkey/sign-in", json=expired_body).status_code == 401
+
+
+def test_sign_count_regression_refused(settings, tmp_path, caplog):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = _register(client)
+        client.post("/api/auth/sign-out")
+        first_options = client.post("/api/auth/passkey/sign-in/options")
+        assert (
+            client.post(
+                "/api/auth/passkey/sign-in",
+                json={
+                    "challenge_id": first_options.json()["challenge_id"],
+                    "passkey": authenticator.authenticate(
+                        first_options.json(),
+                        origin="https://localhost",
+                    ),
+                },
+            ).status_code
+            == 200
+        )
+
+        client.post("/api/auth/sign-out")
+        second_options = client.post("/api/auth/passkey/sign-in/options")
+        with caplog.at_level(logging.WARNING):
+            refused = client.post(
+                "/api/auth/passkey/sign-in",
+                json={
+                    "challenge_id": second_options.json()["challenge_id"],
+                    "passkey": authenticator.authenticate(
+                        second_options.json(),
+                        origin="https://localhost",
+                        sign_count=1,
+                    ),
+                },
+            )
+
+    assert refused.status_code == 401
+    assert "A passkey's sign count went backwards." in caplog.messages
+
+
+def test_zero_sign_count_can_stay_zero(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = _register(client)
+        client.post("/api/auth/sign-out")
+        for _attempt in range(2):
+            options = client.post("/api/auth/passkey/sign-in/options")
+            signed_in = client.post(
+                "/api/auth/passkey/sign-in",
+                json={
+                    "challenge_id": options.json()["challenge_id"],
+                    "passkey": authenticator.authenticate(
+                        options.json(),
+                        origin="https://localhost",
+                        sign_count=0,
+                    ),
+                },
+            )
+            assert signed_in.status_code == 200
+            client.post("/api/auth/sign-out")
+
+
+def test_prf_support_recorded(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        options = client.post("/api/auth/passkeys/options")
+        assert options.json()["extensions"] == {"prf": {}}
+        authenticator = SoftwareAuthenticator()
+        registered = client.post(
+            "/api/auth/passkeys",
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "name": "PRF passkey",
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://localhost",
+                    prf_enabled=True,
+                ),
+            },
+        )
+        assert registered.status_code == 201
+        with app.state.directory.read() as connection:
+            prf, salt_length = connection.exec_driver_sql(
+                "SELECT prf, length(prf_salt) FROM passkey"
+            ).one()
+
+    assert prf == 1
+    assert salt_length == 32
+
+
+def test_trailing_dot_host_refused_for_passkeys(settings, tmp_path):
+    host_settings = settings.model_copy(update={"host": "localhost."})
+    app = create_app(host_settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        response = client.post(
+            "/api/auth/passkey/sign-in/options",
+            headers={"Host": "localhost."},
+        )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "passkeys_need_a_name"
+
+
+def test_ip_host_refused_for_passkeys(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+
+        response = client.post(
+            "/api/auth/passkey/sign-in/options",
+            headers={"Host": "127.0.0.1"},
+        )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "passkeys_need_a_name"
+
+
+def test_last_sign_in_method_kept(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        assert client.delete("/api/auth/password").status_code == 409
+        _register(client)
+        user_id = app.state.directory.find("admin@example.test").id
+        from duckets.auth.totp import new_secret
+
+        secret = new_secret()
+        with app.state.directory.transaction() as connection:
+            connection.exec_driver_sql(
+                """
+                INSERT INTO totp_credential (user_id, secret, last_step)
+                VALUES (?, ?, 0)
+                """,
+                (user_id, secret),
+            )
+
+        assert client.delete("/api/auth/password").status_code == 204
+        assert client.get("/api/auth/me").json()["totp_on"] is False
+        listed = client.get("/api/auth/passkeys").json()["passkeys"]
+        assert set(listed[0]) == {"id", "name", "created_at", "last_used_at"}
+        passkey_id = listed[0]["id"]
+        assert (
+            client.patch(
+                f"/api/auth/passkeys/{passkey_id}",
+                json={"name": "Renamed passkey"},
+            ).status_code
+            == 204
+        )
+        refused = client.delete(f"/api/auth/passkeys/{passkey_id}")
+
+        assert refused.status_code == 409
+        assert refused.json()["error"]["code"] == "last_sign_in"
+
+
+def test_setup_accepts_a_passkey(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        options = client.post(
+            "/api/auth/setup/passkey-options",
+            json={"code": app.state.setup_code.code},
+        )
+        assert options.status_code == 200
+        authenticator = SoftwareAuthenticator()
+        created = client.post(
+            "/api/auth/setup",
+            json={
+                "code": app.state.setup_code.code,
+                "email": "admin@example.test",
+                "display_name": "Test Admin",
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+        assert created.status_code == 201
+        assert app.state.directory.find("admin@example.test").has_password is False
+
+
+def test_passkey_only_person_can_confirm_and_add_another(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        setup_options = client.post(
+            "/api/auth/setup/passkey-options",
+            json={"code": app.state.setup_code.code},
+        )
+        first = SoftwareAuthenticator()
+        assert (
+            client.post(
+                "/api/auth/setup",
+                json={
+                    "code": app.state.setup_code.code,
+                    "email": "admin@example.test",
+                    "display_name": "Test Admin",
+                    "challenge_id": setup_options.json()["challenge_id"],
+                    "passkey": first.register(
+                        setup_options.json(),
+                        origin="https://localhost",
+                    ),
+                },
+            ).status_code
+            == 201
+        )
+
+        confirm_options = client.post("/api/auth/confirm/options")
+        assert (
+            client.post(
+                "/api/auth/confirm",
+                json={
+                    "challenge_id": confirm_options.json()["challenge_id"],
+                    "passkey": first.authenticate(
+                        confirm_options.json(),
+                        origin="https://localhost",
+                    ),
+                },
+            ).status_code
+            == 204
+        )
+        add_options = client.post("/api/auth/passkeys/options")
+        second = SoftwareAuthenticator()
+        added = client.post(
+            "/api/auth/passkeys",
+            json={
+                "challenge_id": add_options.json()["challenge_id"],
+                "name": "Second passkey",
+                "passkey": second.register(
+                    add_options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+        assert added.status_code == 201
+        assert len(client.get("/api/auth/passkeys").json()["passkeys"]) == 2
+
+
+def test_challenges_and_tickets_share_the_oldest_first_limit(monkeypatch):
+    from duckets.auth.passkeys import CeremonyStore
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr("duckets.auth.passkeys.now", lambda: clock[0])
+    store = CeremonyStore(limit=2)
+    oldest = store.create_challenge(
+        purpose="sign-in",
+        challenge=hashlib.sha256(b"oldest").digest(),
+        rp_id="localhost",
+        origin="https://localhost",
+    )
+    ticket = store.create_ticket(
+        user_id="0123456789abcdef",
+        email="admin@example.test",
+        expected_password_hash="synthetic-hash",
+    )
+    store.create_challenge(
+        purpose="sign-in",
+        challenge=hashlib.sha256(b"newest").digest(),
+        rp_id="localhost",
+        origin="https://localhost",
+    )
+
+    assert store.take_challenge(oldest, purpose="sign-in") is None
+    assert store.read_ticket(ticket) is not None
