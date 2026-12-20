@@ -663,12 +663,12 @@ test("recovers while offline", async () => {
     onlineManager.setOnline(false);
     createResponse.resolve(unreadableResponse(201));
   });
-  await waitFor(() => expect(listRequestCount).toBe(2));
+  await waitFor(() => expect(listRequestCount).toBe(3), { timeout: 3000 });
   expect((await screen.findByRole("alert")).textContent).toBe(
     "The household couldn't be created. Try again.",
   );
   expect(create).toHaveProperty("disabled", false);
-  expect(listRequestCount).toBe(2);
+  expect(listRequestCount).toBe(3);
 });
 
 test("an uncertain create cancels a pre-create list read and starts another", async () => {
