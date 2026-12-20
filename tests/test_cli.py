@@ -875,7 +875,7 @@ def test_cli_snapshot_commit_reports_a_failed_recalculation_but_saves(cli_env, c
 
     assert main(["import-snapshot", csv, "--commit"]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "Saved: 3 holdings added, 0 changed.",
+        "Saved: 3 holdings added, 0 changed, 0 lots removed.",
         "The numbers couldn't be recalculated; they will be on the next Quicken read or snapshot.",
     ]
     with _db_session(cli_env) as session:
@@ -1011,3 +1011,33 @@ def test_cli_import_snapshot_masks_account_names(cli_env, tmp_path, capsys):
     preview = capsys.readouterr().out
     assert "  Test Annuity …0020 (new)" in preview
     assert "000000800020" not in preview
+
+
+def test_snapshot_preview_and_commit_show_removed(cli_env, tmp_path, capsys):
+    initial = FIXTURES / "snapshot-basic.csv"
+    corrected = tmp_path / "corrected.csv"
+    corrected.write_text(
+        initial.read_text()
+        .replace(
+            "Example Workplace Plan,abc,,,,2026-06-30,2025-01-02,4,40\n",
+            "Example Workplace Plan,abc,,,,2026-06-30,2025-01-02,10,100\n",
+        )
+        .replace(
+            "Example Workplace Plan,abc,,,,2026-06-30,2025-04-03,6,60\n",
+            "",
+        )
+    )
+
+    assert main(["import-snapshot", str(initial), "--commit"]) == 0
+    capsys.readouterr()
+
+    assert main(["import-snapshot", str(corrected)]) == 0
+    assert capsys.readouterr().out.splitlines()[-2:] == [
+        "0 holdings added, 0 changed, 1 lots removed.",
+        "Nothing was saved. Run again with --commit to save.",
+    ]
+
+    assert main(["import-snapshot", str(corrected), "--commit"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Saved: 0 holdings added, 0 changed, 1 lots removed."
+    ]

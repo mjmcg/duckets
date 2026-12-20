@@ -10,7 +10,7 @@ from typing import Literal
 
 from sqlalchemy import Connection, RowMapping
 
-from duckets.auth.directory import CredentialChanged, UserDirectory
+from duckets.auth.directory import CredentialChanged, DatabaseBusy, UserDirectory
 
 _ABSOLUTE_LIFETIME = timedelta(days=30)
 _IDLE_LIFETIME = timedelta(hours=12)
@@ -149,19 +149,22 @@ class SessionStore:
         if record.last_used_at > now - _LAST_USED_INTERVAL:
             return record
 
-        # A touch is throttled to once a minute, so idle expiry may be early by at most a minute.
-        with self.directory.transaction() as connection:
-            connection.exec_driver_sql(
-                """
-                UPDATE session
-                SET last_used_at = ?
-                WHERE token_hash = ?
-                  AND last_used_at <= ?
-                  AND started_at > ?
-                  AND last_used_at > ?
-                """,
-                (_stamp(now), token_hash, touch_cutoff, absolute_cutoff, idle_cutoff),
-            )
+        # Idle expiry can be up to one minute early, or sooner when a busy touch is skipped.
+        try:
+            with self.directory.transaction() as connection:
+                connection.exec_driver_sql(
+                    """
+                    UPDATE session
+                    SET last_used_at = ?
+                    WHERE token_hash = ?
+                      AND last_used_at <= ?
+                      AND started_at > ?
+                      AND last_used_at > ?
+                    """,
+                    (_stamp(now), token_hash, touch_cutoff, absolute_cutoff, idle_cutoff),
+                )
+        except DatabaseBusy:
+            pass
         with self.directory.read() as connection:
             row = _lookup_session(
                 connection,

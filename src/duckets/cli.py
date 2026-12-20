@@ -78,7 +78,10 @@ def _import_snapshot(args, household: OpenHousehold) -> int:
                 preview = preview_snapshot(session, file)
                 for name, state in preview.accounts:
                     print(f"  {mask_numbers(name)} ({state})")
-                print(f"{preview.added} holdings added, {preview.changed} changed.")
+                print(
+                    f"{preview.added} holdings added, {preview.changed} changed, "
+                    f"{preview.removed} lots removed."
+                )
                 print("Nothing was saved. Run again with --commit to save.")
                 return 0
         with household.writing(), household.factory() as session:
@@ -90,7 +93,10 @@ def _import_snapshot(args, household: OpenHousehold) -> int:
     except SnapshotRefused as refused:
         print(mask_numbers(str(refused)), file=sys.stderr)
         return 1
-    print(f"Saved: {result.added} holdings added, {result.changed} changed.")
+    print(
+        f"Saved: {result.added} holdings added, {result.changed} changed, "
+        f"{result.removed} lots removed."
+    )
     if not result.recalculated:
         print(
             "The numbers couldn't be recalculated; "

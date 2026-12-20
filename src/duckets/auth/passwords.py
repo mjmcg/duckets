@@ -51,11 +51,13 @@ def hash_password(password: str) -> str:
 
 
 def verify_password_hash(stored: str | None, password: str) -> bool:
-    valid = True
-    try:
-        password.encode("utf-8")
-    except UnicodeEncodeError:
-        valid = False
+    valid = len(password) <= 1024
+    if valid:
+        try:
+            password.encode("utf-8")
+        except UnicodeEncodeError:
+            valid = False
+    if not valid:
         password = ""
     try:
         verified = _hasher.verify(stored or _DUMMY_HASH, password)

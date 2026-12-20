@@ -516,7 +516,12 @@ def account_detail(session: Session, account_id: int, today: date) -> AccountDet
         if missing:
             subject = "1 holding has" if missing == 1 else f"{missing} holdings have"
             notes += (Note(NO_GAIN, f"Total gain not shown: {subject} no price or cost."),)
-    if run is not None and reconciliation_unavailable(run):
+    if (
+        run is not None
+        and reconciliation_unavailable(run)
+        and account.is_included
+        and account.tracking_mode == "transactions"
+    ):
         notes += (
             Note(
                 "RECONCILIATION_UNAVAILABLE",

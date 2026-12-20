@@ -127,6 +127,63 @@ def test_session_lookup_does_not_wait_for_the_writer_lock(settings):
         directory.close()
 
 
+def test_aged_session_lookup_survives_a_held_writer(settings, monkeypatch):
+    from duckets.auth import sessions
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        store = sessions.SessionStore(directory)
+        token, record = store.start(user_id, kind="browser", device="Test browser")
+        revoked_token, revoked = store.start(user_id, kind="browser", device="Revoked browser")
+        store.end(revoked.id)
+        locked = threading.Event()
+        release = threading.Event()
+        calls: dict[str, int] = {}
+        real_lookup = sessions._lookup_session
+
+        def counted_lookup(connection, token_hash, **cutoffs):
+            calls[token_hash] = calls.get(token_hash, 0) + 1
+            return real_lookup(connection, token_hash, **cutoffs)
+
+        monkeypatch.setattr(sessions, "_lookup_session", counted_lookup)
+
+        def hold_writer():
+            with sqlite3.connect(settings.install_db_path, isolation_level=None) as database:
+                database.execute("BEGIN IMMEDIATE")
+                locked.set()
+                try:
+                    assert release.wait(5)
+                finally:
+                    database.execute("ROLLBACK")
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            writer = pool.submit(hold_writer)
+            assert locked.wait(5)
+            try:
+                active = pool.submit(
+                    store.lookup,
+                    token,
+                    record.started_at + timedelta(minutes=2),
+                )
+                missing = pool.submit(
+                    store.lookup,
+                    revoked_token,
+                    revoked.started_at + timedelta(minutes=2),
+                )
+                looked_up = active.result(timeout=3)
+                assert missing.result(timeout=3) is None
+            finally:
+                release.set()
+                writer.result(timeout=5)
+
+        assert looked_up == record
+        assert looked_up.last_used_at == record.last_used_at
+        assert calls[sessions._token_hash(token)] == 2
+    finally:
+        directory.close()
+
+
 def test_session_start_does_not_lock_against_lookups(settings):
     from duckets.auth.sessions import SessionStore
 
