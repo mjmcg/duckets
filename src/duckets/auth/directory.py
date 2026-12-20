@@ -50,6 +50,17 @@ class UnknownUser(Exception):
     code = "unknown_user"
 
 
+class CredentialChanged(Exception):
+    code = "sign_in_failed"
+
+
+class InvalidHouseholdId(Exception):
+    code = "invalid_household"
+
+
+_NO_EXPECTED_HASH = object()
+
+
 @dataclass(frozen=True)
 class User:
     id: str
@@ -62,7 +73,7 @@ class User:
 class UserDirectory:
     def __init__(self, settings: Settings) -> None:
         self._engine: Engine | None = None
-        self._open_path(settings.install_db_path)
+        open_private_install_database(settings.install_db_path)
         engine = make_engine(settings.install_db_path)
         try:
             self._migrate(engine)
@@ -70,20 +81,6 @@ class UserDirectory:
             engine.dispose()
             raise
         self._engine = engine
-
-    @staticmethod
-    def _open_path(path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        flags = os.O_RDWR | os.O_CREAT
-        flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(path, flags, 0o600)
-        try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise OSError("install database path is not a regular file")
-            if os.name != "nt":
-                os.fchmod(descriptor, 0o600)
-        finally:
-            os.close(descriptor)
 
     @staticmethod
     def _migrate(engine: Engine) -> None:
@@ -140,24 +137,42 @@ class UserDirectory:
             )
             return user_id
 
-    def create_first_user(self, email: str, display_name: str, password: str) -> str:
+    def create_first_user(
+        self,
+        email: str,
+        display_name: str,
+        password: str,
+        *,
+        connection: Connection | None = None,
+    ) -> str:
         email = _email_key(email)
         display_name = _display_name(display_name)
         password_hash = hash_password(password)
-        with self._transaction() as connection:
-            if connection.exec_driver_sql("SELECT EXISTS (SELECT 1 FROM user)").scalar_one():
-                raise SetupComplete()
-            user_id = _new_user_id(connection)
-            now = _timestamp()
-            connection.exec_driver_sql(
-                """
-                INSERT INTO user
-                    (id, email, display_name, password_hash, is_admin, created_at, updated_at)
-                VALUES (?, ?, ?, ?, 1, ?, ?)
-                """,
-                (user_id, email, display_name, password_hash, now, now),
-            )
-            return user_id
+        if connection is not None:
+            return self._insert_first_user(connection, email, display_name, password_hash)
+        with self._transaction() as own_connection:
+            return self._insert_first_user(own_connection, email, display_name, password_hash)
+
+    @staticmethod
+    def _insert_first_user(
+        connection: Connection,
+        email: str,
+        display_name: str,
+        password_hash: str,
+    ) -> str:
+        if connection.exec_driver_sql("SELECT EXISTS (SELECT 1 FROM user)").scalar_one():
+            raise SetupComplete()
+        user_id = _new_user_id(connection)
+        now = _timestamp()
+        connection.exec_driver_sql(
+            """
+            INSERT INTO user
+                (id, email, display_name, password_hash, is_admin, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 1, ?, ?)
+            """,
+            (user_id, email, display_name, password_hash, now, now),
+        )
+        return user_id
 
     def find(self, email: str) -> User | None:
         try:
@@ -181,24 +196,50 @@ class UserDirectory:
             )
         return _user(row) if row is not None else None
 
-    def set_password(self, user_id: str, password: str) -> None:
+    def set_password(
+        self,
+        user_id: str,
+        password: str,
+        *,
+        expected_hash: str | None | object = _NO_EXPECTED_HASH,
+        except_session: str | None = None,
+    ) -> None:
         password_hash = hash_password(password)
         with self._transaction() as connection:
+            row = connection.exec_driver_sql(
+                "SELECT password_hash FROM user WHERE id = ?", (user_id,)
+            ).first()
+            if row is None:
+                raise UnknownUser()
+            if expected_hash is not _NO_EXPECTED_HASH and row[0] != expected_hash:
+                raise CredentialChanged()
             result = connection.exec_driver_sql(
                 "UPDATE user SET password_hash = ?, updated_at = ? WHERE id = ?",
                 (password_hash, _timestamp(), user_id),
             )
             if result.rowcount != 1:
                 raise UnknownUser()
+            if except_session is None:
+                return
+            connection.exec_driver_sql(
+                "DELETE FROM session WHERE user_id = ? AND id != ?",
+                (user_id, except_session),
+            )
 
-    def verify_password(self, user_id: str | None, password: str) -> bool:
+    def verify_password_snapshot(
+        self, user_id: str | None, password: str
+    ) -> tuple[bool, str | None]:
         stored = None
         if user_id is not None:
             with self._read() as connection:
                 stored = connection.exec_driver_sql(
                     "SELECT password_hash FROM user WHERE id = ?", (user_id,)
                 ).scalar_one_or_none()
-        return verify_password_hash(stored, password)
+        return verify_password_hash(stored, password), stored
+
+    def verify_password(self, user_id: str | None, password: str) -> bool:
+        verified, _stored = self.verify_password_snapshot(user_id, password)
+        return verified
 
     def set_admin(self, user_id: str, value: bool) -> None:
         with self._transaction() as connection:
@@ -220,7 +261,7 @@ class UserDirectory:
 
     def add_household(self, user_id: str, household_id: str) -> None:
         if not valid_id(household_id):
-            raise InvalidEmail()
+            raise InvalidHouseholdId()
         with self._transaction() as connection:
             if (
                 connection.exec_driver_sql("SELECT 1 FROM user WHERE id = ?", (user_id,)).scalar()
@@ -234,7 +275,7 @@ class UserDirectory:
 
     def remove_household(self, user_id: str, household_id: str) -> None:
         if not valid_id(household_id):
-            raise InvalidEmail()
+            raise InvalidHouseholdId()
         with self._transaction() as connection:
             connection.exec_driver_sql(
                 "DELETE FROM user_household WHERE user_id = ? AND household_id = ?",
@@ -274,6 +315,20 @@ class UserDirectory:
             raise RuntimeError("user directory is closed")
         with engine.connect() as connection:
             yield connection
+
+
+def open_private_install_database(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = os.O_RDWR | os.O_CREAT
+    flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError("install database path is not a regular file")
+        if os.name != "nt":
+            os.fchmod(descriptor, 0o600)
+    finally:
+        os.close(descriptor)
 
 
 def _email_key(value: object) -> str:

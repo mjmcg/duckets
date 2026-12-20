@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from sqlalchemy import RowMapping
+from sqlalchemy import Connection, RowMapping
 
-from duckets.auth.directory import UserDirectory
+from duckets.auth.directory import CredentialChanged, UserDirectory
 
 _ABSOLUTE_LIFETIME = timedelta(days=30)
 _IDLE_LIFETIME = timedelta(hours=12)
 _LAST_USED_INTERVAL = timedelta(minutes=1)
+_NO_EXPECTED_HASH = object()
 
 
 @dataclass(frozen=True)
@@ -33,7 +34,12 @@ class SessionStore:
         self.directory = directory
 
     def start(
-        self, user_id: str, kind: Literal["browser"], device: str
+        self,
+        user_id: str,
+        kind: Literal["browser"],
+        device: str,
+        *,
+        expected_password_hash: str | None | object = _NO_EXPECTED_HASH,
     ) -> tuple[str, SessionRecord]:
         if kind != "browser":
             raise ValueError("unsupported session kind")
@@ -44,23 +50,80 @@ class SessionStore:
         device = device.strip()[:100] or "Unknown browser"
         now = datetime.now(UTC)
         with self.directory.transaction() as connection:
-            connection.exec_driver_sql(
-                """
-                INSERT INTO session
-                    (id, token_hash, user_id, kind, device, started_at, last_used_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    session_id,
-                    _token_hash(token),
-                    user_id,
-                    kind,
-                    device,
-                    _stamp(now),
-                    _stamp(now),
-                ),
+            if expected_password_hash is not _NO_EXPECTED_HASH:
+                stored = connection.exec_driver_sql(
+                    "SELECT password_hash FROM user WHERE id = ?", (user_id,)
+                ).scalar_one_or_none()
+                if stored != expected_password_hash:
+                    raise CredentialChanged()
+            record = self._insert_session(
+                connection,
+                token=token,
+                session_id=session_id,
+                user_id=user_id,
+                kind=kind,
+                device=device,
+                now=now,
             )
-        return token, SessionRecord(
+        return token, record
+
+    def start_first_user(
+        self,
+        email: str,
+        display_name: str,
+        password: str,
+        device: str,
+    ) -> tuple[str, str, SessionRecord]:
+        token = secrets.token_urlsafe(32)
+        session_id = secrets.token_hex(8)
+        device = device.strip()[:100] or "Unknown browser"
+        now = datetime.now(UTC)
+        with self.directory.transaction() as connection:
+            user_id = self.directory.create_first_user(
+                email,
+                display_name,
+                password,
+                connection=connection,
+            )
+            record = self._insert_session(
+                connection,
+                token=token,
+                session_id=session_id,
+                user_id=user_id,
+                kind="browser",
+                device=device,
+                now=now,
+            )
+        return token, user_id, record
+
+    def _insert_session(
+        self,
+        connection: Connection,
+        *,
+        token: str,
+        session_id: str,
+        user_id: str,
+        kind: Literal["browser"],
+        device: str,
+        now: datetime,
+    ) -> SessionRecord:
+        connection.exec_driver_sql(
+            """
+            INSERT INTO session
+                (id, token_hash, user_id, kind, device, started_at, last_used_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                session_id,
+                _token_hash(token),
+                user_id,
+                kind,
+                device,
+                _stamp(now),
+                _stamp(now),
+            ),
+        )
+        return SessionRecord(
             session_id,
             user_id,
             kind,
@@ -72,29 +135,41 @@ class SessionStore:
 
     def lookup(self, token: str, now: datetime) -> SessionRecord | None:
         now = _utc(now)
+        token_hash = _token_hash(token)
+        absolute_cutoff = _stamp(now - _ABSOLUTE_LIFETIME)
+        idle_cutoff = _stamp(now - _IDLE_LIFETIME)
+        touch_cutoff = _stamp(now - _LAST_USED_INTERVAL)
         with self.directory.transaction() as connection:
+            connection.exec_driver_sql(
+                """
+                DELETE FROM session
+                WHERE token_hash = ?
+                  AND (started_at <= ? OR last_used_at <= ?)
+                """,
+                (token_hash, absolute_cutoff, idle_cutoff),
+            )
             row = (
                 connection.exec_driver_sql(
-                    "SELECT * FROM session WHERE token_hash = ?", (_token_hash(token),)
+                    """
+                    UPDATE session
+                    SET last_used_at = ?
+                    WHERE token_hash = ? AND last_used_at <= ?
+                    RETURNING *
+                    """,
+                    (_stamp(now), token_hash, touch_cutoff),
                 )
                 .mappings()
                 .first()
             )
             if row is None:
-                return None
-            record = _record(row)
-            if now >= record.started_at + _ABSOLUTE_LIFETIME or now >= (
-                record.last_used_at + _IDLE_LIFETIME
-            ):
-                connection.exec_driver_sql("DELETE FROM session WHERE id = ?", (record.id,))
-                return None
-            if now >= record.last_used_at + _LAST_USED_INTERVAL:
-                connection.exec_driver_sql(
-                    "UPDATE session SET last_used_at = ? WHERE id = ?",
-                    (_stamp(now), record.id),
+                row = (
+                    connection.exec_driver_sql(
+                        "SELECT * FROM session WHERE token_hash = ?", (token_hash,)
+                    )
+                    .mappings()
+                    .first()
                 )
-                record = replace(record, last_used_at=now)
-            return record
+        return _record(row) if row is not None else None
 
     def end(self, session_id: str) -> None:
         with self.directory.transaction() as connection:
@@ -114,7 +189,20 @@ class SessionStore:
             )
 
     def list(self, user_id: str) -> list[SessionRecord]:
-        with self.directory._read() as connection:
+        now = datetime.now(UTC)
+        with self.directory.transaction() as connection:
+            connection.exec_driver_sql(
+                """
+                DELETE FROM session
+                WHERE user_id = ?
+                  AND (started_at <= ? OR last_used_at <= ?)
+                """,
+                (
+                    user_id,
+                    _stamp(now - _ABSOLUTE_LIFETIME),
+                    _stamp(now - _IDLE_LIFETIME),
+                ),
+            )
             rows = (
                 connection.exec_driver_sql(
                     """

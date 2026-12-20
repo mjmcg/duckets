@@ -265,7 +265,7 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
         @asynccontextmanager
         async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             state = _BackgroundState(threading.Event())
-            if setup_code is not None:
+            if setup_code is not None and setup_code.active:
                 setup_code.print()
             task = asyncio.create_task(_background(settings, households, state))
             try:

@@ -393,6 +393,7 @@ def test_setup_code_never_in_a_response_or_log(settings, tmp_path, caplog, capsy
                     "display_name": "Test User",
                     "password": "A-very-uncommon-secret-57391!",
                 },
+                headers={"X-Duckets-Request": "1"},
             ),
         ]
 

@@ -5,6 +5,8 @@ from pathlib import Path
 from alembic import context
 from sqlalchemy import URL, create_engine
 
+from duckets.auth.directory import open_private_install_database
+
 config = context.config
 
 
@@ -15,7 +17,7 @@ def run() -> None:
         if not database:
             raise SystemExit("Pass -x db=PATH for a scratch install database.")
         path = Path(database).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        open_private_install_database(path)
         engine = create_engine(URL.create("sqlite+pysqlite", database=str(path)))
         try:
             with engine.begin() as connection:

@@ -1,3 +1,5 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 
@@ -62,5 +64,28 @@ def test_session_list_confirm_and_revocation(settings):
 
         store.end(second.id)
         assert store.list(user_id) == []
+    finally:
+        directory.close()
+
+
+def test_concurrent_session_touches_do_not_lock(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        store = SessionStore(directory)
+        token, record = store.start(user_id, kind="browser", device="Test browser")
+        touch_at = record.started_at + timedelta(minutes=2)
+        barrier = threading.Barrier(8)
+
+        def lookup():
+            barrier.wait()
+            return store.lookup(token, touch_at)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            records = list(pool.map(lambda _index: lookup(), range(8)))
+
+        assert all(result is not None for result in records)
     finally:
         directory.close()

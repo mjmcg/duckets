@@ -9,3 +9,10 @@ def test_setup_code_rotates_after_five_wrong_tries(monkeypatch, capsys):
         assert code.check("not-the-code") is False
     assert code.code == "BBBBBBBBBBBB"
     assert capsys.readouterr().err == ("Duckets setup code: BBBB-BBBB-BBBB (first sign-up only)\n")
+
+
+def test_setup_code_counts_non_ascii_as_a_wrong_try():
+    from duckets.auth.setup import SetupCode
+
+    code = SetupCode()
+    assert code.check("é" * 12) is False

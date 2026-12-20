@@ -411,6 +411,7 @@ def _serve(args) -> int:
         host=settings.host,
         port=settings.port,
         access_log=False,
+        proxy_headers=False,
     )
     return 0
 

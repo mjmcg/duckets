@@ -38,7 +38,11 @@ class SetupCode:
         if not self.active or not isinstance(candidate, str):
             return False
         normalized = candidate.strip().replace("-", "")
-        if len(normalized) == _CODE_LENGTH and secrets.compare_digest(normalized, self.code):
+        if (
+            len(normalized) == _CODE_LENGTH
+            and normalized.isascii()
+            and secrets.compare_digest(normalized, self.code)
+        ):
             return True
         self._wrong_tries += 1
         if self._wrong_tries == 5:

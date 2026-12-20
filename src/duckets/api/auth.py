@@ -13,6 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.auth.directory import (
+    CredentialChanged,
     EmailTaken,
     InvalidDisplayName,
     InvalidEmail,
@@ -67,7 +68,7 @@ def state(request: Request) -> JSONResponse:
 
 
 @router.post("/setup")
-def setup(request: Request, body: _Setup) -> JSONResponse:
+async def setup(request: Request, body: _Setup) -> JSONResponse:
     directory = request.app.state.directory
     if directory.has_users():
         return error_response(409, "setup_complete", "The first user is already set up.")
@@ -77,7 +78,16 @@ def setup(request: Request, body: _Setup) -> JSONResponse:
         return error_response(401, "setup_failed", "The setup code isn't correct.")
 
     try:
-        user_id = directory.create_first_user(body.email, body.display_name, body.password)
+        token, user_id, _record = await _run_argon(
+            request,
+            request.app.state.sessions.start_first_user,
+            body.email,
+            body.display_name,
+            body.password,
+            _device(request),
+        )
+    except TimeoutError:
+        return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
     except WeakPassword as error:
         return error_response(422, error.code, _PASSWORD_MESSAGES[error.code])
     except (InvalidEmail, InvalidDisplayName):
@@ -89,9 +99,6 @@ def setup(request: Request, body: _Setup) -> JSONResponse:
 
     code.clear()
     request.app.state.setup_code = None
-    token, _record = request.app.state.sessions.start(
-        user_id, kind="browser", device=_device(request)
-    )
     response = respond({"id": user_id}, status=201)
     _set_cookie(response, token)
     return response
@@ -99,35 +106,45 @@ def setup(request: Request, body: _Setup) -> JSONResponse:
 
 @router.post("/sign-in")
 async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
-    now = datetime.now(UTC)
+    arrival = datetime.now(UTC)
     directory = request.app.state.directory
     user = directory.find(body.email)
     email_key = body.email.strip().casefold()[:254]
     address = _address(request)
     limiter = request.app.state.sign_in_limiter
     try:
-        limiter.check(email_key, address, now)
+        limiter.check(email_key, address, arrival)
     except TooManyAttempts as error:
         return _limited(error)
 
     try:
-        verified = await _verify(
+        verified, expected_hash = await _run_argon(
             request,
-            directory.verify_password,
+            directory.verify_password_snapshot,
             user.id if user is not None else None,
             body.password,
+            admission=lambda: limiter.check(email_key, address, datetime.now(UTC)),
         )
+    except TooManyAttempts as error:
+        return _limited(error)
     except TimeoutError:
         return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
 
     if not verified:
-        limiter.failed(email_key, address, now)
+        limiter.failed(email_key, address, datetime.now(UTC))
         return _sign_in_failed()
 
+    try:
+        token, _record = request.app.state.sessions.start(
+            user.id,
+            kind="browser",
+            device=_device(request),
+            expected_password_hash=expected_hash,
+        )
+    except CredentialChanged:
+        limiter.failed(email_key, address, datetime.now(UTC))
+        return _sign_in_failed()
     limiter.succeeded(email_key)
-    token, _record = request.app.state.sessions.start(
-        user.id, kind="browser", device=_device(request)
-    )
     response = respond({"id": user.id})
     _set_cookie(response, token)
     return response
@@ -169,7 +186,7 @@ async def password(request: Request, body: _Password) -> Response:
         return _sign_in_required()
     _token, record, user = current
     directory = request.app.state.directory
-    now = datetime.now(UTC)
+    arrival = datetime.now(UTC)
     limiter = request.app.state.sign_in_limiter
     address = _address(request)
 
@@ -177,23 +194,44 @@ async def password(request: Request, body: _Password) -> Response:
         if body.current is None:
             return error_response(422, "current_password_required", "Enter the current password.")
         try:
-            limiter.check(user.email, address, now)
+            limiter.check(user.email, address, arrival)
         except TooManyAttempts as error:
             return _limited(error)
         try:
-            verified = await _verify(request, directory.verify_password, user.id, body.current)
+            verified, expected_hash = await _run_argon(
+                request,
+                directory.verify_password_snapshot,
+                user.id,
+                body.current,
+                admission=lambda: limiter.check(user.email, address, datetime.now(UTC)),
+            )
+        except TooManyAttempts as error:
+            return _limited(error)
         except TimeoutError:
             return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
         if not verified:
-            limiter.failed(user.email, address, now)
+            limiter.failed(user.email, address, datetime.now(UTC))
             return _sign_in_failed()
         limiter.succeeded(user.email)
+    else:
+        expected_hash = None
 
     try:
-        directory.set_password(user.id, body.new)
+        await _run_argon(
+            request,
+            directory.set_password,
+            user.id,
+            body.new,
+            expected_hash=expected_hash,
+            except_session=record.id,
+        )
+    except TimeoutError:
+        return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
+    except CredentialChanged:
+        limiter.failed(user.email, address, datetime.now(UTC))
+        return _sign_in_failed()
     except WeakPassword as error:
         return error_response(422, error.code, _PASSWORD_MESSAGES[error.code])
-    request.app.state.sessions.end_all(user.id, except_session=record.id)
     return Response(status_code=200)
 
 
@@ -236,11 +274,13 @@ def delete_session(request: Request, session_id: str) -> Response:
     return response
 
 
-async def _verify(request: Request, function, *args) -> bool:
+async def _run_argon(request: Request, function, *args, admission=None, **kwargs):
     semaphore: asyncio.Semaphore = request.app.state.sign_in_semaphore
     await asyncio.wait_for(semaphore.acquire(), timeout=5)
     try:
-        return bool(await run_in_threadpool(function, *args))
+        if admission is not None:
+            admission()
+        return await run_in_threadpool(function, *args, **kwargs)
     finally:
         semaphore.release()
 

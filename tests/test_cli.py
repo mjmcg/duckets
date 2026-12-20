@@ -618,7 +618,17 @@ def test_serve_prints_localhost(host, monkeypatch, capsys):
 
     assert main(["serve", "--host", host, "--port", "9123"]) == 0
     assert capsys.readouterr().out == ("Duckets is running at http://localhost:9123\n")
-    assert calls == [(application, {"host": host, "port": 9123, "access_log": False})]
+    assert calls == [
+        (
+            application,
+            {
+                "host": host,
+                "port": 9123,
+                "access_log": False,
+                "proxy_headers": False,
+            },
+        )
+    ]
 
 
 def test_cli_read_quicken_prints_counts_only(cli_env, tmp_path, capsys):
