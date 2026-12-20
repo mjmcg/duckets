@@ -176,3 +176,51 @@ def test_five_wrong_totp_codes_consume_the_ticket(settings, tmp_path, monkeypatc
             json={"ticket": ticket, "code": _code(secret, clock[0])},
         )
     assert consumed.status_code == 401
+
+
+def test_totp_enabled_before_session_transaction_blocks_password_sign_in(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    from duckets.auth.totp import new_secret
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        client.post("/api/auth/sign-out")
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        original_password_start = getattr(
+            app.state.sessions,
+            "start_password",
+            app.state.sessions.start,
+        )
+
+        def enable_totp_then_start(*args, **kwargs):
+            with app.state.directory.transaction() as connection:
+                connection.exec_driver_sql(
+                    """
+                    INSERT INTO totp_credential (user_id, secret, last_step)
+                    VALUES (?, ?, 0)
+                    """,
+                    (user.id, new_secret()),
+                )
+            return original_password_start(*args, **kwargs)
+
+        monkeypatch.setattr(app.state.sessions, "start", enable_totp_then_start)
+        monkeypatch.setattr(
+            app.state.sessions,
+            "start_password",
+            enable_totp_then_start,
+            raising=False,
+        )
+
+        response = client.post(
+            "/api/auth/sign-in",
+            json={"email": user.email, "password": PASSWORD},
+        )
+
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "code_needed"
+        assert app.state.sessions.list(user.id) == []

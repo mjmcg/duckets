@@ -49,7 +49,7 @@ from duckets.auth.passkeys import (
 )
 from duckets.auth.passkeys import credential_id as passkey_credential_id
 from duckets.auth.passwords import WeakPassword, hash_password
-from duckets.auth.sessions import SessionRecord
+from duckets.auth.sessions import SessionRecord, TOTPRequired
 from duckets.auth.setup import start_first_user
 from duckets.auth.totp import new_secret, otpauth_uri
 from duckets.models.access import Need
@@ -272,7 +272,15 @@ async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
         limiter.failed(key, address, datetime.now(UTC))
         return _sign_in_failed()
 
-    if await run_in_threadpool(directory.totp_on, user.id):
+    try:
+        token, _record = await run_in_threadpool(
+            request.app.state.sessions.start_password,
+            user.id,
+            kind="browser",
+            device=_device(request),
+            expected_password_hash=expected_hash,
+        )
+    except TOTPRequired:
         ticket = ceremonies.create_ticket(
             user_id=user.id,
             email=user.email,
@@ -287,15 +295,6 @@ async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
                 "ticket": ticket,
             },
             status_code=401,
-        )
-
-    try:
-        token, _record = await run_in_threadpool(
-            request.app.state.sessions.start,
-            user.id,
-            kind="browser",
-            device=_device(request),
-            expected_password_hash=expected_hash,
         )
     except CredentialChanged:
         limiter.failed(key, address, datetime.now(UTC))
@@ -410,23 +409,18 @@ async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse
             body.passkey,
             passkey,
         )
-        if not await run_in_threadpool(
-            request.app.state.directory.mark_passkey_used,
-            passkey,
-            new_sign_count,
-        ):
-            raise InvalidAuthenticationResponse("passkey changed")
     except (InvalidAuthenticationResponse, SignCountRegression, ValueError):
         limiter.failed(key, address, datetime.now(UTC))
         return _passkey_sign_in_failed()
     try:
         token, _record = await run_in_threadpool(
-            request.app.state.sessions.start,
-            passkey.user_id,
+            request.app.state.sessions.start_passkey,
+            passkey,
+            new_sign_count,
             kind="browser",
             device=_device(request),
         )
-    except ValueError:
+    except (CredentialChanged, ValueError):
         limiter.failed(key, address, datetime.now(UTC))
         return _passkey_sign_in_failed()
     limiter.succeeded(key)
@@ -694,7 +688,7 @@ async def add_passkey(request: Request, body: _NamedPasskeyInput) -> JSONRespons
     current = await run_in_threadpool(_signed_in, request)
     if current is None:
         return _sign_in_required()
-    _token, _record, user = current
+    _token, record, user = current
     challenge = ceremonies.take_challenge(
         body.challenge_id,
         purpose="add-passkey",
@@ -709,7 +703,7 @@ async def add_passkey(request: Request, body: _NamedPasskeyInput) -> JSONRespons
             user_id=user.id,
             name=body.name,
         )
-        await run_in_threadpool(request.app.state.directory.add_passkey, user.id, passkey)
+        await run_in_threadpool(request.app.state.sessions.add_passkey, record, passkey)
     except InvalidPasskeyName:
         return error_response(422, "invalid_passkey_name", "Enter a passkey name.")
     except PasskeyTaken:
@@ -888,6 +882,12 @@ async def accept_invite(
         )
         passkey = None
         password_hash = None
+        if not needs_signup and body.passkey is not None:
+            return error_response(
+                409,
+                "passkey_not_needed",
+                "Sign in to accept this invite; add passkeys from your security page.",
+            )
         if needs_signup and body.password is not None and body.passkey is not None:
             return error_response(422, "invalid", "Choose a password or a passkey.")
         if needs_signup and body.passkey is not None:
@@ -911,17 +911,6 @@ async def accept_invite(
             signed_user_id = created_passkey_user
         elif needs_signup and body.password is not None:
             password_hash = await _run_argon(request, hash_password, body.password)
-        elif not needs_signup and body.passkey is not None:
-            if invite_challenge is None or not _challenge_matches_request(
-                request, invite_challenge
-            ):
-                return _passkey_failed()
-            passkey = verify_registration(
-                invite_challenge,
-                body.passkey,
-                user_id=signed_user_id or "",
-                name="Invite passkey",
-            )
         if token.startswith("admin."):
             user_id, created = await run_in_threadpool(
                 accept_admin_invite,
@@ -941,12 +930,6 @@ async def accept_invite(
                 signed_user_id=signed_user_id,
                 display_name=body.display_name,
                 password_hash=password_hash,
-            )
-        if not needs_signup and passkey is not None:
-            await run_in_threadpool(
-                request.app.state.directory.add_passkey,
-                user_id,
-                passkey,
             )
     except TimeoutError:
         await _discard_invite_user(request, created_passkey_user)
@@ -1024,17 +1007,13 @@ async def invite_passkey_options(request: Request, token: str) -> JSONResponse:
             token,
             signed_user_id,
         )
-        email = _invite_email(request, token)
-        passkeys = (
-            ()
-            if needs_signup
-            else tuple(
-                await run_in_threadpool(
-                    request.app.state.directory.list_passkeys,
-                    signed_user_id,
-                )
+        if not needs_signup:
+            return error_response(
+                409,
+                "passkey_not_needed",
+                "Sign in to accept this invite; add passkeys from your security page.",
             )
-        )
+        email = _invite_email(request, token)
     except InvalidInvite:
         return error_response(404, "invite_invalid", "That invite is no longer valid.")
     except SignInFirst:
@@ -1057,7 +1036,7 @@ async def invite_passkey_options(request: Request, token: str) -> JSONResponse:
             user_id=signed_user_id,
             signed_user_id=signed_user_id,
             subject=token,
-            existing=passkeys,
+            existing=(),
         )
     )
 

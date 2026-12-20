@@ -1491,3 +1491,28 @@ def test_admin_reset_clears_old_passkeys_and_totp(settings, tmp_path):
         assert finished.status_code == 200
         assert app.state.directory.list_passkeys(user_id) == []
         assert app.state.directory.totp_on(user_id) is False
+
+
+def test_existing_invite_account_cannot_enroll_a_passkey(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user(
+            "existing-invite@example.test",
+            "Existing Invite",
+            "Existing-invite-secret-8472!",
+        )
+        invited = admin.post(
+            "/api/admin/invites",
+            json={"email": "existing-invite@example.test", "admin": True},
+        )
+        token = invited.json()["link"].removeprefix("/invite/")
+        target = _signed_client(app, user_id)
+        try:
+            refused = target.post(f"/api/auth/invite/{token}/passkey-options")
+        finally:
+            target.close()
+
+        assert refused.status_code == 409
+        assert app.state.directory.list_passkeys(user_id) == []

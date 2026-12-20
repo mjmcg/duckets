@@ -439,3 +439,105 @@ def test_challenges_and_tickets_share_the_oldest_first_limit(monkeypatch):
 
     assert store.take_challenge(oldest, purpose="sign-in") is None
     assert store.read_ticket(ticket) is not None
+
+
+def test_reset_revocation_before_passkey_session_insert_refused(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = _register(client)
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        passkey_id = authenticator.credential_id
+        client.post("/api/auth/sign-out")
+        original_atomic_start = getattr(
+            app.state.sessions,
+            "start_passkey",
+            app.state.sessions.start,
+        )
+
+        def revoke_then_start(*args, **kwargs):
+            assert app.state.directory.delete_passkey(user.id, passkey_id)
+            return original_atomic_start(*args, **kwargs)
+
+        monkeypatch.setattr(app.state.sessions, "start", revoke_then_start)
+        monkeypatch.setattr(
+            app.state.sessions,
+            "start_passkey",
+            revoke_then_start,
+            raising=False,
+        )
+        options = client.post("/api/auth/passkey/sign-in/options")
+
+        response = client.post(
+            "/api/auth/passkey/sign-in",
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.authenticate(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+        assert app.state.sessions.list(user.id) == []
+
+    assert response.status_code == 401
+
+
+def test_reset_revocation_before_passkey_add_is_refused(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        current_record = app.state.sessions.list(user.id)[0]
+        options = client.post("/api/auth/passkeys/options")
+        authenticator = SoftwareAuthenticator()
+        original_directory_add = app.state.directory.add_passkey
+        original_atomic_add = getattr(app.state.sessions, "add_passkey", None)
+
+        def revoke_then_add_directory(user_id, passkey):
+            app.state.sessions.end(current_record.id)
+            return original_directory_add(user_id, passkey)
+
+        def revoke_then_add_atomic(record, passkey):
+            app.state.sessions.end(current_record.id)
+            assert original_atomic_add is not None
+            return original_atomic_add(record, passkey)
+
+        monkeypatch.setattr(
+            app.state.directory,
+            "add_passkey",
+            revoke_then_add_directory,
+        )
+        if original_atomic_add is not None:
+            monkeypatch.setattr(
+                app.state.sessions,
+                "add_passkey",
+                revoke_then_add_atomic,
+            )
+
+        response = client.post(
+            "/api/auth/passkeys",
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "name": "Revoked session passkey",
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+        assert response.status_code == 401
+        assert app.state.directory.list_passkeys(user.id) == []
