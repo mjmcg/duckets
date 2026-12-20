@@ -330,10 +330,15 @@ def test_threshold_bounds(api_client, api_db, hh):
         response = api_client.put(f"{hh}{HOUSEHOLD_PATH}", json={"concentration_threshold": value})
         assert response.status_code == 200
         assert response.json() == expected | {"concentration_threshold": value}
-    for value in ("0", "1.01", "-0.1", "NaN", "Infinity", "abc", 0.2):
+    for value in ("0", "1.01", "-0.1", "abc", 0.2):
         response = api_client.put(f"{hh}{HOUSEHOLD_PATH}", json={"concentration_threshold": value})
         assert response.status_code == 422
         assert response.json()["error"]["code"] == "invalid"
+    for value in ("NaN", "Infinity", "1e3"):
+        response = api_client.put(f"{hh}{HOUSEHOLD_PATH}", json={"concentration_threshold": value})
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "invalid_number"
+        assert response.json()["error"]["field"] == "concentration_threshold"
     assert api_db.get(Household, 1).concentration_threshold == Decimal(1)
 
 

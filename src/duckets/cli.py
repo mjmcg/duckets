@@ -12,6 +12,7 @@ import warnings
 from pathlib import Path
 
 from pydantic import ValidationError
+from pydantic_settings import SettingsError
 from sqlalchemy import select
 
 from duckets.households.errors import (
@@ -33,6 +34,10 @@ NETWORK_REFUSED = (
     "Duckets only listens on this computer until someone can sign in and HTTPS is set up "
     "(DUCKETS_TLS_CERT and DUCKETS_TLS_KEY, or DUCKETS_TRUSTED_PROXIES)."
 )
+NETWORK_TLS_REFUSED = (
+    "A non-loopback bind needs a Duckets TLS certificate (DUCKETS_TLS_CERT and DUCKETS_TLS_KEY)."
+)
+TLS_FILES_UNREADABLE = "The TLS certificate or key file can't be read."
 DATA_FOLDER_BUSY = "Duckets is already running on this data folder. Stop it, then try again."
 HOUSEHOLD_NEEDED = "Name a household with --household (see: duckets households)."
 NO_HOUSEHOLD = "No such household."
@@ -344,6 +349,13 @@ def _serve_host(host: str) -> str:
     return host
 
 
+def _close_unserved_app(app) -> None:
+    try:
+        app.state.households.close()
+    finally:
+        app.state.directory.close()
+
+
 def _usage_error(parser: argparse.ArgumentParser, message: str) -> None:
     parser.print_usage(sys.stderr)
     parser.exit(2, f"{parser.prog}: error: {message}\n")
@@ -408,7 +420,7 @@ def _serve(args) -> int:
     overrides = {k: v for k, v in (("host", args.host), ("port", args.port)) if v is not None}
     try:
         settings = Settings(**overrides)
-    except ValidationError:
+    except (SettingsError, ValidationError):
         print("The settings are invalid; check the DUCKETS_ variables.", file=sys.stderr)
         return 2
     if not 1 <= settings.port <= 65535:
@@ -430,13 +442,25 @@ def _serve(args) -> int:
         print(f"The data folder can't be used ({error.strerror}).", file=sys.stderr)
         return 2
     network_exposed = not _is_loopback(settings.host) or bool(settings.trusted_proxies)
-    protected = settings.tls_cert is not None or bool(settings.trusted_proxies)
-    if network_exposed and not (app.state.directory.has_users() and protected):
+    if network_exposed:
         try:
-            app.state.households.close()
-        finally:
-            app.state.directory.close()
-        print(NETWORK_REFUSED, file=sys.stderr)
+            password_ready = app.state.directory.has_password_users()
+        except Exception:
+            _close_unserved_app(app)
+            raise
+        if not password_ready:
+            _close_unserved_app(app)
+            print(NETWORK_REFUSED, file=sys.stderr)
+            return 2
+    if not _is_loopback(settings.host) and settings.tls_cert is None:
+        _close_unserved_app(app)
+        print(NETWORK_TLS_REFUSED, file=sys.stderr)
+        return 2
+    if settings.tls_cert is not None and (
+        not settings.tls_cert.is_file() or not settings.tls_key.is_file()
+    ):
+        _close_unserved_app(app)
+        print(TLS_FILES_UNREADABLE, file=sys.stderr)
         return 2
 
     scheme = "https" if settings.tls_cert is not None else "http"

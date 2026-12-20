@@ -8,7 +8,7 @@ from typing import Annotated
 from pydantic import BeforeValidator
 from pydantic_core import PydanticCustomError
 
-_NUMBER_TEXT = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_NUMBER_TEXT = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 
 
 def _invalid_number() -> PydanticCustomError:
@@ -22,18 +22,16 @@ def _decimal_text(value: object) -> Decimal:
         raise _invalid_number()
     if _NUMBER_TEXT.fullmatch(value) is None:
         try:
-            parsed = Decimal(value)
+            Decimal(value)
         except InvalidOperation as error:
             raise ValueError("A decimal string is required.") from error
-        if not parsed.is_finite():
-            raise ValueError("A decimal must be finite.")
         raise _invalid_number()
     try:
         decimal = Decimal(value)
     except InvalidOperation as error:
         raise ValueError("A decimal string is required.") from error
     if not decimal.is_finite():
-        raise ValueError("A decimal must be finite.")
+        raise _invalid_number()
     if not -30 <= decimal.adjusted() <= 30:
         raise _invalid_number()
     digits = decimal.as_tuple().digits

@@ -38,7 +38,11 @@ def app(settings, web_dist):
 
 @pytest.fixture
 def client(app):
-    test_client = TestClient(app, base_url=LOCAL_URL, client=LOOPBACK_CLIENT)
+    test_client = TestClient(
+        app,
+        base_url="https://localhost",
+        client=LOOPBACK_CLIENT,
+    )
     yield test_client
     test_client.close()
 
@@ -182,7 +186,11 @@ def test_request_dependencies_use_settings_and_close_session(settings, web_dist,
             raise ValueError("Synthetic request failed.")
         return {"day": deps.today(session).isoformat()}
 
-    test_client = TestClient(app, base_url=LOCAL_URL, client=LOOPBACK_CLIENT)
+    test_client = TestClient(
+        app,
+        base_url="https://localhost",
+        client=LOOPBACK_CLIENT,
+    )
     try:
         response = test_client.get(f"/api/households/{household_id}/test/dependencies")
         if fail:
@@ -252,7 +260,23 @@ def test_localhost_name_from_a_remote_address_refused(settings, web_dist):
     assert response.json()["error"]["code"] == "unknown_host"
 
 
-def test_configured_host_allowed(settings, web_dist):
+def test_bound_loopback_host_accepted(settings, web_dist):
+    settings = settings.model_copy(update={"host": "127.0.0.2"})
+    app = create_app(settings, web_dist=web_dist)
+    test_client = TestClient(
+        app,
+        base_url="http://127.0.0.2:8423",
+        client=LOOPBACK_CLIENT,
+    )
+    try:
+        response = test_client.get("/api/health")
+    finally:
+        test_client.close()
+        app.state.households.close()
+    assert response.status_code == 200
+
+
+def test_settings_host_is_not_an_approved_name(settings, web_dist):
     settings = settings.model_copy(update={"host": "0.0.0.0"})
     app = create_app(settings, web_dist=web_dist)
     test_client = TestClient(
@@ -283,6 +307,25 @@ def test_approved_host_accepted(settings, web_dist):
     assert response.status_code == 200
 
 
+def test_configured_ipv6_host_accepts_equivalent_spelling(settings, web_dist):
+    settings = settings.model_copy(update={"hosts": ["2001:db8::1"]})
+    app = create_app(settings, web_dist=web_dist)
+    test_client = TestClient(
+        app,
+        base_url="https://example.test",
+        client=("203.0.113.9", 50000),
+    )
+    try:
+        response = test_client.get(
+            "/api/health",
+            headers={"Host": "[2001:0db8:0:0:0:0:0:1]:8423"},
+        )
+    finally:
+        test_client.close()
+        app.state.households.close()
+    assert response.status_code == 200
+
+
 def test_network_settings_are_normalized(settings):
     configured = Settings(
         data_dir=settings.data_dir,
@@ -300,24 +343,27 @@ def test_network_settings_are_normalized(settings):
 
 @pytest.mark.parametrize("host", ["https://duckets.example", "duckets.example:8423", "bad host"])
 def test_approved_host_setting_rejects_scheme_port_and_spaces(settings, host):
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as error:
         Settings(data_dir=settings.data_dir, denylist=settings.denylist, hosts=[host])
+    assert error.value.errors()[0]["type"] == "value_error"
 
 
 @pytest.mark.parametrize("field", ["tls_cert", "tls_key"])
 def test_tls_files_must_be_configured_together(settings, field):
     values = {field: Path(f"/tmp/{field}.pem")}
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as error:
         Settings(data_dir=settings.data_dir, denylist=settings.denylist, **values)
+    assert error.value.errors()[0]["type"] == "value_error"
 
 
 def test_trusted_proxy_must_be_an_exact_address(settings):
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as error:
         Settings(
             data_dir=settings.data_dir,
             denylist=settings.denylist,
             trusted_proxies=["127.0.0.0/8"],
         )
+    assert error.value.errors()[0]["type"] == "value_error"
 
 
 @pytest.mark.parametrize("method", MUTATING_METHODS)
@@ -415,7 +461,8 @@ def test_validation_error_shape(app, client):
     }
 
 
-def test_number_error_names_field_not_value(app, client):
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "1e31", "1e-1000000000"])
+def test_number_error_names_field_not_value(app, client, value):
     class NumberInput(BaseModel):
         amount: DecimalText
 
@@ -423,7 +470,6 @@ def test_number_error_names_field_not_value(app, client):
         return {"amount": str(body.amount)}
 
     app.add_api_route("/api/test/number", number, methods=["POST"])
-    value = "987654321e31"
     response = client.post(
         "/api/test/number",
         json={"amount": value},
@@ -453,6 +499,23 @@ def test_security_headers_on_api_and_static(built_client, path):
     assert response.headers["strict-transport-security"] == "max-age=31536000"
 
 
+def test_http_response_omits_hsts(client, app):
+    response = client.get("/api/health")
+    assert response.status_code == 200
+    assert response.headers["strict-transport-security"] == "max-age=31536000"
+
+    test_client = TestClient(
+        app,
+        base_url="http://127.0.0.1:8423",
+        client=LOOPBACK_CLIENT,
+    )
+    try:
+        response = test_client.get("/api/health")
+    finally:
+        test_client.close()
+    assert "strict-transport-security" not in response.headers
+
+
 def test_no_cors_headers(built_client):
     def cors_response():
         return JSONResponse(
@@ -470,7 +533,7 @@ def test_no_cors_headers(built_client):
     assert not {name for name in response.headers if name.lower().startswith("access-control-")}
 
 
-def test_unexpected_error_has_fixed_body_and_security_headers(app):
+def test_unexpected_error_has_fixed_body_and_security_headers(app, caplog):
     def fail():
         raise RuntimeError("Synthetic private response detail")
 
@@ -481,14 +544,17 @@ def test_unexpected_error_has_fixed_body_and_security_headers(app):
         client=LOOPBACK_CLIENT,
         raise_server_exceptions=False,
     )
-    try:
-        response = test_client.get("/api/test/fail")
-    finally:
-        test_client.close()
+    with caplog.at_level("ERROR", logger="duckets"):
+        try:
+            response = test_client.get("/api/test/fail")
+        finally:
+            test_client.close()
     assert response.status_code == 500
     assert response.text == "Internal Server Error"
     assert response.headers["x-content-type-options"] == "nosniff"
     assert "Synthetic private response detail" not in response.text
+    assert "Unexpected error: RuntimeError" in caplog.text
+    assert "Synthetic private response detail" not in caplog.text
 
 
 def test_http_exception_shape_and_headers(app, client):

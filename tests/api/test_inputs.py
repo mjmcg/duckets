@@ -16,6 +16,24 @@ def test_decimal_text_refuses_non_finite_and_non_text():
             adapter.validate_python(value)
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (".5", Decimal("0.5")),
+        ("1.", Decimal("1")),
+    ],
+)
+def test_short_decimal_forms_are_accepted(value, expected):
+    assert TypeAdapter(DecimalText).validate_python(value) == expected
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e3", "1E+3", "1e0"])
+def test_decimal_text_reports_invalid_number_for_nonfinite_and_exponent(value):
+    with pytest.raises(ValidationError) as error:
+        TypeAdapter(DecimalText).validate_python(value)
+    assert error.value.errors()[0]["type"] == "invalid_number"
+
+
 @pytest.mark.parametrize("value", ["1e-1000000000", "1e31"])
 def test_huge_exponent_refused(value):
     with pytest.raises(ValidationError, match="valid number"):

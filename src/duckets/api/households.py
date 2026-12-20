@@ -7,7 +7,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import SQLAlchemyError
 
-from duckets.api.access import HouseholdLocked, household_read_authority, needs, requires_confirm
+from duckets.api.access import (
+    DirectoryUnavailable,
+    HouseholdLocked,
+    household_read_authority,
+    needs,
+    requires_confirm,
+)
 from duckets.api.encode import respond
 from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
 from duckets.models.access import Need
@@ -28,12 +34,6 @@ class _CreateHousehold(_Input):
 
 @router.get("/households", dependencies=[needs(Need.SIGNED_IN)])
 def list_households(request: Request) -> JSONResponse:
-    try:
-        request.app.state.directory.household_ids(request.state.auth_user.id)
-    except Exception as error:
-        logger.warning("Could not read the user directory: %s", type(error).__name__)
-        raise HouseholdUnavailable("The user directory can't be read.") from error
-
     households = []
     for household in request.app.state.households.households():
         try:
@@ -47,17 +47,9 @@ def list_households(request: Request) -> JSONResponse:
             households.append(household)
         except UnknownHousehold:
             continue
-        except Exception as error:
-            try:
-                request.app.state.directory.household_ids(request.state.auth_user.id)
-            except Exception as directory_error:
-                logger.warning(
-                    "Could not read the user directory: %s",
-                    type(directory_error).__name__,
-                )
-                raise HouseholdUnavailable("The user directory can't be read.") from directory_error
-            if not isinstance(error, (HouseholdUnavailable, OSError, SQLAlchemyError)):
-                raise
+        except DirectoryUnavailable:
+            raise
+        except (HouseholdUnavailable, OSError, SQLAlchemyError) as error:
             logger.warning("Skipped unreadable household while listing: %s", type(error).__name__)
             continue
         else:

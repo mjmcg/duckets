@@ -25,6 +25,29 @@ def get_household(request: Request, household_id: str) -> OpenHousehold:
     return request.app.state.households.open(household_id)
 
 
+def _acquire_write_admission(request: Request, household: OpenHousehold):
+    state = request.app.state
+    with state.write_admission_lock:
+        admission = state.write_admissions.setdefault(
+            household.id,
+            threading.BoundedSemaphore(MAX_WAITING_WRITES),
+        )
+    if not admission.acquire(blocking=False):
+        raise HouseholdBusy("Household is busy.")
+    return admission
+
+
+def admit_write(
+    request: Request,
+    household: Annotated[OpenHousehold, Depends(get_household)],
+) -> Iterator[None]:
+    admission = _acquire_write_admission(request, household)
+    try:
+        yield
+    finally:
+        admission.release()
+
+
 def get_session(
     request: Request,
     household: Annotated[OpenHousehold, Depends(get_household)],
@@ -34,14 +57,7 @@ def get_session(
             yield session
         return
 
-    state = request.app.state
-    with state.write_admission_lock:
-        admission = state.write_admissions.setdefault(
-            household.id,
-            threading.BoundedSemaphore(MAX_WAITING_WRITES),
-        )
-    if not admission.acquire(blocking=False):
-        raise HouseholdBusy("Household is busy.")
+    admission = _acquire_write_admission(request, household)
 
     admitted = False
     try:

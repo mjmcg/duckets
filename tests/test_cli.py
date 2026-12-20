@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import func, select
 
+from duckets.auth.directory import UserDirectory
 from duckets.cli import main, mask_numbers
 from duckets.households.errors import HouseholdBusy
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
@@ -599,19 +600,57 @@ def test_cli_refuses_abbreviated_new_options(cli_env, capsys):
 
 
 @pytest.mark.parametrize(
-    ("host", "has_users", "trusted_proxies", "tls"),
+    ("host", "password_ready", "trusted_proxies", "tls", "message"),
     [
-        ("0.0.0.0", False, None, False),
-        ("0.0.0.0", True, None, False),
-        ("127.0.0.1", False, '["127.0.0.2"]', False),
-        ("0.0.0.0", False, None, True),
+        (
+            "0.0.0.0",
+            False,
+            None,
+            False,
+            "Duckets only listens on this computer until someone can sign in and HTTPS is set up "
+            "(DUCKETS_TLS_CERT and DUCKETS_TLS_KEY, or DUCKETS_TRUSTED_PROXIES).",
+        ),
+        (
+            "0.0.0.0",
+            True,
+            None,
+            False,
+            "A non-loopback bind needs a Duckets TLS certificate (DUCKETS_TLS_CERT and "
+            "DUCKETS_TLS_KEY).",
+        ),
+        (
+            "127.0.0.1",
+            False,
+            '["127.0.0.2"]',
+            False,
+            "Duckets only listens on this computer until someone can sign in and HTTPS is set up "
+            "(DUCKETS_TLS_CERT and DUCKETS_TLS_KEY, or DUCKETS_TRUSTED_PROXIES).",
+        ),
+        (
+            "0.0.0.0",
+            False,
+            None,
+            True,
+            "Duckets only listens on this computer until someone can sign in and HTTPS is set up "
+            "(DUCKETS_TLS_CERT and DUCKETS_TLS_KEY, or DUCKETS_TRUSTED_PROXIES).",
+        ),
+        (
+            "0.0.0.0",
+            True,
+            '["127.0.0.2"]',
+            False,
+            "A non-loopback bind needs a Duckets TLS certificate (DUCKETS_TLS_CERT and "
+            "DUCKETS_TLS_KEY).",
+        ),
     ],
 )
 def test_serve_refuses_network_without_users_or_tls(
     host,
-    has_users,
+    password_ready,
     trusted_proxies,
     tls,
+    message,
+    tmp_path,
     monkeypatch,
     capsys,
 ):
@@ -621,7 +660,8 @@ def test_serve_refuses_network_without_users_or_tls(
 
     closed = []
     directory = SimpleNamespace(
-        has_users=lambda: has_users,
+        has_users=lambda: True,
+        has_password_users=lambda: password_ready,
         close=lambda: closed.append("directory"),
     )
     households = SimpleNamespace(close=lambda: closed.append("households"))
@@ -634,14 +674,15 @@ def test_serve_refuses_network_without_users_or_tls(
     if trusted_proxies is not None:
         monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", trusted_proxies)
     if tls:
-        monkeypatch.setenv("DUCKETS_TLS_CERT", "/tmp/duckets-cert.pem")
-        monkeypatch.setenv("DUCKETS_TLS_KEY", "/tmp/duckets-key.pem")
+        cert = tmp_path / "cert.pem"
+        key = tmp_path / "key.pem"
+        cert.write_text("synthetic", encoding="utf-8")
+        key.write_text("synthetic", encoding="utf-8")
+        monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+        monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
 
     assert main(["serve", "--host", host]) == 2
-    assert capsys.readouterr().err == (
-        "Duckets only listens on this computer until someone can sign in and HTTPS is set up "
-        "(DUCKETS_TLS_CERT and DUCKETS_TLS_KEY, or DUCKETS_TRUSTED_PROXIES).\n"
-    )
+    assert capsys.readouterr().err == f"{message}\n"
     assert set(closed) == {"directory", "households"}
     assert calls == []
 
@@ -704,14 +745,18 @@ def test_serve_prints_the_bound_loopback_address(monkeypatch, capsys):
     assert calls[0][1]["host"] == "127.0.0.2"
 
 
-def test_serve_network_with_tls_uses_tls13(monkeypatch, capsys):
+def test_serve_network_with_tls_uses_tls13(tmp_path, monkeypatch, capsys):
     import uvicorn
 
     from duckets import app as app_module
 
-    monkeypatch.setenv("DUCKETS_TLS_CERT", "/tmp/duckets-cert.pem")
-    monkeypatch.setenv("DUCKETS_TLS_KEY", "/tmp/duckets-key.pem")
-    directory = SimpleNamespace(has_users=lambda: True)
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    cert.write_text("synthetic", encoding="utf-8")
+    key.write_text("synthetic", encoding="utf-8")
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+    directory = SimpleNamespace(has_users=lambda: True, has_password_users=lambda: True)
     application = SimpleNamespace(
         state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
     )
@@ -721,8 +766,8 @@ def test_serve_network_with_tls_uses_tls13(monkeypatch, capsys):
 
     assert main(["serve", "--host", "0.0.0.0", "--port", "9123"]) == 0
     options = calls[0][1]
-    assert options["ssl_certfile"] == Path("/tmp/duckets-cert.pem")
-    assert options["ssl_keyfile"] == Path("/tmp/duckets-key.pem")
+    assert options["ssl_certfile"] == cert
+    assert options["ssl_keyfile"] == key
     context = options["ssl_context_factory"](
         SimpleNamespace(),
         lambda: ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
@@ -737,7 +782,7 @@ def test_serve_trusted_proxy_passes_exact_forwarders(monkeypatch, capsys):
     from duckets import app as app_module
 
     monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
-    directory = SimpleNamespace(has_users=lambda: True)
+    directory = SimpleNamespace(has_users=lambda: True, has_password_users=lambda: True)
     application = SimpleNamespace(
         state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
     )
@@ -759,6 +804,121 @@ def test_serve_trusted_proxy_passes_exact_forwarders(monkeypatch, capsys):
         )
     ]
     capsys.readouterr()
+
+
+def test_non_loopback_proxy_requires_and_uses_tls(tmp_path, monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    cert.write_text("synthetic", encoding="utf-8")
+    key.write_text("synthetic", encoding="utf-8")
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+    directory = SimpleNamespace(
+        has_users=lambda: True,
+        has_password_users=lambda: True,
+    )
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    assert main(["serve", "--host", "0.0.0.0"]) == 0
+    options = calls[0][1]
+    assert options["proxy_headers"] is True
+    assert options["forwarded_allow_ips"] == ["127.0.0.2"]
+    assert options["ssl_certfile"] == cert
+    assert options["ssl_keyfile"] == key
+    capsys.readouterr()
+
+
+def test_directory_reports_live_password_user(settings):
+    directory = UserDirectory(settings)
+    try:
+        directory.create_user("passwordless@example.test", "Passwordless")
+        assert directory.has_users() is True
+        assert directory.has_password_users() is False
+        directory.create_user(
+            "password@example.test",
+            "Password User",
+            "A-very-uncommon-secret-57391!",
+        )
+        assert directory.has_password_users() is True
+    finally:
+        directory.close()
+
+
+@pytest.mark.parametrize("variable", ["DUCKETS_HOSTS", "DUCKETS_TRUSTED_PROXIES"])
+def test_serve_invalid_network_setting_is_fixed(variable, cli_env, monkeypatch, capsys):
+    monkeypatch.setenv(variable, "not-json")
+    assert main(["serve"]) == 2
+    assert capsys.readouterr().err == ("The settings are invalid; check the DUCKETS_ variables.\n")
+
+
+def test_serve_missing_tls_file_closes_and_refuses(tmp_path, monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    closed = []
+    directory = SimpleNamespace(
+        has_users=lambda: True,
+        has_password_users=lambda: True,
+        close=lambda: closed.append("directory"),
+    )
+    application = SimpleNamespace(
+        state=SimpleNamespace(
+            directory=directory,
+            households=SimpleNamespace(close=lambda: closed.append("households")),
+        )
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+    cert = tmp_path / "missing-cert.pem"
+    key = tmp_path / "missing-key.pem"
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+
+    assert main(["serve", "--host", "0.0.0.0"]) == 2
+    assert capsys.readouterr().err == ("The TLS certificate or key file can't be read.\n")
+    assert set(closed) == {"directory", "households"}
+
+
+def test_serve_closes_before_readiness_error(monkeypatch):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    closed = []
+
+    def fail():
+        raise RuntimeError("synthetic readiness failure")
+
+    directory = SimpleNamespace(
+        has_users=lambda: True,
+        has_password_users=fail,
+        close=lambda: closed.append("directory"),
+    )
+    application = SimpleNamespace(
+        state=SimpleNamespace(
+            directory=directory,
+            households=SimpleNamespace(close=lambda: closed.append("households")),
+        )
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+
+    with pytest.raises(RuntimeError, match="synthetic readiness failure"):
+        main(["serve", "--host", "127.0.0.1"])
+
+    assert set(closed) == {"directory", "households"}
 
 
 def test_cli_read_quicken_prints_counts_only(cli_env, tmp_path, capsys):

@@ -1,15 +1,26 @@
 """Bound request bodies before routing or request dependencies run."""
 
+import logging
 import re
+from datetime import UTC, datetime
 
 from starlette.datastructures import Headers
+from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from duckets.api.errors import error_response
+from duckets.auth.sessions import (
+    _ABSOLUTE_LIFETIME,
+    _IDLE_LIFETIME,
+    _lookup_session,
+    _stamp,
+    _token_hash,
+)
 
 MAX_BODY_BYTES = 1_048_576
 MAX_UPLOAD_BYTES = 10_485_760
 SNAPSHOT_PATH = r"^/api/households/[0-9a-f]{16}/imports/snapshot$"
+logger = logging.getLogger("duckets")
 
 
 class BodyLimitMiddleware:
@@ -23,12 +34,15 @@ class BodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        limit = next(
+        upload_limit = next(
             (limit for pattern, limit in self.uploads if pattern.fullmatch(scope["path"])),
-            self.default,
+            None,
+        )
+        limit = (
+            upload_limit if upload_limit is not None and _has_live_session(scope) else self.default
         )
         lengths = Headers(scope=scope).getlist("content-length")
-        if any(length.isdigit() and int(length) > limit for length in lengths):
+        if any(length.isascii() and length.isdigit() and int(length) > limit for length in lengths):
             await self._too_large(limit, scope, receive, send)
             return
 
@@ -63,5 +77,30 @@ class BodyLimitMiddleware:
             413,
             "body_too_large",
             f"The request body is larger than {mebibytes} MB.",
+            headers={"Connection": "close"},
         )
         await response(scope, _receive, send)
+
+
+def _has_live_session(scope: Scope) -> bool:
+    app = scope.get("app")
+    if app is None:
+        return False
+    token = Request(scope).cookies.get("duckets_session")
+    if token is None:
+        return False
+    now = datetime.now(UTC)
+    try:
+        with app.state.directory.read() as connection:
+            return (
+                _lookup_session(
+                    connection,
+                    _token_hash(token),
+                    absolute_cutoff=_stamp(now - _ABSOLUTE_LIFETIME),
+                    idle_cutoff=_stamp(now - _IDLE_LIFETIME),
+                )
+                is not None
+            )
+    except Exception as error:
+        logger.warning("Session lookup for body limit failed: %s", type(error).__name__)
+        return False

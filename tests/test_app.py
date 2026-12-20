@@ -93,7 +93,11 @@ def test_lifespan_reads_when_configured(settings, tmp_path, monkeypatch):
         set_quicken_path(session, tmp_path / "Absent.quicken")
         session.commit()
 
-    with TestClient(app, client=("127.0.0.1", 50000)):
+    with TestClient(
+        app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+    ):
         assert recorder.prices.wait(5)
 
     assert recorder.calls[:2] == ["read", "prices"]
@@ -368,7 +372,11 @@ def test_lifespan_skips_read_when_not_configured(settings, monkeypatch):
 
     app = create_app(settings)
     _household(app)
-    with TestClient(app, client=("127.0.0.1", 50000)):
+    with TestClient(
+        app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+    ):
         assert recorder.prices.wait(5)
 
     assert "read" not in recorder.calls
@@ -380,7 +388,11 @@ def test_lifespan_refreshes_prices_only_while_open(settings, monkeypatch):
     _install(monkeypatch, closed, open_market=False)
     first_app = create_app(settings)
     _household(first_app, "Closed market household")
-    with TestClient(first_app, client=("127.0.0.1", 50000)):
+    with TestClient(
+        first_app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+    ):
         assert closed.prices.wait(5)
         threading.Event().wait(0.2)
     assert closed.calls.count("prices") == 1
@@ -389,7 +401,11 @@ def test_lifespan_refreshes_prices_only_while_open(settings, monkeypatch):
     _install(monkeypatch, opened, open_market=True)
     second_app = create_app(settings)
     _household(second_app, "Open market household")
-    with TestClient(second_app, client=("127.0.0.1", 50000)):
+    with TestClient(
+        second_app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+    ):
         assert opened.prices.wait(5)
     assert opened.calls.count("prices") >= 3
 
@@ -404,7 +420,11 @@ def test_lifespan_logs_error_class_only(settings, tmp_path, monkeypatch, caplog)
         session.commit()
 
     with caplog.at_level(logging.INFO, logger="duckets"):
-        with TestClient(app, client=("127.0.0.1", 50000)):
+        with TestClient(
+            app,
+            base_url="https://localhost",
+            client=("127.0.0.1", 50000),
+        ):
             assert recorder.prices.wait(5)
 
     assert "Unexpected error: RuntimeError" in caplog.text

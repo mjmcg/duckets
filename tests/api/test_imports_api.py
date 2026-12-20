@@ -1,8 +1,9 @@
 import asyncio
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -214,6 +215,7 @@ def test_snapshot_errors_list_lines(api_client, api_db, demo_ids, hh):
             "code": "invalid_snapshot",
             "message": "The snapshot has problems.",
             "lines": [{"line": 2, "message": "units is not a plain decimal"}],
+            "total": 1,
         }
     }
     assert _count(api_db, ImportRun) == 0
@@ -227,6 +229,24 @@ def test_snapshot_line_messages_mask_numbers(api_client, hh, monkeypatch):
     response = api_client.post(f"{hh}{SNAPSHOT}", content=_snapshot())
     assert response.status_code == 422
     assert response.json()["error"]["lines"] == [{"line": 2, "message": "Problem with Fund …4321"}]
+    assert response.json()["error"]["total"] == 1
+
+
+def test_snapshot_errors_are_capped(api_client, hh, monkeypatch):
+    errors = [SnapshotError(line, f"Problem {line}") for line in range(1, 102)]
+    monkeypatch.setattr(
+        "duckets.api.imports.parse_snapshot",
+        lambda _text: (SnapshotFile(()), errors),
+    )
+
+    response = api_client.post(f"{hh}{SNAPSHOT}", content=_snapshot())
+
+    assert response.status_code == 422
+    payload = response.json()["error"]
+    assert len(payload["lines"]) == 100
+    assert payload["lines"][0] == {"line": 1, "message": "Problem 1"}
+    assert payload["lines"][-1] == {"line": 100, "message": "Problem 100"}
+    assert payload["total"] == 101
 
 
 @pytest.mark.parametrize("commit", ["true", "false"])
@@ -275,6 +295,10 @@ def test_snapshot_too_large(api_app, api_client, hh):
         }
     }
 
+    assert response.headers["connection"] == "close"
+
+
+def test_snapshot_nine_mb_allowed(api_client, hh):
     header = f"{TEMPLATE_HEADER}\n#".encode()
     response = api_client.post(
         f"{hh}{SNAPSHOT}",
@@ -282,6 +306,45 @@ def test_snapshot_too_large(api_app, api_client, hh):
     )
     assert response.status_code == 200
     assert response.json() == {"accounts": [], "added": 0, "changed": 0, "removed": 0}
+
+
+def test_snapshot_unauthenticated_uses_default_limit(anon_client, hh):
+    response = anon_client.post(
+        f"{hh}{SNAPSHOT}",
+        content=b"x" * (1_048_576 + 1),
+    )
+
+    assert response.status_code == 413
+    assert response.json()["error"] == {
+        "code": "body_too_large",
+        "message": "The request body is larger than 1 MB.",
+    }
+    assert response.headers["connection"] == "close"
+
+
+def test_snapshot_early_limit_session_lookup_is_read_only(api_app, api_client, hh):
+    token = api_client.cookies.get("duckets_session")
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    old_last_used = (datetime.now(UTC) - timedelta(minutes=2)).isoformat(timespec="microseconds")
+    with api_app.state.directory.transaction() as connection:
+        connection.exec_driver_sql(
+            "UPDATE session SET last_used_at = ? WHERE token_hash = ?",
+            (old_last_used, token_hash),
+        )
+
+    response = api_client.post(
+        f"{hh}{SNAPSHOT}",
+        content=b"x" * (UPLOAD_LIMIT + 1),
+    )
+    with api_app.state.directory.read() as connection:
+        last_used = connection.exec_driver_sql(
+            "SELECT last_used_at FROM session WHERE token_hash = ?",
+            (token_hash,),
+        ).scalar_one()
+
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "body_too_large"
+    assert last_used == old_last_used
 
 
 def test_snapshot_not_utf8(api_client, hh):

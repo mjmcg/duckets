@@ -8,6 +8,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.exceptions import HTTPException
 
+from duckets.api.access import DirectoryUnavailable
 from duckets.households.errors import (
     HouseholdBusy,
     HouseholdNameTaken,
@@ -73,6 +74,12 @@ def install(app: FastAPI) -> None:
     @app.exception_handler(HouseholdBusy)
     async def household_busy(_request: Request, _error: HouseholdBusy) -> JSONResponse:
         return error_response(503, "household_busy", "The household is busy. Try again.")
+
+    @app.exception_handler(DirectoryUnavailable)
+    async def directory_unavailable(
+        _request: Request, _error: DirectoryUnavailable
+    ) -> JSONResponse:
+        return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
 
     @app.exception_handler(HouseholdNameTaken)
     async def household_name_taken(_request: Request, error: HouseholdNameTaken) -> JSONResponse:

@@ -23,7 +23,10 @@ _SECURITY_HEADERS = (
 
 
 def allowed_hosts(settings: Settings) -> frozenset[str]:
-    return frozenset({"127.0.0.1", "localhost", "::1", *settings.hosts})
+    hosts = {_normalize_host(host) for host in ("127.0.0.1", "localhost", "::1", *settings.hosts)}
+    if _is_loopback(settings.host):
+        hosts.add(_normalize_host(settings.host))
+    return frozenset(hosts)
 
 
 def _is_loopback(value: str) -> bool:
@@ -33,6 +36,13 @@ def _is_loopback(value: str) -> bool:
         return ipaddress.ip_address(value).is_loopback
     except ValueError:
         return False
+
+
+def _normalize_host(value: str) -> str:
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return value.lower()
 
 
 class LocalOnlyMiddleware:
@@ -45,7 +55,7 @@ class LocalOnlyMiddleware:
             headers = Headers(scope=scope)
             hosts = headers.getlist("host")
             match = _HOST.fullmatch(hosts[0]) if len(hosts) == 1 else None
-            host = (match[1] or match[2]).lower() if match is not None else None
+            host = _normalize_host(match[1] or match[2]) if match is not None else None
             client = scope.get("client")
             local_client = client is not None and _is_loopback(client[0])
             if host is None or host not in self.hosts or (_is_loopback(host) and not local_client):

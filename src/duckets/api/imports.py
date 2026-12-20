@@ -54,7 +54,10 @@ def read_quicken(household: OpenedHousehold, settings: AppSettings) -> JSONRespo
     )
 
 
-@router.post("/prices/refresh", dependencies=[needs(Need.WRITE)])
+@router.post(
+    "/prices/refresh",
+    dependencies=[needs(Need.WRITE), Depends(deps.admit_write)],
+)
 def refresh_prices(household: OpenedHousehold, settings: AppSettings) -> JSONResponse:
     result = refresh_prices_now(household, settings, wait=deps.WRITE_WAIT_SECONDS)
     return respond(
@@ -85,8 +88,9 @@ def _snapshot_response(session: Session, body: bytearray, commit: bool) -> JSONR
                     "message": "The snapshot has problems.",
                     "lines": [
                         {"line": error.line, "message": mask_numbers(error.message)}
-                        for error in errors
+                        for error in errors[:100]
                     ],
+                    "total": len(errors),
                 }
             },
             status=422,
