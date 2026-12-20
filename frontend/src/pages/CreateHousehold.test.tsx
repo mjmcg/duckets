@@ -519,6 +519,49 @@ test("a cached-list recovery that starts offline retries after reconnecting", as
   expect(listRequestCount).toBe(3);
 });
 
+test("a cached-list recovery that starts online retries after going offline", async () => {
+  const user = userEvent.setup();
+  const firstRecovery = deferred<Response>();
+  let listRequestCount = 0;
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "POST") throw new TypeError("Network unavailable");
+    if (String(input) === "/api/households") {
+      listRequestCount += 1;
+      if (listRequestCount === 1) {
+        return householdResponse([{ id: "aaaaaaaaaaaaaaaa", name: "Existing" }]);
+      }
+      if (listRequestCount === 2) return firstRecovery.promise;
+      return householdResponse([
+        { id: "aaaaaaaaaaaaaaaa", name: "Existing" },
+        { id: "bbbbbbbbbbbbbbbb", name: "Saved before offline" },
+      ]);
+    }
+    throw new Error(`Unexpected request: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  renderCreate(false, 1);
+  await screen.findByRole("link", { name: "Cancel" });
+
+  await user.type(screen.getByLabelText("Name"), "Saved before offline");
+  await user.click(screen.getByRole("button", { name: "Create" }));
+  await waitFor(() => expect(listRequestCount).toBe(2));
+
+  act(() => onlineManager.setOnline(false));
+  await act(async () => {
+    firstRecovery.resolve(
+      Response.json(
+        { error: { code: "household_unavailable", message: "Unavailable" } },
+        { status: 503 },
+      ),
+    );
+  });
+
+  expect(
+    await screen.findByRole("heading", { name: "/h/bbbbbbbbbbbbbbbb" }, { timeout: 3000 }),
+  ).not.toBeNull();
+  expect(listRequestCount).toBe(3);
+});
+
 test("takes pre-create ids from the cache at submit", async () => {
   const existing = { id: "aaaaaaaaaaaaaaaa", name: "Shared" };
   const refreshed = { id: "bbbbbbbbbbbbbbbb", name: "Shared" };
