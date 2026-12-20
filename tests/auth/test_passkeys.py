@@ -13,7 +13,12 @@ PASSWORD = "A-very-uncommon-secret-57391!"
 
 
 def _client(app, base_url="https://localhost") -> TestClient:
-    return TestClient(app, base_url=base_url, headers=REQUEST_HEADERS)
+    return TestClient(
+        app,
+        base_url=base_url,
+        headers=REQUEST_HEADERS,
+        client=("127.0.0.1", 50000),
+    )
 
 
 def _setup(client: TestClient, code) -> None:
@@ -86,7 +91,7 @@ def test_passkey_sign_in_round_trip(settings, tmp_path):
 
 
 def test_passkey_for_another_host_refused(settings, tmp_path):
-    host_settings = settings.model_copy(update={"host": "passkeys.example.test"})
+    host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
     app = create_app(host_settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         _setup(client, app.state.setup_code)
@@ -115,7 +120,7 @@ def test_passkey_for_another_host_refused(settings, tmp_path):
 
 
 def test_challenge_cannot_move_between_approved_hosts(settings, tmp_path):
-    host_settings = settings.model_copy(update={"host": "passkeys.example.test"})
+    host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
     app = create_app(host_settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         _setup(client, app.state.setup_code)
@@ -271,7 +276,7 @@ def test_prf_support_recorded(settings, tmp_path):
 
 
 def test_trailing_dot_host_refused_for_passkeys(settings, tmp_path):
-    host_settings = settings.model_copy(update={"host": "localhost."})
+    host_settings = settings.model_copy(update={"hosts": ["localhost."]})
     app = create_app(host_settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         response = client.post(
@@ -588,7 +593,7 @@ def test_rs256_passkey_sign_in_round_trip(settings, tmp_path):
 
 
 def test_registration_rp_affinity_is_enforced(settings, tmp_path):
-    host_settings = settings.model_copy(update={"host": "passkeys.example.test"})
+    host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
     app = create_app(host_settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         _setup(client, app.state.setup_code)
@@ -810,7 +815,7 @@ def test_removing_a_passkey_revokes_other_sessions(settings, tmp_path):
 
 
 def test_add_challenge_is_bound_to_its_request_host(settings, tmp_path):
-    host_settings = settings.model_copy(update={"host": "passkeys.example.test"})
+    host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
     app = create_app(host_settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         _setup(client, app.state.setup_code)
@@ -870,7 +875,7 @@ def test_ceremony_purpose_user_and_subject_are_bound(monkeypatch):
 
 
 def test_setup_challenge_is_bound_to_its_request_host(settings, tmp_path):
-    host_settings = settings.model_copy(update={"host": "passkeys.example.test"})
+    host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
     app = create_app(host_settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         options = client.post(
@@ -899,7 +904,7 @@ def test_setup_challenge_is_bound_to_its_request_host(settings, tmp_path):
 
 
 def test_confirm_challenge_is_bound_to_its_request_host(settings, tmp_path):
-    host_settings = settings.model_copy(update={"host": "passkeys.example.test"})
+    host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
     app = create_app(host_settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         _setup(client, app.state.setup_code)

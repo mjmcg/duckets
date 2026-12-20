@@ -19,7 +19,12 @@ PASSWORD = "A-very-uncommon-secret-57391!"
 
 
 def _client(app) -> TestClient:
-    return TestClient(app, base_url="https://localhost", headers=REQUEST_HEADERS)
+    return TestClient(
+        app,
+        base_url="https://localhost",
+        headers=REQUEST_HEADERS,
+        client=("127.0.0.1", 50000),
+    )
 
 
 def _setup(client: TestClient, code) -> None:

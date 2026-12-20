@@ -1673,7 +1673,7 @@ def test_reset_passkey_options_do_not_disclose_email(settings, tmp_path):
 def test_reset_challenge_is_bound_to_its_request_host(settings, tmp_path):
     from tests.auth.software_authenticator import SoftwareAuthenticator
 
-    host_settings = settings.model_copy(update={"host": "passkeys.example.test"})
+    host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
     app = create_app(host_settings, web_dist=tmp_path / "dist")
     with _client(app) as admin:
         assert _setup(admin, app.state.setup_code).status_code == 201
