@@ -1516,3 +1516,185 @@ def test_existing_invite_account_cannot_enroll_a_passkey(settings, tmp_path):
 
         assert refused.status_code == 409
         assert app.state.directory.list_passkeys(user_id) == []
+
+
+def test_rejected_passkey_invite_removes_provisional_identity(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    from duckets.models.access import NotAllowed
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        invited = admin.post(
+            "/api/admin/invites",
+            json={"email": "rejected-passkey@example.test", "admin": True},
+        )
+        token = invited.json()["link"].removeprefix("/invite/")
+        admin.cookies.clear()
+        options = admin.post(f"/api/auth/invite/{token}/passkey-options")
+        authenticator = SoftwareAuthenticator()
+        observed_passkeys = []
+
+        def reject_acceptance(*args, **kwargs):
+            user = app.state.directory.find("rejected-passkey@example.test")
+            assert user is not None
+            observed_passkeys.extend(app.state.directory.list_passkeys(user.id))
+            raise NotAllowed()
+
+        monkeypatch.setattr("duckets.api.auth.accept_admin_invite", reject_acceptance)
+        refused = admin.post(
+            f"/api/auth/invite/{token}",
+            json={
+                "display_name": "Rejected Passkey",
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+        assert refused.status_code == 403
+        assert observed_passkeys == []
+        assert app.state.directory.find("rejected-passkey@example.test") is None
+
+
+def test_passkey_invite_database_failure_removes_provisional_identity(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    from duckets.auth.directory import DatabaseBusy
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        invited = admin.post(
+            "/api/admin/invites",
+            json={"email": "busy-passkey@example.test", "admin": True},
+        )
+        token = invited.json()["link"].removeprefix("/invite/")
+        admin.cookies.clear()
+        options = admin.post(f"/api/auth/invite/{token}/passkey-options")
+        authenticator = SoftwareAuthenticator()
+
+        def busy_acceptance(*args, **kwargs):
+            raise DatabaseBusy()
+
+        monkeypatch.setattr("duckets.api.auth.accept_admin_invite", busy_acceptance)
+        refused = admin.post(
+            f"/api/auth/invite/{token}",
+            json={
+                "display_name": "Busy Passkey",
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+        assert refused.status_code == 503
+        assert refused.json()["error"]["code"] == "busy_try_again"
+        assert app.state.directory.find("busy-passkey@example.test") is None
+
+
+def test_password_removal_revokes_sessions_and_reset_links(settings, tmp_path):
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user(
+            "remove-password@example.test",
+            "Remove Password",
+            "Remove-password-secret-8472!",
+        )
+        first = _signed_client(app, user_id)
+        second = _signed_client(app, user_id)
+        try:
+            options = first.post("/api/auth/passkeys/options")
+            authenticator = SoftwareAuthenticator()
+            assert (
+                first.post(
+                    "/api/auth/passkeys",
+                    json={
+                        "challenge_id": options.json()["challenge_id"],
+                        "name": "Fallback passkey",
+                        "passkey": authenticator.register(
+                            options.json(),
+                            origin="https://localhost",
+                        ),
+                    },
+                ).status_code
+                == 201
+            )
+            reset = admin.post(f"/api/admin/users/{user_id}/reset")
+            token = reset.json()["link"].removeprefix("/reset/")
+
+            removed = first.delete("/api/auth/password")
+
+            assert removed.status_code == 204
+            assert first.get("/api/auth/me").status_code == 200
+            assert second.get("/api/auth/me").status_code == 401
+            assert admin.get(f"/api/auth/reset/{token}").status_code == 404
+        finally:
+            first.close()
+            second.close()
+
+
+def test_reset_duplicate_passkey_is_a_client_error(settings, tmp_path):
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = SoftwareAuthenticator()
+        existing_options = admin.post("/api/auth/passkeys/options")
+        assert (
+            admin.post(
+                "/api/auth/passkeys",
+                json={
+                    "challenge_id": existing_options.json()["challenge_id"],
+                    "name": "Existing credential",
+                    "passkey": authenticator.register(
+                        existing_options.json(),
+                        origin="https://localhost",
+                    ),
+                },
+            ).status_code
+            == 201
+        )
+        user_id = app.state.directory.create_user(
+            "duplicate-reset@example.test",
+            "Duplicate Reset",
+            "Duplicate-reset-secret-8472!",
+        )
+        reset = admin.post(f"/api/admin/users/{user_id}/reset")
+        token = reset.json()["link"].removeprefix("/reset/")
+        reset_options = admin.post(f"/api/auth/reset/{token}/passkey-options")
+
+        refused = admin.post(
+            f"/api/auth/reset/{token}",
+            json={
+                "challenge_id": reset_options.json()["challenge_id"],
+                "passkey": authenticator.register(
+                    reset_options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+        reset_still_valid = admin.get(f"/api/auth/reset/{token}")
+
+    assert refused.status_code == 409
+    assert refused.json()["error"]["code"] == "passkey_taken"
+    assert reset_still_valid.status_code == 200

@@ -26,7 +26,7 @@ def now() -> datetime:
 def verify(
     secret: str,
     code: str,
-    timestamp: datetime,
+    now: datetime,
     last_step: int | None,
 ) -> int | None:
     if not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isdecimal():
@@ -35,7 +35,7 @@ def verify(
         key = base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=True)
     except (binascii.Error, ValueError):
         return None
-    instant = timestamp.astimezone(UTC) if timestamp.tzinfo else timestamp.replace(tzinfo=UTC)
+    instant = now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
     current = int(instant.timestamp()) // _STEP_SECONDS
     for step in range(current - _WINDOW, current + _WINDOW + 1):
         if last_step is not None and step <= last_step:

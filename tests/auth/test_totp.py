@@ -2,12 +2,16 @@ import base64
 import hashlib
 import hmac
 import struct
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
 from duckets.app import create_app
+from duckets.auth.directory import DatabaseBusy
 
 REQUEST_HEADERS = {"X-Duckets-Request": "1"}
 PASSWORD = "A-very-uncommon-secret-57391!"
@@ -224,3 +228,178 @@ def test_totp_enabled_before_session_transaction_blocks_password_sign_in(
         assert response.status_code == 401
         assert response.json()["error"]["code"] == "code_needed"
         assert app.state.sessions.list(user.id) == []
+
+
+def test_code_session_busy_preserves_the_step_and_ticket(settings, tmp_path, monkeypatch):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        started = client.post("/api/auth/totp/start")
+        secret = started.json()["secret"]
+        current = datetime.now(UTC)
+        assert (
+            client.post("/api/auth/totp/finish", json={"code": _code(secret, current)}).status_code
+            == 204
+        )
+        client.post("/api/auth/sign-out")
+        ticket = client.post(
+            "/api/auth/sign-in",
+            json={"email": "admin@example.test", "password": PASSWORD},
+        ).json()["ticket"]
+        original_insert = app.state.sessions._insert_session
+        failed = False
+
+        def busy_once(*args, **kwargs):
+            nonlocal failed
+            if not failed:
+                failed = True
+                raise DatabaseBusy()
+            return original_insert(*args, **kwargs)
+
+        monkeypatch.setattr(app.state.sessions, "_insert_session", busy_once)
+        body = {
+            "ticket": ticket,
+            "code": _code(secret, datetime.now(UTC) + timedelta(seconds=30)),
+        }
+
+        first = client.post("/api/auth/sign-in/code", json=body)
+        second = client.post("/api/auth/sign-in/code", json=body)
+
+    assert first.status_code == 503
+    assert second.status_code == 200
+
+
+def test_ticket_attempt_budget_is_serialized(settings, tmp_path, monkeypatch):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        started = client.post("/api/auth/totp/start")
+        secret = started.json()["secret"]
+        assert (
+            client.post(
+                "/api/auth/totp/finish",
+                json={"code": _code(secret, datetime.now(UTC))},
+            ).status_code
+            == 204
+        )
+        client.post("/api/auth/sign-out")
+        ticket = client.post(
+            "/api/auth/sign-in",
+            json={"email": "admin@example.test", "password": PASSWORD},
+        ).json()["ticket"]
+        evaluated = 0
+        evaluated_lock = threading.Lock()
+        release = threading.Event()
+        five_started = threading.Event()
+
+        def hold_then_refuse(_secret, _code, now, last_step):
+            nonlocal evaluated
+            with evaluated_lock:
+                evaluated += 1
+                if evaluated >= 5:
+                    five_started.set()
+            assert release.wait(5)
+            return None
+
+        monkeypatch.setattr("duckets.auth.directory.verify_totp", hold_then_refuse)
+        monkeypatch.setattr(
+            "duckets.auth.sessions.verify_totp",
+            hold_then_refuse,
+            raising=False,
+        )
+        body = {"ticket": ticket, "code": "000000"}
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            pending = [
+                pool.submit(client.post, "/api/auth/sign-in/code", json=body)
+                for _attempt in range(10)
+            ]
+            assert five_started.wait(5)
+            time.sleep(0.1)
+            release.set()
+            responses = [future.result(timeout=5) for future in pending]
+
+    assert evaluated <= 5
+    assert all(response.status_code == 401 for response in responses)
+
+
+def test_pending_totp_secret_expires_after_ten_minutes(settings, tmp_path, monkeypatch):
+    from duckets.auth import totp
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr(totp, "now", lambda: clock[0])
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        started = client.post("/api/auth/totp/start")
+        secret = started.json()["secret"]
+        clock[0] += timedelta(minutes=10, microseconds=1)
+
+        expired = client.post(
+            "/api/auth/totp/finish",
+            json={"code": _code(secret, clock[0])},
+        )
+        pending = app.state.directory.pending_totp_secret(
+            app.state.directory.find("admin@example.test").id
+        )
+
+    assert expired.status_code == 401
+    assert pending is None
+
+
+def test_changing_totp_revokes_other_sessions(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as first, _client(app) as second:
+        _setup(first, app.state.setup_code)
+        assert first.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        token, _record = app.state.sessions.start(
+            user.id,
+            kind="browser",
+            device="Second browser",
+        )
+        second.cookies.set("duckets_session", token)
+        started = first.post("/api/auth/totp/start")
+        secret = started.json()["secret"]
+
+        finished = first.post(
+            "/api/auth/totp/finish",
+            json={"code": _code(secret, datetime.now(UTC))},
+        )
+
+        assert finished.status_code == 204
+        assert second.get("/api/auth/me").status_code == 401
+        assert first.get("/api/auth/me").status_code == 200
+
+
+def test_removing_totp_revokes_other_sessions(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as first, _client(app) as second:
+        _setup(first, app.state.setup_code)
+        assert first.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        started = first.post("/api/auth/totp/start")
+        secret = started.json()["secret"]
+        assert (
+            first.post(
+                "/api/auth/totp/finish",
+                json={"code": _code(secret, datetime.now(UTC))},
+            ).status_code
+            == 204
+        )
+        token, _record = app.state.sessions.start(
+            user.id,
+            kind="browser",
+            device="Second browser",
+        )
+        second.cookies.set("duckets_session", token)
+
+        removed = first.delete("/api/auth/totp")
+
+        assert removed.status_code == 204
+        assert second.get("/api/auth/me").status_code == 401
+        assert first.get("/api/auth/me").status_code == 200

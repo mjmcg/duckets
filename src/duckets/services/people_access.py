@@ -271,6 +271,7 @@ def accept_admin_invite(
     signed_user_id: str | None,
     display_name: str | None,
     password_hash: str | None,
+    activate_passkey: bool = False,
 ) -> tuple[str, bool]:
     invite = read_admin_invite(directory, token)
     approver = directory.get(invite.created_by)
@@ -322,6 +323,11 @@ def accept_admin_invite(
             )
             if updated.rowcount != 1:
                 raise UnknownUser()
+            if activate_passkey:
+                connection.exec_driver_sql(
+                    "UPDATE passkey SET active = 1 WHERE user_id = ?",
+                    (user_id,),
+                )
 
         _grant_admin_trust(
             registry,
@@ -849,6 +855,7 @@ def accept_household_invite(
     signed_user_id: str | None,
     display_name: str | None,
     password_hash: str | None,
+    activate_passkey: bool = False,
 ) -> tuple[str, bool]:
     invite = read_household_invite(registry, token)
     existing = directory.find(invite.email)
@@ -944,6 +951,8 @@ def accept_household_invite(
                     and invite.viewer_until < household_today(session)
                 ):
                     raise InvalidAccessInput("The Viewer end date can't be in the past.")
+                if activate_passkey:
+                    directory.activate_passkeys(user_id)
 
                 consumed = session.execute(
                     text(

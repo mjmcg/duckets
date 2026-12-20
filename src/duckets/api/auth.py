@@ -12,10 +12,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
-from webauthn.helpers.exceptions import (
-    InvalidAuthenticationResponse,
-    InvalidRegistrationResponse,
-)
+from webauthn.helpers.exceptions import InvalidAuthenticationResponse, WebAuthnException
 
 from duckets.api.access import needs, requires_confirm, signed_in
 from duckets.api.encode import respond
@@ -36,7 +33,7 @@ from duckets.auth.directory import (
     User,
     email_key,
 )
-from duckets.auth.limits import TooManyAttempts
+from duckets.auth.limits import TooManyAttempts, passkey_options_limiter
 from duckets.auth.passkeys import (
     PasskeysNeedAName,
     SignCountRegression,
@@ -186,7 +183,7 @@ async def setup(request: Request, body: _Setup) -> JSONResponse:
                 user_id="",
                 name="Setup passkey",
             )
-        except InvalidRegistrationResponse:
+        except WebAuthnException:
             return _passkey_failed()
 
     try:
@@ -318,33 +315,43 @@ async def sign_in_code(request: Request, body: _SignInCode) -> JSONResponse:
         limiter.check(key, address, arrival)
     except TooManyAttempts as error:
         return _limited(error)
-    if not await run_in_threadpool(
-        request.app.state.directory.consume_totp,
-        ticket.user_id,
-        body.code,
-        totp.now(),
-    ):
-        limiter.failed(key, address, datetime.now(UTC))
-        ceremonies.failed_ticket(body.ticket)
+    admitted = ceremonies.admit_ticket(body.ticket)
+    if admitted is None:
         return _sign_in_failed()
-    current = ceremonies.consume_ticket(body.ticket)
-    if current is None:
-        return _sign_in_failed()
+    settled = False
     try:
-        token, _record = await run_in_threadpool(
-            request.app.state.sessions.start,
-            current.user_id,
-            kind="browser",
-            device=_device(request),
-            expected_password_hash=current.expected_password_hash,
-        )
-    except (CredentialChanged, ValueError):
-        limiter.failed(key, address, datetime.now(UTC))
-        return _sign_in_failed()
-    limiter.succeeded(key)
-    response = respond({"id": current.user_id})
-    _set_cookie(response, token)
-    return response
+        try:
+            started = await run_in_threadpool(
+                request.app.state.sessions.start_code,
+                admitted,
+                body.code,
+                totp.now(),
+                kind="browser",
+                device=_device(request),
+            )
+        except CredentialChanged:
+            limiter.failed(key, address, datetime.now(UTC))
+            return _sign_in_failed()
+        if started is None:
+            limiter.failed(key, address, datetime.now(UTC))
+            ceremonies.failed_ticket(body.ticket)
+            settled = True
+            return _sign_in_failed()
+        token, record = started
+        consumed = ceremonies.consume_ticket(body.ticket)
+        if consumed is None:
+            await run_in_threadpool(request.app.state.sessions.end, record.id)
+            settled = True
+            limiter.failed(key, address, datetime.now(UTC))
+            return _sign_in_failed()
+        limiter.succeeded(key)
+        settled = True
+        response = respond({"id": consumed.user_id})
+        _set_cookie(response, token)
+        return response
+    finally:
+        if not settled:
+            ceremonies.release_ticket(body.ticket)
 
 
 @router.post("/sign-out", dependencies=[needs(Need.SIGNED_IN)])
@@ -362,7 +369,7 @@ def sign_out(request: Request) -> Response:
 @router.post("/passkey/sign-in/options", dependencies=[needs(Need.PUBLIC)])
 def passkey_sign_in_options(request: Request) -> JSONResponse:
     address = _address(request)
-    limiter = request.app.state.sign_in_limiter
+    limiter = passkey_options_limiter(request.app)
     key = f"passkey:{address}"
     try:
         limiter.check(key, address, datetime.now(UTC))
@@ -409,7 +416,7 @@ async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse
             body.passkey,
             passkey,
         )
-    except (InvalidAuthenticationResponse, SignCountRegression, ValueError):
+    except (WebAuthnException, SignCountRegression):
         limiter.failed(key, address, datetime.now(UTC))
         return _passkey_sign_in_failed()
     try:
@@ -517,9 +524,13 @@ async def delete_password(request: Request) -> Response:
     current = await run_in_threadpool(_signed_in, request)
     if current is None:
         return _sign_in_required()
-    _token, _record, user = current
+    _token, record, user = current
     try:
-        await run_in_threadpool(request.app.state.directory.disable_password, user.id)
+        await run_in_threadpool(
+            request.app.state.directory.disable_password,
+            user.id,
+            except_session=record.id,
+        )
     except LastSignIn:
         return error_response(
             409,
@@ -618,7 +629,7 @@ async def confirm(request: Request, body: _Confirm) -> Response:
                 new_sign_count,
             ):
                 raise InvalidAuthenticationResponse("passkey changed")
-        except (InvalidAuthenticationResponse, SignCountRegression, ValueError):
+        except (WebAuthnException, SignCountRegression):
             limiter.failed(key, address, datetime.now(UTC))
             return _passkey_failed()
     limiter.succeeded(key)
@@ -708,7 +719,7 @@ async def add_passkey(request: Request, body: _NamedPasskeyInput) -> JSONRespons
         return error_response(422, "invalid_passkey_name", "Enter a passkey name.")
     except PasskeyTaken:
         return error_response(409, "passkey_taken", "That passkey is already registered.")
-    except InvalidRegistrationResponse:
+    except WebAuthnException:
         return _passkey_failed()
     return respond(
         {
@@ -754,7 +765,7 @@ async def remove_passkey(request: Request, passkey_id: str) -> Response:
     current = await run_in_threadpool(_signed_in, request)
     if current is None:
         return _sign_in_required()
-    _token, _record, user = current
+    _token, record, user = current
     identifier = _decode_passkey_id(passkey_id)
     if identifier is None:
         return _unknown_passkey()
@@ -763,6 +774,7 @@ async def remove_passkey(request: Request, passkey_id: str) -> Response:
             request.app.state.directory.delete_passkey,
             user.id,
             identifier,
+            except_session=record.id,
         )
     except LastSignIn:
         return error_response(
@@ -786,7 +798,12 @@ async def start_totp(request: Request) -> JSONResponse:
     _token, _record, user = current
     secret = new_secret()
     try:
-        await run_in_threadpool(request.app.state.directory.start_totp, user.id, secret)
+        await run_in_threadpool(
+            request.app.state.directory.start_totp,
+            user.id,
+            secret,
+            totp.now(),
+        )
     except PasswordNeeded:
         return error_response(
             409,
@@ -804,12 +821,13 @@ async def finish_totp(request: Request, body: _TotpCode) -> Response:
     current = await run_in_threadpool(_signed_in, request)
     if current is None:
         return _sign_in_required()
-    _token, _record, user = current
+    _token, record, user = current
     verified = await run_in_threadpool(
         request.app.state.directory.finish_totp,
         user.id,
         body.code,
         totp.now(),
+        except_session=record.id,
     )
     if not verified:
         return error_response(401, "code_failed", "That authenticator code isn't correct.")
@@ -824,8 +842,12 @@ async def delete_totp(request: Request) -> Response:
     current = await run_in_threadpool(_signed_in, request)
     if current is None:
         return _sign_in_required()
-    _token, _record, user = current
-    await run_in_threadpool(request.app.state.directory.delete_totp, user.id)
+    _token, record, user = current
+    await run_in_threadpool(
+        request.app.state.directory.delete_totp,
+        user.id,
+        except_session=record.id,
+    )
     return Response(status_code=204)
 
 
@@ -860,6 +882,7 @@ async def accept_invite(
     body: _InviteAccept,
 ) -> JSONResponse:
     created_passkey_user = None
+    provisional_accepted = False
     try:
         current = await run_in_threadpool(signed_in, request)
         signed_user_id = current[2].id if current is not None else None
@@ -900,6 +923,7 @@ async def accept_invite(
                 body.passkey,
                 user_id="",
                 name="Invite passkey",
+                active=False,
             )
             invite_email = _invite_email(request, token)
             created_passkey_user = await run_in_threadpool(
@@ -920,6 +944,7 @@ async def accept_invite(
                 signed_user_id=signed_user_id,
                 display_name=body.display_name,
                 password_hash=password_hash,
+                activate_passkey=created_passkey_user is not None,
             )
         else:
             user_id, created = await run_in_threadpool(
@@ -930,56 +955,50 @@ async def accept_invite(
                 signed_user_id=signed_user_id,
                 display_name=body.display_name,
                 password_hash=password_hash,
+                activate_passkey=created_passkey_user is not None,
             )
+        provisional_accepted = created_passkey_user is not None
     except TimeoutError:
-        await _discard_invite_user(request, created_passkey_user)
         return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
     except InvalidInvite:
-        await _discard_invite_user(request, created_passkey_user)
         return error_response(404, "invite_invalid", "That invite is no longer valid.")
     except UnknownUser:
-        await _discard_invite_user(request, created_passkey_user)
         return error_response(404, "invite_invalid", "That invite is no longer valid.")
     except EmailTaken:
-        await _discard_invite_user(request, created_passkey_user)
         return error_response(
             409,
             "sign_in_first",
             "Sign in as the invited email before accepting.",
         )
     except SignInFirst:
-        await _discard_invite_user(request, created_passkey_user)
         return error_response(
             409,
             "sign_in_first",
             "Sign in as the invited email before accepting.",
         )
     except AlreadyInHousehold:
-        await _discard_invite_user(request, created_passkey_user)
         return error_response(
             409,
             "already_in_household",
             "That person already belongs to this household.",
         )
     except HouseholdsLocked:
-        await _discard_invite_user(request, created_passkey_user)
         return error_response(
             409,
             "households_locked",
             "Unlock every household before accepting an Admin invite.",
         )
     except InvalidAccessInput as error:
-        await _discard_invite_user(request, created_passkey_user)
         return error_response(422, error.code, error.message)
     except (InvalidEmail, InvalidDisplayName, InvalidPasskeyName):
-        await _discard_invite_user(request, created_passkey_user)
         return error_response(422, "invalid", "The request isn't valid.")
     except WeakPassword as error:
-        await _discard_invite_user(request, created_passkey_user)
         return error_response(422, error.code, _PASSWORD_MESSAGES[error.code])
-    except (InvalidRegistrationResponse, PasskeyTaken):
-        await _discard_invite_user(request, created_passkey_user)
+    except (WebAuthnException, PasskeyTaken):
         return _passkey_failed()
+    finally:
+        if created_passkey_user is not None and not provisional_accepted:
+            await _discard_invite_user(request, created_passkey_user)
     response = respond(
         {"id": user_id},
         status=201 if created or created_passkey_user is not None else 200,
@@ -1135,8 +1154,10 @@ async def finish_reset(request: Request, token: str, body: _ResetPassword) -> JS
         return error_response(404, "reset_invalid", "That reset link is no longer valid.")
     except WeakPassword as error:
         return error_response(422, error.code, _PASSWORD_MESSAGES[error.code])
-    except InvalidRegistrationResponse:
+    except WebAuthnException:
         return _passkey_failed()
+    except PasskeyTaken:
+        return error_response(409, "passkey_taken", "That passkey is already registered.")
     response = respond({"id": user_id})
     _set_cookie(response, session_token)
     return response

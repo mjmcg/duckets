@@ -7,6 +7,7 @@ import threading
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from weakref import WeakKeyDictionary
 
 from duckets.auth.directory import MAX_EMAIL_LENGTH
 
@@ -14,6 +15,8 @@ SIGN_IN_CONCURRENCY = 2
 _WINDOW = timedelta(minutes=15)
 _LOCKOUT = timedelta(minutes=15)
 _OVERSIZED_EMAIL_KEY = "<oversized>"
+_PASSKEY_OPTIONS_LIMITERS: WeakKeyDictionary[object, SignInLimiter] = WeakKeyDictionary()
+_PASSKEY_OPTIONS_LOCK = threading.Lock()
 
 
 class TooManyAttempts(Exception):
@@ -101,3 +104,12 @@ class SignInLimiter:
                 entry.blocked_until = None
             if not entry.failed_at and entry.blocked_until is None:
                 del self._addresses[key]
+
+
+def passkey_options_limiter(app: object) -> SignInLimiter:
+    with _PASSKEY_OPTIONS_LOCK:
+        limiter = _PASSKEY_OPTIONS_LIMITERS.get(app)
+        if limiter is None:
+            limiter = SignInLimiter()
+            _PASSKEY_OPTIONS_LIMITERS[app] = limiter
+        return limiter

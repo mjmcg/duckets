@@ -359,6 +359,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "cbor2" },
+    { name = "cryptography" },
     { name = "httpx2" },
     { name = "pytest" },
     { name = "pyyaml" },
@@ -381,6 +382,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "cbor2", specifier = ">=6.3.0" },
+    { name = "cryptography", specifier = ">=51.0.1" },
     { name = "httpx2", specifier = ">=2.18.1" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pyyaml", specifier = ">=6.0.4" },

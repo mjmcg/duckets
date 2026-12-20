@@ -13,8 +13,17 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import webauthn
-from webauthn.helpers import options_to_json_dict, parse_authentication_credential_json
+from webauthn.helpers import (
+    options_to_json_dict,
+    parse_authentication_credential_json,
+    parse_client_data_json,
+    parse_registration_credential_json,
+)
 from webauthn.helpers.cose import COSEAlgorithmIdentifier
+from webauthn.helpers.exceptions import (
+    InvalidAuthenticationResponse,
+    InvalidRegistrationResponse,
+)
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
     PublicKeyCredentialDescriptor,
@@ -40,6 +49,8 @@ class SignCountRegression(Exception):
 class Passkey:
     id: bytes
     user_id: str
+    rp_id: str
+    user_handle: bytes
     public_key: bytes
     sign_count: int
     prf: bool
@@ -47,6 +58,7 @@ class Passkey:
     name: str
     created_at: datetime
     last_used_at: datetime | None = None
+    active: bool = True
 
 
 @dataclass(frozen=True)
@@ -58,6 +70,7 @@ class Challenge:
     user_id: str | None
     subject: str | None
     expires_at: datetime
+    user_handle: bytes | None = None
 
 
 @dataclass
@@ -67,6 +80,7 @@ class SignInTicket:
     expected_password_hash: str | None
     expires_at: datetime
     failures: int = 0
+    in_flight: int = 0
 
 
 class CeremonyStore:
@@ -86,6 +100,7 @@ class CeremonyStore:
         origin: str,
         user_id: str | None = None,
         subject: str | None = None,
+        user_handle: bytes | None = None,
     ) -> str:
         challenge_id = secrets.token_urlsafe(32)
         entry = Challenge(
@@ -96,6 +111,7 @@ class CeremonyStore:
             user_id=user_id,
             subject=subject,
             expires_at=now() + _LIFETIME,
+            user_handle=user_handle,
         )
         self._put(challenge_id, entry)
         return challenge_id
@@ -140,7 +156,20 @@ class CeremonyStore:
         with self._lock:
             self._purge()
             entry = self._entries.get(ticket_id)
-        return entry if isinstance(entry, SignInTicket) else None
+        return entry if isinstance(entry, SignInTicket) and entry.expires_at > now() else None
+
+    def admit_ticket(self, ticket_id: str) -> SignInTicket | None:
+        with self._lock:
+            self._purge()
+            entry = self._entries.get(ticket_id)
+            if (
+                not isinstance(entry, SignInTicket)
+                or entry.expires_at <= now()
+                or entry.failures + entry.in_flight >= 5
+            ):
+                return None
+            entry.in_flight += 1
+            return entry
 
     def failed_ticket(self, ticket_id: str) -> bool:
         """Count a wrong code and return True when its ticket has been consumed."""
@@ -149,15 +178,26 @@ class CeremonyStore:
             entry = self._entries.get(ticket_id)
             if not isinstance(entry, SignInTicket):
                 return True
+            if entry.in_flight > 0:
+                entry.in_flight -= 1
             entry.failures += 1
             if entry.failures >= 5:
                 del self._entries[ticket_id]
                 return True
             return False
 
+    def release_ticket(self, ticket_id: str) -> None:
+        with self._lock:
+            entry = self._entries.get(ticket_id)
+            if not isinstance(entry, SignInTicket):
+                return
+            if entry.in_flight > 0:
+                entry.in_flight -= 1
+            if entry.expires_at <= now() and entry.in_flight == 0:
+                del self._entries[ticket_id]
+
     def consume_ticket(self, ticket_id: str) -> SignInTicket | None:
         with self._lock:
-            self._purge()
             entry = self._entries.pop(ticket_id, None)
         return entry if isinstance(entry, SignInTicket) else None
 
@@ -171,7 +211,9 @@ class CeremonyStore:
     def _purge(self) -> None:
         current = now()
         for key, entry in list(self._entries.items()):
-            if entry.expires_at <= current:
+            if entry.expires_at <= current and (
+                not isinstance(entry, SignInTicket) or entry.in_flight == 0
+            ):
                 del self._entries[key]
 
 
@@ -245,7 +287,10 @@ def registration_options(
             user_verification=UserVerificationRequirement.REQUIRED,
         ),
         exclude_credentials=[PublicKeyCredentialDescriptor(id=passkey.id) for passkey in existing],
-        supported_pub_key_algs=[COSEAlgorithmIdentifier.ECDSA_SHA_256],
+        supported_pub_key_algs=[
+            COSEAlgorithmIdentifier.ECDSA_SHA_256,
+            COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,
+        ],
     )
     payload = options_to_json_dict(options)
     payload["extensions"] = {"prf": {}}
@@ -256,6 +301,7 @@ def registration_options(
         origin=origin,
         user_id=signed_user_id,
         subject=subject,
+        user_handle=handle,
     )
     return payload
 
@@ -292,7 +338,14 @@ def verify_registration(
     *,
     user_id: str,
     name: str,
+    active: bool = True,
 ) -> Passkey:
+    if challenge.user_handle is None:
+        raise InvalidRegistrationResponse("Registration challenge has no user handle")
+    parsed = parse_registration_credential_json(credential)
+    client_data = parse_client_data_json(parsed.response.client_data_json)
+    if client_data.cross_origin not in {None, False}:
+        raise InvalidRegistrationResponse("Cross-origin registration is not allowed")
     verified = webauthn.verify_registration_response(
         credential=credential,
         expected_challenge=challenge.challenge,
@@ -309,12 +362,15 @@ def verify_registration(
     return Passkey(
         id=verified.credential_id,
         user_id=user_id,
+        rp_id=challenge.rp_id,
+        user_handle=challenge.user_handle,
         public_key=verified.credential_public_key,
         sign_count=verified.sign_count,
         prf=prf,
         prf_salt=secrets.token_bytes(32),
         name=name,
         created_at=now(),
+        active=active,
     )
 
 
@@ -327,6 +383,14 @@ def verify_authentication(
     credential: dict[str, Any],
     passkey: Passkey,
 ) -> int:
+    parsed = parse_authentication_credential_json(credential)
+    if passkey.rp_id != challenge.rp_id:
+        raise InvalidAuthenticationResponse("Passkey belongs to another relying party")
+    if parsed.response.user_handle != passkey.user_handle:
+        raise InvalidAuthenticationResponse("Passkey belongs to another user")
+    client_data = parse_client_data_json(parsed.response.client_data_json)
+    if client_data.cross_origin not in {None, False}:
+        raise InvalidAuthenticationResponse("Cross-origin authentication is not allowed")
     verified = webauthn.verify_authentication_response(
         credential=credential,
         expected_challenge=challenge.challenge,
