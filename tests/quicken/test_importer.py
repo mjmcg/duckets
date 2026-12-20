@@ -1190,6 +1190,41 @@ def test_a_cash_transaction_with_units_but_no_position_counts_only_from_its_date
     assert _holdings(session, _READ_AT.date()) == {None: (Decimal(100), None, None)}
 
 
+def test_future_cash_ignores_a_left_out_position(session, tmp_path):
+    today = _DAY
+    spec = SynthQuicken(
+        accounts=(_ACCOUNT,),
+        securities=(_STOCK,),
+        positions=(_POS,),
+        transactions=(
+            STxn("deposit", "acct", 1, today, 100),
+            STxn(
+                "future",
+                "acct",
+                1,
+                today + timedelta(days=1),
+                25,
+                units=2,
+                position="pos",
+            ),
+        ),
+    )
+    read_at = datetime(today.year, today.month, today.day, 12, tzinfo=UTC)
+
+    _summary(
+        _import(
+            session,
+            tmp_path,
+            spec,
+            read_at=read_at,
+            today=today,
+            edit_sql="UPDATE ZPOSITION SET ZDELETIONCOUNT = 1 WHERE ZGUID = 'pos';",
+        )
+    )
+
+    assert _holdings(session, today) == {None: (Decimal(100), None, None)}
+
+
 @pytest.mark.parametrize("units", (None, 0))
 def test_position_linked_cash_without_units_follows_the_snapshot_day(session, tmp_path, units):
     today = _DAY

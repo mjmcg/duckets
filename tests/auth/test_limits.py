@@ -96,3 +96,25 @@ def test_limiter_forgets_expired_email_entries():
         limiter.check("person@example.test", "192.0.2.4", later)
     except TooManyAttempts as error:
         pytest.fail(f"forgotten entry still delayed by {error.retry_after_s} seconds")
+
+
+def test_oversized_email_keys_share_one_entry():
+    from duckets.auth.limits import SignInLimiter, TooManyAttempts
+
+    now = datetime(2026, 1, 2, 3, 4, tzinfo=UTC)
+    limiter = SignInLimiter()
+    oversized = [f"{index:02d}{'x' * 298}" for index in range(20)]
+    for index, email_key in enumerate(oversized):
+        limiter.failed(email_key, f"192.0.2.{index + 10}", now)
+        if index == 4:
+            with pytest.raises(TooManyAttempts) as delayed:
+                limiter.check("fresh" + "x" * 295, "198.51.100.1", now)
+            assert delayed.value.retry_after_s == 1
+
+    assert len(limiter._emails) == 1
+    assert all(len(key) <= 254 for key in limiter._emails)
+
+    boundary_limiter = SignInLimiter()
+    boundary_key = "x" * 254
+    boundary_limiter.failed(boundary_key, "198.51.100.2", now)
+    assert set(boundary_limiter._emails) == {boundary_key}

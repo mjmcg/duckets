@@ -204,20 +204,27 @@ def test_account_detail_reconciliation_and_imports(session, demo):
     assert [row.file_label for row in detail.import_runs] == ["Demo 3", "Demo 2", "Demo 1"]
 
 
-def test_account_page_says_reconciliation_is_unavailable(session, demo):
+def test_unavailable_note_only_on_reconciled_accounts(session, demo):
     run = latest_engine_run(session)
     assert run is not None
     run.summary = '{"reconcile": "unavailable"}'
+    reconciled = session.get_one(Account, demo.joint_brokerage)
+    reconciled.is_included = True
+    reconciled.tracking_mode = "transactions"
+    excluded = session.get_one(Account, demo.checking)
+    excluded.is_included = False
+    excluded.tracking_mode = "transactions"
+    holdings = session.get_one(Account, demo.alex_401k)
+    holdings.is_included = True
+    holdings.tracking_mode = "holdings"
 
-    detail = account_detail(session, demo.joint_brokerage, DEMO_TODAY)
-
-    assert (
-        Note(
-            "RECONCILIATION_UNAVAILABLE",
-            "Reconciliation is unavailable until the next Quicken read.",
-        )
-        in detail.notes
+    note = Note(
+        "RECONCILIATION_UNAVAILABLE",
+        "Reconciliation is unavailable until the next Quicken read.",
     )
+    assert note in account_detail(session, reconciled.id, DEMO_TODAY).notes
+    assert note not in account_detail(session, excluded.id, DEMO_TODAY).notes
+    assert note not in account_detail(session, holdings.id, DEMO_TODAY).notes
 
 
 def test_account_detail_no_engine_run(session, demo):

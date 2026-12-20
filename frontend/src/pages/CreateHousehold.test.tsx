@@ -402,7 +402,7 @@ test("an uncertain create requires exactly one new matching id", async () => {
   expect(listRequestCount).toBe(2);
 });
 
-test("re-reads the list after an uncertain create with none loaded", async () => {
+test("re-reads the list while offline after an uncertain create with none loaded", async () => {
   const user = userEvent.setup();
   const initialList = deferred<Response>();
   const refresh = deferred<Response>();
@@ -417,6 +417,8 @@ test("re-reads the list after an uncertain create with none loaded", async () =>
   });
   vi.stubGlobal("fetch", fetch);
   renderCreate();
+  await waitFor(() => expect(listRequestCount).toBe(1));
+  act(() => onlineManager.setOnline(false));
 
   await user.type(screen.getByLabelText("Name"), "Created before read");
   const create = screen.getByRole("button", { name: "Create" });

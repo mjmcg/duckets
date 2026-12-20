@@ -106,7 +106,15 @@ export function CreateHousehold() {
         await queryClient.cancelQueries({ queryKey: ["households"] });
         if (listedIds === null) {
           finishWithError("The household couldn't be created. Try again.");
-          void queryClient.invalidateQueries({ queryKey: ["households"] });
+          void queryClient
+            .fetchQuery<HouseholdList>({
+              queryKey: ["households"],
+              queryFn: () => api.get<HouseholdList>("/api/households"),
+              staleTime: 0,
+              networkMode: "always",
+              retry: false,
+            })
+            .catch(() => undefined);
           return;
         }
         const list = await queryClient.fetchQuery<HouseholdList>({

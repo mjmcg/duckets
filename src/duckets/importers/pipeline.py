@@ -159,7 +159,7 @@ def _reconcile_after_rerun(session: Session, engine_run: EngineRun) -> None:
             HoldingSnapshot.origin == "quicken",
         )
     )
-    if latest_quicken_day is None or latest_quicken_day == engine_run.as_of:
+    if latest_quicken_day is None or latest_quicken_day >= engine_run.as_of:
         reconcile(session, engine_run)
         return
 

@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 SIGN_IN_CONCURRENCY = 2
 _WINDOW = timedelta(minutes=15)
 _LOCKOUT = timedelta(minutes=15)
+_OVERSIZED_EMAIL_KEY = "<oversized>"
 
 
 class TooManyAttempts(Exception):
@@ -39,6 +40,8 @@ class SignInLimiter:
         self._lock = threading.Lock()
 
     def check(self, email_key: str, address: str, now: datetime) -> None:
+        if len(email_key) > 254:
+            email_key = _OVERSIZED_EMAIL_KEY
         with self._lock:
             self._purge(now)
             email = self._emails.get(email_key)
@@ -56,6 +59,8 @@ class SignInLimiter:
                 raise TooManyAttempts(max(1, seconds))
 
     def failed(self, email_key: str, address: str, now: datetime) -> None:
+        if len(email_key) > 254:
+            email_key = _OVERSIZED_EMAIL_KEY
         with self._lock:
             self._purge(now)
             email = self._emails.get(email_key)

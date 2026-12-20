@@ -636,13 +636,14 @@ def _snapshots(
                 HoldingSnapshot.date >= day,
             )
         )
+    position_pks = {position.pk for position in data.positions}
     cash: dict[int, Decimal] = defaultdict(lambda: _ZERO)
     for txn in data.transactions:
         if (
             txn.day is not None
             and (
                 txn.day <= day
-                or (txn.position_pk is not None and txn.units is not None and txn.units != 0)
+                or (txn.position_pk in position_pks and txn.units is not None and txn.units != 0)
             )
             and txn.amount is not None
             and txn.ztype not in _NON_CASH_TYPES
