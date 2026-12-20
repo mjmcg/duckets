@@ -1007,7 +1007,7 @@ def change_user(
     role_supplied: bool,
     viewer_until: date | None,
     viewer_until_supplied: bool,
-) -> None:
+) -> bool:
     membership = (
         session.execute(
             text(
@@ -1084,6 +1084,7 @@ def change_user(
             "created_at": _stamp(datetime.now(UTC)),
         },
     )
+    return membership is not None
 
 
 def remove_household_user(

@@ -8,6 +8,7 @@ from sqlalchemy import text
 
 from duckets.auth.directory import LastAdmin, UnknownUser
 from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
+from duckets.services import people_access as people_access_service
 from duckets.services.people_access import (
     accept_admin_invite,
     delete_account,
@@ -196,23 +197,37 @@ def test_admin_invite_revoke_rechecks_expiry_after_writer_wait(
         json={"email": "writer-wait-revoke@example.test", "admin": True},
     )
     invite_id = invited.json()["id"]
+    expiry = datetime(2026, 12, 20, 12, 0, 1, tzinfo=UTC)
+    before_expiry = expiry - timedelta(microseconds=1)
     with api_app.state.directory.transaction() as connection:
         connection.exec_driver_sql(
             "UPDATE admin_invite SET expires_at = ? WHERE id = ?",
             (
-                (datetime.now(UTC) + timedelta(seconds=0.05)).isoformat(timespec="microseconds"),
+                expiry.isoformat(timespec="microseconds"),
                 invite_id,
             ),
         )
     original_transaction = api_app.state.directory.transaction
 
+    class ControlledClock:
+        current = before_expiry
+
+        @classmethod
+        def now(cls, timezone=None):
+            return cls.current.astimezone(timezone)
+
     @contextmanager
-    def wait_after_writer():
+    def cross_expiry_after_writer():
         with original_transaction() as connection:
-            threading.Event().wait(0.15)
+            ControlledClock.current = expiry
             yield connection
 
-    monkeypatch.setattr(api_app.state.directory, "transaction", wait_after_writer)
+    monkeypatch.setattr(people_access_service, "datetime", ControlledClock)
+    monkeypatch.setattr(
+        api_app.state.directory,
+        "transaction",
+        cross_expiry_after_writer,
+    )
 
     revoked = api_client.delete(f"/api/admin/invites/{invite_id}")
 
@@ -686,6 +701,116 @@ def test_scoped_admin_can_demote_themselves(
                 {"user_id": target_id},
             ).first()
             is None
+        )
+
+
+def test_scoped_admin_cannot_self_demote_if_last_install_admin(
+    api_app,
+    admin_user_id,
+    household_id,
+):
+    second_id = api_app.state.households.create(
+        "Install-last self-demotion",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    target_id = api_app.state.directory.create_user(
+        "install-last@example.test",
+        "Install Last",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    for current_id in (household_id, second_id):
+        current = api_app.state.households.open(current_id)
+        with current.factory() as session:
+            session.execute(
+                text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            )
+            session.commit()
+    api_app.state.directory.set_admin(admin_user_id, False)
+    target = _signed_client(api_app, target_id)
+    try:
+        demoted = target.patch(
+            f"/api/admin/users/{target_id}",
+            json={"admin": False},
+        )
+    finally:
+        target.close()
+
+    assert demoted.status_code == 409
+    assert demoted.json()["error"]["code"] == "last_admin"
+    assert api_app.state.directory.get(target_id).is_admin is True
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).first()
+            is None
+        )
+
+
+def test_scoped_admin_cannot_self_demote_if_last_live_household_admin(
+    api_app,
+    admin_user_id,
+    household_id,
+):
+    second_id = api_app.state.households.create(
+        "Household-last self-demotion",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    target_id = api_app.state.directory.create_user(
+        "household-last@example.test",
+        "Household Last",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    second_household = api_app.state.households.open(second_id)
+    with second_household.factory() as session:
+        session.execute(
+            text("DELETE FROM install_admin WHERE user_id = :user_id"),
+            {"user_id": target_id},
+        )
+        session.commit()
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text("DELETE FROM install_admin WHERE user_id = :user_id"),
+            {"user_id": admin_user_id},
+        )
+        session.commit()
+    target = _signed_client(api_app, target_id)
+    try:
+        demoted = target.patch(
+            f"/api/admin/users/{target_id}",
+            json={"admin": False},
+        )
+    finally:
+        target.close()
+
+    assert demoted.status_code == 409
+    assert demoted.json()["error"]["code"] == "last_admin"
+    assert api_app.state.directory.get(target_id).is_admin is True
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).first()
+            is not None
         )
 
 

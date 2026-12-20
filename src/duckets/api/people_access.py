@@ -115,22 +115,29 @@ def change_household_user(
 ) -> JSONResponse:
     link_added = False
     try:
-        change_user(
+        role_supplied = "role" in body.model_fields_set
+        had_membership = change_user(
             session,
             request.state.principal,
             user_id,
             role_value=body.role,
-            role_supplied="role" in body.model_fields_set,
+            role_supplied=role_supplied,
             viewer_until=body.viewer_until,
             viewer_until_supplied="viewer_until" in body.model_fields_set,
         )
         household_id = request.path_params["household_id"]
-        if household_id not in request.app.state.directory.household_ids(user_id):
+        link_needed = (
+            role_supplied and household_id not in request.app.state.directory.household_ids(user_id)
+        )
+        if link_needed and had_membership:
+            session.commit()
+        if link_needed:
             link_added = request.app.state.directory.add_household(
                 user_id,
                 household_id,
             )
-        session.commit()
+        if not link_needed or not had_membership:
+            session.commit()
     except (UnknownPerson, UnknownUser):
         session.rollback()
         return error_response(404, "unknown_user", "No such person.")

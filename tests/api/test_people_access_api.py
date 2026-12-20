@@ -8,8 +8,9 @@ import pytest
 from sqlalchemy import text
 
 from duckets.api import auth as auth_api
+from duckets.api.access import household_read_authority
 from duckets.auth.directory import DatabaseBusy, UnknownUser
-from duckets.households.errors import HouseholdBusy
+from duckets.households.errors import HouseholdBusy, UnknownHousehold
 from duckets.models.access import Principal
 from duckets.services.people_access import remove_household_user, set_admin
 from tests.api.conftest import _signed_client
@@ -1213,6 +1214,7 @@ def test_role_edit_repairs_unlinked_membership(
         session.commit()
     original_factory = household.factory
     link_at_commit = []
+    access_at_commit = []
     failed = False
 
     @contextmanager
@@ -1225,6 +1227,19 @@ def test_role_edit_repairs_unlinked_membership(
                 link_at_commit.append(
                     household_id in api_app.state.directory.household_ids(target_id)
                 )
+                target = api_app.state.directory.get(target_id)
+                assert target is not None
+                try:
+                    household_read_authority(
+                        api_app.state.households,
+                        api_app.state.directory,
+                        household_id,
+                        target,
+                    )
+                except UnknownHousehold:
+                    access_at_commit.append(False)
+                else:
+                    access_at_commit.append(True)
                 if not failed:
                     failed = True
                     raise HouseholdBusy("synthetic linked role edit failure")
@@ -1256,7 +1271,8 @@ def test_role_edit_repairs_unlinked_membership(
     )
 
     assert changed.status_code == 200
-    assert link_at_commit == [True, True]
+    assert link_at_commit == [False, False]
+    assert access_at_commit == [False, False]
     assert api_app.state.directory.household_ids(target_id) == [household_id]
     with household.factory() as session:
         assert (
@@ -1265,6 +1281,99 @@ def test_role_edit_repairs_unlinked_membership(
                 {"user_id": target_id},
             ).scalar_one()
             == "view_only"
+        )
+
+
+def test_empty_role_edit_does_not_repair_unlinked_membership(
+    api_app,
+    api_client,
+    household_id,
+    hh,
+):
+    target_id = api_app.state.directory.create_user("empty-edit@example.test", "Empty Edit")
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": target_id},
+        )
+        session.commit()
+
+    changed = api_client.patch(
+        f"{hh}/access/users/{target_id}",
+        json={},
+    )
+
+    assert changed.status_code == 200
+    assert api_app.state.directory.household_ids(target_id) == []
+    target = api_app.state.directory.get(target_id)
+    assert target is not None
+    with pytest.raises(UnknownHousehold):
+        household_read_authority(
+            api_app.state.households,
+            api_app.state.directory,
+            household_id,
+            target,
+        )
+
+
+def test_failed_role_edit_preserves_existing_link(
+    api_app,
+    api_client,
+    household_id,
+    hh,
+    monkeypatch,
+):
+    target_id = api_app.state.directory.create_user(
+        "preserve-linked-edit@example.test",
+        "Preserve Linked Edit",
+    )
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": target_id},
+        )
+        session.commit()
+    api_app.state.directory.add_household(target_id, household_id)
+    original_factory = household.factory
+
+    @contextmanager
+    def fail_commit():
+        with original_factory() as session:
+
+            def fail():
+                raise HouseholdBusy("synthetic linked role edit failure")
+
+            monkeypatch.setattr(session, "commit", fail)
+            yield session
+
+    monkeypatch.setattr(household, "factory", fail_commit)
+
+    refused = api_client.patch(
+        f"{hh}/access/users/{target_id}",
+        json={"role": "view_only"},
+    )
+
+    assert refused.status_code == 503
+    assert api_app.state.directory.household_ids(target_id) == [household_id]
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).scalar_one()
+            == "member"
         )
 
 
