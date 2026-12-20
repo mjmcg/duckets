@@ -1,16 +1,21 @@
 """Install-wide household list and create routes."""
 
+import logging
+
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy.exc import SQLAlchemyError
 
-from duckets.api.access import needs, requires_confirm
+from duckets.api.access import HouseholdLocked, household_read_authority, needs, requires_confirm
 from duckets.api.encode import respond
+from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
 from duckets.models.access import Need
 from duckets.services.people_access import admin_ids_for_new_household
 from duckets.text import mask_numbers
 
 router = APIRouter()
+logger = logging.getLogger("duckets")
 
 
 class _Input(BaseModel):
@@ -23,11 +28,28 @@ class _CreateHousehold(_Input):
 
 @router.get("/households", dependencies=[needs(Need.SIGNED_IN)])
 def list_households(request: Request) -> JSONResponse:
-    principal = request.state.principal
-    households = request.app.state.households.households()
-    if not principal.is_admin:
-        visible = set(request.app.state.directory.household_ids(principal.user_id))
-        households = [household for household in households if household.id in visible]
+    households = []
+    for household in request.app.state.households.households():
+        try:
+            household_read_authority(
+                request.app.state.households,
+                request.app.state.directory,
+                household.id,
+                request.state.auth_user,
+            )
+        except HouseholdLocked:
+            households.append(household)
+        except UnknownHousehold:
+            continue
+        except (
+            HouseholdUnavailable,
+            OSError,
+            SQLAlchemyError,
+        ) as error:
+            logger.warning("Skipped unreadable household while listing: %s", type(error).__name__)
+            continue
+        else:
+            households.append(household)
     return respond(
         {
             "households": [

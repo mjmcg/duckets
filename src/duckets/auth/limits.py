@@ -8,6 +8,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from duckets.auth.directory import MAX_EMAIL_LENGTH
+
 SIGN_IN_CONCURRENCY = 2
 _WINDOW = timedelta(minutes=15)
 _LOCKOUT = timedelta(minutes=15)
@@ -40,7 +42,7 @@ class SignInLimiter:
         self._lock = threading.Lock()
 
     def check(self, email_key: str, address: str, now: datetime) -> None:
-        if len(email_key) > 254:
+        if len(email_key) > MAX_EMAIL_LENGTH:
             email_key = _OVERSIZED_EMAIL_KEY
         with self._lock:
             self._purge(now)
@@ -59,7 +61,7 @@ class SignInLimiter:
                 raise TooManyAttempts(max(1, seconds))
 
     def failed(self, email_key: str, address: str, now: datetime) -> None:
-        if len(email_key) > 254:
+        if len(email_key) > MAX_EMAIL_LENGTH:
             email_key = _OVERSIZED_EMAIL_KEY
         with self._lock:
             self._purge(now)

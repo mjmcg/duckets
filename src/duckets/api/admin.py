@@ -16,6 +16,7 @@ from duckets.services.people_access import (
     create_admin_invite,
     create_reset,
     delete_account,
+    revoke_admin_invite,
     set_admin,
 )
 
@@ -77,11 +78,22 @@ def invite_admin(request: Request, body: _AdminInvite) -> JSONResponse:
         return error_response(422, error.code, error.message)
     return respond(
         {
+            "id": grant.id,
             "link": f"/invite/{grant.token}",
             "expires_at": grant.expires_at,
         },
         status=201,
     )
+
+
+@router.delete(
+    "/invites/{invite_id}",
+    dependencies=[needs(Need.ADMIN), requires_confirm()],
+)
+def revoke_invite(request: Request, invite_id: str) -> Response:
+    if not revoke_admin_invite(request.app.state.directory, invite_id):
+        return error_response(404, "unknown_invite", "No such invite.")
+    return Response(status_code=204)
 
 
 @router.patch(
@@ -144,7 +156,8 @@ def reset_user(request: Request, user_id: str) -> JSONResponse:
         return error_response(
             409,
             "use_recovery",
-            "Use your recovery key to reset your own sign-in.",
+            "You can't reset your own sign-in here. Change your password, or ask another Duckets "
+            "Admin to reset it.",
         )
     try:
         grant = create_reset(

@@ -1,10 +1,12 @@
 """Household people, roles, invites and session controls."""
 
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from duckets.api.access import needs, requires_confirm
@@ -12,7 +14,7 @@ from duckets.api.deps import get_session
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.api.inputs import DateText
-from duckets.auth.directory import LastAdmin
+from duckets.auth.directory import DatabaseBusy, LastAdmin
 from duckets.models.access import Need, NotAllowed, Principal
 from duckets.services.people_access import (
     AlreadyInHousehold,
@@ -29,6 +31,7 @@ from duckets.services.people_access import (
 
 router = APIRouter(prefix="/access")
 DbSession = Annotated[Session, Depends(get_session)]
+logger = logging.getLogger("duckets")
 
 
 class _Input(BaseModel):
@@ -111,7 +114,7 @@ def change_household_user(
     session: DbSession,
 ) -> JSONResponse:
     try:
-        change_user(
+        membership_added = change_user(
             session,
             request.state.principal,
             user_id,
@@ -126,7 +129,34 @@ def change_household_user(
         return error_response(422, error.code, error.message)
     except NotAllowed:
         return error_response(403, "not_allowed", "You can't do that.")
-    session.commit()
+    link_added = False
+    try:
+        if membership_added:
+            link_added = request.app.state.directory.add_household(
+                user_id,
+                request.path_params["household_id"],
+            )
+        session.commit()
+    except BaseException as error:
+        cleanup_errors = []
+        try:
+            session.rollback()
+        except BaseException as cleanup_error:
+            cleanup_errors.append(cleanup_error)
+        if link_added:
+            try:
+                request.app.state.directory.remove_household(
+                    user_id,
+                    request.path_params["household_id"],
+                )
+            except BaseException as cleanup_error:
+                cleanup_errors.append(cleanup_error)
+        if cleanup_errors:
+            raise BaseExceptionGroup(
+                "role commit failed and transaction cleanup failed",
+                [error, *cleanup_errors],
+            ) from None
+        raise
     return respond({"id": user_id})
 
 
@@ -154,6 +184,13 @@ def remove_user(
     except NotAllowed:
         return error_response(403, "not_allowed", "You can't do that.")
     session.commit()
+    try:
+        request.app.state.directory.remove_household(
+            user_id,
+            request.path_params["household_id"],
+        )
+    except (DatabaseBusy, OSError, SQLAlchemyError) as error:
+        logger.warning("Skipped directory-link cleanup: %s", type(error).__name__)
     return Response(status_code=204)
 
 

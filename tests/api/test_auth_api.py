@@ -225,6 +225,30 @@ def test_confirm_failures_accumulate_without_blocking_another_user(settings, tmp
             target.close()
 
 
+def test_confirm_write_runs_off_the_event_loop(settings, tmp_path, monkeypatch):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        assert _setup(client, app.state.setup_code).status_code == 201
+        original_confirm = app.state.sessions.confirm
+        on_event_loop = []
+
+        def observe_confirm(*args, **kwargs):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                on_event_loop.append(False)
+            else:
+                on_event_loop.append(True)
+            return original_confirm(*args, **kwargs)
+
+        monkeypatch.setattr(app.state.sessions, "confirm", observe_confirm)
+
+        confirmed = client.post("/api/auth/confirm", json={"password": PASSWORD})
+
+        assert confirmed.status_code == 204
+        assert on_event_loop == [False]
+
+
 def test_reset_token_hashed_and_single_use(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as admin:
@@ -313,6 +337,49 @@ def test_reset_needs_trust_in_every_target_household(settings, tmp_path):
                 )
         finally:
             untrusted.close()
+
+
+def test_invalid_reset_precedes_password_hashing(settings, tmp_path, monkeypatch):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        calls = []
+
+        def hash_password(password):
+            calls.append(password)
+            return "synthetic-hash"
+
+        monkeypatch.setattr("duckets.api.auth.hash_password", hash_password)
+
+        response = admin.post(
+            "/api/auth/reset/not-a-valid-reset-token",
+            json={"password": "Strong-invalid-reset-secret-8472!"},
+        )
+
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "reset_invalid"
+        assert calls == []
+
+
+def test_password_change_invalidates_unused_reset_links(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user("change-reset@example.test", "Change Reset")
+        app.state.directory.set_password(user_id, "Original-change-secret-8472!")
+        reset = admin.post(f"/api/admin/users/{user_id}/reset")
+        assert reset.status_code == 201
+        token = reset.json()["link"].removeprefix("/reset/")
+
+        app.state.directory.set_password(user_id, "Changed-password-secret-9473!")
+
+        response = admin.post(
+            f"/api/auth/reset/{token}",
+            json={"password": "Reset-after-change-secret-0474!"},
+        )
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "reset_invalid"
 
 
 def test_reset_admin_target_checks_every_registered_household(settings, tmp_path):

@@ -8,6 +8,7 @@ from pathlib import Path
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, VerifyMismatchError
 
+MAX_PASSWORD_LENGTH = 1024
 _COMMON_PASSWORDS = Path(__file__).resolve().parent / "data" / "common-passwords.txt"
 _DUMMY_HASH = (
     "$argon2id$v=19$m=65536,t=3,p=4$"
@@ -39,7 +40,7 @@ def check_new_password(password: str) -> None:
     length = len(password)
     if length < 12:
         raise WeakPassword("too_short")
-    if length > 1024:
+    if length > MAX_PASSWORD_LENGTH:
         raise WeakPassword("too_long")
     if password.casefold() in _common_passwords():
         raise WeakPassword("too_common")
@@ -51,7 +52,7 @@ def hash_password(password: str) -> str:
 
 
 def verify_password_hash(stored: str | None, password: str) -> bool:
-    valid = len(password) <= 1024
+    valid = len(password) <= MAX_PASSWORD_LENGTH
     if valid:
         try:
             password.encode("utf-8")

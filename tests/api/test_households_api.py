@@ -11,7 +11,7 @@ from typing import Annotated
 
 import pytest
 from fastapi import Depends
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from duckets import app as app_module
@@ -40,12 +40,14 @@ from duckets.models import (
 from duckets.prices.provider import Quote
 from duckets.prices.registry import ProviderRegistry
 from duckets.prices.service import PriceRefresh
+from duckets.services.people_access import set_admin
+from tests.api.conftest import _signed_client
 from tests.api.test_imports_api import _snapshot
 
 DbSession = Annotated[Session, Depends(deps.get_session)]
 
 
-def test_list_and_create_households(api_app, api_client, monkeypatch):
+def test_list_and_create_households(api_client):
     first = api_client.post("/api/households", json={"name": "North 123456"})
     second = api_client.post("/api/households", json={"name": "South"})
 
@@ -53,10 +55,6 @@ def test_list_and_create_households(api_app, api_client, monkeypatch):
     first_id = first.json()["id"]
     second_id = second.json()["id"]
 
-    def refuse_open(_household_id):
-        raise AssertionError("listing households opened a database")
-
-    monkeypatch.setattr(api_app.state.households, "open", refuse_open)
     response = api_client.get("/api/households")
 
     assert response.status_code == 200
@@ -64,6 +62,99 @@ def test_list_and_create_households(api_app, api_client, monkeypatch):
         "households": [
             {"id": first_id, "name": "North …3456"},
             {"id": second_id, "name": "South"},
+        ]
+    }
+
+
+def test_household_list_omits_expired_view_only_access(
+    api_app,
+    client_as,
+    household_id,
+):
+    viewer = client_as("view_only")
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text("UPDATE membership SET viewer_until = '2020-01-01' WHERE user_id = :user_id"),
+            {"user_id": viewer.user_id},
+        )
+        session.commit()
+
+    listed = viewer.get("/api/households")
+    opened = viewer.get(f"/api/households/{household_id}/accounts")
+
+    assert listed.status_code == 200
+    assert listed.json() == {"households": []}
+    assert opened.status_code == 404
+
+
+def test_household_list_omits_admin_without_effective_access(
+    api_app,
+    admin_user_id,
+    household_id,
+):
+    target_id = api_app.state.directory.create_user(
+        "listed-untrusted@example.test",
+        "Listed Untrusted",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text("DELETE FROM install_admin WHERE user_id = :user_id"),
+            {"user_id": target_id},
+        )
+        session.commit()
+    target = _signed_client(api_app, target_id)
+    try:
+        listed = target.get("/api/households")
+        opened = target.get(f"/api/households/{household_id}/accounts")
+    finally:
+        target.close()
+
+    assert listed.status_code == 200
+    assert listed.json() == {"households": []}
+    assert opened.status_code == 404
+
+
+def test_household_list_keeps_locked_and_omits_unreadable(
+    api_app,
+    api_client,
+    monkeypatch,
+):
+    locked_id = api_client.post("/api/households", json={"name": "Locked"}).json()["id"]
+    unreadable_id = api_client.post(
+        "/api/households",
+        json={"name": "Unreadable"},
+    ).json()["id"]
+    original_unlocked = api_app.state.households.is_unlocked
+    original_open = api_app.state.households.open
+
+    def unlocked(household_id):
+        if household_id == locked_id:
+            return False
+        return original_unlocked(household_id)
+
+    def open_household(household_id):
+        if household_id == unreadable_id:
+            raise HouseholdUnavailable("synthetic list failure")
+        return original_open(household_id)
+
+    monkeypatch.setattr(api_app.state.households, "is_unlocked", unlocked)
+    monkeypatch.setattr(api_app.state.households, "open", open_household)
+
+    listed = api_client.get("/api/households")
+
+    assert listed.status_code == 200
+    assert listed.json() == {
+        "households": [
+            {"id": locked_id, "name": "Locked"},
         ]
     }
 

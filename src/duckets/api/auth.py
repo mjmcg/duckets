@@ -312,7 +312,11 @@ async def confirm(request: Request, body: _Confirm) -> Response:
             "That password doesn't match.",
         )
     limiter.succeeded(key)
-    request.app.state.sessions.confirm(record.id, datetime.now(UTC))
+    await run_in_threadpool(
+        request.app.state.sessions.confirm,
+        record.id,
+        datetime.now(UTC),
+    )
     return Response(status_code=204)
 
 
@@ -442,6 +446,12 @@ def read_reset_token(request: Request, token: str) -> JSONResponse:
 @router.post("/reset/{token}", dependencies=[needs(Need.PUBLIC)])
 async def finish_reset(request: Request, token: str, body: _ResetPassword) -> JSONResponse:
     try:
+        await run_in_threadpool(
+            read_reset,
+            request.app.state.households,
+            request.app.state.directory,
+            token,
+        )
         password_hash = await _run_argon(request, hash_password, body.password)
         session_token, user_id, _record = await run_in_threadpool(
             finish_password_reset,
