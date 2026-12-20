@@ -14,6 +14,8 @@ SIGN_IN_CONCURRENCY = 2
 _WINDOW = timedelta(minutes=15)
 _LOCKOUT = timedelta(minutes=15)
 _OVERSIZED_EMAIL_KEY = "<oversized>"
+_PASSKEY_OPTIONS_LIMIT = 20
+_PASSKEY_OPTIONS_LOCK = threading.Lock()
 
 
 class TooManyAttempts(Exception):
@@ -33,6 +35,26 @@ class _EmailFailures:
 class _AddressFailures:
     failed_at: deque[datetime] = field(default_factory=lambda: deque(maxlen=20))
     blocked_until: datetime | None = None
+
+
+class PasskeyOptionsLimiter:
+    def __init__(self) -> None:
+        self._addresses: dict[str, deque[datetime]] = {}
+        self._lock = threading.Lock()
+
+    def admit(self, address: str, now: datetime) -> None:
+        with self._lock:
+            cutoff = now - _WINDOW
+            for key, admitted_at in list(self._addresses.items()):
+                while admitted_at and admitted_at[0] <= cutoff:
+                    admitted_at.popleft()
+                if not admitted_at:
+                    del self._addresses[key]
+            admitted_at = self._addresses.setdefault(address, deque())
+            if len(admitted_at) >= _PASSKEY_OPTIONS_LIMIT:
+                retry_after = math.ceil((admitted_at[0] + _WINDOW - now).total_seconds())
+                raise TooManyAttempts(max(1, retry_after))
+            admitted_at.append(now)
 
 
 class SignInLimiter:
@@ -101,3 +123,13 @@ class SignInLimiter:
                 entry.blocked_until = None
             if not entry.failed_at and entry.blocked_until is None:
                 del self._addresses[key]
+
+
+def passkey_options_limiter(app: object) -> PasskeyOptionsLimiter:
+    with _PASSKEY_OPTIONS_LOCK:
+        state = app.state
+        limiter = getattr(state, "passkey_options_limiter", None)
+        if limiter is None:
+            limiter = PasskeyOptionsLimiter()
+            state.passkey_options_limiter = limiter
+        return limiter

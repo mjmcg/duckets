@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import text
 
+from duckets.auth.passkeys import Passkey
 from duckets.auth.sessions import SessionRecord, SessionStore
 from duckets.households.registry import HouseholdRegistry
 
@@ -67,9 +68,13 @@ def start_first_user(
     households: HouseholdRegistry,
     email: str,
     display_name: str,
-    password: str,
+    password: str | None,
     device: str,
+    *,
+    passkey: Passkey | None = None,
 ) -> tuple[str, str, SessionRecord]:
+    if (password is None) == (passkey is None):
+        raise ValueError("Choose one first sign-in method.")
     token = secrets.token_urlsafe(32)
     session_id = secrets.token_hex(8)
     device = device.strip()[:100] or "Unknown browser"
@@ -86,6 +91,8 @@ def start_first_user(
         try:
             with sessions.directory.transaction() as connection:
                 user_id = sessions.directory._insert_first_user(connection, *prepared)
+                if passkey is not None:
+                    sessions.directory._insert_passkey(connection, user_id, passkey)
                 record = sessions._insert_session(
                     connection,
                     token=token,

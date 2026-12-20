@@ -41,6 +41,11 @@ def _setup(client, code, *, password=PASSWORD):
     )
 
 
+def _invalid_client_data(credential):
+    credential["response"]["clientDataJSON"] = "_w"
+    return credential
+
+
 def test_first_user_needs_the_printed_code(settings, tmp_path, capsys):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
@@ -1353,3 +1358,377 @@ def test_device_name_recognises_mobile_browser_tokens(user_agent, device):
         }
     )
     assert _device(request) == device
+
+
+def test_reset_accepts_a_passkey(settings, tmp_path):
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user(
+            "reset-passkey@example.test",
+            "Reset Passkey",
+            "Old-reset-secret-57391!",
+        )
+        reset = admin.post(f"/api/admin/users/{user_id}/reset")
+        token = reset.json()["link"].removeprefix("/reset/")
+        options = admin.post(f"/api/auth/reset/{token}/passkey-options")
+        assert options.status_code == 200
+        authenticator = SoftwareAuthenticator()
+        finished = admin.post(
+            f"/api/auth/reset/{token}",
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+        assert finished.status_code == 200
+        with app.state.directory.read() as connection:
+            password_hash = connection.exec_driver_sql(
+                "SELECT password_hash FROM user WHERE id = ?",
+                (user_id,),
+            ).scalar_one()
+        assert password_hash is None
+        admin.cookies.clear()
+        sign_in_options = admin.post("/api/auth/passkey/sign-in/options")
+        signed_in = admin.post(
+            "/api/auth/passkey/sign-in",
+            json={
+                "challenge_id": sign_in_options.json()["challenge_id"],
+                "passkey": authenticator.authenticate(
+                    sign_in_options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+        assert signed_in.status_code == 200
+        assert admin.get("/api/auth/me").json()["id"] == user_id
+
+
+def test_household_password_invite_can_add_and_use_a_passkey(
+    api_app,
+    signed_in_client,
+    anon_client,
+    household_id,
+):
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    invited = signed_in_client.post(
+        f"/api/households/{household_id}/access/invites",
+        json={"email": "password-invite@example.test", "role": "member"},
+    )
+    assert invited.status_code == 201
+    token = invited.json()["link"].removeprefix("/invite/")
+
+    removed_options = anon_client.post(f"/api/auth/invite/{token}/passkey-options")
+    assert removed_options.status_code == 404
+
+    password = "Password-invite-secret-8472!"
+    accepted = anon_client.post(
+        f"/api/auth/invite/{token}",
+        json={"display_name": "Password Invite", "password": password},
+    )
+    assert accepted.status_code == 201
+    user = api_app.state.directory.find("password-invite@example.test")
+    assert user is not None
+    assert anon_client.post("/api/auth/confirm", json={"password": password}).status_code == 204
+
+    authenticator = SoftwareAuthenticator()
+    add_options = anon_client.post("/api/auth/passkeys/options")
+    assert add_options.status_code == 200
+    added = anon_client.post(
+        "/api/auth/passkeys",
+        json={
+            "challenge_id": add_options.json()["challenge_id"],
+            "name": "Invitee passkey",
+            "passkey": authenticator.register(
+                add_options.json(),
+                origin="https://localhost",
+            ),
+        },
+    )
+    assert added.status_code == 201
+
+    anon_client.cookies.clear()
+    sign_in_options = anon_client.post("/api/auth/passkey/sign-in/options")
+    signed_in = anon_client.post(
+        "/api/auth/passkey/sign-in",
+        json={
+            "challenge_id": sign_in_options.json()["challenge_id"],
+            "passkey": authenticator.authenticate(
+                sign_in_options.json(),
+                origin="https://localhost",
+            ),
+        },
+    )
+    assert signed_in.status_code == 200
+    assert anon_client.get("/api/auth/me").json()["id"] == user.id
+
+
+@pytest.mark.parametrize("kind", ("household", "admin"))
+def test_invite_rejects_passkey_field(
+    signed_in_client,
+    anon_client,
+    household_id,
+    kind,
+):
+    if kind == "admin":
+        invited = signed_in_client.post(
+            "/api/admin/invites",
+            json={"email": "admin-passkey-field@example.test", "admin": True},
+        )
+    else:
+        invited = signed_in_client.post(
+            f"/api/households/{household_id}/access/invites",
+            json={"email": "household-passkey-field@example.test", "role": "member"},
+        )
+    assert invited.status_code == 201
+    token = invited.json()["link"].removeprefix("/invite/")
+
+    refused = anon_client.post(
+        f"/api/auth/invite/{token}",
+        json={"display_name": "Passkey Field", "passkey": {}},
+    )
+
+    assert refused.status_code == 422
+    assert refused.json()["error"]["code"] == "invalid"
+    assert anon_client.get(f"/api/auth/invite/{token}").status_code == 200
+
+
+def test_admin_reset_clears_old_passkeys_and_totp(settings, tmp_path):
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user(
+            "old-credentials@example.test",
+            "Old Credentials",
+            "Old-credentials-secret-57391!",
+        )
+        target = _signed_client(app, user_id)
+        try:
+            options = target.post("/api/auth/passkeys/options")
+            authenticator = SoftwareAuthenticator()
+            assert (
+                target.post(
+                    "/api/auth/passkeys",
+                    json={
+                        "challenge_id": options.json()["challenge_id"],
+                        "name": "Old passkey",
+                        "passkey": authenticator.register(
+                            options.json(),
+                            origin="https://localhost",
+                        ),
+                    },
+                ).status_code
+                == 201
+            )
+        finally:
+            target.close()
+        from duckets.auth.totp import new_secret
+
+        secret = new_secret()
+        with app.state.directory.transaction() as connection:
+            connection.exec_driver_sql(
+                """
+                INSERT INTO totp_credential (user_id, secret, last_step)
+                VALUES (?, ?, 0)
+                """,
+                (user_id, secret),
+            )
+        reset = admin.post(f"/api/admin/users/{user_id}/reset")
+        token = reset.json()["link"].removeprefix("/reset/")
+        finished = admin.post(
+            f"/api/auth/reset/{token}",
+            json={"password": "New-reset-secret-8472!"},
+        )
+
+        assert finished.status_code == 200
+        assert app.state.directory.list_passkeys(user_id) == []
+        assert app.state.directory.totp_on(user_id) is False
+
+
+def test_password_removal_revokes_sessions_and_reset_links(settings, tmp_path):
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user(
+            "remove-password@example.test",
+            "Remove Password",
+            "Remove-password-secret-8472!",
+        )
+        first = _signed_client(app, user_id)
+        second = _signed_client(app, user_id)
+        try:
+            options = first.post("/api/auth/passkeys/options")
+            authenticator = SoftwareAuthenticator()
+            assert (
+                first.post(
+                    "/api/auth/passkeys",
+                    json={
+                        "challenge_id": options.json()["challenge_id"],
+                        "name": "Fallback passkey",
+                        "passkey": authenticator.register(
+                            options.json(),
+                            origin="https://localhost",
+                        ),
+                    },
+                ).status_code
+                == 201
+            )
+            reset = admin.post(f"/api/admin/users/{user_id}/reset")
+            token = reset.json()["link"].removeprefix("/reset/")
+
+            removed = first.delete("/api/auth/password")
+
+            assert removed.status_code == 204
+            assert first.get("/api/auth/me").status_code == 200
+            assert second.get("/api/auth/me").status_code == 401
+            assert admin.get(f"/api/auth/reset/{token}").status_code == 404
+        finally:
+            first.close()
+            second.close()
+
+
+def test_reset_duplicate_passkey_is_a_client_error(settings, tmp_path):
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = SoftwareAuthenticator()
+        existing_options = admin.post("/api/auth/passkeys/options")
+        assert (
+            admin.post(
+                "/api/auth/passkeys",
+                json={
+                    "challenge_id": existing_options.json()["challenge_id"],
+                    "name": "Existing credential",
+                    "passkey": authenticator.register(
+                        existing_options.json(),
+                        origin="https://localhost",
+                    ),
+                },
+            ).status_code
+            == 201
+        )
+        user_id = app.state.directory.create_user(
+            "duplicate-reset@example.test",
+            "Duplicate Reset",
+            "Duplicate-reset-secret-8472!",
+        )
+        reset = admin.post(f"/api/admin/users/{user_id}/reset")
+        token = reset.json()["link"].removeprefix("/reset/")
+        reset_options = admin.post(f"/api/auth/reset/{token}/passkey-options")
+
+        refused = admin.post(
+            f"/api/auth/reset/{token}",
+            json={
+                "challenge_id": reset_options.json()["challenge_id"],
+                "passkey": authenticator.register(
+                    reset_options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+        reset_still_valid = admin.get(f"/api/auth/reset/{token}")
+
+    assert refused.status_code == 409
+    assert refused.json()["error"]["code"] == "passkey_taken"
+    assert reset_still_valid.status_code == 200
+
+
+def test_reset_passkey_options_do_not_disclose_email(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user(
+            "private-reset@example.test",
+            "Private Reset",
+            "Private-reset-secret-8472!",
+        )
+        reset = admin.post(f"/api/admin/users/{user_id}/reset")
+        token = reset.json()["link"].removeprefix("/reset/")
+
+        options = admin.post(f"/api/auth/reset/{token}/passkey-options")
+
+    assert options.status_code == 200
+    assert options.json()["user"]["name"] == "Duckets account"
+    assert options.json()["user"]["displayName"] == "Duckets account"
+
+
+def test_reset_challenge_is_bound_to_its_request_host(settings, tmp_path):
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
+    app = create_app(host_settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user(
+            "moved-reset@example.test",
+            "Moved Reset",
+            "Moved-reset-secret-8472!",
+        )
+        reset = admin.post(f"/api/admin/users/{user_id}/reset")
+        token = reset.json()["link"].removeprefix("/reset/")
+        options = admin.post(f"/api/auth/reset/{token}/passkey-options")
+        authenticator = SoftwareAuthenticator()
+
+        refused = admin.post(
+            f"/api/auth/reset/{token}",
+            headers={"Host": "passkeys.example.test"},
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+    assert refused.status_code == 401
+    assert refused.json()["error"]["code"] == "passkey_failed"
+
+
+def test_reset_decoder_error_is_a_safe_failure(settings, tmp_path):
+    from tests.auth.software_authenticator import SoftwareAuthenticator
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user_id = app.state.directory.create_user(
+            "invalid-reset@example.test",
+            "Invalid Reset",
+            "Invalid-reset-secret-8472!",
+        )
+        reset = admin.post(f"/api/admin/users/{user_id}/reset")
+        token = reset.json()["link"].removeprefix("/reset/")
+        options = admin.post(f"/api/auth/reset/{token}/passkey-options")
+        authenticator = SoftwareAuthenticator()
+        credential = authenticator.register(options.json(), origin="https://localhost")
+
+        refused = admin.post(
+            f"/api/auth/reset/{token}",
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": _invalid_client_data(credential),
+            },
+        )
+
+        assert refused.status_code == 401
+        assert admin.get(f"/api/auth/reset/{token}").status_code == 200

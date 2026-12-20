@@ -23,6 +23,7 @@ from duckets.auth.directory import (
     UserDirectory,
     validated_email_key,
 )
+from duckets.auth.passkeys import Passkey
 from duckets.auth.sessions import SessionRecord, SessionStore
 from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
 from duckets.households.registry import HouseholdRegistry
@@ -943,7 +944,6 @@ def accept_household_invite(
                     and invite.viewer_until < household_today(session)
                 ):
                     raise InvalidAccessInput("The Viewer end date can't be in the past.")
-
                 consumed = session.execute(
                     text(
                         """
@@ -1251,9 +1251,13 @@ def finish_reset(
     registry: HouseholdRegistry,
     sessions: SessionStore,
     token: str,
-    password_hash: str,
+    password_hash: str | None,
     device: str,
+    *,
+    passkey: Passkey | None = None,
 ) -> tuple[str, str, SessionRecord]:
+    if (password_hash is None) == (passkey is None):
+        raise ValueError("Choose one reset sign-in method.")
     new_token = secrets.token_urlsafe(32)
     session_id = secrets.token_hex(8)
     device = device.strip()[:100] or "Unknown browser"
@@ -1301,6 +1305,17 @@ def finish_reset(
             """,
             (password_hash, _stamp(now), row["user_id"]),
         )
+        connection.exec_driver_sql("DELETE FROM passkey WHERE user_id = ?", (row["user_id"],))
+        connection.exec_driver_sql(
+            "DELETE FROM totp_credential WHERE user_id = ?",
+            (row["user_id"],),
+        )
+        connection.exec_driver_sql(
+            "DELETE FROM totp_pending WHERE user_id = ?",
+            (row["user_id"],),
+        )
+        if passkey is not None:
+            sessions.directory._insert_passkey(connection, row["user_id"], passkey)
         connection.exec_driver_sql(
             "DELETE FROM session WHERE user_id = ?",
             (row["user_id"],),

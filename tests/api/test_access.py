@@ -63,9 +63,14 @@ def _effective_api_routes(app):
 def test_every_route_declares_access(api_app):
     public_writes = {
         ("POST", "/api/auth/setup"),
+        ("POST", "/api/auth/setup/passkey-options"),
         ("POST", "/api/auth/sign-in"),
+        ("POST", "/api/auth/sign-in/code"),
+        ("POST", "/api/auth/passkey/sign-in/options"),
+        ("POST", "/api/auth/passkey/sign-in"),
         ("POST", "/api/auth/invite/{token}"),
         ("POST", "/api/auth/reset/{token}"),
+        ("POST", "/api/auth/reset/{token}/passkey-options"),
     }
 
     routes = _effective_api_routes(api_app)

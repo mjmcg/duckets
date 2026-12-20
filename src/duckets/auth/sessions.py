@@ -10,12 +10,18 @@ from typing import Literal
 
 from sqlalchemy import Connection, RowMapping
 
-from duckets.auth.directory import CredentialChanged, DatabaseBusy, UserDirectory
+from duckets.auth import totp
+from duckets.auth.directory import CredentialChanged, DatabaseBusy, SignedOut, UserDirectory
+from duckets.auth.passkeys import Passkey, SignInTicket
 
 _ABSOLUTE_LIFETIME = timedelta(days=30)
 _IDLE_LIFETIME = timedelta(hours=12)
 _LAST_USED_INTERVAL = timedelta(minutes=1)
 _NO_EXPECTED_HASH = object()
+
+
+class TOTPRequired(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -66,6 +72,199 @@ class SessionStore:
                 now=now,
             )
         return token, record
+
+    def start_password(
+        self,
+        user_id: str,
+        kind: Literal["browser"],
+        device: str,
+        *,
+        expected_password_hash: str | None,
+    ) -> tuple[str, SessionRecord]:
+        if kind != "browser":
+            raise ValueError("unsupported session kind")
+        token = secrets.token_urlsafe(32)
+        session_id = secrets.token_hex(8)
+        device = device.strip()[:100] or "Unknown browser"
+        now = datetime.now(UTC)
+        with self.directory.transaction() as connection:
+            self.directory._discard_expired_totp_pending(
+                connection,
+                current=totp.now(),
+                user_id=user_id,
+            )
+            row = connection.exec_driver_sql(
+                """
+                SELECT password_hash, EXISTS (
+                    SELECT 1 FROM totp_credential WHERE user_id = user.id
+                )
+                FROM user
+                WHERE id = ?
+                """,
+                (user_id,),
+            ).one_or_none()
+            if row is None or row[0] != expected_password_hash:
+                raise CredentialChanged()
+            if bool(row[1]):
+                raise TOTPRequired()
+            record = self._insert_session(
+                connection,
+                token=token,
+                session_id=session_id,
+                user_id=user_id,
+                kind=kind,
+                device=device,
+                now=now,
+            )
+        return token, record
+
+    def start_passkey(
+        self,
+        passkey: Passkey,
+        new_sign_count: int,
+        kind: Literal["browser"],
+        device: str,
+    ) -> tuple[str, SessionRecord]:
+        if kind != "browser":
+            raise ValueError("unsupported session kind")
+        token = secrets.token_urlsafe(32)
+        session_id = secrets.token_hex(8)
+        device = device.strip()[:100] or "Unknown browser"
+        now = datetime.now(UTC)
+        with self.directory.transaction() as connection:
+            result = connection.exec_driver_sql(
+                """
+                UPDATE passkey
+                SET sign_count = ?, last_used_at = ?
+                WHERE id = ?
+                  AND user_id = ?
+                  AND rp_id = ?
+                  AND user_handle = ?
+                  AND public_key = ?
+                  AND active = 1
+                  AND ((sign_count = 0 AND ? = 0) OR sign_count < ?)
+                """,
+                (
+                    new_sign_count,
+                    _stamp(now),
+                    passkey.id,
+                    passkey.user_id,
+                    passkey.rp_id,
+                    passkey.user_handle,
+                    passkey.public_key,
+                    new_sign_count,
+                    new_sign_count,
+                ),
+            )
+            if result.rowcount != 1:
+                raise CredentialChanged()
+            record = self._insert_session(
+                connection,
+                token=token,
+                session_id=session_id,
+                user_id=passkey.user_id,
+                kind=kind,
+                device=device,
+                now=now,
+            )
+        return token, record
+
+    def start_code(
+        self,
+        ticket: SignInTicket,
+        code: str,
+        current: datetime | None,
+        kind: Literal["browser"],
+        device: str,
+    ) -> tuple[str, SessionRecord] | None:
+        if kind != "browser":
+            raise ValueError("unsupported session kind")
+        device = device.strip()[:100] or "Unknown browser"
+        token = secrets.token_urlsafe(32)
+        session_id = secrets.token_hex(8)
+        now = datetime.now(UTC)
+        with self.directory.transaction() as connection:
+            current = totp.now()
+            self.directory._discard_expired_totp_pending(
+                connection,
+                current=current,
+                user_id=ticket.user_id,
+            )
+            row = (
+                connection.exec_driver_sql(
+                    """
+                    SELECT u.password_hash, t.secret, t.last_step
+                    FROM user AS u
+                    JOIN totp_credential AS t ON t.user_id = u.id
+                    WHERE u.id = ?
+                    """,
+                    (ticket.user_id,),
+                )
+                .mappings()
+                .first()
+            )
+            if row is None or row["password_hash"] != ticket.expected_password_hash:
+                raise CredentialChanged()
+            step = totp.verify(
+                row["secret"],
+                code,
+                now=current,
+                last_step=row["last_step"],
+            )
+            if step is None:
+                return None
+            result = connection.exec_driver_sql(
+                """
+                UPDATE totp_credential
+                SET last_step = ?
+                WHERE user_id = ?
+                  AND (last_step IS NULL OR last_step < ?)
+                """,
+                (step, ticket.user_id, step),
+            )
+            if result.rowcount != 1:
+                return None
+            record = self._insert_session(
+                connection,
+                token=token,
+                session_id=session_id,
+                user_id=ticket.user_id,
+                kind=kind,
+                device=device,
+                now=now,
+            )
+        return token, record
+
+    def add_passkey(self, current: SessionRecord, passkey: Passkey) -> None:
+        now = datetime.now(UTC)
+        absolute_cutoff = _stamp(now - _ABSOLUTE_LIFETIME)
+        idle_cutoff = _stamp(now - _IDLE_LIFETIME)
+        with self.directory.transaction() as connection:
+            row = (
+                connection.exec_driver_sql(
+                    """
+                    SELECT *
+                    FROM session
+                    WHERE id = ?
+                      AND user_id = ?
+                      AND started_at > ?
+                      AND last_used_at > ?
+                    """,
+                    (
+                        current.id,
+                        current.user_id,
+                        absolute_cutoff,
+                        idle_cutoff,
+                    ),
+                )
+                .mappings()
+                .first()
+            )
+            if row is None or not self.confirmed(_record(row), now):
+                raise SignedOut()
+            if passkey.user_id != current.user_id:
+                raise CredentialChanged()
+            self.directory._insert_passkey(connection, current.user_id, passkey)
 
     def start_first_user(
         self,
