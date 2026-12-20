@@ -601,6 +601,19 @@ def test_serve_refuses_network_bind(capsys):
     assert "needs a password" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("port", ["0", "99999"])
+def test_serve_rejects_an_unusable_port(port, monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    monkeypatch.setattr(app_module, "create_app", lambda settings: object())
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+
+    assert main(["serve", "--port", port]) == 2
+    assert capsys.readouterr().err == ("The settings are invalid; check the DUCKETS_ variables.\n")
+
+
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
 def test_serve_prints_localhost(host, monkeypatch, capsys):
     import uvicorn

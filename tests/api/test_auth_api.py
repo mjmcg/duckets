@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from duckets.app import create_app
 
@@ -135,6 +136,17 @@ def test_cookie_attributes(settings, tmp_path):
     assert "expires=" not in cookie.lower()
 
 
+def test_interactive_api_docs_are_disabled(settings, tmp_path):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<!doctype html>", encoding="utf-8")
+    app = create_app(settings, web_dist=dist)
+    with _client(app) as client:
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            assert client.get(path).status_code == 404
+    assert "/api/auth/setup" in app.openapi()["paths"]
+
+
 def test_sessions_and_password_change_are_private(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     first = _client(app)
@@ -172,6 +184,31 @@ def test_sessions_and_password_change_are_private(settings, tmp_path):
             assert first.get("/api/auth/me").status_code == 401
 
 
+def test_user_cannot_delete_another_users_session(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    first = _client(app)
+    second = _client(app)
+    with first:
+        assert _setup(first, app.state.setup_code).status_code == 201
+        other_id = app.state.directory.create_user("other@example.test", "Other User")
+        app.state.directory.set_password(other_id, "Another-uncommon-secret-8472!")
+        with second:
+            assert (
+                second.post(
+                    "/api/auth/sign-in",
+                    json={
+                        "email": "other@example.test",
+                        "password": "Another-uncommon-secret-8472!",
+                    },
+                ).status_code
+                == 200
+            )
+            other_session = second.get("/api/auth/sessions").json()["sessions"][0]
+            refused = first.delete(f"/api/auth/sessions/{other_session['id']}")
+            assert refused.status_code == 404
+            assert second.get("/api/auth/me").status_code == 200
+
+
 def test_sign_in_rate_limit_response_has_retry_after(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
@@ -191,6 +228,33 @@ def test_sign_in_rate_limit_response_has_retry_after(settings, tmp_path):
     assert limited.status_code == 429
     assert limited.headers["retry-after"] == "1"
     assert limited.json()["error"]["code"] == "too_many_attempts"
+
+
+def test_sign_in_rate_limit_uses_canonical_email_keys(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        assert _setup(client, app.state.setup_code).status_code == 201
+        client.post("/api/auth/sign-out")
+        user_id = app.state.directory.create_user("café@example.test", "Unicode User")
+        app.state.directory.set_password(user_id, PASSWORD)
+        composed = "café@example.test"
+        decomposed = "cafe\u0301@example.test"
+
+        for index in range(5):
+            response = client.post(
+                "/api/auth/sign-in",
+                json={
+                    "email": composed if index % 2 == 0 else decomposed,
+                    "password": "wrong-password",
+                },
+            )
+            assert response.status_code == 401
+
+        limited = client.post(
+            "/api/auth/sign-in",
+            json={"email": decomposed, "password": "wrong-password"},
+        )
+    assert limited.status_code == 429
 
 
 def test_session_timestamp_is_utc(settings, tmp_path):
@@ -312,6 +376,72 @@ def test_in_flight_sign_in_cannot_survive_password_change(settings, tmp_path, mo
         assert app.state.sessions.list(user.id) == []
 
 
+def test_password_change_rechecks_the_calling_session(settings, tmp_path, monkeypatch):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        assert _setup(client, app.state.setup_code).status_code == 201
+        directory = app.state.directory
+        user = directory.find("admin@example.test")
+        assert user is not None
+        calling_session = app.state.sessions.list(user.id)[0]
+        verified = threading.Event()
+        release = threading.Event()
+        original_snapshot = directory.verify_password_snapshot
+
+        def delayed_snapshot(*args):
+            result = original_snapshot(*args)
+            verified.set()
+            assert release.wait(5)
+            return result
+
+        monkeypatch.setattr(directory, "verify_password_snapshot", delayed_snapshot)
+        body = {
+            "current": PASSWORD,
+            "new": "Another-uncommon-secret-8472!",
+        }
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(client.post, "/api/auth/password", json=body)
+            assert verified.wait(5)
+            app.state.sessions.end(calling_session.id)
+            release.set()
+            response = pending.result(timeout=5)
+
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "signed_out"
+        assert directory.verify_password(user.id, PASSWORD)
+        assert not directory.verify_password(user.id, "Another-uncommon-secret-8472!")
+
+
+def test_sign_in_database_reads_do_not_block_other_requests(settings, tmp_path, monkeypatch):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        assert _setup(client, app.state.setup_code).status_code == 201
+        client.post("/api/auth/sign-out")
+        directory = app.state.directory
+        original_find = directory.find
+        reading = threading.Event()
+        release = threading.Event()
+
+        def slow_find(*args):
+            reading.set()
+            assert release.wait(5)
+            return original_find(*args)
+
+        monkeypatch.setattr(directory, "find", slow_find)
+        body = {"email": "admin@example.test", "password": "wrong-password"}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            signing_in = pool.submit(client.post, "/api/auth/sign-in", json=body)
+            assert reading.wait(5)
+            state = pool.submit(client.get, "/api/auth/state")
+            try:
+                state_response = state.result(timeout=0.2)
+            finally:
+                release.set()
+            assert signing_in.result(timeout=5).status_code == 401
+
+        assert state_response.status_code == 200
+
+
 def test_password_hashing_does_not_block_other_requests(settings, tmp_path, monkeypatch):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
@@ -342,3 +472,55 @@ def test_password_hashing_does_not_block_other_requests(settings, tmp_path, monk
             assert changed.result(timeout=5).status_code == 200
 
         assert state_response.status_code == 200
+
+
+def test_sign_out_clears_the_session_cookie(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        assert _setup(client, app.state.setup_code).status_code == 201
+        response = client.post("/api/auth/sign-out")
+    assert response.status_code == 204
+    assert response.headers["set-cookie"].startswith("duckets_session=")
+    assert "Max-Age=0" in response.headers["set-cookie"]
+
+
+def test_surrogate_password_uses_fixed_sign_in_failure(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        assert _setup(client, app.state.setup_code).status_code == 201
+        client.post("/api/auth/sign-out")
+        response = client.post(
+            "/api/auth/sign-in",
+            content=b'{"email":"admin@example.test","password":"\\ud800"}',
+            headers={
+                "Content-Type": "application/json",
+                "X-Duckets-Request": "1",
+            },
+        )
+    assert response.status_code == 401
+    assert response.json() == {
+        "error": {
+            "code": "sign_in_failed",
+            "message": "That email and password don't match.",
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("user_agent", "device"),
+    [
+        ("Mozilla/5.0 (iPhone) CriOS/120.0 Mobile/1 Safari/605.1.15", "Chrome on iPhone"),
+        ("Mozilla/5.0 (iPhone) FxiOS/120.0 Mobile/1 Safari/605.1.15", "Firefox on iPhone"),
+        ("Mozilla/5.0 (Linux; Android 14) EdgA/120.0 Mobile Safari", "Edge on Android"),
+    ],
+)
+def test_device_name_recognises_mobile_browser_tokens(user_agent, device):
+    from duckets.api.auth import _device
+
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"user-agent", user_agent.encode())],
+        }
+    )
+    assert _device(request) == device

@@ -387,6 +387,9 @@ def _serve(args) -> int:
     except ValidationError:
         print("The settings are invalid; check the DUCKETS_ variables.", file=sys.stderr)
         return 2
+    if not 1 <= settings.port <= 65535:
+        print("The settings are invalid; check the DUCKETS_ variables.", file=sys.stderr)
+        return 2
     if not _is_loopback(settings.host):
         print(NETWORK_REFUSED, file=sys.stderr)
         return 2

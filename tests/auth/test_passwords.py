@@ -18,6 +18,12 @@ def test_common_and_short_passwords_refused(settings):
         check_new_password("x" * 1025)
     assert long.value.code == "too_long"
 
+    check_new_password("Q7m!v2R#s9Lp")
+
+    with pytest.raises(WeakPassword) as invalid:
+        check_new_password("\ud800abcdefgh")
+    assert invalid.value.code == "invalid"
+
 
 def test_password_hashes_are_argon2id_and_verifiable(settings):
     from duckets.auth.directory import UserDirectory

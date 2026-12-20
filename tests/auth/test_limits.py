@@ -41,3 +41,58 @@ def test_sign_in_rate_limits():
         "192.0.2.2",
         now + timedelta(minutes=15),
     )
+
+
+def test_address_limit_counts_only_the_rolling_window():
+    from duckets.auth.limits import SignInLimiter, TooManyAttempts
+
+    now = datetime(2026, 1, 2, 3, 4, tzinfo=UTC)
+    limiter = SignInLimiter()
+    for index in range(10):
+        limiter.failed(f"before{index}@example.test", "192.0.2.3", now)
+    for index in range(10):
+        limiter.failed(
+            f"after{index}@example.test",
+            "192.0.2.3",
+            now + timedelta(minutes=14),
+        )
+
+    with pytest.raises(TooManyAttempts):
+        limiter.check("another@example.test", "192.0.2.3", now + timedelta(minutes=14))
+
+
+def test_address_limit_keeps_recent_failures_when_old_failures_expire():
+    from duckets.auth.limits import SignInLimiter, TooManyAttempts
+
+    now = datetime(2026, 1, 2, 3, 4, tzinfo=UTC)
+    limiter = SignInLimiter()
+    for index in range(10):
+        limiter.failed(f"old{index}@example.test", "192.0.2.5", now)
+    almost_expired = now + timedelta(minutes=14, seconds=59)
+    for index in range(9):
+        limiter.failed(f"recent{index}@example.test", "192.0.2.5", almost_expired)
+
+    fifteen_minutes = now + timedelta(minutes=15)
+    limiter.check("boundary@example.test", "192.0.2.5", fifteen_minutes)
+    for index in range(11):
+        limiter.failed(f"new{index}@example.test", "192.0.2.5", fifteen_minutes)
+
+    with pytest.raises(TooManyAttempts):
+        limiter.check("another@example.test", "192.0.2.5", fifteen_minutes)
+
+
+def test_limiter_forgets_expired_email_entries():
+    from duckets.auth.limits import SignInLimiter, TooManyAttempts
+
+    now = datetime(2026, 1, 2, 3, 4, tzinfo=UTC)
+    limiter = SignInLimiter()
+    for _attempt in range(5):
+        limiter.failed("person@example.test", "192.0.2.4", now)
+
+    later = now + timedelta(minutes=15)
+    limiter.check("person@example.test", "192.0.2.4", later)
+    limiter.failed("person@example.test", "192.0.2.4", later)
+    try:
+        limiter.check("person@example.test", "192.0.2.4", later)
+    except TooManyAttempts as error:
+        pytest.fail(f"forgotten entry still delayed by {error.retry_after_s} seconds")

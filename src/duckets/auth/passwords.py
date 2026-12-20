@@ -32,6 +32,10 @@ def _common_passwords() -> frozenset[str]:
 
 
 def check_new_password(password: str) -> None:
+    try:
+        password.encode("utf-8")
+    except UnicodeEncodeError:
+        raise WeakPassword("invalid") from None
     length = len(password)
     if length < 12:
         raise WeakPassword("too_short")
@@ -47,8 +51,14 @@ def hash_password(password: str) -> str:
 
 
 def verify_password_hash(stored: str | None, password: str) -> bool:
+    valid = True
+    try:
+        password.encode("utf-8")
+    except UnicodeEncodeError:
+        valid = False
+        password = ""
     try:
         verified = _hasher.verify(stored or _DUMMY_HASH, password)
     except (VerifyMismatchError, VerificationError):
         verified = False
-    return stored is not None and verified
+    return stored is not None and valid and verified

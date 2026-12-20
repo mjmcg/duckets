@@ -15,10 +15,9 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Connection, Engine
+from sqlalchemy import URL, Connection, Engine, create_engine, event
 
 from duckets.auth.passwords import hash_password, verify_password_hash
-from duckets.db.engine import make_engine
 from duckets.households.store import valid_id, valid_name
 from duckets.settings import Settings
 
@@ -54,6 +53,10 @@ class CredentialChanged(Exception):
     code = "sign_in_failed"
 
 
+class SignedOut(Exception):
+    code = "signed_out"
+
+
 class InvalidHouseholdId(Exception):
     code = "invalid_household"
 
@@ -74,7 +77,7 @@ class UserDirectory:
     def __init__(self, settings: Settings) -> None:
         self._engine: Engine | None = None
         open_private_install_database(settings.install_db_path)
-        engine = make_engine(settings.install_db_path)
+        engine = _install_engine(settings.install_db_path)
         try:
             self._migrate(engine)
         except BaseException:
@@ -145,13 +148,18 @@ class UserDirectory:
         *,
         connection: Connection | None = None,
     ) -> str:
+        prepared = self.prepare_first_user(email, display_name, password)
+        if connection is not None:
+            return self._insert_first_user(connection, *prepared)
+        with self._transaction() as own_connection:
+            return self._insert_first_user(own_connection, *prepared)
+
+    @staticmethod
+    def prepare_first_user(email: str, display_name: str, password: str) -> tuple[str, str, str]:
         email = _email_key(email)
         display_name = _display_name(display_name)
         password_hash = hash_password(password)
-        if connection is not None:
-            return self._insert_first_user(connection, email, display_name, password_hash)
-        with self._transaction() as own_connection:
-            return self._insert_first_user(own_connection, email, display_name, password_hash)
+        return email, display_name, password_hash
 
     @staticmethod
     def _insert_first_user(
@@ -213,18 +221,24 @@ class UserDirectory:
                 raise UnknownUser()
             if expected_hash is not _NO_EXPECTED_HASH and row[0] != expected_hash:
                 raise CredentialChanged()
+            if except_session is not None:
+                exists = connection.exec_driver_sql(
+                    "SELECT 1 FROM session WHERE id = ? AND user_id = ?",
+                    (except_session, user_id),
+                ).scalar()
+                if exists is None:
+                    raise SignedOut()
             result = connection.exec_driver_sql(
                 "UPDATE user SET password_hash = ?, updated_at = ? WHERE id = ?",
                 (password_hash, _timestamp(), user_id),
             )
             if result.rowcount != 1:
                 raise UnknownUser()
-            if except_session is None:
-                return
-            connection.exec_driver_sql(
-                "DELETE FROM session WHERE user_id = ? AND id != ?",
-                (user_id, except_session),
-            )
+            if except_session is not None:
+                connection.exec_driver_sql(
+                    "DELETE FROM session WHERE user_id = ? AND id != ?",
+                    (user_id, except_session),
+                )
 
     def verify_password_snapshot(
         self, user_id: str | None, password: str
@@ -313,7 +327,7 @@ class UserDirectory:
         engine = self._engine
         if engine is None:
             raise RuntimeError("user directory is closed")
-        with engine.connect() as connection:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
             yield connection
 
 
@@ -331,10 +345,30 @@ def open_private_install_database(path: Path) -> None:
         os.close(descriptor)
 
 
+def _install_engine(path: Path) -> Engine:
+    engine = create_engine(
+        URL.create("sqlite+pysqlite", database=str(path)),
+        hide_parameters=True,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _pragmas(dbapi_connection, _record):
+        dbapi_connection.isolation_level = None
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    @event.listens_for(engine, "begin")
+    def _begin(connection):
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+    return engine
+
+
 def _email_key(value: object) -> str:
     if not isinstance(value, str):
         raise InvalidEmail()
-    key = value.strip().casefold()
+    key = unicodedata.normalize("NFC", unicodedata.normalize("NFC", value.strip()).casefold())
     if (
         len(key) > 254
         or key.count("@") != 1

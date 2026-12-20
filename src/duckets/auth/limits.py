@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import threading
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 SIGN_IN_CONCURRENCY = 2
@@ -27,8 +28,7 @@ class _EmailFailures:
 
 @dataclass
 class _AddressFailures:
-    count: int
-    started_at: datetime
+    failed_at: deque[datetime] = field(default_factory=lambda: deque(maxlen=20))
     blocked_until: datetime | None = None
 
 
@@ -70,10 +70,10 @@ class SignInLimiter:
 
             address_entry = self._addresses.get(address)
             if address_entry is None:
-                address_entry = _AddressFailures(0, now)
+                address_entry = _AddressFailures()
                 self._addresses[address] = address_entry
-            address_entry.count += 1
-            if address_entry.count >= 20:
+            address_entry.failed_at.append(now)
+            if len(address_entry.failed_at) >= 20:
                 address_entry.blocked_until = now + _LOCKOUT
 
     def succeeded(self, email_key: str) -> None:
@@ -87,7 +87,10 @@ class SignInLimiter:
             ):
                 del self._emails[key]
         for key, entry in list(self._addresses.items()):
-            if now >= entry.started_at + _WINDOW and (
-                entry.blocked_until is None or now >= entry.blocked_until
-            ):
+            cutoff = now - _WINDOW
+            while entry.failed_at and entry.failed_at[0] <= cutoff:
+                entry.failed_at.popleft()
+            if entry.blocked_until is not None and now >= entry.blocked_until:
+                entry.blocked_until = None
+            if not entry.failed_at and entry.blocked_until is None:
                 del self._addresses[key]

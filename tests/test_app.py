@@ -397,10 +397,12 @@ def test_setup_code_never_in_a_response_or_log(settings, tmp_path, caplog, capsy
             ),
         ]
 
-        for response in responses:
-            assert code not in response.text
-            assert code not in str(response.headers).casefold()
-        assert code not in caplog.text
+        exposed = [
+            response.text.casefold() + str(response.headers).casefold() for response in responses
+        ]
+        exposed.append(caplog.text.casefold())
+        for secret in (code.casefold(), formatted.casefold()):
+            assert all(secret not in value for value in exposed)
 
     printed = capsys.readouterr().err
     assert printed.count(formatted) == 1

@@ -78,13 +78,9 @@ class SessionStore:
         session_id = secrets.token_hex(8)
         device = device.strip()[:100] or "Unknown browser"
         now = datetime.now(UTC)
+        prepared = self.directory.prepare_first_user(email, display_name, password)
         with self.directory.transaction() as connection:
-            user_id = self.directory.create_first_user(
-                email,
-                display_name,
-                password,
-                connection=connection,
-            )
+            user_id = self.directory._insert_first_user(connection, *prepared)
             record = self._insert_session(
                 connection,
                 token=token,
@@ -140,13 +136,14 @@ class SessionStore:
         idle_cutoff = _stamp(now - _IDLE_LIFETIME)
         touch_cutoff = _stamp(now - _LAST_USED_INTERVAL)
         with self.directory.transaction() as connection:
+            # A touch is throttled to once a minute, so idle expiry may be early
+            # by at most a minute.
             connection.exec_driver_sql(
                 """
                 DELETE FROM session
-                WHERE token_hash = ?
-                  AND (started_at <= ? OR last_used_at <= ?)
+                WHERE started_at <= ? OR last_used_at <= ?
                 """,
-                (token_hash, absolute_cutoff, idle_cutoff),
+                (absolute_cutoff, idle_cutoff),
             )
             row = (
                 connection.exec_driver_sql(

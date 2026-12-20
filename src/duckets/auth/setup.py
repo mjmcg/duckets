@@ -37,11 +37,11 @@ class SetupCode:
     def check(self, candidate: object) -> bool:
         if not self.active or not isinstance(candidate, str):
             return False
-        normalized = candidate.strip().replace("-", "")
+        normalized = candidate.replace(" ", "").replace("-", "")
         if (
             len(normalized) == _CODE_LENGTH
             and normalized.isascii()
-            and secrets.compare_digest(normalized, self.code)
+            and secrets.compare_digest(normalized.upper(), self.code)
         ):
             return True
         self._wrong_tries += 1

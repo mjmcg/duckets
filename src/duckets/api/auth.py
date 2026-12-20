@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import unicodedata
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Request
@@ -18,6 +19,7 @@ from duckets.auth.directory import (
     InvalidDisplayName,
     InvalidEmail,
     SetupComplete,
+    SignedOut,
     User,
 )
 from duckets.auth.limits import TooManyAttempts
@@ -32,6 +34,7 @@ _PASSWORD_MESSAGES = {
     "too_short": "Use at least 12 characters.",
     "too_long": "Use no more than 1024 characters.",
     "too_common": "Choose a less common password.",
+    "invalid": "The password isn't valid.",
 }
 
 
@@ -70,7 +73,7 @@ def state(request: Request) -> JSONResponse:
 @router.post("/setup")
 async def setup(request: Request, body: _Setup) -> JSONResponse:
     directory = request.app.state.directory
-    if directory.has_users():
+    if await run_in_threadpool(directory.has_users):
         return error_response(409, "setup_complete", "The first user is already set up.")
 
     code = request.app.state.setup_code
@@ -108,8 +111,8 @@ async def setup(request: Request, body: _Setup) -> JSONResponse:
 async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
     arrival = datetime.now(UTC)
     directory = request.app.state.directory
-    user = directory.find(body.email)
-    email_key = body.email.strip().casefold()[:254]
+    user = await run_in_threadpool(directory.find, body.email)
+    email_key = unicodedata.normalize("NFC", body.email.strip().casefold())[:254]
     address = _address(request)
     limiter = request.app.state.sign_in_limiter
     try:
@@ -135,7 +138,8 @@ async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
         return _sign_in_failed()
 
     try:
-        token, _record = request.app.state.sessions.start(
+        token, _record = await run_in_threadpool(
+            request.app.state.sessions.start,
             user.id,
             kind="browser",
             device=_device(request),
@@ -181,7 +185,7 @@ def me(request: Request) -> JSONResponse:
 
 @router.post("/password")
 async def password(request: Request, body: _Password) -> Response:
-    current = _signed_in(request)
+    current = await run_in_threadpool(_signed_in, request)
     if current is None:
         return _sign_in_required()
     _token, record, user = current
@@ -230,6 +234,8 @@ async def password(request: Request, body: _Password) -> Response:
     except CredentialChanged:
         limiter.failed(user.email, address, datetime.now(UTC))
         return _sign_in_failed()
+    except SignedOut:
+        return _signed_out()
     except WeakPassword as error:
         return error_response(422, error.code, _PASSWORD_MESSAGES[error.code])
     return Response(status_code=200)
@@ -328,6 +334,12 @@ def _sign_in_required() -> JSONResponse:
     return error_response(401, "sign_in_required", "Sign in to continue.")
 
 
+def _signed_out() -> JSONResponse:
+    response = error_response(401, "signed_out", "Sign in again to continue.")
+    _clear_cookie(response)
+    return response
+
+
 def _limited(error: TooManyAttempts) -> JSONResponse:
     return error_response(
         429,
@@ -346,11 +358,11 @@ def _device(request: Request) -> str:
     lower = user_agent.casefold()
     browser = (
         "Edge"
-        if "edg/" in lower
+        if any(token in lower for token in ("edg/", "edga/", "edgios/"))
         else "Firefox"
-        if "firefox/" in lower
+        if "firefox/" in lower or "fxios/" in lower
         else "Chrome"
-        if "chrome/" in lower
+        if "chrome/" in lower or "crios/" in lower
         else "Safari"
         if "safari/" in lower
         else "Browser"

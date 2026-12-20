@@ -230,6 +230,7 @@ def _install_frontend(app: FastAPI, web_dist: Path) -> None:
             or scope["method"] not in {"GET", "HEAD"}
             or path == "/api"
             or path.startswith("/api/")
+            or path.rstrip("/") in {"/docs", "/redoc", "/openapi.json"}
         ):
             await not_found(scope, receive, send)
             return
@@ -278,14 +279,15 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
             version=__version__,
             lifespan=lifespan,
             redirect_slashes=False,
+            docs_url=None,
+            redoc_url=None,
+            openapi_url=None,
         )
         app.state.settings = settings
         app.state.households = households
         app.state.directory = directory
-        app.state.users = directory
         app.state.sessions = sessions
         app.state.sign_in_limiter = limiter
-        app.state.limiter = limiter
         app.state.sign_in_semaphore = asyncio.Semaphore(SIGN_IN_CONCURRENCY)
         app.state.setup_code = setup_code
         app.add_middleware(LocalOnlyMiddleware, hosts=allowed_hosts(settings))
