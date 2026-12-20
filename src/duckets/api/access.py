@@ -32,6 +32,21 @@ class HouseholdLocked(Exception):
     code = "household_locked"
 
 
+class DirectoryUnavailable(Exception):
+    code = "busy_try_again"
+
+
+class _DirectoryRead:
+    def __init__(self, directory: UserDirectory) -> None:
+        self.directory = directory
+
+    def household_ids(self, user_id: str) -> list[str]:
+        try:
+            return self.directory.household_ids(user_id)
+        except Exception as error:
+            raise DirectoryUnavailable() from error
+
+
 class _ConfirmRequirement:
     def __call__(self, request: Request) -> None:
         record = getattr(request.state, "auth_record", None)
@@ -103,10 +118,16 @@ def signed_in(request: Request) -> tuple[str, SessionRecord, User] | None:
     token = request.cookies.get("duckets_session")
     if token is None:
         return None
-    record = request.app.state.sessions.lookup(token, datetime.now(UTC))
+    try:
+        record = request.app.state.sessions.lookup(token, datetime.now(UTC))
+    except Exception as error:
+        raise DirectoryUnavailable() from error
     if record is None:
         return None
-    user = request.app.state.directory.get(record.user_id)
+    try:
+        user = request.app.state.directory.get(record.user_id)
+    except Exception as error:
+        raise DirectoryUnavailable() from error
     if user is None:
         request.app.state.sessions.end(record.id)
         return None
@@ -119,7 +140,8 @@ def household_read_authority(
     household_id: str,
     user: User,
 ) -> HouseholdAuthority:
-    if not user.is_admin and household_id not in directory.household_ids(user.id):
+    guarded_directory = _DirectoryRead(directory)
+    if not user.is_admin and household_id not in guarded_directory.household_ids(user.id):
         raise UnknownHousehold("Unknown household.")
     if not registry.is_unlocked(household_id):
         raise HouseholdLocked()
@@ -128,7 +150,7 @@ def household_read_authority(
     with household.factory() as session:
         authority = effective_household_authority(
             session,
-            directory,
+            cast(UserDirectory, guarded_directory),
             household_id,
             user,
         )

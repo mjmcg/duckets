@@ -153,6 +153,14 @@ class UserDirectory:
                 connection.exec_driver_sql("SELECT EXISTS (SELECT 1 FROM user)").scalar_one()
             )
 
+    def has_password_users(self) -> bool:
+        with self._read() as connection:
+            return bool(
+                connection.exec_driver_sql(
+                    "SELECT EXISTS (SELECT 1 FROM user WHERE password_hash IS NOT NULL)"
+                ).scalar_one()
+            )
+
     def create_user(
         self,
         email: str,

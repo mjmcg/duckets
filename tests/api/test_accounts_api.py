@@ -330,15 +330,24 @@ def test_threshold_bounds(api_client, api_db, hh):
         response = api_client.put(f"{hh}{HOUSEHOLD_PATH}", json={"concentration_threshold": value})
         assert response.status_code == 200
         assert response.json() == expected | {"concentration_threshold": value}
-    for value in ("0", "1.01", "-0.1", "NaN", "Infinity", "abc", 0.2):
+    for value in ("0", "1.01", "-0.1", "abc", 0.2):
         response = api_client.put(f"{hh}{HOUSEHOLD_PATH}", json={"concentration_threshold": value})
         assert response.status_code == 422
         assert response.json()["error"]["code"] == "invalid"
+    for value in ("NaN", "Infinity", "1e3"):
+        response = api_client.put(f"{hh}{HOUSEHOLD_PATH}", json={"concentration_threshold": value})
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "invalid_number"
+        assert response.json()["error"]["field"] == "concentration_threshold"
     assert api_db.get(Household, 1).concentration_threshold == Decimal(1)
 
 
 def test_mutations_need_header(api_app, api_db, demo_ids, hh):
-    client = TestClient(api_app, base_url="http://127.0.0.1:8423")
+    client = TestClient(
+        api_app,
+        base_url="http://127.0.0.1:8423",
+        client=("127.0.0.1", 50000),
+    )
     try:
         response = client.patch(f"{hh}/accounts/{demo_ids.checking}", json={"is_included": False})
     finally:

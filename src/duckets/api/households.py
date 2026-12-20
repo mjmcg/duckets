@@ -7,7 +7,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import SQLAlchemyError
 
-from duckets.api.access import HouseholdLocked, household_read_authority, needs, requires_confirm
+from duckets.api.access import (
+    DirectoryUnavailable,
+    HouseholdLocked,
+    household_read_authority,
+    needs,
+    requires_confirm,
+)
 from duckets.api.encode import respond
 from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
 from duckets.models.access import Need
@@ -41,11 +47,9 @@ def list_households(request: Request) -> JSONResponse:
             households.append(household)
         except UnknownHousehold:
             continue
-        except (
-            HouseholdUnavailable,
-            OSError,
-            SQLAlchemyError,
-        ) as error:
+        except DirectoryUnavailable:
+            raise
+        except (HouseholdUnavailable, OSError, SQLAlchemyError) as error:
             logger.warning("Skipped unreadable household while listing: %s", type(error).__name__)
             continue
         else:

@@ -478,8 +478,27 @@ def test_income_start_age_respects_selected_birth_dates_last_calendar_month(
     assert (result["person_id"], result["start_age"]) == (person["id"], "75.08")
 
 
-@pytest.mark.parametrize("age", ["1E+30", "10000000000"])
-def test_huge_start_age_refused(api_client, demo_ids, monkeypatch, age, hh):
+@pytest.mark.parametrize(
+    ("age", "error"),
+    [
+        (
+            "1E+30",
+            {
+                "code": "invalid_number",
+                "field": "start_age",
+                "message": "The request isn't valid.",
+            },
+        ),
+        (
+            "10000000000",
+            {
+                "code": "invalid",
+                "message": "Start age and birth date must form a valid calendar date.",
+            },
+        ),
+    ],
+)
+def test_huge_start_age_refused(api_client, demo_ids, monkeypatch, age, error, hh):
     from duckets.services import hand_entry
 
     def unexpected_age_date(*_args):
@@ -487,10 +506,7 @@ def test_huge_start_age_refused(api_client, demo_ids, monkeypatch, age, hh):
 
     monkeypatch.setattr(hand_entry, "age_date", unexpected_age_date)
     body = _income(demo_ids) | {"start_date": None, "start_age": age}
-    assert _json(api_client.post(f"{hh}/income-streams", json=body), 422)["error"] == {
-        "code": "invalid",
-        "message": "Start age and birth date must form a valid calendar date.",
-    }
+    assert _json(api_client.post(f"{hh}/income-streams", json=body), 422)["error"] == error
 
 
 def test_delete_person_in_use_conflict(api_client, api_db, demo_ids, hh):
@@ -701,7 +717,11 @@ def test_derived_key_dates_hidden(api_client, api_db, hh):
 
 def test_mutations_need_header(api_app, api_db, hh):
     before = list(api_db.scalars(select(Person.id)))
-    with TestClient(api_app, base_url="http://127.0.0.1:8423") as client:
+    with TestClient(
+        api_app,
+        base_url="http://127.0.0.1:8423",
+        client=("127.0.0.1", 50000),
+    ) as client:
         _json(client.post(f"{hh}/people", json=PERSON), 403)
     assert list(api_db.scalars(select(Person.id))) == before
 

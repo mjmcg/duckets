@@ -24,6 +24,7 @@ def sign_in_admin(app) -> tuple[TestClient, str]:
     client = TestClient(
         app,
         base_url="https://localhost",
+        client=("127.0.0.1", 50000),
         headers={"X-Duckets-Request": "1"},
     )
     client.cookies.set("duckets_session", token)
@@ -61,6 +62,7 @@ def anon_client(api_app):
     client = TestClient(
         api_app,
         base_url="https://localhost",
+        client=("127.0.0.1", 50000),
         headers={"X-Duckets-Request": "1"},
     )
     yield client
@@ -148,6 +150,7 @@ def _signed_client(app, user_id: str) -> TestClient:
     client = TestClient(
         app,
         base_url="https://localhost",
+        client=("127.0.0.1", 50000),
         headers={"X-Duckets-Request": "1"},
     )
     client.cookies.set("duckets_session", token)
