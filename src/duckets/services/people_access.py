@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import secrets
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -25,18 +24,12 @@ from duckets.auth.directory import (
     validated_email_key,
 )
 from duckets.auth.sessions import SessionRecord, SessionStore
-from duckets.households.errors import (
-    HouseholdBusy,
-    HouseholdUnavailable,
-    ReadOnlyRegistry,
-    UnknownHousehold,
-)
+from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import household_today
 from duckets.models.access import NotAllowed, Principal, Role
 
 _TOKEN_LIFETIME = timedelta(hours=24)
-logger = logging.getLogger("duckets")
 
 
 class InvalidReset(Exception):
@@ -222,8 +215,8 @@ def create_admin_invite(
 
 
 def revoke_admin_invite(directory: UserDirectory, invite_id: str) -> bool:
-    now = _stamp(datetime.now(UTC))
     with directory.transaction() as connection:
+        now = _stamp(datetime.now(UTC))
         result = connection.exec_driver_sql(
             """
             UPDATE admin_invite
@@ -559,6 +552,9 @@ def _remove_admin_trust(
     approver: str,
     user_id: str,
 ) -> None:
+    households = [registry.open(household_id) for household_id in registry.ids()]
+    if any(not registry.is_unlocked(household.id) for household in households):
+        raise HouseholdsLocked()
     with directory.read() as connection:
         target_admin = connection.exec_driver_sql(
             "SELECT is_admin FROM user WHERE id = ?",
@@ -566,16 +562,17 @@ def _remove_admin_trust(
         ).scalar_one_or_none()
         if target_admin is None:
             raise UnknownUser()
-        if target_admin and not _admin_trusted_for_target(
-            registry,
-            connection,
-            approver,
-            user_id,
+        if (
+            target_admin
+            and approver != user_id
+            and not _admin_trusted_for_target(
+                registry,
+                connection,
+                approver,
+                user_id,
+            )
         ):
             raise NotAllowed()
-    households = [registry.open(household_id) for household_id in registry.ids()]
-    if any(not registry.is_unlocked(household.id) for household in households):
-        raise HouseholdsLocked()
     with ExitStack() as stack:
         for household in households:
             stack.enter_context(household.writing(timeout=30))
@@ -671,22 +668,15 @@ def delete_account(
     user = directory.get(user_id)
     if user is None:
         raise UnknownUser()
-    registered_ids = registry.ids()
     with directory.read() as connection:
         if not _admin_trusted_for_target(registry, connection, approver, user_id):
             raise NotAllowed()
-        if user.is_admin:
-            scope_ids = registered_ids
-        else:
-            registered = set(registered_ids)
-            scope_ids = [
-                row[0]
-                for row in connection.exec_driver_sql(
-                    "SELECT household_id FROM user_household WHERE user_id = ?",
-                    (user_id,),
-                ).all()
-                if row[0] in registered
-            ]
+        scope_ids = _target_household_ids(
+            registry,
+            connection,
+            user_id,
+            user.is_admin,
+        )
     if user.is_admin and directory.admin_count() <= 1:
         raise LastAdmin()
     try:
@@ -710,34 +700,6 @@ def delete_account(
                 session.commit()
     except (OSError, SQLAlchemyError):
         raise HouseholdUnavailable() from None
-    scope = set(scope_ids)
-    for household_id in registered_ids:
-        if household_id in scope:
-            continue
-        if not registry.is_unlocked(household_id):
-            logger.warning("Skipped account-row cleanup: household locked")
-            continue
-        try:
-            household = registry.open(household_id)
-            with household.writing(timeout=0), household.factory() as session:
-                session.execute(
-                    text("DELETE FROM membership WHERE user_id = :user_id"),
-                    {"user_id": user_id},
-                )
-                session.execute(
-                    text("DELETE FROM install_admin WHERE user_id = :user_id"),
-                    {"user_id": user_id},
-                )
-                session.commit()
-        except (
-            HouseholdBusy,
-            HouseholdUnavailable,
-            OSError,
-            ReadOnlyRegistry,
-            SQLAlchemyError,
-            UnknownHousehold,
-        ) as error:
-            logger.warning("Skipped account-row cleanup: %s", type(error).__name__)
     directory.delete_user(user_id)
 
 
@@ -1045,7 +1007,7 @@ def change_user(
     role_supplied: bool,
     viewer_until: date | None,
     viewer_until_supplied: bool,
-) -> bool:
+) -> None:
     membership = (
         session.execute(
             text(
@@ -1122,7 +1084,6 @@ def change_user(
             "created_at": _stamp(datetime.now(UTC)),
         },
     )
-    return membership is None
 
 
 def remove_household_user(
@@ -1130,7 +1091,6 @@ def remove_household_user(
     directory: UserDirectory,
     principal: Principal,
     user_id: str,
-    _household_id: str,
 ) -> str:
     membership = session.execute(
         text("SELECT role FROM membership WHERE user_id = :user_id"),
@@ -1372,19 +1332,12 @@ def _admin_trusted_for_target(
     ).scalar_one_or_none()
     if not issuer_is_admin or target_is_admin is None:
         return False
-    registered_ids = registry.ids()
-    if target_is_admin:
-        household_ids = registered_ids
-    else:
-        registered = set(registered_ids)
-        household_ids = [
-            row[0]
-            for row in connection.exec_driver_sql(
-                "SELECT household_id FROM user_household WHERE user_id = ?",
-                (target,),
-            ).all()
-            if row[0] in registered
-        ]
+    household_ids = _target_household_ids(
+        registry,
+        connection,
+        target,
+        bool(target_is_admin),
+    )
     trusted = True
     try:
         for household_id in household_ids:
@@ -1410,6 +1363,26 @@ def _admin_trusted_for_target(
     except (OSError, SQLAlchemyError, UnknownHousehold):
         raise HouseholdUnavailable("Household is unavailable.") from None
     return trusted
+
+
+def _target_household_ids(
+    registry: HouseholdRegistry,
+    connection: Connection,
+    target: str,
+    target_is_admin: bool,
+) -> list[str]:
+    registered_ids = registry.ids()
+    if target_is_admin:
+        return registered_ids
+    registered = set(registered_ids)
+    return [
+        row[0]
+        for row in connection.exec_driver_sql(
+            "SELECT household_id FROM user_household WHERE user_id = ?",
+            (target,),
+        ).all()
+        if row[0] in registered
+    ]
 
 
 def _reset_issuer_trusted(

@@ -14,7 +14,7 @@ from duckets.api.deps import get_session
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.api.inputs import DateText
-from duckets.auth.directory import DatabaseBusy, LastAdmin
+from duckets.auth.directory import DatabaseBusy, LastAdmin, UnknownUser
 from duckets.models.access import Need, NotAllowed, Principal
 from duckets.services.people_access import (
     AlreadyInHousehold,
@@ -113,8 +113,9 @@ def change_household_user(
     body: _UserChange,
     session: DbSession,
 ) -> JSONResponse:
+    link_added = False
     try:
-        membership_added = change_user(
+        change_user(
             session,
             request.state.principal,
             user_id,
@@ -123,20 +124,20 @@ def change_household_user(
             viewer_until=body.viewer_until,
             viewer_until_supplied="viewer_until" in body.model_fields_set,
         )
-    except UnknownPerson:
+        household_id = request.path_params["household_id"]
+        if household_id not in request.app.state.directory.household_ids(user_id):
+            link_added = request.app.state.directory.add_household(
+                user_id,
+                household_id,
+            )
+        session.commit()
+    except (UnknownPerson, UnknownUser):
+        session.rollback()
         return error_response(404, "unknown_user", "No such person.")
     except InvalidAccessInput as error:
         return error_response(422, error.code, error.message)
     except NotAllowed:
         return error_response(403, "not_allowed", "You can't do that.")
-    link_added = False
-    try:
-        if membership_added:
-            link_added = request.app.state.directory.add_household(
-                user_id,
-                request.path_params["household_id"],
-            )
-        session.commit()
     except BaseException as error:
         cleanup_errors = []
         try:
@@ -175,7 +176,6 @@ def remove_user(
             request.app.state.directory,
             request.state.principal,
             user_id,
-            request.path_params["household_id"],
         )
     except UnknownPerson:
         return error_response(404, "unknown_user", "No such person.")

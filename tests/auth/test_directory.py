@@ -88,7 +88,7 @@ def test_user_and_household_directory_validation(settings):
 
 
 def test_email_keys_are_stripped_casefolded_and_capped(settings):
-    from duckets.auth.directory import MAX_EMAIL_LENGTH, InvalidEmail, UserDirectory
+    from duckets.auth.directory import InvalidEmail, UserDirectory
 
     directory = UserDirectory(settings)
     try:
@@ -98,10 +98,10 @@ def test_email_keys_are_stripped_casefolded_and_capped(settings):
         assert directory.find(" CAFÉ@EXAMPLE.TEST ").id == user_id
         assert directory.find(decomposed) is None
 
-        accepted = "a" * (MAX_EMAIL_LENGTH - 2) + "@b"
-        assert len(accepted) == MAX_EMAIL_LENGTH
+        accepted = "a" * 252 + "@b"
+        assert len(accepted) == 254
         directory.create_user(accepted, "Longest email")
         with pytest.raises(InvalidEmail):
-            directory.create_user("a" * (MAX_EMAIL_LENGTH - 1) + "@b", "Too long")
+            directory.create_user("a" * 253 + "@b", "Too long")
     finally:
         directory.close()

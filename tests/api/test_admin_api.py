@@ -1,6 +1,7 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
@@ -185,6 +186,85 @@ def test_expired_admin_invite_cannot_be_revoked(api_app, api_client):
     assert revoked.status_code == 404
 
 
+def test_admin_invite_revoke_rechecks_expiry_after_writer_wait(
+    api_app,
+    api_client,
+    monkeypatch,
+):
+    invited = api_client.post(
+        "/api/admin/invites",
+        json={"email": "writer-wait-revoke@example.test", "admin": True},
+    )
+    invite_id = invited.json()["id"]
+    with api_app.state.directory.transaction() as connection:
+        connection.exec_driver_sql(
+            "UPDATE admin_invite SET expires_at = ? WHERE id = ?",
+            (
+                (datetime.now(UTC) + timedelta(seconds=0.05)).isoformat(timespec="microseconds"),
+                invite_id,
+            ),
+        )
+    original_transaction = api_app.state.directory.transaction
+
+    @contextmanager
+    def wait_after_writer():
+        with original_transaction() as connection:
+            threading.Event().wait(0.15)
+            yield connection
+
+    monkeypatch.setattr(api_app.state.directory, "transaction", wait_after_writer)
+
+    revoked = api_client.delete(f"/api/admin/invites/{invite_id}")
+
+    assert revoked.status_code == 404
+
+
+def test_admin_invite_revoke_refuses_non_admin(
+    api_app,
+    api_client,
+    anon_client,
+    client_as,
+):
+    invited = api_client.post(
+        "/api/admin/invites",
+        json={"email": "member-revoke@example.test", "admin": True},
+    )
+    invite_id = invited.json()["id"]
+    token = invited.json()["link"].removeprefix("/invite/")
+    member = client_as("member")
+
+    revoked = member.delete(f"/api/admin/invites/{invite_id}")
+
+    assert revoked.status_code == 403
+    assert anon_client.get(f"/api/auth/invite/{token}").status_code == 200
+
+
+def test_admin_invite_revoke_requires_recent_confirmation(
+    api_app,
+    api_client,
+    anon_client,
+    admin_user_id,
+):
+    invited = api_client.post(
+        "/api/admin/invites",
+        json={"email": "unconfirmed-revoke@example.test", "admin": True},
+    )
+    invite_id = invited.json()["id"]
+    token = invited.json()["link"].removeprefix("/invite/")
+    record = api_app.state.sessions.list(admin_user_id)[0]
+    with api_app.state.directory.transaction() as connection:
+        connection.exec_driver_sql(
+            "UPDATE session SET confirmed_at = NULL WHERE id = ?",
+            (record.id,),
+        )
+
+    revoked = api_client.delete(f"/api/admin/invites/{invite_id}")
+
+    assert revoked.status_code == 403
+    assert revoked.json()["error"]["code"] == "confirm_required"
+    assert anon_client.get(f"/api/auth/invite/{token}").status_code == 200
+
+
 def test_admin_promotion_compensates_partial_household_trust(
     api_app,
     api_client,
@@ -267,13 +347,17 @@ def test_nonadmin_promotion_restores_removed_trust_after_commit_failure(
     api_app,
     api_client,
     admin_user_id,
+    household_id,
     monkeypatch,
 ):
-    outside_id = api_app.state.households.create(
-        "Promotion compensation",
-        creator=admin_user_id,
-        admins=[admin_user_id],
-    )
+    outside_ids = [
+        api_app.state.households.create(
+            name,
+            creator=admin_user_id,
+            admins=[admin_user_id],
+        )
+        for name in ("First promotion compensation", "Second promotion compensation")
+    ]
     backup_id = api_app.state.directory.create_user(
         "compensation-backup@example.test",
         "Compensation Backup",
@@ -289,33 +373,54 @@ def test_nonadmin_promotion_restores_removed_trust_after_commit_failure(
         "compensation-target@example.test",
         "Compensation Target",
     )
-    outside = api_app.state.households.open(outside_id)
-    with outside.factory() as session:
-        session.execute(
-            text(
-                """
-                INSERT INTO install_admin (user_id, added_at)
-                VALUES (:user_id, '2026-12-20T00:00:00+00:00')
-                """
-            ),
-            {"user_id": target_id},
-        )
-        session.execute(
-            text("DELETE FROM install_admin WHERE user_id = :user_id"),
-            {"user_id": admin_user_id},
-        )
-        session.commit()
-    original_factory = outside.factory
+    added_ats = {
+        outside_ids[0]: "2026-12-18T00:00:00+00:00",
+        outside_ids[1]: "2026-12-19T00:00:00+00:00",
+    }
+    outside = [api_app.state.households.open(outside_id) for outside_id in outside_ids]
+    for current_id, household in zip(outside_ids, outside, strict=True):
+        with household.factory() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO install_admin (user_id, added_at)
+                    VALUES (:user_id, :added_at)
+                    """
+                ),
+                {"user_id": target_id, "added_at": added_ats[current_id]},
+            )
+            session.execute(
+                text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": admin_user_id},
+            )
+            session.commit()
+    first_factory = outside[0].factory
+    second_factory = outside[1].factory
+    first_committed = False
     failed = False
 
     @contextmanager
-    def fail_commit_once():
-        with original_factory() as session:
+    def observe_first_commit():
+        with first_factory() as session:
+            original_commit = session.commit
+
+            def commit():
+                nonlocal first_committed
+                original_commit()
+                first_committed = True
+
+            monkeypatch.setattr(session, "commit", commit)
+            yield session
+
+    @contextmanager
+    def fail_second_commit_once():
+        with second_factory() as session:
             original_commit = session.commit
 
             def commit():
                 nonlocal failed
                 if not failed:
+                    assert first_committed
                     failed = True
                     raise HouseholdBusy("synthetic compensation failure")
                 original_commit()
@@ -323,7 +428,8 @@ def test_nonadmin_promotion_restores_removed_trust_after_commit_failure(
             monkeypatch.setattr(session, "commit", commit)
             yield session
 
-    monkeypatch.setattr(outside, "factory", fail_commit_once)
+    monkeypatch.setattr(outside[0], "factory", observe_first_commit)
+    monkeypatch.setattr(outside[1], "factory", fail_second_commit_once)
 
     refused = api_client.patch(
         f"/api/admin/users/{target_id}",
@@ -332,13 +438,24 @@ def test_nonadmin_promotion_restores_removed_trust_after_commit_failure(
 
     assert refused.status_code == 503
     assert api_app.state.directory.get(target_id).is_admin is False
-    with outside.factory() as session:
+    assert first_committed is True
+    for current_id, household in zip(outside_ids, outside, strict=True):
+        with household.factory() as session:
+            assert (
+                session.execute(
+                    text("SELECT added_at FROM install_admin WHERE user_id = :user_id"),
+                    {"user_id": target_id},
+                ).scalar_one()
+                == added_ats[current_id]
+            )
+    trusted = api_app.state.households.open(household_id)
+    with trusted.factory() as session:
         assert (
             session.execute(
-                text("SELECT added_at FROM install_admin WHERE user_id = :user_id"),
+                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
                 {"user_id": target_id},
-            ).scalar_one()
-            == "2026-12-20T00:00:00+00:00"
+            ).first()
+            is None
         )
 
 
@@ -520,6 +637,102 @@ def test_admin_demotion_requires_trust_in_every_target_household(
                 ).first()
                 is not None
             )
+
+
+def test_scoped_admin_can_demote_themselves(
+    api_app,
+    admin_user_id,
+    household_id,
+):
+    second_id = api_app.state.households.create(
+        "Self-demotion scope",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    target_id = api_app.state.directory.create_user(
+        "self-demote@example.test",
+        "Self Demote",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    second_household = api_app.state.households.open(second_id)
+    with second_household.factory() as session:
+        session.execute(
+            text("DELETE FROM install_admin WHERE user_id = :user_id"),
+            {"user_id": target_id},
+        )
+        session.commit()
+    target = _signed_client(api_app, target_id)
+    try:
+        demoted = target.patch(
+            f"/api/admin/users/{target_id}",
+            json={"admin": False},
+        )
+    finally:
+        target.close()
+
+    assert demoted.status_code == 200
+    assert api_app.state.directory.get(target_id).is_admin is False
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).first()
+            is None
+        )
+
+
+def test_locked_household_precedes_demotion_scope_check(
+    api_app,
+    api_client,
+    admin_user_id,
+    monkeypatch,
+):
+    second_id = api_app.state.households.create(
+        "Locked demotion scope",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    target_id = api_app.state.directory.create_user(
+        "locked-demote@example.test",
+        "Locked Demote",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    second_household = api_app.state.households.open(second_id)
+    with second_household.factory() as session:
+        session.execute(
+            text("DELETE FROM install_admin WHERE user_id = :user_id"),
+            {"user_id": admin_user_id},
+        )
+        session.commit()
+    original_unlocked = api_app.state.households.is_unlocked
+    monkeypatch.setattr(
+        api_app.state.households,
+        "is_unlocked",
+        lambda household_id: household_id != second_id and original_unlocked(household_id),
+    )
+
+    demoted = api_client.patch(
+        f"/api/admin/users/{target_id}",
+        json={"admin": False},
+    )
+
+    assert demoted.status_code == 409
+    assert demoted.json()["error"]["code"] == "households_locked"
+    assert api_app.state.directory.get(target_id).is_admin is True
 
 
 def test_admin_invite_compensates_partial_household_trust(
@@ -853,8 +1066,10 @@ def test_account_delete_skips_unreadable_households_outside_target_scope(
         admins=[admin_user_id],
     )
     original_open = api_app.state.households.open
+    opened = []
 
     def refuse_outside(household_id):
+        opened.append(household_id)
         if household_id == outside_id:
             raise HouseholdUnavailable("synthetic out-of-scope failure")
         return original_open(household_id)
@@ -865,39 +1080,7 @@ def test_account_delete_skips_unreadable_households_outside_target_scope(
 
     assert deleted.status_code == 204
     assert api_app.state.directory.get(target.user_id) is None
-
-
-def test_account_delete_skips_busy_households_outside_target_scope(
-    api_app,
-    api_client,
-    client_as,
-    admin_user_id,
-    monkeypatch,
-):
-    target = client_as("member")
-    outside_id = api_app.state.households.create(
-        "Busy deletion cleanup",
-        creator=admin_user_id,
-        admins=[admin_user_id],
-    )
-    outside = api_app.state.households.open(outside_id)
-    original_writing = outside.writing
-    timeouts = []
-
-    @contextmanager
-    def refuse_writer(*args, **kwargs):
-        timeouts.append(kwargs.get("timeout"))
-        raise HouseholdBusy("synthetic busy cleanup")
-        yield
-
-    monkeypatch.setattr(outside, "writing", refuse_writer)
-
-    deleted = api_client.delete(f"/api/admin/users/{target.user_id}")
-    monkeypatch.setattr(outside, "writing", original_writing)
-
-    assert deleted.status_code == 204
-    assert timeouts == [0]
-    assert api_app.state.directory.get(target.user_id) is None
+    assert outside_id not in opened
 
 
 def test_admin_account_delete_retries_a_storage_failure(

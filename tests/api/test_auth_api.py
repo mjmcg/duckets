@@ -382,6 +382,79 @@ def test_password_change_invalidates_unused_reset_links(settings, tmp_path):
         assert response.json()["error"]["code"] == "reset_invalid"
 
 
+def test_reset_final_check_rechecks_issuer_after_password_hashing(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        admin_user = app.state.directory.find("admin@example.test")
+        assert admin_user is not None
+        household_id = app.state.households.create(
+            "Final reset authority",
+            creator=admin_user.id,
+            admins=[admin_user.id],
+        )
+        target_id = app.state.directory.create_user(
+            "final-reset@example.test",
+            "Final Reset",
+            "Original-final-reset-secret-8472!",
+        )
+        app.state.directory.add_household(target_id, household_id)
+        reset = admin.post(f"/api/admin/users/{target_id}/reset")
+        assert reset.status_code == 201
+        token = reset.json()["link"].removeprefix("/reset/")
+        with app.state.directory.read() as connection:
+            original_hash = connection.exec_driver_sql(
+                "SELECT password_hash FROM user WHERE id = ?",
+                (target_id,),
+            ).scalar_one()
+        hash_started = threading.Event()
+        release_hash = threading.Event()
+
+        def delayed_hash(_password):
+            hash_started.set()
+            assert release_hash.wait(5)
+            return "synthetic-final-reset-hash"
+
+        monkeypatch.setattr("duckets.api.auth.hash_password", delayed_hash)
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            pending = pool.submit(
+                admin.post,
+                f"/api/auth/reset/{token}",
+                json={"password": "New-final-reset-secret-9473!"},
+            )
+            assert hash_started.wait(5)
+            household = app.state.households.open(household_id)
+            with household.factory() as session:
+                session.execute(
+                    text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                    {"user_id": admin_user.id},
+                )
+                session.commit()
+            release_hash.set()
+            finished = pending.result(timeout=5)
+        finally:
+            release_hash.set()
+            pool.shutdown()
+
+        assert finished.status_code == 404
+        assert finished.json()["error"]["code"] == "reset_invalid"
+        with app.state.directory.read() as connection:
+            assert (
+                connection.exec_driver_sql(
+                    "SELECT password_hash FROM user WHERE id = ?",
+                    (target_id,),
+                ).scalar_one()
+                == original_hash
+            )
+        assert app.state.sessions.list(target_id) == []
+
+
 def test_reset_admin_target_checks_every_registered_household(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as admin:
@@ -554,6 +627,53 @@ def test_reset_reports_an_unreadable_target_household_as_unavailable(
         assert response.json()["error"]["code"] == "household_unavailable"
         with app.state.directory.read() as connection:
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM reset_token").scalar_one() == 0
+
+
+def test_reset_finish_rejects_unreadable_household_before_hashing(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as admin:
+        assert _setup(admin, app.state.setup_code).status_code == 201
+        assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        admin_id = app.state.directory.find("admin@example.test").id
+        household_id = app.state.households.create(
+            "Unreadable finish reset",
+            creator=admin_id,
+            admins=[admin_id],
+        )
+        target_id = app.state.directory.create_user(
+            "unreadable-finish-reset@example.test",
+            "Unreadable Finish Reset",
+        )
+        app.state.directory.add_household(target_id, household_id)
+        reset = admin.post(f"/api/admin/users/{target_id}/reset")
+        assert reset.status_code == 201
+        token = reset.json()["link"].removeprefix("/reset/")
+        calls = []
+
+        def refuse_target(current_id):
+            if current_id == household_id:
+                raise HouseholdUnavailable("synthetic finish reset failure")
+            raise AssertionError(f"unexpected household {current_id}")
+
+        def hash_password(password):
+            calls.append(password)
+            return "synthetic-hash"
+
+        monkeypatch.setattr(app.state.households, "open", refuse_target)
+        monkeypatch.setattr("duckets.api.auth.hash_password", hash_password)
+
+        finished = admin.post(
+            f"/api/auth/reset/{token}",
+            json={"password": "Unreadable-reset-secret-8472!"},
+        )
+
+        assert finished.status_code == 503
+        assert finished.json()["error"]["code"] == "household_unavailable"
+        assert calls == []
 
 
 @pytest.mark.parametrize("loss", ["demote", "delete"])

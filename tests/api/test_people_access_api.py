@@ -1191,6 +1191,120 @@ def test_new_membership_link_tracks_household_commit(
     assert api_app.state.directory.household_ids(target_id) == [household_id]
 
 
+def test_role_edit_repairs_unlinked_membership(
+    api_app,
+    api_client,
+    household_id,
+    hh,
+    monkeypatch,
+):
+    target_id = api_app.state.directory.create_user("unlinked-edit@example.test", "Unlinked Edit")
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": target_id},
+        )
+        session.commit()
+    original_factory = household.factory
+    link_at_commit = []
+    failed = False
+
+    @contextmanager
+    def fail_commit_once():
+        with original_factory() as session:
+            original_commit = session.commit
+
+            def commit():
+                nonlocal failed
+                link_at_commit.append(
+                    household_id in api_app.state.directory.household_ids(target_id)
+                )
+                if not failed:
+                    failed = True
+                    raise HouseholdBusy("synthetic linked role edit failure")
+                original_commit()
+
+            monkeypatch.setattr(session, "commit", commit)
+            yield session
+
+    monkeypatch.setattr(household, "factory", fail_commit_once)
+
+    refused = api_client.patch(
+        f"{hh}/access/users/{target_id}",
+        json={"role": "view_only"},
+    )
+    assert refused.status_code == 503
+    assert household_id not in api_app.state.directory.household_ids(target_id)
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).scalar_one()
+            == "member"
+        )
+
+    changed = api_client.patch(
+        f"{hh}/access/users/{target_id}",
+        json={"role": "view_only"},
+    )
+
+    assert changed.status_code == 200
+    assert link_at_commit == [True, True]
+    assert api_app.state.directory.household_ids(target_id) == [household_id]
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).scalar_one()
+            == "view_only"
+        )
+
+
+def test_role_edit_reports_missing_account_as_unknown(
+    api_app,
+    api_client,
+    household_id,
+    hh,
+):
+    missing_id = "deadbeefdeadbeef"
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO install_admin (user_id, added_at)
+                VALUES (:user_id, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": missing_id},
+        )
+        session.commit()
+
+    changed = api_client.patch(
+        f"{hh}/access/users/{missing_id}",
+        json={"role": "member"},
+    )
+
+    assert changed.status_code == 404
+    assert changed.json()["error"]["code"] == "unknown_user"
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT 1 FROM membership WHERE user_id = :user_id"),
+                {"user_id": missing_id},
+            ).first()
+            is None
+        )
+
+
 def test_membership_removal_drops_link_after_commit_and_tolerates_failure(
     api_app,
     client_as,
@@ -1264,7 +1378,6 @@ def test_household_removal_does_not_count_nonadmin_trust_row_as_live(
                 role=None,
             ),
             target_id,
-            household_id,
         )
         session.commit()
 

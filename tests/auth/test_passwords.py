@@ -4,7 +4,7 @@ import pytest
 
 
 def test_common_and_short_passwords_refused(settings):
-    from duckets.auth.passwords import MAX_PASSWORD_LENGTH, WeakPassword, check_new_password
+    from duckets.auth.passwords import WeakPassword, check_new_password
 
     with pytest.raises(WeakPassword) as short:
         check_new_password("shorter")
@@ -15,7 +15,7 @@ def test_common_and_short_passwords_refused(settings):
     assert common.value.code == "too_common"
 
     with pytest.raises(WeakPassword) as long:
-        check_new_password("x" * (MAX_PASSWORD_LENGTH + 1))
+        check_new_password("x" * 1025)
     assert long.value.code == "too_long"
 
     check_new_password("Q7m!v2R#s9Lp")
@@ -50,7 +50,7 @@ def test_password_hashes_are_argon2id_and_verifiable(settings):
 def test_verify_bounds_oversized_candidates(monkeypatch):
     from duckets.auth import passwords
 
-    boundary = "x" * passwords.MAX_PASSWORD_LENGTH
+    boundary = "x" * 1024
     real_hasher = passwords._hasher
     stored = real_hasher.hash(boundary)
     calls = []
@@ -66,6 +66,4 @@ def test_verify_bounds_oversized_candidates(monkeypatch):
     assert passwords.verify_password_hash(stored, boundary + "x") is False
     assert passwords.verify_password_hash(None, "x" * 5000) is False
     assert calls == [(stored, boundary), (stored, ""), (passwords._DUMMY_HASH, "")]
-    assert all(
-        len(candidate) <= passwords.MAX_PASSWORD_LENGTH for _candidate_hash, candidate in calls
-    )
+    assert all(len(candidate) <= 1024 for _candidate_hash, candidate in calls)

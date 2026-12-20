@@ -99,7 +99,6 @@ def test_limiter_forgets_expired_email_entries():
 
 
 def test_oversized_email_keys_share_one_entry():
-    from duckets.auth.directory import MAX_EMAIL_LENGTH
     from duckets.auth.limits import SignInLimiter, TooManyAttempts
 
     now = datetime(2026, 1, 2, 3, 4, tzinfo=UTC)
@@ -113,21 +112,21 @@ def test_oversized_email_keys_share_one_entry():
             assert delayed.value.retry_after_s == 1
 
     assert len(limiter._emails) == 1
-    assert all(len(key) <= MAX_EMAIL_LENGTH for key in limiter._emails)
+    assert all(len(key) <= 254 for key in limiter._emails)
 
     boundary_limiter = SignInLimiter()
-    boundary_key = "x" * MAX_EMAIL_LENGTH
+    boundary_key = "x" * 254
     boundary_limiter.failed(boundary_key, "198.51.100.2", now)
     assert set(boundary_limiter._emails) == {boundary_key}
 
     boundary_over_limiter = SignInLimiter()
     for index in range(5):
         boundary_over_limiter.failed(
-            f"{index}{'x' * MAX_EMAIL_LENGTH}",
+            f"{index}{'x' * 254}",
             f"203.0.113.{index}",
             now,
         )
     with pytest.raises(TooManyAttempts):
         boundary_over_limiter.check("fresh" + "x" * 250, "203.0.113.10", now)
     assert len(boundary_over_limiter._emails) == 1
-    assert all(len(key) <= MAX_EMAIL_LENGTH for key in boundary_over_limiter._emails)
+    assert all(len(key) <= 254 for key in boundary_over_limiter._emails)
