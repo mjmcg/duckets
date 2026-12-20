@@ -31,6 +31,40 @@ def test_session_ends_after_30_days_or_12_idle_hours(settings):
         directory.close()
 
 
+def test_is_live_agrees_with_lookup_for_live_and_expired_sessions(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        store = SessionStore(directory)
+        live_user = directory.create_user("live@example.test", "Live person")
+        live_token, live = store.start(live_user, kind="browser", device="Live browser")
+        live_now = live.started_at + timedelta(seconds=1)
+        assert store.is_live(live_token, live_now) is (
+            store.lookup(live_token, live_now) is not None
+        )
+
+        idle_user = directory.create_user("idle@example.test", "Idle person")
+        idle_token, idle = store.start(idle_user, kind="browser", device="Idle browser")
+        idle_now = idle.started_at + timedelta(hours=12)
+        assert store.is_live(idle_token, idle_now) is (
+            store.lookup(idle_token, idle_now) is not None
+        )
+
+        absolute_user = directory.create_user("absolute@example.test", "Absolute person")
+        absolute_token, absolute = store.start(
+            absolute_user,
+            kind="browser",
+            device="Absolute browser",
+        )
+        absolute_now = absolute.started_at + timedelta(days=30)
+        assert store.is_live(absolute_token, absolute_now) is (
+            store.lookup(absolute_token, absolute_now) is not None
+        )
+    finally:
+        directory.close()
+
+
 def test_tokens_stored_hashed(settings):
     from duckets.auth.sessions import SessionStore
 

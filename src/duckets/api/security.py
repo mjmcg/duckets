@@ -46,9 +46,15 @@ def _normalize_host(value: str) -> str:
 
 
 class LocalOnlyMiddleware:
-    def __init__(self, app: ASGIApp, hosts: frozenset[str]) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        hosts: frozenset[str],
+        trusted_proxies: list[str],
+    ) -> None:
         self.app = app
         self.hosts = frozenset(host.lower() for host in hosts)
+        self.trusted_proxies = bool(trusted_proxies)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
@@ -60,6 +66,18 @@ class LocalOnlyMiddleware:
             local_client = client is not None and _is_loopback(client[0])
             if host is None or host not in self.hosts or (_is_loopback(host) and not local_client):
                 response = error_response(400, "unknown_host", "This host is not allowed.")
+                await response(scope, receive, send)
+                return
+            if (
+                self.trusted_proxies
+                and scope["scheme"] != "https"
+                and not (local_client and _is_loopback(host))
+            ):
+                response = error_response(
+                    400,
+                    "https_required",
+                    "Use the https address.",
+                )
                 await response(scope, receive, send)
                 return
         await self.app(scope, receive, send)

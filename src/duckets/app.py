@@ -323,7 +323,11 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
             uploads={SNAPSHOT_PATH: MAX_UPLOAD_BYTES},
         )
         app.add_middleware(RequestIntentMiddleware)
-        app.add_middleware(LocalOnlyMiddleware, hosts=allowed_hosts(settings))
+        app.add_middleware(
+            LocalOnlyMiddleware,
+            hosts=allowed_hosts(settings),
+            trusted_proxies=settings.trusted_proxies,
+        )
         errors.install(app)
 
         @app.exception_handler(DatabaseBusy)

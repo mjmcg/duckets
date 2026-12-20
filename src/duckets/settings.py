@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     def _approved_hosts(cls, values: list[str]) -> list[str]:
         normalized = []
         for value in values:
+            if not value.isascii():
+                raise ValueError("hosts must be ASCII names; use the xn-- form")
             if value != value.strip():
                 raise ValueError("hosts must be names without whitespace")
             try:
@@ -66,7 +68,7 @@ class Settings(BaseSettings):
                 continue
             except ValueError:
                 pass
-            host = value.casefold()
+            host = value.lower()
             if len(host) > 253 or any(
                 _HOST_LABEL.fullmatch(label) is None for label in host.split(".")
             ):

@@ -373,6 +373,17 @@ class SessionStore:
             )
         return _record(row) if row is not None else None
 
+    def is_live(self, token: str, now: datetime) -> bool:
+        now = _utc(now)
+        with self.directory.read() as connection:
+            row = _lookup_session(
+                connection,
+                _token_hash(token),
+                absolute_cutoff=_stamp(now - _ABSOLUTE_LIFETIME),
+                idle_cutoff=_stamp(now - _IDLE_LIFETIME),
+            )
+        return row is not None
+
     def purge_expired(self, now: datetime) -> None:
         now = _utc(now)
         with self.directory.transaction() as connection:

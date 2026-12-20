@@ -38,6 +38,9 @@ NETWORK_TLS_REFUSED = (
     "A non-loopback bind needs a Duckets TLS certificate (DUCKETS_TLS_CERT and DUCKETS_TLS_KEY)."
 )
 TLS_FILES_UNREADABLE = "The TLS certificate or key file can't be read."
+NETWORK_NAMES_WARNING = (
+    "No approved names are set (DUCKETS_HOSTS), so requests from other computers will be refused."
+)
 DATA_FOLDER_BUSY = "Duckets is already running on this data folder. Stop it, then try again."
 HOUSEHOLD_NEEDED = "Name a household with --household (see: duckets households)."
 NO_HOUSEHOLD = "No such household."
@@ -341,12 +344,46 @@ def _tls_context_factory(_config, default_factory):
     return context
 
 
+class _TLSKeyPasswordRequired(Exception):
+    pass
+
+
+def _tls_password_unavailable() -> str:
+    raise _TLSKeyPasswordRequired()
+
+
+def _load_tls_files(cert: Path, key: Path) -> None:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(
+        certfile=str(cert),
+        keyfile=str(key),
+        password=_tls_password_unavailable,
+    )
+
+
 def _serve_host(host: str) -> str:
     if host in {"127.0.0.1", "localhost", "::1"}:
         return "localhost"
     if ":" in host:
         return f"[{host}]"
     return host
+
+
+def _address_host(host: str) -> str:
+    if ":" in host:
+        return f"[{host}]"
+    return host
+
+
+def _serve_banner(settings: Settings) -> str:
+    if settings.trusted_proxies and settings.hosts:
+        return f"Duckets is running at https://{_address_host(settings.hosts[0])}"
+    if settings.tls_cert is not None and settings.hosts:
+        return f"Duckets is running at https://{_address_host(settings.hosts[0])}:{settings.port}"
+    if not _is_loopback(settings.host) or settings.trusted_proxies:
+        return f"Duckets is listening on {_address_host(settings.host)}:{settings.port}"
+    scheme = "https" if settings.tls_cert is not None else "http"
+    return f"Duckets is running at {scheme}://{_serve_host(settings.host)}:{settings.port}"
 
 
 def _close_unserved_app(app) -> None:
@@ -456,18 +493,18 @@ def _serve(args) -> int:
         _close_unserved_app(app)
         print(NETWORK_TLS_REFUSED, file=sys.stderr)
         return 2
-    if settings.tls_cert is not None and (
-        not settings.tls_cert.is_file() or not settings.tls_key.is_file()
-    ):
-        _close_unserved_app(app)
-        print(TLS_FILES_UNREADABLE, file=sys.stderr)
-        return 2
+    if settings.tls_cert is not None:
+        assert settings.tls_key is not None
+        try:
+            _load_tls_files(settings.tls_cert, settings.tls_key)
+        except (OSError, ssl.SSLError, _TLSKeyPasswordRequired):
+            _close_unserved_app(app)
+            print(TLS_FILES_UNREADABLE, file=sys.stderr)
+            return 2
+    if network_exposed and not settings.hosts:
+        print(NETWORK_NAMES_WARNING, file=sys.stderr)
 
-    scheme = "https" if settings.tls_cert is not None else "http"
-    print(
-        f"Duckets is running at {scheme}://{_serve_host(settings.host)}:{settings.port}",
-        flush=True,
-    )
+    print(_serve_banner(settings), flush=True)
     options = {
         "host": settings.host,
         "port": settings.port,
@@ -489,7 +526,12 @@ def _serve(args) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = _Parser(prog="duckets", allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
-    serve = sub.add_parser("serve", help="run the Duckets web app", allow_abbrev=False)
+    serve = sub.add_parser(
+        "serve",
+        help="run the Duckets web app",
+        description=("A proxy named by DUCKETS_TRUSTED_PROXIES must set X-Forwarded-Proto."),
+        allow_abbrev=False,
+    )
     serve.add_argument("--host")
     serve.add_argument("--port", type=int)
     read = sub.add_parser(
