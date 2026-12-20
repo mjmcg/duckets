@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import text
 
 from duckets.api import auth as auth_api
-from duckets.auth.directory import DatabaseBusy
+from duckets.auth.directory import DatabaseBusy, UnknownUser
 from duckets.households.errors import HouseholdBusy
 from duckets.services.people_access import set_admin
 from tests.api.conftest import _signed_client
@@ -170,6 +170,7 @@ def test_admin_without_local_trust_uses_their_owner_membership_to_issue_invites(
         user_id=backup_id,
         value=True,
     )
+    api_app.state.directory.add_household(admin_user_id, household_id)
     household = api_app.state.households.open(household_id)
     with household.factory() as session:
         session.execute(
@@ -201,6 +202,45 @@ def test_admin_without_local_trust_uses_their_owner_membership_to_issue_invites(
     assert owner.json()["error"]["code"] == "not_allowed"
 
 
+def test_admin_membership_without_directory_link_is_unknown(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    hh,
+):
+    backup_id = api_app.state.directory.create_user("link-backup@example.test", "Link Backup")
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=backup_id,
+        value=True,
+    )
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'owner', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": admin_user_id},
+        )
+        session.execute(
+            text("DELETE FROM install_admin WHERE user_id = :user_id"),
+            {"user_id": admin_user_id},
+        )
+        session.commit()
+    assert household_id not in api_app.state.directory.household_ids(admin_user_id)
+
+    response = api_client.get(f"{hh}/accounts")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "unknown_household"
+
+
 def test_invite_redeems_under_the_creators_effective_owner_membership(
     api_app,
     api_client,
@@ -223,6 +263,7 @@ def test_invite_redeems_under_the_creators_effective_owner_membership(
         user_id=backup_id,
         value=True,
     )
+    api_app.state.directory.add_household(admin_user_id, household_id)
     household = api_app.state.households.open(household_id)
     with household.factory() as session:
         session.execute(
@@ -416,6 +457,158 @@ def test_invite_signup_uses_argon_admission(
 
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "busy_try_again"
+
+
+@pytest.mark.parametrize("kind", ("household", "admin"))
+def test_existing_invite_acceptance_ignores_password_without_hashing(
+    api_app,
+    api_client,
+    client_as,
+    hh,
+    monkeypatch,
+    kind,
+):
+    target_id = api_app.state.directory.create_user(
+        f"existing-{kind}@example.test",
+        "Existing Invitee",
+    )
+    if kind == "admin":
+        created = api_client.post(
+            "/api/admin/invites",
+            json={"email": f"existing-{kind}@example.test", "admin": True},
+        )
+    else:
+        created = client_as("owner").post(
+            f"{hh}/access/invites",
+            json={"email": f"existing-{kind}@example.test", "role": "member"},
+        )
+    token = created.json()["link"].removeprefix("/invite/")
+    client = _signed_client(api_app, target_id)
+    calls = []
+    real_hash = auth_api.hash_password
+
+    def record_hash(password):
+        calls.append(password)
+        return real_hash(password)
+
+    monkeypatch.setattr(auth_api, "hash_password", record_hash)
+    try:
+        response = client.post(
+            f"/api/auth/invite/{token}",
+            json={"password": "x"},
+        )
+    finally:
+        client.close()
+
+    assert response.status_code == 200
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "token",
+    ("admin.not-a-real-code", "0123456789abcdef.not-a-real-code"),
+)
+def test_invalid_invite_precedes_password_validation(
+    anon_client,
+    monkeypatch,
+    token,
+):
+    calls = []
+    real_hash = auth_api.hash_password
+
+    def record_hash(password):
+        calls.append(password)
+        return real_hash(password)
+
+    monkeypatch.setattr(auth_api, "hash_password", record_hash)
+
+    response = anon_client.post(
+        f"/api/auth/invite/{token}",
+        json={"display_name": "Invalid Invite", "password": "x"},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "invite_invalid"
+    assert calls == []
+
+
+def test_spent_invite_precedes_password_validation(
+    api_client,
+    anon_client,
+    hh,
+    monkeypatch,
+):
+    created = api_client.post(
+        f"{hh}/access/invites",
+        json={"email": "spent-order@example.test", "role": "member"},
+    )
+    token = created.json()["link"].removeprefix("/invite/")
+    first = anon_client.post(
+        f"/api/auth/invite/{token}",
+        json={
+            "display_name": "Spent Order",
+            "password": "Spent-order-secret-8472!",
+        },
+    )
+    assert first.status_code == 201
+    calls = []
+    real_hash = auth_api.hash_password
+
+    def record_hash(password):
+        calls.append(password)
+        return real_hash(password)
+
+    monkeypatch.setattr(auth_api, "hash_password", record_hash)
+
+    response = anon_client.post(
+        f"/api/auth/invite/{token}",
+        json={"display_name": "Spent Again", "password": "x"},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "invite_invalid"
+    assert calls == []
+
+
+@pytest.mark.parametrize("kind", ("household", "admin"))
+def test_invite_race_maps_unknown_user_to_invalid_invite(
+    api_app,
+    api_client,
+    client_as,
+    hh,
+    monkeypatch,
+    kind,
+):
+    target_id = api_app.state.directory.create_user(
+        f"missing-{kind}@example.test",
+        "Missing Invite",
+    )
+    if kind == "admin":
+        created = api_client.post(
+            "/api/admin/invites",
+            json={"email": f"missing-{kind}@example.test", "admin": True},
+        )
+        function_name = "accept_admin_invite"
+    else:
+        created = client_as("owner").post(
+            f"{hh}/access/invites",
+            json={"email": f"missing-{kind}@example.test", "role": "member"},
+        )
+        function_name = "accept_household_invite"
+    token = created.json()["link"].removeprefix("/invite/")
+    client = _signed_client(api_app, target_id)
+
+    def deleted(*_args, **_kwargs):
+        raise UnknownUser()
+
+    monkeypatch.setattr(auth_api, function_name, deleted)
+    try:
+        response = client.post(f"/api/auth/invite/{token}", json={})
+    finally:
+        client.close()
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "invite_invalid"
 
 
 def test_invite_acceptance_releases_the_argon_permit_before_waiting_for_a_writer(
@@ -747,7 +940,7 @@ def test_invite_preview_masks_household_numbers(
     assert preview.json()["household_name"] == "Preview household …3456"
 
 
-def test_household_invite_refuses_an_untrusted_directory_admin(
+def test_owner_can_invite_an_admin_without_local_standing(
     api_app,
     client_as,
     hh,
@@ -763,11 +956,29 @@ def test_household_invite_refuses_an_untrusted_directory_admin(
         json={"email": "untrusted-admin@example.test", "role": "member"},
     )
 
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "already_in_household"
+    assert response.status_code == 201
 
 
-def test_household_invite_rechecks_an_admin_promoted_after_creation(
+def test_trusted_admin_can_invite_an_admin_without_local_standing_as_owner(
+    api_app,
+    api_client,
+    hh,
+):
+    admin_id = api_app.state.directory.create_user(
+        "owner-invited-admin@example.test",
+        "Owner Invited Admin",
+    )
+    api_app.state.directory.set_admin(admin_id, True)
+
+    response = api_client.post(
+        f"{hh}/access/invites",
+        json={"email": "owner-invited-admin@example.test", "role": "owner"},
+    )
+
+    assert response.status_code == 201
+
+
+def test_household_invite_accepts_an_admin_promoted_after_creation(
     api_app,
     client_as,
     hh,
@@ -786,8 +997,17 @@ def test_household_invite_rechecks_an_admin_promoted_after_creation(
     client = _signed_client(api_app, user_id)
     try:
         response = client.post(f"/api/auth/invite/{token}", json={})
-        assert response.status_code == 409
-        assert response.json()["error"]["code"] == "already_in_household"
+        assert response.status_code == 200
+        assert api_app.state.directory.household_ids(user_id) == [hh.rsplit("/", 1)[1]]
+        household = api_app.state.households.open(hh.rsplit("/", 1)[1])
+        with household.factory() as session:
+            assert (
+                session.execute(
+                    text("SELECT role FROM membership WHERE user_id = :user_id"),
+                    {"user_id": user_id},
+                ).scalar_one()
+                == "member"
+            )
     finally:
         client.close()
 

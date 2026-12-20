@@ -321,7 +321,7 @@ def test_reset_admin_target_checks_every_registered_household(settings, tmp_path
         assert _setup(admin, app.state.setup_code).status_code == 201
         admin_id = app.state.directory.find("admin@example.test").id
         assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
-        app.state.households.create(
+        first_id = app.state.households.create(
             "First Admin target household",
             creator=admin_id,
             admins=[admin_id],
@@ -332,18 +332,24 @@ def test_reset_admin_target_checks_every_registered_household(settings, tmp_path
             admins=[admin_id],
         )
         target_id = app.state.directory.create_user("all-households@example.test", "All")
-        set_admin(
-            app.state.households,
-            app.state.directory,
-            approver=admin_id,
-            user_id=target_id,
-            value=True,
-        )
-        second = app.state.households.open(second_id)
-        with second.factory() as session:
+        app.state.directory.set_admin(target_id, True)
+        first = app.state.households.open(first_id)
+        with first.factory() as session:
             session.execute(
                 text("DELETE FROM install_admin WHERE user_id = :user_id"),
                 {"user_id": admin_id},
+            )
+            session.commit()
+        second = app.state.households.open(second_id)
+        with second.factory() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO install_admin (user_id, added_at)
+                    VALUES (:user_id, '2026-12-20T00:00:00+00:00')
+                    """
+                ),
+                {"user_id": target_id},
             )
             session.commit()
 
@@ -354,8 +360,25 @@ def test_reset_admin_target_checks_every_registered_household(settings, tmp_path
         with app.state.directory.read() as connection:
             assert connection.exec_driver_sql("SELECT COUNT(*) FROM reset_token").scalar_one() == 0
 
+        with first.factory() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO install_admin (user_id, added_at)
+                    VALUES (:user_id, '2026-12-20T00:00:00+00:00')
+                    """
+                ),
+                {"user_id": admin_id},
+            )
+            session.commit()
+        assert admin.post(f"/api/admin/users/{target_id}/reset").status_code == 201
 
-def test_reset_checks_target_households_found_only_in_install_trust(settings, tmp_path):
+
+def test_reset_nonadmin_ignores_unlinked_unreadable_household(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as admin:
         assert _setup(admin, app.state.setup_code).status_code == 201
@@ -396,16 +419,28 @@ def test_reset_checks_target_households_found_only_in_install_trust(settings, tm
                 ),
                 {"user_id": target_id},
             )
-            session.execute(
-                text("DELETE FROM install_admin WHERE user_id = :user_id"),
-                {"user_id": admin_id},
-            )
             session.commit()
+        original_open = app.state.households.open
+
+        def refuse_unlinked(current_id):
+            if current_id == second_id:
+                raise HouseholdUnavailable("synthetic unrelated household failure")
+            return original_open(current_id)
+
+        monkeypatch.setattr(app.state.households, "open", refuse_unlinked)
 
         response = admin.post(f"/api/admin/users/{target_id}/reset")
 
-        assert response.status_code == 403
-        assert response.json()["error"]["code"] == "not_allowed"
+        assert response.status_code == 201
+        token = response.json()["link"].removeprefix("/reset/")
+        assert admin.get(f"/api/auth/reset/{token}").status_code == 200
+        assert (
+            admin.post(
+                f"/api/auth/reset/{token}",
+                json={"password": "Unlinked-reset-secret-8472!"},
+            ).status_code
+            == 200
+        )
 
 
 def test_reset_reports_an_unreadable_target_household_as_unavailable(

@@ -13,6 +13,7 @@ from duckets.services.people_access import (
     read_admin_invite,
     set_admin,
 )
+from tests.api.conftest import _signed_client
 
 
 def test_only_admin_creates_household(api_app, api_client, client_as, admin_user_id):
@@ -434,6 +435,39 @@ def test_admin_account_delete_requires_trust_in_every_target_household(
                 ).first()
                 is not None
             )
+
+
+def test_admin_account_delete_refuses_untrusted_admin_for_owner_target(
+    api_app,
+    client_as,
+    hh,
+    household_id,
+):
+    target = client_as("owner")
+    issuer_id = api_app.state.directory.create_user(
+        "untrusted-delete@example.test",
+        "Untrusted Delete",
+    )
+    api_app.state.directory.set_admin(issuer_id, True)
+    issuer = _signed_client(api_app, issuer_id)
+    try:
+        response = issuer.delete(f"/api/admin/users/{target.user_id}")
+    finally:
+        issuer.close()
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "not_allowed"
+    assert api_app.state.directory.get(target.user_id) is not None
+    assert api_app.state.directory.household_ids(target.user_id) == [household_id]
+    household = api_app.state.households.open(hh.rsplit("/", 1)[1])
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": target.user_id},
+            ).scalar_one()
+            == "owner"
+        )
 
 
 def test_admin_account_delete_does_not_hold_install_write_while_waiting_for_household(

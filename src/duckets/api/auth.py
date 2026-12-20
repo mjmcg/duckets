@@ -20,6 +20,7 @@ from duckets.auth.directory import (
     InvalidEmail,
     SetupComplete,
     SignedOut,
+    UnknownUser,
     User,
     email_key,
 )
@@ -37,6 +38,7 @@ from duckets.services.people_access import (
     SignInFirst,
     accept_admin_invite,
     accept_household_invite,
+    invite_signup_needed,
     read_admin_invite,
     read_household_invite,
     read_reset,
@@ -346,9 +348,16 @@ async def accept_invite(
 ) -> JSONResponse:
     try:
         current = await run_in_threadpool(signed_in, request)
+        needs_signup = await run_in_threadpool(
+            invite_signup_needed,
+            request.app.state.households,
+            request.app.state.directory,
+            token,
+            current[2].id if current is not None else None,
+        )
         password_hash = (
             await _run_argon(request, hash_password, body.password)
-            if body.password is not None
+            if needs_signup and body.password is not None
             else None
         )
         if token.startswith("admin."):
@@ -374,6 +383,8 @@ async def accept_invite(
     except TimeoutError:
         return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
     except InvalidInvite:
+        return error_response(404, "invite_invalid", "That invite is no longer valid.")
+    except UnknownUser:
         return error_response(404, "invite_invalid", "That invite is no longer valid.")
     except SignInFirst:
         return error_response(
