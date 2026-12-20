@@ -21,6 +21,10 @@ from duckets import __version__, web
 from duckets.api import build_router, errors
 from duckets.api.encode import respond
 from duckets.api.security import LocalOnlyMiddleware, allowed_hosts
+from duckets.auth.directory import DatabaseBusy, UserDirectory
+from duckets.auth.limits import SIGN_IN_CONCURRENCY, SignInLimiter
+from duckets.auth.sessions import SessionStore
+from duckets.auth.setup import SetupCode
 from duckets.households.errors import HouseholdBusy
 from duckets.households.owner import synced_folder
 from duckets.households.registry import HouseholdRegistry
@@ -161,6 +165,7 @@ async def _shutdown_background(
     task: asyncio.Task[None],
     state: _BackgroundState,
     households: HouseholdRegistry,
+    directory: UserDirectory,
 ) -> None:
     state.stop.set()
     task.cancel()
@@ -183,14 +188,19 @@ async def _shutdown_background(
         await asyncio.to_thread(households.close)
     except Exception as error:
         logger.error("Unexpected error: %s", type(error).__name__)
+    try:
+        await asyncio.to_thread(directory.close)
+    except Exception as error:
+        logger.error("Unexpected error: %s", type(error).__name__)
 
 
 async def _finish_shutdown(
     task: asyncio.Task[None],
     state: _BackgroundState,
     households: HouseholdRegistry,
+    directory: UserDirectory,
 ) -> None:
-    shutdown = asyncio.create_task(_shutdown_background(task, state, households))
+    shutdown = asyncio.create_task(_shutdown_background(task, state, households, directory))
     cancellation = None
     while not shutdown.done():
         try:
@@ -220,6 +230,7 @@ def _install_frontend(app: FastAPI, web_dist: Path) -> None:
             or scope["method"] not in {"GET", "HEAD"}
             or path == "/api"
             or path.startswith("/api/")
+            or path.rstrip("/") in {"/docs", "/redoc", "/openapi.json"}
         ):
             await not_found(scope, receive, send)
             return
@@ -239,7 +250,13 @@ def _install_frontend(app: FastAPI, web_dist: Path) -> None:
 def create_app(settings: Settings | None = None, web_dist: Path | None = None) -> FastAPI:
     settings = settings or Settings()
     households = HouseholdRegistry(settings)
+    directory = None
     try:
+        directory = UserDirectory(settings)
+        sessions = SessionStore(directory)
+        sessions.purge_expired(datetime.now(UTC))
+        limiter = SignInLimiter()
+        setup_code = SetupCode() if not directory.has_users() else None
         sync_kind = synced_folder(settings.data_dir, Path.home())
         if sync_kind is not None:
             logger.warning(
@@ -250,22 +267,37 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
         @asynccontextmanager
         async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             state = _BackgroundState(threading.Event())
+            if setup_code is not None and setup_code.active:
+                setup_code.print()
             task = asyncio.create_task(_background(settings, households, state))
             try:
                 yield
             finally:
-                await _finish_shutdown(task, state, households)
+                await _finish_shutdown(task, state, households, directory)
 
         app = FastAPI(
             title="Duckets",
             version=__version__,
             lifespan=lifespan,
             redirect_slashes=False,
+            docs_url=None,
+            redoc_url=None,
+            openapi_url=None,
         )
         app.state.settings = settings
         app.state.households = households
+        app.state.directory = directory
+        app.state.sessions = sessions
+        app.state.sign_in_limiter = limiter
+        app.state.sign_in_semaphore = asyncio.Semaphore(SIGN_IN_CONCURRENCY)
+        app.state.setup_code = setup_code
         app.add_middleware(LocalOnlyMiddleware, hosts=allowed_hosts(settings))
         errors.install(app)
+
+        @app.exception_handler(DatabaseBusy)
+        async def install_database_busy(_request: Request, _error: DatabaseBusy) -> JSONResponse:
+            return errors.error_response(503, "busy_try_again", "Duckets is busy. Try again.")
+
         app.include_router(build_router())
 
         @app.get("/api/health")
@@ -282,6 +314,11 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
         )
         return app
     except BaseException:
+        if directory is not None:
+            try:
+                directory.close()
+            except BaseException as error:
+                logger.error("User directory cleanup failed: %s", type(error).__name__)
         try:
             households.close()
         except BaseException as error:

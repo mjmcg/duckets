@@ -387,6 +387,9 @@ def _serve(args) -> int:
     except ValidationError:
         print("The settings are invalid; check the DUCKETS_ variables.", file=sys.stderr)
         return 2
+    if not 1 <= settings.port <= 65535:
+        print("The settings are invalid; check the DUCKETS_ variables.", file=sys.stderr)
+        return 2
     if not _is_loopback(settings.host):
         print(NETWORK_REFUSED, file=sys.stderr)
         return 2
@@ -405,7 +408,14 @@ def _serve(args) -> int:
     except OSError as error:
         print(f"The data folder can't be used ({error.strerror}).", file=sys.stderr)
         return 2
-    uvicorn.run(app, host=settings.host, port=settings.port)
+    print(f"Duckets is running at http://localhost:{settings.port}", flush=True)
+    uvicorn.run(
+        app,
+        host=settings.host,
+        port=settings.port,
+        access_log=False,
+        proxy_headers=False,
+    )
     return 0
 
 

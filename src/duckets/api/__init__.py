@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends
 
 from duckets.api import (
     accounts,
+    auth,
     details,
     hand_entry,
     households,
@@ -16,6 +17,7 @@ from duckets.api.deps import get_household
 
 def build_router() -> APIRouter:
     router = APIRouter(prefix="/api")
+    router.include_router(auth.router)
     router.include_router(households.router)
 
     household_router = APIRouter(

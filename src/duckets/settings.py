@@ -54,3 +54,7 @@ class Settings(BaseSettings):
     @property
     def list_path(self) -> Path:
         return self.data_dir / "households.json"
+
+    @property
+    def install_db_path(self) -> Path:
+        return self.data_dir / "install.sqlite3"

@@ -1,0 +1,232 @@
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+
+
+def _directory(settings):
+    from duckets.auth.directory import UserDirectory
+
+    return UserDirectory(settings)
+
+
+def test_session_ends_after_30_days_or_12_idle_hours(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        store = SessionStore(directory)
+
+        absolute_token, absolute = store.start(user_id, kind="browser", device="Test browser")
+        next_check = absolute.started_at + timedelta(hours=11)
+        while next_check < absolute.started_at + timedelta(days=30):
+            assert store.lookup(absolute_token, next_check) is not None
+            next_check += timedelta(hours=11)
+        assert store.lookup(absolute_token, absolute.started_at + timedelta(days=30)) is None
+
+        idle_token, idle = store.start(user_id, kind="browser", device="Another browser")
+        assert store.lookup(idle_token, idle.started_at + timedelta(hours=12)) is None
+    finally:
+        directory.close()
+
+
+def test_tokens_stored_hashed(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        token, _record = SessionStore(directory).start(
+            user_id, kind="browser", device="Test browser"
+        )
+        assert token.encode() not in settings.install_db_path.read_bytes()
+    finally:
+        directory.close()
+
+
+def test_session_list_confirm_and_revocation(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        store = SessionStore(directory)
+        first_token, first = store.start(user_id, kind="browser", device="First")
+        second_token, second = store.start(user_id, kind="browser", device="Second")
+
+        store.confirm(first.id, first.started_at)
+        assert store.confirmed(store.lookup(first_token, first.started_at), first.started_at)
+        assert [record.id for record in store.list(user_id)] == [second.id, first.id]
+
+        store.end_all(user_id, except_session=second.id)
+        assert store.lookup(first_token, first.started_at) is None
+        assert store.lookup(second_token, second.started_at) is not None
+
+        store.end(second.id)
+        assert store.list(user_id) == []
+    finally:
+        directory.close()
+
+
+def test_concurrent_session_touches_do_not_lock(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        store = SessionStore(directory)
+        token, record = store.start(user_id, kind="browser", device="Test browser")
+        touch_at = record.started_at + timedelta(minutes=2)
+        barrier = threading.Barrier(8)
+
+        def lookup():
+            barrier.wait()
+            return store.lookup(token, touch_at)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            records = list(pool.map(lambda _index: lookup(), range(8)))
+
+        assert all(result is not None for result in records)
+    finally:
+        directory.close()
+
+
+def test_session_lookup_does_not_wait_for_the_writer_lock(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        store = SessionStore(directory)
+        token, record = store.start(user_id, kind="browser", device="Test browser")
+        locked = threading.Event()
+        release = threading.Event()
+
+        def hold_writer():
+            with sqlite3.connect(settings.install_db_path, isolation_level=None) as database:
+                database.execute("BEGIN IMMEDIATE")
+                locked.set()
+                try:
+                    assert release.wait(5)
+                finally:
+                    database.execute("ROLLBACK")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writer = pool.submit(hold_writer)
+            assert locked.wait(5)
+            reader = pool.submit(store.lookup, token, record.started_at + timedelta(seconds=1))
+            try:
+                looked_up = reader.result(timeout=0.75)
+            finally:
+                release.set()
+                writer.result(timeout=5)
+
+        assert looked_up == record
+    finally:
+        directory.close()
+
+
+def test_session_start_does_not_lock_against_lookups(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        password = "A-very-uncommon-secret-57391!"
+        directory.set_password(user_id, password)
+        expected_hash = directory.verify_password_snapshot(user_id, password)[1]
+        store = SessionStore(directory)
+        polling_token, record = store.start(user_id, kind="browser", device="Polling")
+        barrier = threading.Barrier(6)
+
+        def poll():
+            barrier.wait()
+            for offset in range(8):
+                assert (
+                    store.lookup(
+                        polling_token,
+                        record.started_at + timedelta(minutes=2, microseconds=offset),
+                    )
+                    is not None
+                )
+
+        def start_and_end():
+            barrier.wait()
+            for attempt in range(8):
+                token, started = store.start(
+                    user_id,
+                    kind="browser",
+                    device=f"Signer {attempt}",
+                    expected_password_hash=expected_hash,
+                )
+                assert token
+                store.end(started.id)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [pool.submit(poll) for _index in range(4)]
+            futures.extend(pool.submit(start_and_end) for _index in range(2))
+            for future in futures:
+                future.result(timeout=20)
+    finally:
+        directory.close()
+
+
+def test_session_touch_updates_at_most_once_a_minute(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        store = SessionStore(directory)
+        token, record = store.start(user_id, kind="browser", device="Test browser")
+
+        before = store.lookup(token, record.started_at + timedelta(seconds=59))
+        assert before.last_used_at == record.started_at
+        after = store.lookup(token, record.started_at + timedelta(seconds=60))
+        assert after.last_used_at == record.started_at + timedelta(seconds=60)
+    finally:
+        directory.close()
+
+
+def test_expired_sessions_are_purged_in_their_own_write(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        abandoned_id = directory.create_user("abandoned@example.test", "Abandoned")
+        active_id = directory.create_user("active@example.test", "Active")
+        store = SessionStore(directory)
+        _abandoned_token, abandoned = store.start(abandoned_id, kind="browser", device="Abandoned")
+        active_token, active = store.start(active_id, kind="browser", device="Active")
+        assert store.lookup(active_token, active.started_at + timedelta(hours=6)) is not None
+        assert store.lookup(active_token, active.started_at + timedelta(hours=12)) is not None
+        store.purge_expired(active.started_at + timedelta(hours=12))
+
+        with sqlite3.connect(settings.install_db_path) as database:
+            abandoned_rows = database.execute(
+                "SELECT COUNT(*) FROM session WHERE id = ?", (abandoned.id,)
+            ).fetchone()[0]
+        assert abandoned_rows == 0
+    finally:
+        directory.close()
+
+
+def test_session_list_enforces_the_idle_boundary(settings, monkeypatch):
+    from duckets.auth import sessions
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        store = sessions.SessionStore(directory)
+        _token, record = store.start(user_id, kind="browser", device="Test browser")
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return record.started_at + timedelta(hours=12)
+
+        monkeypatch.setattr(sessions, "datetime", FixedDateTime)
+        assert store.list(user_id) == []
+    finally:
+        directory.close()
