@@ -467,9 +467,16 @@ test("takes pre-create ids from the cache at submit", async () => {
   expect(screen.queryByRole("heading", { name: "/h/bbbbbbbbbbbbbbbb" })).toBeNull();
 });
 
-test.each(["not-an-id", "ABCDEF0123456789", "0123456789abcde"])(
-  "treats a malformed created id as uncertain (%s)",
-  async (id) => {
+test.each([
+  ["treats a malformed created id as uncertain", "not-an-id"],
+  ["treats an uppercase created id as uncertain", "ABCDEF0123456789"],
+  ["treats a short created id as uncertain", "0123456789abcde"],
+  ["treats a 17-character created id as uncertain", "0123456789abcdef0"],
+  ["treats a created id with an extra prefix as uncertain", "x0123456789abcdef"],
+  ["treats a created id with an extra suffix as uncertain", "0123456789abcdefx"],
+])(
+  "%s",
+  async (_label, id) => {
     let listRequestCount = 0;
     const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method === "POST") return Response.json({ id }, { status: 201 });
@@ -496,7 +503,7 @@ test("rejects a malformed id returned by the recovery list", async () => {
     if (init?.method === "POST") throw new TypeError("Network unavailable");
     listRequestCount += 1;
     return householdResponse(
-      listRequestCount === 1 ? [] : [{ id: "not-an-id", name: "New name" }],
+      listRequestCount === 1 ? [] : [{ id: "0123456789abcdefx", name: "New name" }],
     );
   });
   vi.stubGlobal("fetch", fetch);
@@ -509,7 +516,7 @@ test("rejects a malformed id returned by the recovery list", async () => {
   expect((await screen.findByRole("alert")).textContent).toBe(
     "The household couldn't be created. Try again.",
   );
-  expect(screen.queryByRole("heading", { name: "/h/not-an-id" })).toBeNull();
+  expect(screen.queryByRole("heading", { name: "/h/0123456789abcdefx" })).toBeNull();
 });
 
 test("recovers while offline", async () => {

@@ -295,6 +295,29 @@ test("an unlisted id waits for a list refresh before not found", async () => {
   expect(await screen.findByRole("heading", { name: "No such household" })).not.toBeNull();
 });
 
+test("an unlisted id while offline shows the can't-read panel", async () => {
+  const refresh = deferred<Response>();
+  const fetch = vi.fn(() => refresh.promise);
+  vi.stubGlobal("fetch", fetch);
+  onlineManager.setOnline(false);
+
+  const listed = { id: "aaaaaaaaaaaaaaaa", name: "Listed" };
+  const missing = { id: "bbbbbbbbbbbbbbbb", name: "New household" };
+  renderLayout("/h/bbbbbbbbbbbbbbbb", undefined, [listed]);
+
+  expect(screen.getByText("Duckets can't read the household list.")).not.toBeNull();
+  expect(screen.getByRole("button", { name: "Try again" })).toHaveProperty("disabled", true);
+  expect(screen.queryByRole("heading", { name: "No such household" })).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+
+  act(() => onlineManager.setOnline(true));
+  expect(await screen.findByText("Loading…")).not.toBeNull();
+  await act(async () => {
+    refresh.resolve(householdResponse([listed, missing]));
+  });
+  expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
+});
+
 test("opening a household stores only its id", async () => {
   const fetch = vi.fn(async () =>
     householdResponse([{ id: "known/with-slash", name: "Do not store this name" }]),

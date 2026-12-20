@@ -63,7 +63,9 @@ export function HouseholdLayout() {
   }, [query.isError, query.isSuccess]);
 
   if (
-    (query.isError || (listFailed && query.fetchStatus !== "idle")) &&
+    (query.isError ||
+      query.fetchStatus === "paused" ||
+      (listFailed && query.fetchStatus !== "idle")) &&
     (!query.data || !listed)
   ) {
     return (
