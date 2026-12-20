@@ -149,7 +149,7 @@ class SessionStore:
         if record.last_used_at > now - _LAST_USED_INTERVAL:
             return record
 
-        # A touch is throttled to once a minute, so idle expiry may be early by at most a minute.
+        # Idle expiry can be up to one minute early, or sooner when a busy touch is skipped.
         try:
             with self.directory.transaction() as connection:
                 connection.exec_driver_sql(

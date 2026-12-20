@@ -1,4 +1,4 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { onlineManager, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
 import { api, ApiError } from "../api/client";
@@ -112,7 +112,7 @@ export function CreateHousehold() {
               queryFn: () => api.get<HouseholdList>("/api/households"),
               staleTime: 0,
               networkMode: "always",
-              retry: false,
+              ...(onlineManager.isOnline() ? {} : { retry: 0 }),
             })
             .catch(() => undefined);
           return;
@@ -122,7 +122,7 @@ export function CreateHousehold() {
           queryFn: () => api.get<HouseholdList>("/api/households"),
           staleTime: 0,
           networkMode: "always",
-          retry: false,
+          ...(onlineManager.isOnline() ? {} : { retry: 0 }),
         });
         const created = list.households.filter(
           (household) =>

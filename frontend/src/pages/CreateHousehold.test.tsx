@@ -442,6 +442,39 @@ test("re-reads the list while offline after an uncertain create with none loaded
   expect(screen.queryByRole("heading", { name: "/h/aaaaaaaaaaaaaaaa" })).toBeNull();
 });
 
+test("an uncertain create retries a failed recovery list read and finds the household", async () => {
+  const user = userEvent.setup();
+  let listRequestCount = 0;
+  act(() => onlineManager.setOnline(true));
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "POST") return unreadableResponse(201);
+    if (String(input) === "/api/households") {
+      listRequestCount += 1;
+      if (listRequestCount === 2) throw new TypeError("Transient list failure");
+      return householdResponse(
+        listRequestCount === 1
+          ? [{ id: "aaaaaaaaaaaaaaaa", name: "Existing" }]
+          : [
+              { id: "aaaaaaaaaaaaaaaa", name: "Existing" },
+              { id: "bbbbbbbbbbbbbbbb", name: "Saved household" },
+            ],
+      );
+    }
+    throw new Error(`Unexpected request: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  renderCreate(false, 1);
+  await screen.findByRole("link", { name: "Cancel" });
+
+  await user.type(screen.getByLabelText("Name"), "Saved household");
+  await user.click(screen.getByRole("button", { name: "Create" }));
+
+  expect(
+    await screen.findByRole("heading", { name: "/h/bbbbbbbbbbbbbbbb" }, { timeout: 3000 }),
+  ).not.toBeNull();
+  expect(listRequestCount).toBe(3);
+});
+
 test("takes pre-create ids from the cache at submit", async () => {
   const existing = { id: "aaaaaaaaaaaaaaaa", name: "Shared" };
   const refreshed = { id: "bbbbbbbbbbbbbbbb", name: "Shared" };

@@ -50,18 +50,20 @@ def test_password_hashes_are_argon2id_and_verifiable(settings):
 def test_verify_bounds_oversized_candidates(monkeypatch):
     from duckets.auth import passwords
 
-    candidates = []
+    boundary = "x" * 1024
+    real_hasher = passwords._hasher
+    stored = real_hasher.hash(boundary)
+    calls = []
 
     class HasherSpy:
-        def verify(self, _stored, candidate):
-            candidates.append(candidate)
-            return True
+        def verify(self, candidate_hash, candidate):
+            calls.append((candidate_hash, candidate))
+            return real_hasher.verify(candidate_hash, candidate)
 
     monkeypatch.setattr(passwords, "_hasher", HasherSpy())
 
-    boundary = "x" * 1024
-    assert passwords.verify_password_hash("stored", boundary) is True
-    assert passwords.verify_password_hash("stored", boundary + "x") is False
-    assert passwords.verify_password_hash("stored", "x" * 5000) is False
-    assert candidates == [boundary, "", ""]
-    assert all(len(candidate) <= 1024 for candidate in candidates)
+    assert passwords.verify_password_hash(stored, boundary) is True
+    assert passwords.verify_password_hash(stored, boundary + "x") is False
+    assert passwords.verify_password_hash(None, "x" * 5000) is False
+    assert calls == [(stored, boundary), (stored, ""), (passwords._DUMMY_HASH, "")]
+    assert all(len(candidate) <= 1024 for _candidate_hash, candidate in calls)

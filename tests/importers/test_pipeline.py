@@ -814,7 +814,9 @@ def test_time_zone_rerun_does_not_mark_future_quicken_snapshots_unavailable(fact
 
 
 @pytest.mark.parametrize("first_offset", (0, -1))
-def test_rerun_reconciles_current_account_beside_a_later_snapshot(factory, first_offset):
+def test_rerun_reconciles_current_account_beside_a_later_snapshot(
+    factory, monkeypatch, first_offset
+):
     from duckets.dev.demo import seed_demo
     from duckets.households.settings import household_today_in_zone, set_time_zone
 
@@ -822,6 +824,14 @@ def test_rerun_reconciles_current_account_beside_a_later_snapshot(factory, first
     old_zone = "Etc/GMT+12"
     new_zone = "Etc/GMT-14"
     new_today = household_today_in_zone(new_zone, instant)
+    calls = []
+    real_reconcile = pipeline.reconcile
+
+    def reconcile_spy(session, engine_run):
+        calls.append(engine_run.id)
+        return real_reconcile(session, engine_run)
+
+    monkeypatch.setattr(pipeline, "reconcile", reconcile_spy)
     with factory() as session:
         ids = seed_demo(session)
         set_time_zone(session, old_zone)
@@ -857,6 +867,7 @@ def test_rerun_reconciles_current_account_beside_a_later_snapshot(factory, first
         run = session.scalars(select(EngineRun).order_by(EngineRun.id.desc())).first()
         assert run is not None
         assert run.as_of == new_today
+        assert calls == [run.id]
         assert json.loads(run.summary).get("reconcile") != "unavailable"
         reconciled_accounts = set(
             session.scalars(
