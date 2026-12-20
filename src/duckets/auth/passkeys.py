@@ -165,10 +165,11 @@ class CeremonyStore:
             if (
                 not isinstance(entry, SignInTicket)
                 or entry.expires_at <= now()
-                or entry.failures + entry.in_flight >= 5
+                or entry.failures >= 5
+                or entry.in_flight != 0
             ):
                 return None
-            entry.in_flight += 1
+            entry.in_flight = 1
             return entry
 
     def failed_ticket(self, ticket_id: str) -> bool:
@@ -205,7 +206,17 @@ class CeremonyStore:
         with self._lock:
             self._purge()
             while len(self._entries) >= self.limit:
-                self._entries.popitem(last=False)
+                evictable = next(
+                    (
+                        entry_key
+                        for entry_key, pending in self._entries.items()
+                        if not isinstance(pending, SignInTicket) or pending.in_flight == 0
+                    ),
+                    None,
+                )
+                if evictable is None:
+                    break
+                del self._entries[evictable]
             self._entries[key] = entry
 
     def _purge(self) -> None:
@@ -382,11 +393,16 @@ def verify_authentication(
     challenge: Challenge,
     credential: dict[str, Any],
     passkey: Passkey,
+    *,
+    allow_missing_user_handle: bool = False,
 ) -> int:
     parsed = parse_authentication_credential_json(credential)
     if passkey.rp_id != challenge.rp_id:
         raise InvalidAuthenticationResponse("Passkey belongs to another relying party")
-    if parsed.response.user_handle != passkey.user_handle:
+    if parsed.response.user_handle is None:
+        if not allow_missing_user_handle:
+            raise InvalidAuthenticationResponse("Passkey is missing a user handle")
+    elif parsed.response.user_handle != passkey.user_handle:
         raise InvalidAuthenticationResponse("Passkey belongs to another user")
     client_data = parse_client_data_json(parsed.response.client_data_json)
     if client_data.cross_origin not in {None, False}:

@@ -826,6 +826,48 @@ def read_household_invite(
     )
 
 
+def pending_passkey_invite_activation(
+    registry: HouseholdRegistry,
+    directory: UserDirectory,
+    token: str,
+) -> str | None:
+    try:
+        household_id, code = _split_household_invite(token)
+        household = registry.open(household_id)
+    except (InvalidInvite, UnknownHousehold):
+        return None
+    with household.factory() as session:
+        row = (
+            session.execute(
+                text(
+                    """
+                    SELECT i.email_key
+                    FROM invite AS i
+                    WHERE i.code_hash = :code_hash
+                      AND i.used_at IS NOT NULL
+                      AND i.expires_at > :now
+                    """
+                ),
+                {
+                    "code_hash": token_hash(code),
+                    "now": _stamp(datetime.now(UTC)),
+                },
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            return None
+        user = directory.find(row["email_key"])
+        if user is None or not directory.has_inactive_passkeys(user.id):
+            return None
+        membership = session.execute(
+            text("SELECT 1 FROM membership WHERE user_id = :user_id"),
+            {"user_id": user.id},
+        ).first()
+        return user.id if membership is not None else None
+
+
 def invite_signup_needed(
     registry: HouseholdRegistry,
     directory: UserDirectory,
@@ -855,7 +897,6 @@ def accept_household_invite(
     signed_user_id: str | None,
     display_name: str | None,
     password_hash: str | None,
-    activate_passkey: bool = False,
 ) -> tuple[str, bool]:
     invite = read_household_invite(registry, token)
     existing = directory.find(invite.email)
@@ -951,9 +992,6 @@ def accept_household_invite(
                     and invite.viewer_until < household_today(session)
                 ):
                     raise InvalidAccessInput("The Viewer end date can't be in the past.")
-                if activate_passkey:
-                    directory.activate_passkeys(user_id)
-
                 consumed = session.execute(
                     text(
                         """

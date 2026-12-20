@@ -5,6 +5,7 @@ import struct
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -292,36 +293,109 @@ def test_ticket_attempt_budget_is_serialized(settings, tmp_path, monkeypatch):
         evaluated = 0
         evaluated_lock = threading.Lock()
         release = threading.Event()
-        five_started = threading.Event()
+        one_started = threading.Event()
 
         def hold_then_refuse(_secret, _code, now, last_step):
             nonlocal evaluated
             with evaluated_lock:
                 evaluated += 1
-                if evaluated >= 5:
-                    five_started.set()
+                if evaluated >= 1:
+                    one_started.set()
             assert release.wait(5)
             return None
 
-        monkeypatch.setattr("duckets.auth.directory.verify_totp", hold_then_refuse)
-        monkeypatch.setattr(
-            "duckets.auth.sessions.verify_totp",
-            hold_then_refuse,
-            raising=False,
-        )
+        monkeypatch.setattr("duckets.auth.sessions.totp.verify", hold_then_refuse)
         body = {"ticket": ticket, "code": "000000"}
         with ThreadPoolExecutor(max_workers=10) as pool:
             pending = [
                 pool.submit(client.post, "/api/auth/sign-in/code", json=body)
                 for _attempt in range(10)
             ]
-            assert five_started.wait(5)
+            assert one_started.wait(5)
             time.sleep(0.1)
             release.set()
             responses = [future.result(timeout=5) for future in pending]
 
-    assert evaluated <= 5
+    assert evaluated == 1
     assert all(response.status_code == 401 for response in responses)
+
+
+def test_ticket_claim_keeps_losing_correct_code_valid(settings, tmp_path, monkeypatch):
+    from duckets.auth import totp
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr(totp, "now", lambda: clock[0])
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        started = client.post("/api/auth/totp/start")
+        secret = started.json()["secret"]
+        assert (
+            client.post(
+                "/api/auth/totp/finish",
+                json={"code": _code(secret, clock[0])},
+            ).status_code
+            == 204
+        )
+        client.post("/api/auth/sign-out")
+        clock[0] += timedelta(seconds=90)
+        ticket = client.post(
+            "/api/auth/sign-in",
+            json={"email": "admin@example.test", "password": PASSWORD},
+        ).json()["ticket"]
+        previous_code = _code(secret, clock[0] - timedelta(seconds=30))
+        current_code = _code(secret, clock[0])
+        original_start = app.state.sessions.start_code
+        first_entered = threading.Event()
+        second_entered = threading.Event()
+        release_first = threading.Event()
+        release_second = threading.Event()
+
+        def coordinate_start(admitted, code, *args, **kwargs):
+            if code == previous_code:
+                first_entered.set()
+                assert release_first.wait(5)
+            elif code == current_code:
+                second_entered.set()
+                assert release_second.wait(5)
+            return original_start(admitted, code, *args, **kwargs)
+
+        monkeypatch.setattr(app.state.sessions, "start_code", coordinate_start)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first_future = pool.submit(
+                client.post,
+                "/api/auth/sign-in/code",
+                json={"ticket": ticket, "code": previous_code},
+            )
+            assert first_entered.wait(5)
+            second_future = pool.submit(
+                client.post,
+                "/api/auth/sign-in/code",
+                json={"ticket": ticket, "code": current_code},
+            )
+            second_entered.wait(0.2)
+            release_first.set()
+            first = first_future.result(timeout=5)
+            release_second.set()
+            second = second_future.result(timeout=5)
+
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        assert first.status_code == 200
+        assert second.status_code == 401
+        assert len(app.state.sessions.list(user.id)) == 1
+
+        retry_ticket = client.post(
+            "/api/auth/sign-in",
+            json={"email": "admin@example.test", "password": PASSWORD},
+        ).json()["ticket"]
+        retry = client.post(
+            "/api/auth/sign-in/code",
+            json={"ticket": retry_ticket, "code": current_code},
+        )
+
+    assert retry.status_code == 200
 
 
 def test_pending_totp_secret_expires_after_ten_minutes(settings, tmp_path, monkeypatch):
@@ -347,6 +421,96 @@ def test_pending_totp_secret_expires_after_ten_minutes(settings, tmp_path, monke
 
     assert expired.status_code == 401
     assert pending is None
+
+
+def test_pending_totp_secret_is_discarded_when_next_read(settings, tmp_path, monkeypatch):
+    from duckets.auth import totp
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr(totp, "now", lambda: clock[0])
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        assert client.post("/api/auth/totp/start").status_code == 200
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        clock[0] += timedelta(minutes=10, microseconds=1)
+
+        pending = app.state.directory.pending_totp_secret(user.id)
+
+    assert pending is None
+
+
+def test_pending_totp_secret_is_discarded_on_restart(settings, tmp_path, monkeypatch):
+    from duckets.auth import totp
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr(totp, "now", lambda: clock[0])
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        assert client.post("/api/auth/totp/start").status_code == 200
+        clock[0] += timedelta(minutes=10, microseconds=1)
+
+    restarted = create_app(settings, web_dist=tmp_path / "restarted-dist")
+    with _client(restarted):
+        with restarted.state.directory.read() as connection:
+            pending = connection.exec_driver_sql(
+                "SELECT secret FROM totp_pending WHERE user_id = ?",
+                (user.id,),
+            ).scalar_one_or_none()
+
+    assert pending is None
+
+
+def test_pending_totp_expiry_uses_time_after_writer_wait(settings, tmp_path, monkeypatch):
+    from duckets.auth import directory, totp
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr(totp, "now", lambda: clock[0])
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz) if tz is not None else clock[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(directory, "datetime", FrozenDateTime)
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        started = client.post("/api/auth/totp/start")
+        secret = started.json()["secret"]
+        clock[0] += timedelta(minutes=9, seconds=59)
+        code = _code(secret, clock[0])
+        entered = threading.Event()
+        release = threading.Event()
+        original_transaction = app.state.directory._transaction
+
+        @contextmanager
+        def delayed_transaction():
+            entered.set()
+            assert release.wait(5)
+            with original_transaction() as connection:
+                yield connection
+
+        monkeypatch.setattr(app.state.directory, "_transaction", delayed_transaction)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(
+                client.post,
+                "/api/auth/totp/finish",
+                json={"code": code},
+            )
+            assert entered.wait(5)
+            clock[0] += timedelta(seconds=2)
+            release.set()
+            refused = pending.result(timeout=5)
+
+    assert refused.status_code == 401
 
 
 def test_changing_totp_revokes_other_sessions(settings, tmp_path):

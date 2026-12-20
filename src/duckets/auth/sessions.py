@@ -10,9 +10,9 @@ from typing import Literal
 
 from sqlalchemy import Connection, RowMapping
 
+from duckets.auth import totp
 from duckets.auth.directory import CredentialChanged, DatabaseBusy, SignedOut, UserDirectory
 from duckets.auth.passkeys import Passkey, SignInTicket
-from duckets.auth.totp import verify as verify_totp
 
 _ABSOLUTE_LIFETIME = timedelta(days=30)
 _IDLE_LIFETIME = timedelta(hours=12)
@@ -88,6 +88,11 @@ class SessionStore:
         device = device.strip()[:100] or "Unknown browser"
         now = datetime.now(UTC)
         with self.directory.transaction() as connection:
+            self.directory._discard_expired_totp_pending(
+                connection,
+                current=totp.now(),
+                user_id=user_id,
+            )
             row = connection.exec_driver_sql(
                 """
                 SELECT password_hash, EXISTS (
@@ -168,44 +173,23 @@ class SessionStore:
         self,
         ticket: SignInTicket,
         code: str,
-        current: datetime,
+        current: datetime | None,
         kind: Literal["browser"],
         device: str,
     ) -> tuple[str, SessionRecord] | None:
         if kind != "browser":
             raise ValueError("unsupported session kind")
         device = device.strip()[:100] or "Unknown browser"
-        with self.directory.read() as connection:
-            provisional = (
-                connection.exec_driver_sql(
-                    """
-                    SELECT u.password_hash, t.secret, t.last_step
-                    FROM user AS u
-                    JOIN totp_credential AS t ON t.user_id = u.id
-                    WHERE u.id = ?
-                    """,
-                    (ticket.user_id,),
-                )
-                .mappings()
-                .first()
-            )
-        if provisional is None or provisional["password_hash"] != ticket.expected_password_hash:
-            raise CredentialChanged()
-        if (
-            verify_totp(
-                provisional["secret"],
-                code,
-                now=current,
-                last_step=provisional["last_step"],
-            )
-            is None
-        ):
-            return None
-
         token = secrets.token_urlsafe(32)
         session_id = secrets.token_hex(8)
         now = datetime.now(UTC)
         with self.directory.transaction() as connection:
+            current = totp.now()
+            self.directory._discard_expired_totp_pending(
+                connection,
+                current=current,
+                user_id=ticket.user_id,
+            )
             row = (
                 connection.exec_driver_sql(
                     """
@@ -221,7 +205,7 @@ class SessionStore:
             )
             if row is None or row["password_hash"] != ticket.expected_password_hash:
                 raise CredentialChanged()
-            step = verify_totp(
+            step = totp.verify(
                 row["secret"],
                 code,
                 now=current,
