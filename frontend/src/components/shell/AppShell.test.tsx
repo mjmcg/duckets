@@ -17,6 +17,14 @@ function renderShell(page = <Page />) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  queryClient.setQueryData(["auth", "me"], {
+    id: "user-1",
+    email: "alex@example.test",
+    display_name: "Alex",
+    is_admin: true,
+    has_password: true,
+    totp_on: false,
+  });
 
   render(
     <QueryClientProvider client={queryClient}>
@@ -26,17 +34,35 @@ function renderShell(page = <Page />) {
             <Route index element={page} />
             <Route path="accounts" element={<h1>Accounts &amp; Imports</h1>} />
           </Route>
+          <Route path="/sign-in" element={<h1>Sign in</h1>} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return queryClient;
 }
 
 beforeEach(() => {
   localStorage.clear();
-  vi.stubGlobal("fetch", vi.fn(async () =>
-    Response.json({ households: [{ id: "known", name: "Known household" }] }),
-  ));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "alex@example.test",
+        display_name: "Alex",
+        is_admin: true,
+        has_password: true,
+        totp_on: false,
+      });
+    }
+    if (input === "/api/households") {
+      return Response.json({ households: [{ id: "known", name: "Known household" }] });
+    }
+    if (input === "/api/auth/sign-out" && init?.method === "POST") {
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
 });
 
 afterEach(() => vi.unstubAllGlobals());
@@ -99,4 +125,60 @@ test("unmounting an older panel publisher does not clear newer sections", async 
   expect(panel.getByRole("heading", { name: "Active detail" })).not.toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Dismiss previous publisher" }));
   expect(panel.getByRole("heading", { name: "Active detail" })).not.toBeNull();
+});
+
+test("shows the signed-in person's name", async () => {
+  renderShell();
+
+  expect(await screen.findByText("Alex")).not.toBeNull();
+  expect(screen.getByText("alex@example.test")).not.toBeNull();
+});
+
+test("signing out clears cached data and leaves protected routes", async () => {
+  const user = userEvent.setup();
+  const queryClient = renderShell();
+  queryClient.setQueryData(["old-account", "balances"], { secret: "stale" });
+
+  await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+  expect(await screen.findByRole("heading", { name: "Sign in" })).not.toBeNull();
+  expect(queryClient.getQueryData(["old-account", "balances"])).toBeUndefined();
+  expect(fetch).toHaveBeenCalledWith(
+    "/api/auth/sign-out",
+    expect.objectContaining({ method: "POST" }),
+  );
+});
+
+test("a sign-out failure uses fixed local text and stays in the shell", async () => {
+  const user = userEvent.setup();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "alex@example.test",
+        display_name: "Alex",
+        is_admin: true,
+        has_password: true,
+        totp_on: false,
+      });
+    }
+    if (input === "/api/households") {
+      return Response.json({ households: [{ id: "known", name: "Known household" }] });
+    }
+    if (input === "/api/auth/sign-out") {
+      return Response.json(
+        { error: { code: "busy_try_again", message: "<strong>server text</strong>" } },
+        { status: 503 },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  renderShell();
+
+  await user.click(screen.getByRole("button", { name: "Sign out" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Duckets is busy. Try again later.",
+  );
+  expect(window.location.pathname).not.toBe("/sign-in");
 });

@@ -38,14 +38,15 @@ afterEach(() => {
 
 test("chooses the stored listed household", async () => {
   localStorage.setItem("duckets.lastHousehold", "last");
-  vi.stubGlobal("fetch", vi.fn(async () =>
-    Response.json({
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/me") return Response.json({ is_admin: true });
+    return Response.json({
       households: [
         { id: "first", name: "First" },
         { id: "last", name: "Last" },
       ],
-    }),
-  ));
+    });
+  }));
 
   renderChooser();
 
@@ -54,9 +55,10 @@ test("chooses the stored listed household", async () => {
 
 test("chooses the first listed household when the stored one is missing", async () => {
   localStorage.setItem("duckets.lastHousehold", "removed");
-  vi.stubGlobal("fetch", vi.fn(async () =>
-    Response.json({ households: [{ id: "first", name: "First" }] }),
-  ));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/me") return Response.json({ is_admin: true });
+    return Response.json({ households: [{ id: "first", name: "First" }] });
+  }));
 
   renderChooser();
 
@@ -67,9 +69,10 @@ test("chooses the first household when browser storage is unavailable", async ()
   vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
     throw new DOMException("Blocked", "SecurityError");
   });
-  vi.stubGlobal("fetch", vi.fn(async () =>
-    Response.json({ households: [{ id: "first", name: "First" }] }),
-  ));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/me") return Response.json({ is_admin: true });
+    return Response.json({ households: [{ id: "first", name: "First" }] });
+  }));
 
   renderChooser();
 
@@ -77,11 +80,28 @@ test("chooses the first household when browser storage is unavailable", async ()
 });
 
 test("goes to create when the list is empty", async () => {
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ households: [] })));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/me") return Response.json({ is_admin: true });
+    return Response.json({ households: [] });
+  }));
 
   renderChooser();
 
   expect(
     await screen.findByRole("heading", { name: "/households/new" }),
   ).not.toBeNull();
+});
+
+test("a non-Admin with no households sees an invite message", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/me") return Response.json({ is_admin: false });
+    return Response.json({ households: [] });
+  }));
+
+  renderChooser();
+
+  expect(await screen.findByText(
+    "You're not in a household yet. Ask a Duckets Admin to invite you.",
+  )).not.toBeNull();
+  expect(window.location.pathname).not.toBe("/households/new");
 });

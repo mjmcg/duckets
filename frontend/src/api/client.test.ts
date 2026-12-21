@@ -45,6 +45,15 @@ test("gets JSON without sending a request body", async () => {
   expect(fetch.mock.lastCall?.[1]?.body).toBeUndefined();
 });
 
+test("accepts a 204 response without parsing a JSON body", async () => {
+  const response = new Response(null, { status: 204 });
+  const json = vi.spyOn(response, "json");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+
+  await expect(api.send<void>("POST", "/api/x")).resolves.toBeUndefined();
+  expect(json).not.toHaveBeenCalled();
+});
+
 test("exposes the server's status, error code, and message on ApiError", async () => {
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
     Response.json({ error: { code: "missing_request_header", message: "m" } }, { status: 403 }),
@@ -55,6 +64,207 @@ test("exposes the server's status, error code, and message on ApiError", async (
   await expect(result).rejects.toEqual(
     expect.objectContaining({ status: 403, code: "missing_request_header", message: "m" }),
   );
+});
+
+test("preserves a rate-limit wait and a top-level sign-in ticket", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          { error: { code: "too_many_attempts", message: "server text" } },
+          { status: 429, headers: { "Retry-After": "17" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            error: { code: "code_needed", message: "server text" },
+            ticket: "kept-in-form",
+          },
+          { status: 401 },
+        ),
+      ),
+  );
+
+  await expect(api.send("POST", "/api/auth/sign-in", {})).rejects.toMatchObject({
+    status: 429,
+    code: "too_many_attempts",
+    retryAfter: 17,
+  });
+  await expect(api.send("POST", "/api/auth/sign-in", {})).rejects.toMatchObject({
+    status: 401,
+    code: "code_needed",
+    ticket: "kept-in-form",
+  });
+});
+
+test("a signed_out response redirects to a safe sign-in next path", async () => {
+  window.history.replaceState({}, "", "/h/known/accounts?tab=value#detail");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+    Response.json(
+      { error: { code: "signed_out", message: "server text" } },
+      { status: 401 },
+    ),
+  ));
+
+  await expect(api.get("/api/x")).rejects.toMatchObject({ code: "signed_out" });
+
+  expect(window.location.pathname).toBe("/sign-in");
+  expect(new URLSearchParams(window.location.search).get("next")).toBe(
+    "/h/known/accounts?tab=value#detail",
+  );
+});
+
+test("a signed_out response never copies an invite token into next", async () => {
+  window.history.replaceState({}, "", "/invite/private-token");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+    Response.json(
+      { error: { code: "signed_out", message: "server text" } },
+      { status: 401 },
+    ),
+  ));
+
+  await expect(api.get("/api/auth/invite/private-token")).rejects.toMatchObject({
+    code: "signed_out",
+  });
+
+  expect(window.location.pathname).toBe("/sign-in");
+  expect(new URLSearchParams(window.location.search).get("next")).toBe("/");
+  expect(window.location.href).not.toContain("private-token");
+});
+
+test("a normal sign-in failure stays on the current screen", async () => {
+  window.history.replaceState({}, "", "/sign-in");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+    Response.json(
+      { error: { code: "sign_in_failed", message: "server text" } },
+      { status: 401 },
+    ),
+  ));
+
+  await expect(api.send("POST", "/api/auth/sign-in", {})).rejects.toMatchObject({
+    code: "sign_in_failed",
+  });
+  expect(window.location.pathname).toBe("/sign-in");
+});
+
+test("confirm_required opens one confirmation and retries the same request once", async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(
+      Response.json(
+        { error: { code: "confirm_required", message: "confirm" } },
+        { status: 403 },
+      ),
+    )
+    .mockResolvedValueOnce(Response.json({ saved: true }));
+  vi.stubGlobal("fetch", fetch);
+  window.addEventListener(
+    "duckets:confirm-required",
+    ((event: CustomEvent<{ handled: boolean; resolve: () => void }>) => {
+      event.detail.handled = true;
+      event.detail.resolve();
+    }) as EventListener,
+    { once: true },
+  );
+
+  await expect(
+    api.send<{ saved: boolean }>("POST", "/api/x", { value: 1 }),
+  ).resolves.toEqual({ saved: true });
+
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch.mock.calls[1]).toEqual(fetch.mock.calls[0]);
+});
+
+test("a second confirm_required is returned without a second confirmation or retry", async () => {
+  const confirmResponse = () =>
+    Response.json(
+      { error: { code: "confirm_required", message: "confirm" } },
+      { status: 403 },
+    );
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(confirmResponse())
+    .mockResolvedValueOnce(confirmResponse())
+    .mockResolvedValue(Response.json({ saved: true }));
+  vi.stubGlobal("fetch", fetch);
+  let prompts = 0;
+  const confirm = (
+    (event: CustomEvent<{ handled: boolean; resolve: () => void }>) => {
+      prompts += 1;
+      event.detail.handled = true;
+      event.detail.resolve();
+    }
+  ) as EventListener;
+  window.addEventListener("duckets:confirm-required", confirm);
+
+  try {
+    await expect(api.send("POST", "/api/x", { value: 1 })).rejects.toMatchObject({
+      code: "confirm_required",
+    });
+    expect(prompts).toBe(1);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally {
+    window.removeEventListener("duckets:confirm-required", confirm);
+  }
+});
+
+test("concurrent confirm_required answers open one shared confirmation", async () => {
+  const requests = new Map<string, number>();
+  const scriptedFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const key = String(init?.body);
+    const count = (requests.get(key) ?? 0) + 1;
+    requests.set(key, count);
+    return count === 1
+      ? Response.json(
+          { error: { code: "confirm_required", message: "confirm" } },
+          { status: 403 },
+        )
+      : Response.json({ saved: key });
+  });
+  vi.stubGlobal("fetch", scriptedFetch);
+  let prompts = 0;
+  window.addEventListener(
+    "duckets:confirm-required",
+    ((event: CustomEvent<{ handled: boolean; resolve: () => void }>) => {
+      prompts += 1;
+      event.detail.handled = true;
+      setTimeout(() => event.detail.resolve(), 0);
+    }) as EventListener,
+    { once: true },
+  );
+
+  await expect(
+    Promise.all([
+      api.send("POST", "/api/x", { attempt: 1 }),
+      api.send("POST", "/api/x", { attempt: 2 }),
+    ]),
+  ).resolves.toHaveLength(2);
+  expect(prompts).toBe(1);
+  expect(scriptedFetch).toHaveBeenCalledTimes(4);
+});
+
+test("cancelling confirmation rejects the original error without retrying", async () => {
+  const fetch = vi.fn().mockResolvedValue(
+    Response.json(
+      { error: { code: "confirm_required", message: "confirm" } },
+      { status: 403 },
+    ),
+  );
+  vi.stubGlobal("fetch", fetch);
+  window.addEventListener(
+    "duckets:confirm-required",
+    ((event: CustomEvent<{ handled: boolean; reject: (error: unknown) => void }>) => {
+      event.detail.handled = true;
+      event.detail.reject(new Error("cancelled"));
+    }) as EventListener,
+    { once: true },
+  );
+
+  await expect(api.send("POST", "/api/x", { value: 1 })).rejects.toMatchObject({
+    status: 403,
+    code: "confirm_required",
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
 });
 
 test("throws ApiError with an HTTP fallback for a non-JSON response", async () => {

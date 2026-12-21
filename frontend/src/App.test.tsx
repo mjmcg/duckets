@@ -1,11 +1,26 @@
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App";
 
 type Household = { id: string; name: string };
 
 function stubHouseholds(households: Household[]) {
-  const fetch = vi.fn(async () => Response.json({ households }));
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "alex@example.test",
+        display_name: "Alex",
+        is_admin: true,
+      });
+    }
+    if (input === "/api/households") return Response.json({ households });
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  });
   vi.stubGlobal("fetch", fetch);
   return fetch;
 }
@@ -74,4 +89,151 @@ test("an unknown path goes to / and chooses a household", async () => {
 
   expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
   expect(window.location.pathname).toBe("/h/first");
+});
+
+test("waits for auth state before mounting household routes", async () => {
+  let resolveState!: (response: Response) => void;
+  const state = new Promise<Response>((resolve) => {
+    resolveState = resolve;
+  });
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") return state;
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "alex@example.test",
+        display_name: "Alex",
+        is_admin: true,
+      });
+    }
+    if (input === "/api/households") {
+      return Response.json({ households: [{ id: "first", name: "First" }] });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  window.history.replaceState({}, "", "/h/first");
+
+  render(<App />);
+
+  expect(fetch).toHaveBeenCalledWith("/api/auth/state", undefined);
+  expect(fetch).not.toHaveBeenCalledWith("/api/households", undefined);
+  resolveState(Response.json({ setup_needed: false, signed_in: true }));
+  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+});
+
+test("routes a signed-out person to sign in instead of loading households", async () => {
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: false });
+    }
+    if (input === "/api/households") {
+      throw new Error("The household list must not mount while signed out");
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  window.history.replaceState({}, "", "/h/private");
+
+  render(<App />);
+
+  expect(await screen.findByRole("heading", { name: "Sign in" })).not.toBeNull();
+  expect(window.location.pathname).toBe("/sign-in");
+  expect(new URLSearchParams(window.location.search).get("next")).toBe("/h/private");
+  expect(fetch).not.toHaveBeenCalledWith("/api/households", undefined);
+});
+
+test.each([401, 403, 423])(
+  "does not retry household queries that return %s",
+  async (status) => {
+    let householdCalls = 0;
+    const fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (input === "/api/auth/state") {
+        return Response.json({ setup_needed: false, signed_in: true });
+      }
+      if (input === "/api/auth/me") {
+        return Response.json({
+          id: "user-1",
+          email: "alex@example.test",
+          display_name: "Alex",
+          is_admin: true,
+        });
+      }
+      if (input === "/api/households") {
+        householdCalls += 1;
+        return Response.json(
+          { error: { code: "query_failure", message: "server text" } },
+          { status },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${String(input)}`);
+    });
+    vi.stubGlobal("fetch", fetch);
+    window.history.replaceState({}, "", "/");
+
+    render(<App />);
+
+    expect(await screen.findByText("Duckets can't read the household list.")).not.toBeNull();
+    expect(householdCalls).toBe(1);
+  },
+);
+
+test("a failed auth-state check can retry before any household route mounts", async () => {
+  const user = userEvent.setup();
+  let stateCalls = 0;
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      stateCalls += 1;
+      return stateCalls === 1
+        ? Response.json(
+            { error: { code: "request_timeout", message: "server text" } },
+            { status: 408 },
+          )
+        : Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "alex@example.test",
+        display_name: "Alex",
+        is_admin: true,
+      });
+    }
+    if (input === "/api/households") {
+      return Response.json({ households: [{ id: "known", name: "Known" }] });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  window.history.replaceState({}, "", "/h/known");
+
+  render(<App />);
+
+  expect(await screen.findByRole("heading", { name: "Can't check sign-in" })).not.toBeNull();
+  expect(fetch).not.toHaveBeenCalledWith("/api/households", undefined);
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+});
+
+test("a reset route stays public and is not rewritten to a signed-in destination", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "alex@example.test",
+        display_name: "Alex",
+        is_admin: true,
+      });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  window.history.replaceState({}, "", "/reset/reset-secret");
+
+  render(<App />);
+
+  expect(await screen.findByRole("heading", { name: "Reset sign-in" })).not.toBeNull();
+  expect(window.location.pathname).toBe("/reset/reset-secret");
 });

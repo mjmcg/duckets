@@ -1,0 +1,40 @@
+const publicAuthPaths = ["/setup", "/sign-in", "/invite", "/reset"];
+
+export function safeNext(value: string | null, origin: string): string | null {
+  if (
+    !value?.startsWith("/") ||
+    value.startsWith("//") ||
+    value.startsWith("/\\") ||
+    value.includes("\\") ||
+    /[\u0000-\u001f\u007f]/.test(value) ||
+    /%(?:2f|5c)/i.test(value)
+  ) {
+    return null;
+  }
+
+  let url: URL;
+  try {
+    url = new URL(value, origin);
+  } catch {
+    return null;
+  }
+
+  if (
+    url.origin !== origin ||
+    url.pathname.startsWith("//") ||
+    url.pathname === "/api" ||
+    url.pathname.startsWith("/api/") ||
+    publicAuthPaths.some(
+      (path) => url.pathname === path || url.pathname.startsWith(`${path}/`),
+    )
+  ) {
+    return null;
+  }
+
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
+export function signInPath(currentPath: string, origin: string): string {
+  const next = safeNext(currentPath, origin) ?? "/";
+  return `/sign-in?next=${encodeURIComponent(next)}`;
+}

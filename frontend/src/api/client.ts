@@ -1,3 +1,5 @@
+import { signInPath } from "../auth/navigation";
+
 type MutationMethod = "POST" | "PUT" | "PATCH" | "DELETE";
 
 export class ApiError extends Error {
@@ -5,10 +7,32 @@ export class ApiError extends Error {
     public readonly status: number,
     public readonly code: string,
     message: string,
+    public readonly retryAfter: number | null = null,
+    public readonly ticket: string | null = null,
   ) {
     super(message);
     this.name = "ApiError";
   }
+}
+
+export type ConfirmationRequest = {
+  handled: boolean;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+};
+
+let pendingConfirmation:
+  | { promise: Promise<void>; reject: (error: unknown) => void }
+  | undefined;
+
+function retryAfter(response: Response): number | null {
+  const raw = response.headers.get("Retry-After");
+  if (raw === null) return null;
+  if (/^\d+$/.test(raw)) return Number(raw);
+
+  const date = Date.parse(raw);
+  if (Number.isNaN(date)) return null;
+  return Math.max(0, Math.ceil((date - Date.now()) / 1000));
 }
 
 async function responseError(response: Response): Promise<ApiError> {
@@ -26,16 +50,105 @@ async function responseError(response: Response): Promise<ApiError> {
       "code" in detail && typeof detail.code === "string" &&
       "message" in detail && typeof detail.message === "string"
     ) {
-      return new ApiError(response.status, detail.code, detail.message);
+      const ticket =
+        detail.code === "code_needed" &&
+        "ticket" in payload &&
+        typeof payload.ticket === "string"
+          ? payload.ticket
+          : null;
+      return new ApiError(
+        response.status,
+        detail.code,
+        detail.message,
+        retryAfter(response),
+        ticket,
+      );
     }
   }
 
-  return new ApiError(response.status, `http_${response.status}`, `HTTP ${response.status}`);
+  return new ApiError(
+    response.status,
+    `http_${response.status}`,
+    `HTTP ${response.status}`,
+    retryAfter(response),
+  );
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export function discardPendingConfirmation(): void {
+  const pending = pendingConfirmation;
+  pendingConfirmation = undefined;
+  pending?.reject(new Error("Confirmation discarded"));
+}
+
+export function requestConfirmation(): Promise<void> {
+  if (pendingConfirmation) return pendingConfirmation.promise;
+
+  let settleResolve!: () => void;
+  let settleReject!: (error: unknown) => void;
+  const base = new Promise<void>((resolve, reject) => {
+    settleResolve = resolve;
+    settleReject = reject;
+  });
+  let promise!: Promise<void>;
+  promise = base.finally(() => {
+    if (pendingConfirmation?.promise === promise) pendingConfirmation = undefined;
+  });
+  pendingConfirmation = { promise, reject: settleReject };
+
+  const detail: ConfirmationRequest = {
+    handled: false,
+    resolve: settleResolve,
+    reject: settleReject,
+  };
+  window.dispatchEvent(new CustomEvent("duckets:confirm-required", { detail }));
+  if (!detail.handled) {
+    settleReject(new Error("No confirmation dialog is available"));
+  }
+  return promise;
+}
+
+function redirectAfterSignedOut(): void {
+  discardPendingConfirmation();
+  if (typeof window === "undefined") return;
+
+  window.dispatchEvent(new CustomEvent("duckets:signed-out"));
+  const currentPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  window.history.replaceState(
+    window.history.state,
+    "",
+    signInPath(currentPath, window.location.origin),
+  );
+  window.dispatchEvent(new PopStateEvent("popstate"));
+}
+
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  allowConfirmation = true,
+): Promise<T> {
   const response = await fetch(path, init);
-  if (!response.ok) throw await responseError(response);
+  if (!response.ok) {
+    const error = await responseError(response);
+    if (error.status === 401 && error.code === "signed_out") {
+      redirectAfterSignedOut();
+      throw error;
+    }
+    if (
+      allowConfirmation &&
+      error.status === 403 &&
+      error.code === "confirm_required"
+    ) {
+      try {
+        await requestConfirmation();
+      } catch (confirmationError) {
+        if (confirmationError instanceof ApiError) throw confirmationError;
+        throw error;
+      }
+      return request<T>(path, init, false);
+    }
+    throw error;
+  }
+  if (response.status === 204) return undefined as T;
   return response.json();
 }
 

@@ -1,0 +1,165 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Link, useNavigate, useParams } from "react-router";
+import { api, ApiError } from "../api/client";
+import { useAuth } from "./AuthGate";
+import { authErrorMessage } from "./messages";
+
+type Invite = {
+  household_name: string | null;
+  email: string;
+  role: string;
+};
+
+function roleName(role: string): string {
+  if (role === "admin") return "Duckets Admin";
+  if (role === "owner") return "Owner";
+  if (role === "member") return "Member";
+  if (role === "view_only") return "View only";
+  return "Invited person";
+}
+
+export function AcceptInvite() {
+  const { token = "" } = useParams();
+  const navigate = useNavigate();
+  const { refresh, state } = useAuth();
+  const [invite, setInvite] = useState<Invite | null>(null);
+  const [displayName, setDisplayName] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [signInFirst, setSignInFirst] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [pending, setPending] = useState(false);
+  const inFlight = useRef(false);
+  const invitePath = `/api/auth/invite/${encodeURIComponent(token)}`;
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError(null);
+    setInvite(null);
+    void api
+      .get<Invite>(invitePath)
+      .then((result) => {
+        if (active) setInvite(result);
+      })
+      .catch((caught: unknown) => {
+        if (active) setError(authErrorMessage(caught));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [invitePath]);
+
+  async function accept(event: FormEvent) {
+    event.preventDefault();
+    if (!invite || inFlight.current) return;
+    inFlight.current = true;
+    setPending(true);
+    setError(null);
+    setSignInFirst(false);
+    try {
+      const body = state.signed_in
+        ? {}
+        : {
+            display_name: displayName,
+            password,
+          };
+      await api.send("POST", invitePath, body);
+      await refresh();
+      navigate("/", { replace: true });
+    } catch (caught) {
+      setError(authErrorMessage(caught));
+      setSignInFirst(caught instanceof ApiError && caught.code === "sign_in_first");
+    } finally {
+      inFlight.current = false;
+      setPending(false);
+    }
+  }
+
+  if (loading) return <p className="p-6">Checking invite…</p>;
+
+  return (
+    <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
+      <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
+        <h1 className="text-2xl font-semibold">
+          {invite?.role === "admin"
+            ? "Join Duckets as an Admin"
+            : `Join ${invite?.household_name ?? "this household"}`}
+        </h1>
+
+        {invite ? (
+          <>
+            <dl className="mt-5 space-y-2 rounded-lg bg-subtle p-4 text-sm">
+              <div>
+                <dt className="font-medium">Invited email</dt>
+                <dd className="text-muted">{invite.email}</dd>
+              </div>
+              <div>
+                <dt className="font-medium">Role</dt>
+                <dd className="text-muted">{roleName(invite.role)}</dd>
+              </div>
+            </dl>
+
+            <form className="mt-6 space-y-4" onSubmit={accept}>
+              {!state.signed_in ? (
+                <>
+                  <div>
+                    <label className="block text-sm font-medium" htmlFor="invite-name">
+                      Display name
+                    </label>
+                    <input
+                      id="invite-name"
+                      className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                      autoComplete="name"
+                      required
+                      value={displayName}
+                      onChange={(event) => setDisplayName(event.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium" htmlFor="invite-password">
+                      Password
+                    </label>
+                    <input
+                      id="invite-password"
+                      className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                      type="password"
+                      autoComplete="new-password"
+                      required
+                      value={password}
+                      onChange={(event) => setPassword(event.target.value)}
+                    />
+                  </div>
+                </>
+              ) : null}
+
+              <button
+                className="w-full rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
+                disabled={pending}
+                type="submit"
+              >
+                {pending ? "Accepting invite…" : "Accept invite"}
+              </button>
+            </form>
+          </>
+        ) : null}
+
+        {error ? (
+          <div className="mt-4">
+            <p className="text-sm font-medium" role="alert">
+              {error}
+            </p>
+            {signInFirst && invite ? (
+              <Link className="mt-3 inline-block text-sm font-medium underline" to="/sign-in">
+                Sign in as {invite.email}
+              </Link>
+            ) : null}
+          </div>
+        ) : null}
+      </section>
+    </main>
+  );
+}
