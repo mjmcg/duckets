@@ -3881,3 +3881,110 @@ def test_admin_changes_lock_refuses_read_only_registry(api_app, monkeypatch):
     with pytest.raises(ReadOnlyRegistry):
         with api_app.state.households.changing_admins(0):
             pass
+
+
+@pytest.mark.parametrize("change", ["delete", "demote"])
+def test_create_household_refuses_admin_revoked_while_waiting(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+    change,
+):
+    from duckets.api import households as households_api
+
+    target_id = api_app.state.directory.create_user(
+        f"revoked-creator-{change}@example.test",
+        "Revoked Creator",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    creator = _signed_client(api_app, target_id)
+    household = api_app.state.households.open(household_id)
+    original_writing = household.writing
+    revocation_started = threading.Event()
+    release_revocation = threading.Event()
+    creation_attempted = threading.Event()
+    snapshot_called = threading.Event()
+    revocation_thread = None
+
+    @contextmanager
+    def pause_before_revocation(*args, **kwargs):
+        nonlocal revocation_thread
+        revocation_thread = threading.get_ident()
+        revocation_started.set()
+        assert release_revocation.wait(5)
+        with original_writing(*args, **kwargs):
+            yield
+
+    underlying_lock = api_app.state.households._admin_changes_lock
+
+    class ObservedLock:
+        def acquire(self, *args, **kwargs):
+            if revocation_thread is not None and threading.get_ident() != revocation_thread:
+                creation_attempted.set()
+            return underlying_lock.acquire(*args, **kwargs)
+
+        def release(self):
+            underlying_lock.release()
+
+    original_snapshot = households_api.admin_ids_for_new_household
+
+    def observe_snapshot(*args, **kwargs):
+        snapshot_called.set()
+        return original_snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(
+        api_app.state.households,
+        "_admin_changes_lock",
+        ObservedLock(),
+    )
+    monkeypatch.setattr(household, "writing", pause_before_revocation)
+    monkeypatch.setattr(
+        households_api,
+        "admin_ids_for_new_household",
+        observe_snapshot,
+    )
+    listed_before = set(api_app.state.households.ids())
+    creation_result = None
+    revocation_result = None
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            if change == "delete":
+                revocation = pool.submit(
+                    api_client.delete,
+                    f"/api/admin/users/{target_id}",
+                )
+            else:
+                revocation = pool.submit(
+                    api_client.patch,
+                    f"/api/admin/users/{target_id}",
+                    json={"admin": False},
+                )
+            assert revocation_started.wait(5)
+            creation = pool.submit(
+                creator.post,
+                "/api/households",
+                json={"name": f"Revoked creator {change}"},
+            )
+            assert creation_attempted.wait(5)
+            assert not creation.done()
+            release_revocation.set()
+            revocation_result = revocation.result(timeout=5)
+            creation_result = creation.result(timeout=5)
+    finally:
+        release_revocation.set()
+        creator.close()
+
+    assert revocation_result is not None
+    assert revocation_result.status_code == (204 if change == "delete" else 200)
+    assert creation_result is not None and creation_result.status_code == 403
+    assert creation_result.json()["error"]["code"] == "not_allowed"
+    assert not snapshot_called.is_set()
+    assert set(api_app.state.households.ids()) == listed_before
