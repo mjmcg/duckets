@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from duckets.api.access import needs, requires_confirm
+from duckets.api.access import DirectoryUnavailable, needs, requires_confirm
 from duckets.api.deps import get_session
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
@@ -115,7 +115,11 @@ def change_household_user(
 ) -> JSONResponse:
     link_added = False
     try:
-        if request.app.state.directory.get(user_id) is None:
+        try:
+            existing_user = request.app.state.directory.get(user_id)
+        except Exception as error:
+            raise DirectoryUnavailable() from error
+        if existing_user is None:
             return error_response(404, "unknown_user", "No such person.")
         role_supplied = "role" in body.model_fields_set
         viewer_until_supplied = "viewer_until" in body.model_fields_set
@@ -129,9 +133,13 @@ def change_household_user(
             viewer_until_supplied=viewer_until_supplied,
         )
         household_id = request.path_params["household_id"]
-        link_needed = (
-            role_supplied or viewer_until_supplied
-        ) and household_id not in request.app.state.directory.household_ids(user_id)
+        link_needed = False
+        if role_supplied or viewer_until_supplied:
+            try:
+                linked_households = request.app.state.directory.household_ids(user_id)
+            except Exception as error:
+                raise DirectoryUnavailable() from error
+            link_needed = household_id not in linked_households
         if link_needed and had_membership:
             session.commit()
         if link_needed:

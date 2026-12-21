@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -15,6 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from webauthn.helpers.exceptions import WebAuthnException
 
 from duckets.api.access import needs, requires_confirm, signed_in
+from duckets.api.deps import acquire_write_admission
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.auth.directory import (
@@ -909,6 +911,7 @@ async def accept_invite(
                 signed_user_id=signed_user_id,
                 display_name=body.display_name,
                 password_hash=password_hash,
+                admit=partial(acquire_write_admission, request),
             )
         else:
             user_id, created = await run_in_threadpool(
@@ -919,6 +922,7 @@ async def accept_invite(
                 signed_user_id=signed_user_id,
                 display_name=body.display_name,
                 password_hash=password_hash,
+                admit=partial(acquire_write_admission, request),
             )
     except TimeoutError:
         return error_response(503, "busy_try_again", "Duckets is busy. Try again.")

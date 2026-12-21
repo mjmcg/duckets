@@ -991,6 +991,55 @@ def test_admin_invite_rejects_an_account_update_that_matches_no_user(
         )
 
 
+def test_admin_invite_admits_a_household_added_during_acceptance(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    invited = api_client.post(
+        "/api/admin/invites",
+        json={"email": "racing-household@example.test", "admin": True},
+    )
+    token = invited.json()["link"].removeprefix("/invite/")
+    later_id = api_app.state.households.create(
+        "Later admin trust household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    original_ids = api_app.state.households.ids
+    calls = 0
+
+    def racing_ids():
+        nonlocal calls
+        calls += 1
+        return [household_id] if calls == 1 else original_ids()
+
+    monkeypatch.setattr(api_app.state.households, "ids", racing_ids)
+    user_id, created = accept_admin_invite(
+        api_app.state.households,
+        api_app.state.directory,
+        token,
+        signed_user_id=None,
+        display_name="Racing Household",
+        password_hash="synthetic-password-hash",
+    )
+
+    assert created
+    assert calls == 2
+    for current_id in (household_id, later_id):
+        household = api_app.state.households.open(current_id)
+        with household.factory() as session:
+            assert (
+                session.execute(
+                    text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                    {"user_id": user_id},
+                ).first()
+                is not None
+            )
+
+
 def test_admin_account_delete_removes_every_link_and_session(
     api_app,
     api_client,

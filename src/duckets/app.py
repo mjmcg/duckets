@@ -50,6 +50,52 @@ PRICE_INTERVAL_SECONDS = 900
 BACKGROUND_WAIT_SECONDS = 30
 
 logger = logging.getLogger("duckets")
+_EXCEPTION_CLASS_SUFFIXES = (
+    "Error",
+    "Exception",
+    "ExceptionGroup",
+    "Exit",
+    "Interrupt",
+    "Iteration",
+    "Warning",
+)
+
+
+def _traceback_exception_name(message: str) -> str | None:
+    for line in reversed(message.splitlines()):
+        candidate = line.strip()
+        head, separator, _detail = candidate.partition(":")
+        name = head if separator else candidate
+        if all(part.isidentifier() for part in name.split(".")) and (
+            class_name := name.rsplit(".", 1)[-1]
+        ).endswith(_EXCEPTION_CLASS_SUFFIXES):
+            return class_name
+    return None
+
+
+class _UvicornErrorFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if record.exc_info is None and "Traceback (" not in message:
+            return True
+
+        class_name = None
+        if record.exc_info is not None and record.exc_info[1] is not None:
+            class_name = type(record.exc_info[1]).__name__
+        elif "Traceback (" in message:
+            class_name = _traceback_exception_name(message)
+
+        record.msg = (
+            f"Unexpected error: {class_name}" if class_name is not None else "Unexpected error"
+        )
+        record.args = ()
+        record.exc_info = None
+        record.exc_text = None
+        record.stack_info = None
+        return True
+
+
+_UVICORN_ERROR_FILTER = _UvicornErrorFilter()
 
 
 class DucketsApp(FastAPI):
@@ -271,6 +317,7 @@ def _install_frontend(app: FastAPI, web_dist: Path) -> None:
 
 
 def create_app(settings: Settings | None = None, web_dist: Path | None = None) -> FastAPI:
+    logging.getLogger("uvicorn.error").addFilter(_UVICORN_ERROR_FILTER)
     settings = settings or Settings()
     households = HouseholdRegistry(settings)
     directory = None

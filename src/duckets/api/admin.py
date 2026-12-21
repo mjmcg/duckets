@@ -1,10 +1,13 @@
 """Install-wide Duckets Admin routes."""
 
+from functools import partial
+
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 
 from duckets.api.access import needs, requires_confirm
+from duckets.api.deps import acquire_write_admission
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.auth.directory import LastAdmin, UnknownUser
@@ -108,6 +111,7 @@ def change_admin(request: Request, user_id: str, body: _AdminUpdate) -> JSONResp
             approver=request.state.principal.user_id,
             user_id=user_id,
             value=body.admin,
+            admit=partial(acquire_write_admission, request),
         )
     except UnknownUser:
         return error_response(404, "unknown_user", "No such person.")
@@ -139,6 +143,7 @@ def remove_user(request: Request, user_id: str) -> Response:
             request.app.state.directory,
             approver=request.state.principal.user_id,
             user_id=user_id,
+            admit=partial(acquire_write_admission, request),
         )
     except UnknownUser:
         return error_response(404, "unknown_user", "No such person.")

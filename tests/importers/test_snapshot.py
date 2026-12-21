@@ -131,6 +131,40 @@ def test_parse_lot_units_tolerance_is_inclusive():
     assert [row.security for row in file.rows] == ["abc"]
 
 
+def test_parse_snapshot_capped_keeps_lowest_lines_and_exact_total():
+    from duckets.importers import snapshot
+
+    assert hasattr(snapshot, "parse_snapshot_capped")
+    text = f"{snapshot.TEMPLATE_HEADER}\n" + "\n".join(
+        "Example Plan,abc,invalid,,,2026-06-30,,," for _ in range(10_000)
+    )
+
+    file, errors, total = snapshot.parse_snapshot_capped(text, 100)
+
+    assert file.rows == ()
+    assert [error.line for error in errors] == list(range(2, 102))
+    assert total == 10_000
+
+
+def test_parse_snapshot_capped_keeps_late_low_line_errors():
+    from duckets.importers import snapshot
+
+    assert hasattr(snapshot, "parse_snapshot_capped")
+    text = (
+        f"{snapshot.TEMPLATE_HEADER}\n"
+        "Example Plan,abc,2,,,2026-06-30,,,\n"
+        "Example Plan,abc,,,,2026-06-30,2025-01-02,1,10\n"
+        + "\n".join(f"Other Plan,fund{index},invalid,,,2026-06-30,,," for index in range(150))
+    )
+    _uncapped_file, uncapped_errors = snapshot.parse_snapshot(text)
+
+    file, errors, total = snapshot.parse_snapshot_capped(text, 100)
+
+    assert file.rows == ()
+    assert errors == uncapped_errors[:100]
+    assert total == len(uncapped_errors)
+
+
 def test_ticker_case_folds_duplicate_holdings_and_attaches_lots():
     from duckets.importers.snapshot import (
         TEMPLATE_HEADER,

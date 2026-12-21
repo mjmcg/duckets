@@ -19,7 +19,10 @@ def _invalid_number() -> PydanticCustomError:
 def _decimal_text(value: object) -> Decimal:
     if not isinstance(value, str):
         raise ValueError("A decimal must be sent as a string.")
-    if len(value) > 40:
+    if not value or value[0].isspace() or value[-1].isspace():
+        raise _invalid_number()
+    encoded_length = len(value) + int(value.startswith((".", "-.")))
+    if encoded_length > 40:
         raise _invalid_number()
     if _NUMBER_TEXT.fullmatch(value) is None:
         if _EXPONENT_TEXT.fullmatch(value) is not None:

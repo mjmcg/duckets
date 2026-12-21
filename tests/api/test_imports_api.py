@@ -222,9 +222,10 @@ def test_snapshot_errors_list_lines(api_client, api_db, demo_ids, hh):
 
 
 def test_snapshot_line_messages_mask_numbers(api_client, hh, monkeypatch):
+    errors = [SnapshotError(2, "Problem with Fund 87654321")]
     monkeypatch.setattr(
-        "duckets.api.imports.parse_snapshot",
-        lambda _text: (SnapshotFile(()), [SnapshotError(2, "Problem with Fund 87654321")]),
+        "duckets.api.imports.parse_snapshot_capped",
+        lambda _text, _limit: (SnapshotFile(()), errors, len(errors)),
     )
     response = api_client.post(f"{hh}{SNAPSHOT}", content=_snapshot())
     assert response.status_code == 422
@@ -234,10 +235,13 @@ def test_snapshot_line_messages_mask_numbers(api_client, hh, monkeypatch):
 
 def test_snapshot_errors_are_capped(api_client, hh, monkeypatch):
     errors = [SnapshotError(line, f"Problem {line}") for line in range(1, 102)]
-    monkeypatch.setattr(
-        "duckets.api.imports.parse_snapshot",
-        lambda _text: (SnapshotFile(()), errors),
-    )
+    limits = []
+
+    def capped(_text, limit):
+        limits.append(limit)
+        return SnapshotFile(()), errors[:limit], len(errors)
+
+    monkeypatch.setattr("duckets.api.imports.parse_snapshot_capped", capped)
 
     response = api_client.post(f"{hh}{SNAPSHOT}", content=_snapshot())
 
@@ -247,6 +251,7 @@ def test_snapshot_errors_are_capped(api_client, hh, monkeypatch):
     assert payload["lines"][0] == {"line": 1, "message": "Problem 1"}
     assert payload["lines"][-1] == {"line": 100, "message": "Problem 100"}
     assert payload["total"] == 101
+    assert limits == [100]
 
 
 @pytest.mark.parametrize("commit", ["true", "false"])

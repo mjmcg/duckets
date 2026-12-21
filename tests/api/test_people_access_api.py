@@ -1284,6 +1284,105 @@ def test_role_edit_repairs_unlinked_membership(
         )
 
 
+def test_role_edit_target_lookup_failure_answers_503_without_change(
+    api_app,
+    client_as,
+    household_id,
+    hh,
+    monkeypatch,
+):
+    owner = client_as("owner")
+    target_id = api_app.state.directory.create_user(
+        "lookup-failure@example.test",
+        "Lookup Failure",
+    )
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                    INSERT INTO membership (user_id, role, viewer_until, created_at)
+                    VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                    """
+            ),
+            {"user_id": target_id},
+        )
+        session.commit()
+    original_get = api_app.state.directory.get
+
+    def fail_target(user_id):
+        if user_id == target_id:
+            raise OSError("synthetic target directory read")
+        return original_get(user_id)
+
+    monkeypatch.setattr(api_app.state.directory, "get", fail_target)
+    refused = owner.patch(
+        f"{hh}/access/users/{target_id}",
+        json={"role": "view_only"},
+    )
+
+    assert refused.status_code == 503
+    assert refused.json()["error"]["code"] == "busy_try_again"
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).scalar_one()
+            == "member"
+        )
+
+
+def test_role_edit_link_lookup_failure_rolls_back_and_answers_503(
+    api_app,
+    client_as,
+    household_id,
+    hh,
+    monkeypatch,
+):
+    owner = client_as("owner")
+    target_id = api_app.state.directory.create_user(
+        "link-lookup-failure@example.test",
+        "Link Lookup Failure",
+    )
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                    INSERT INTO membership (user_id, role, viewer_until, created_at)
+                    VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                    """
+            ),
+            {"user_id": target_id},
+        )
+        session.commit()
+    original_household_ids = api_app.state.directory.household_ids
+
+    def fail_target_link(user_id):
+        if user_id == target_id:
+            raise OSError("synthetic household link directory read")
+        return original_household_ids(user_id)
+
+    monkeypatch.setattr(api_app.state.directory, "household_ids", fail_target_link)
+    refused = owner.patch(
+        f"{hh}/access/users/{target_id}",
+        json={"role": "view_only"},
+    )
+
+    assert refused.status_code == 503
+    assert refused.json()["error"]["code"] == "busy_try_again"
+    assert original_household_ids(target_id) == []
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT role FROM membership WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).scalar_one()
+            == "member"
+        )
+
+
 def test_role_edit_link_failure_answers_503(
     api_app,
     api_client,
@@ -1346,6 +1445,7 @@ def test_empty_role_edit_does_not_repair_unlinked_membership(
     api_client,
     household_id,
     hh,
+    monkeypatch,
 ):
     target_id = api_app.state.directory.create_user("empty-edit@example.test", "Empty Edit")
     household = api_app.state.households.open(household_id)
@@ -1361,13 +1461,22 @@ def test_empty_role_edit_does_not_repair_unlinked_membership(
         )
         session.commit()
 
-    changed = api_client.patch(
-        f"{hh}/access/users/{target_id}",
-        json={},
-    )
+    original_household_ids = api_app.state.directory.household_ids
+
+    def refuse_link_lookup(user_id):
+        if user_id == target_id:
+            raise OSError("empty edit must not read household links")
+        return original_household_ids(user_id)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(api_app.state.directory, "household_ids", refuse_link_lookup)
+        changed = api_client.patch(
+            f"{hh}/access/users/{target_id}",
+            json={},
+        )
 
     assert changed.status_code == 200
-    assert api_app.state.directory.household_ids(target_id) == []
+    assert original_household_ids(target_id) == []
     target = api_app.state.directory.get(target_id)
     assert target is not None
     with pytest.raises(UnknownHousehold):

@@ -1,5 +1,6 @@
 """Error responses shared by the API and request middleware."""
 
+import dis
 import logging
 from collections.abc import Mapping
 
@@ -19,6 +20,26 @@ from duckets.households.store import HouseholdListError
 from duckets.text import mask_numbers
 
 logger = logging.getLogger("duckets")
+
+
+def _raised_directly_in_duckets(error: BaseException) -> bool:
+    traceback = error.__traceback__
+    if traceback is None:
+        return False
+    while traceback.tb_next is not None:
+        traceback = traceback.tb_next
+    module = traceback.tb_frame.f_globals.get("__name__", "")
+    if not isinstance(module, str) or not module.startswith("duckets."):
+        return False
+    instruction = next(
+        (
+            instruction
+            for instruction in dis.get_instructions(traceback.tb_frame.f_code)
+            if instruction.offset == traceback.tb_lasti
+        ),
+        None,
+    )
+    return instruction is not None and instruction.opname == "RAISE_VARARGS"
 
 
 def error_response(
@@ -58,7 +79,10 @@ def install(app: FastAPI) -> None:
 
     @app.exception_handler(ValueError)
     async def value_error(_request: Request, error: ValueError) -> JSONResponse:
-        return error_response(422, "invalid", mask_numbers(str(error)))
+        if _raised_directly_in_duckets(error):
+            return error_response(422, "invalid", mask_numbers(str(error)))
+        logger.warning("Rejected input: %s", type(error).__name__)
+        return error_response(422, "invalid", "The request isn't valid.")
 
     @app.exception_handler(UnknownHousehold)
     async def unknown_household(_request: Request, _error: UnknownHousehold) -> JSONResponse:
@@ -76,9 +100,12 @@ def install(app: FastAPI) -> None:
         return error_response(503, "household_busy", "The household is busy. Try again.")
 
     @app.exception_handler(DirectoryUnavailable)
-    async def directory_unavailable(
-        _request: Request, _error: DirectoryUnavailable
-    ) -> JSONResponse:
+    async def directory_unavailable(_request: Request, error: DirectoryUnavailable) -> JSONResponse:
+        cause = error.__cause__
+        logger.warning(
+            "Directory unavailable: %s",
+            type(cause).__name__ if cause is not None else "Exception",
+        )
         return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
 
     @app.exception_handler(HouseholdNameTaken)
