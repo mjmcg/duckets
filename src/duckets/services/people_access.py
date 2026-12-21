@@ -815,47 +815,28 @@ def delete_account(
                 with household.factory() as session:
                     if _removes_last_live_admin(session, directory, user_id):
                         raise LastAdmin()
-            if not scope_households:
-                with directory.transaction() as connection:
-                    if not _admin_trusted_for_delete(
-                        registry,
-                        connection,
-                        approver,
-                        user_id,
-                        scope_households,
-                    ):
-                        raise NotAllowed()
-                    directory.delete_user(user_id, connection=connection)
-                    return
-            with scope_households[0].factory() as first_session:
-                if _removes_last_live_admin(first_session, directory, user_id):
-                    raise LastAdmin()
-                with directory.transaction() as connection:
-                    if not _admin_trusted_for_delete(
-                        registry,
-                        connection,
-                        approver,
-                        user_id,
-                        scope_households,
-                    ):
-                        raise NotAllowed()
-                    try:
-                        first_session.execute(
-                            text("DELETE FROM membership WHERE user_id = :user_id"),
-                            {"user_id": user_id},
-                        )
-                    except (OSError, SQLAlchemyError):
-                        raise HouseholdUnavailable() from None
-                first_session.execute(
-                    text("DELETE FROM install_admin WHERE user_id = :user_id"),
-                    {"user_id": user_id},
-                )
-                first_session.commit()
-            for household in scope_households[1:]:
-                _delete_account_from_household(household, directory, user_id)
+            with directory.transaction() as connection:
+                if not _admin_trusted_for_delete(
+                    registry,
+                    connection,
+                    approver,
+                    user_id,
+                    scope_households,
+                ) or not _delete_scope_matches(
+                    registry,
+                    connection,
+                    user_id,
+                    scope_households,
+                ):
+                    raise NotAllowed()
+                try:
+                    for household in scope_households:
+                        _delete_account_from_household(household, directory, user_id)
+                except (OSError, SQLAlchemyError):
+                    raise HouseholdUnavailable() from None
+                directory.delete_user(user_id, connection=connection)
     except (OSError, SQLAlchemyError):
         raise HouseholdUnavailable() from None
-    directory.delete_user(user_id)
 
 
 def _delete_account_from_household(
@@ -1535,26 +1516,36 @@ def _admin_trusted_for_target(
         target,
         bool(target_is_admin),
     )
+    trusted = True
     try:
-        households = []
         for household_id in household_ids:
             if not registry.is_unlocked(household_id):
                 raise HouseholdUnavailable("Household is unavailable.")
-            households.append(registry.open(household_id))
-        return _admin_trusted_in_households(
-            connection,
-            issuer,
-            households,
-            issuer_is_admin=True,
-        )
+            household = registry.open(household_id)
+            with household.factory() as session:
+                issuer_trusted = (
+                    session.execute(
+                        text(
+                            """
+                            SELECT 1
+                            FROM install_admin
+                            WHERE user_id = :user_id
+                            """
+                        ),
+                        {"user_id": issuer},
+                    ).first()
+                    is not None
+                )
+                if not issuer_trusted:
+                    trusted = False
     except (OSError, SQLAlchemyError, UnknownHousehold):
         raise HouseholdUnavailable("Household is unavailable.") from None
+    return trusted
 
 
-def _admin_trusted_for_delete(
+def _delete_scope_matches(
     registry: HouseholdRegistry,
     connection: Connection,
-    issuer: str,
     target: str,
     writer_households: list[OpenHousehold],
 ) -> bool:
@@ -1570,14 +1561,28 @@ def _admin_trusted_for_delete(
         target,
         bool(target_is_admin),
     )
-    if set(required_ids) != {household.id for household in writer_households}:
+    return set(required_ids) == {household.id for household in writer_households}
+
+
+def _admin_trusted_for_delete(
+    registry: HouseholdRegistry,
+    connection: Connection,
+    issuer: str,
+    target: str,
+    writer_households: list[OpenHousehold],
+) -> bool:
+    if not _delete_scope_matches(
+        registry,
+        connection,
+        target,
+        writer_households,
+    ):
         return False
     issuer_is_admin = connection.exec_driver_sql(
         "SELECT is_admin FROM user WHERE id = ?",
         (issuer,),
     ).scalar_one_or_none()
     return _admin_trusted_in_households(
-        connection,
         issuer,
         writer_households,
         issuer_is_admin=bool(issuer_is_admin),
@@ -1585,7 +1590,6 @@ def _admin_trusted_for_delete(
 
 
 def _admin_trusted_in_households(
-    connection: Connection,
     issuer: str,
     households: list[OpenHousehold],
     *,
