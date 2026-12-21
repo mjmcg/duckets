@@ -1341,6 +1341,7 @@ def test_account_delete_is_atomic_before_a_full_second_household(
 
 def test_account_delete_and_promotion_take_household_writers_in_one_order(
     api_app,
+    api_client,
     admin_user_id,
     client_as,
     household_id,
@@ -1382,11 +1383,7 @@ def test_account_delete_and_promotion_take_household_writers_in_one_order(
     monkeypatch.setattr(api_app.state.households, "ids", lambda: registry_order.copy())
     monkeypatch.setattr(people_access_service, "_target_household_ids", target_ids)
 
-    first_ids = []
-    first_ids_lock = threading.Lock()
-    first_ids_ready = threading.Barrier(2)
-    opposite_locks_ready = threading.Barrier(2)
-    local = threading.local()
+    writer_order = []
     patched_writers = []
 
     for current_id in registry_order:
@@ -1402,17 +1399,8 @@ def test_account_delete_and_promotion_take_household_writers_in_one_order(
         ):
             @contextmanager
             def writing():
-                first = not getattr(local, "entered", False)
-                different_orders = False
-                if first:
-                    local.entered = True
-                    with first_ids_lock:
-                        first_ids.append(current_id)
-                    first_ids_ready.wait(3)
-                    different_orders = first_ids[0] != first_ids[1]
+                writer_order.append(current_id)
                 with original(timeout=1):
-                    if first and different_orders:
-                        opposite_locks_ready.wait(3)
                     yield
 
             return writing()
@@ -1420,29 +1408,22 @@ def test_account_delete_and_promotion_take_household_writers_in_one_order(
         monkeypatch.setattr(household, "writing", controlled_writing)
 
     try:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            deletion = executor.submit(
-                people_access_service.delete_account,
-                api_app.state.households,
-                api_app.state.directory,
-                approver=admin_user_id,
-                user_id=deletion_target.user_id,
-            )
-            promotion = executor.submit(
-                people_access_service.set_admin,
-                api_app.state.households,
-                api_app.state.directory,
-                approver=admin_user_id,
-                user_id=promotion_target,
-                value=True,
-            )
-            deletion.result(timeout=4)
-            promotion.result(timeout=4)
+        deleted = api_client.delete(f"/api/admin/users/{deletion_target.user_id}")
+        deletion_order = writer_order.copy()
+        writer_order.clear()
+        promoted = api_client.patch(
+            f"/api/admin/users/{promotion_target}",
+            json={"admin": True},
+        )
+        promotion_order = writer_order.copy()
     finally:
         for household, original_writing in patched_writers:
             monkeypatch.setattr(household, "writing", original_writing)
 
-    assert first_ids == [registry_order[0], registry_order[0]]
+    assert deleted.status_code == 204
+    assert promoted.status_code == 200
+    assert deletion_order == registry_order
+    assert promotion_order == registry_order
     assert api_app.state.directory.get(deletion_target.user_id) is None
     assert api_app.state.directory.get(promotion_target).is_admin
 

@@ -17,6 +17,7 @@ from duckets.api.access import (
 from duckets.api.encode import respond
 from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
 from duckets.models.access import Need
+from duckets.services import people_access
 from duckets.services.people_access import admin_ids_for_new_household
 from duckets.text import mask_numbers
 
@@ -70,14 +71,16 @@ def list_households(request: Request) -> JSONResponse:
 )
 def create_household(request: Request, body: _CreateHousehold) -> JSONResponse:
     principal = request.state.principal
-    admins = admin_ids_for_new_household(
-        request.app.state.households,
-        request.app.state.directory,
-        principal.user_id,
-    )
-    household_id = request.app.state.households.create(
-        body.name,
-        creator=principal.user_id,
-        admins=admins,
-    )
+    registry = request.app.state.households
+    with registry.changing_admins(people_access.ADMIN_CHANGE_WAIT_SECONDS):
+        admins = admin_ids_for_new_household(
+            registry,
+            request.app.state.directory,
+            principal.user_id,
+        )
+        household_id = registry.create(
+            body.name,
+            creator=principal.user_id,
+            admins=admins,
+        )
     return respond({"id": household_id}, status=201)
