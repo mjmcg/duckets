@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 import sys
+import threading
 from contextlib import ExitStack
 from datetime import UTC, datetime
 
@@ -22,6 +23,7 @@ class SetupCode:
         self.active = True
         self._wrong_tries = 0
         self.code = self._new_code()
+        self._lock = threading.Lock()
 
     @staticmethod
     def _new_code() -> str:
@@ -43,24 +45,26 @@ class SetupCode:
         )
 
     def check(self, candidate: object) -> bool:
-        if not self.active or not isinstance(candidate, str):
+        with self._lock:
+            if not self.active or not isinstance(candidate, str):
+                return False
+            normalized = candidate.strip().replace(" ", "").replace("-", "")
+            if (
+                len(normalized) == _CODE_LENGTH
+                and normalized.isascii()
+                and secrets.compare_digest(normalized.upper(), self.code)
+            ):
+                return True
+            self._wrong_tries += 1
+            if self._wrong_tries == 5:
+                self.code = self._new_code()
+                self._wrong_tries = 0
+                self.print()
             return False
-        normalized = candidate.strip().replace(" ", "").replace("-", "")
-        if (
-            len(normalized) == _CODE_LENGTH
-            and normalized.isascii()
-            and secrets.compare_digest(normalized.upper(), self.code)
-        ):
-            return True
-        self._wrong_tries += 1
-        if self._wrong_tries == 5:
-            self.code = self._new_code()
-            self._wrong_tries = 0
-            self.print()
-        return False
 
     def clear(self) -> None:
-        self.active = False
+        with self._lock:
+            self.active = False
 
 
 def start_first_user(
@@ -72,6 +76,7 @@ def start_first_user(
     device: str,
     *,
     passkey: Passkey | None = None,
+    user_id: str | None = None,
 ) -> tuple[str, str, SessionRecord]:
     if (password is None) == (passkey is None):
         raise ValueError("Choose one first sign-in method.")
@@ -90,7 +95,11 @@ def start_first_user(
         adopted = []
         try:
             with sessions.directory.transaction() as connection:
-                user_id = sessions.directory._insert_first_user(connection, *prepared)
+                user_id = sessions.directory._insert_first_user(
+                    connection,
+                    *prepared,
+                    user_id=user_id,
+                )
                 if passkey is not None:
                     sessions.directory._insert_passkey(connection, user_id, passkey)
                 record = sessions._insert_session(

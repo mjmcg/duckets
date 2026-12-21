@@ -7,6 +7,7 @@ import logging
 import secrets
 import threading
 from collections import OrderedDict
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -20,10 +21,7 @@ from webauthn.helpers import (
     parse_registration_credential_json,
 )
 from webauthn.helpers.cose import COSEAlgorithmIdentifier
-from webauthn.helpers.exceptions import (
-    InvalidAuthenticationResponse,
-    InvalidRegistrationResponse,
-)
+from webauthn.helpers.exceptions import WebAuthnException
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
     PublicKeyCredentialDescriptor,
@@ -33,6 +31,7 @@ from webauthn.helpers.structs import (
 
 _LIFETIME = timedelta(minutes=5)
 _MAX_PENDING = 1_000
+LOCAL_PASSKEY_RP_IDS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 logger = logging.getLogger("duckets")
 
@@ -42,6 +41,14 @@ class PasskeysNeedAName(Exception):
 
 
 class SignCountRegression(Exception):
+    pass
+
+
+class CeremonyStoreFull(Exception):
+    pass
+
+
+class PasskeyRejected(Exception):
     pass
 
 
@@ -58,7 +65,6 @@ class Passkey:
     name: str
     created_at: datetime
     last_used_at: datetime | None = None
-    active: bool = True
 
 
 @dataclass(frozen=True)
@@ -89,6 +95,7 @@ class CeremonyStore:
             raise ValueError("Ceremony store limit must be positive.")
         self.limit = limit
         self._entries: OrderedDict[str, Challenge | SignInTicket] = OrderedDict()
+        self._reserved_accounts: set[str] = set()
         self._lock = threading.Lock()
 
     def create_challenge(
@@ -126,12 +133,13 @@ class CeremonyStore:
     ) -> Challenge | None:
         with self._lock:
             self._purge()
-            entry = self._entries.pop(challenge_id, None)
-        if not isinstance(entry, Challenge):
-            return None
-        if entry.purpose != purpose or entry.user_id != user_id or entry.subject != subject:
-            return None
-        return entry
+            entry = self._entries.get(challenge_id)
+            if not isinstance(entry, Challenge):
+                return None
+            del self._entries[challenge_id]
+            if entry.purpose != purpose or entry.user_id != user_id or entry.subject != subject:
+                return None
+            return entry
 
     def create_ticket(
         self,
@@ -167,9 +175,11 @@ class CeremonyStore:
                 or entry.expires_at <= now()
                 or entry.failures >= 5
                 or entry.in_flight != 0
+                or entry.user_id in self._reserved_accounts
             ):
                 return None
             entry.in_flight = 1
+            self._reserved_accounts.add(entry.user_id)
             return entry
 
     def failed_ticket(self, ticket_id: str) -> bool:
@@ -179,8 +189,7 @@ class CeremonyStore:
             entry = self._entries.get(ticket_id)
             if not isinstance(entry, SignInTicket):
                 return True
-            if entry.in_flight > 0:
-                entry.in_flight -= 1
+            self._release_ticket(entry)
             entry.failures += 1
             if entry.failures >= 5:
                 del self._entries[ticket_id]
@@ -192,15 +201,30 @@ class CeremonyStore:
             entry = self._entries.get(ticket_id)
             if not isinstance(entry, SignInTicket):
                 return
-            if entry.in_flight > 0:
-                entry.in_flight -= 1
+            self._release_ticket(entry)
             if entry.expires_at <= now() and entry.in_flight == 0:
                 del self._entries[ticket_id]
 
     def consume_ticket(self, ticket_id: str) -> SignInTicket | None:
+        return self.settle_ticket(ticket_id)
+
+    def settle_ticket(self, ticket_id: str) -> SignInTicket | None:
         with self._lock:
-            entry = self._entries.pop(ticket_id, None)
-        return entry if isinstance(entry, SignInTicket) else None
+            entry = self._entries.get(ticket_id)
+            if not isinstance(entry, SignInTicket):
+                return None
+            del self._entries[ticket_id]
+            self._release_ticket(entry)
+            return entry
+
+    def discard_ticket(self, ticket_id: str) -> SignInTicket | None:
+        with self._lock:
+            entry = self._entries.get(ticket_id)
+            if not isinstance(entry, SignInTicket):
+                return None
+            del self._entries[ticket_id]
+            self._release_ticket(entry)
+            return entry
 
     def _put(self, key: str, entry: Challenge | SignInTicket) -> None:
         with self._lock:
@@ -215,9 +239,15 @@ class CeremonyStore:
                     None,
                 )
                 if evictable is None:
-                    break
+                    raise CeremonyStoreFull()
                 del self._entries[evictable]
             self._entries[key] = entry
+
+    def _release_ticket(self, entry: SignInTicket) -> None:
+        if entry.in_flight == 0:
+            return
+        entry.in_flight = 0
+        self._reserved_accounts.discard(entry.user_id)
 
     def _purge(self) -> None:
         current = now()
@@ -233,6 +263,14 @@ ceremonies = CeremonyStore()
 
 def now() -> datetime:
     return datetime.now(UTC)
+
+
+def account_user_handle(user_id: str) -> bytes:
+    return bytes.fromhex(user_id)
+
+
+def usable_network_rp_ids(hosts: Iterable[str]) -> frozenset[str]:
+    return frozenset(host.lower() for host in hosts) - LOCAL_PASSKEY_RP_IDS
 
 
 def relying_party(request) -> tuple[str, str]:
@@ -262,7 +300,18 @@ def relying_party(request) -> tuple[str, str]:
         pass
     else:
         raise PasskeysNeedAName()
-    origin = f"{request.url.scheme.lower()}://{raw_host.lower()}"
+    scheme = request.url.scheme.lower()
+    default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    server = request.scope.get("server")
+    served_port = server[1] if server is not None and len(server) > 1 else None
+    if port is not None and port != default_port and port != served_port:
+        raise PasskeysNeedAName()
+    origin_host = rp_id
+    if port is not None and not (
+        (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    ):
+        origin_host = f"{origin_host}:{port}"
+    origin = f"{scheme}://{origin_host}"
     return rp_id, origin
 
 
@@ -279,7 +328,7 @@ def registration_options(
     existing: tuple[Passkey, ...] = (),
 ) -> dict[str, Any]:
     if isinstance(user_id, str):
-        handle = user_id.encode("ascii")
+        handle = account_user_handle(user_id)
     elif isinstance(user_id, bytes):
         handle = user_id
     else:
@@ -349,20 +398,24 @@ def verify_registration(
     *,
     user_id: str,
     name: str,
-    active: bool = True,
 ) -> Passkey:
     if challenge.user_handle is None:
-        raise InvalidRegistrationResponse("Registration challenge has no user handle")
-    parsed = parse_registration_credential_json(credential)
-    client_data = parse_client_data_json(parsed.response.client_data_json)
+        _reject_passkey("PasskeyRejected")
+    parsed = _passkey_library(parse_registration_credential_json, credential)
+    client_data = _passkey_library(parse_client_data_json, parsed.response.client_data_json)
     if client_data.cross_origin not in {None, False}:
-        raise InvalidRegistrationResponse("Cross-origin registration is not allowed")
-    verified = webauthn.verify_registration_response(
+        _reject_passkey("PasskeyRejected")
+    verified = _passkey_library(
+        webauthn.verify_registration_response,
         credential=credential,
         expected_challenge=challenge.challenge,
         expected_rp_id=challenge.rp_id,
         expected_origin=challenge.origin,
         require_user_verification=True,
+        supported_pub_key_algs=[
+            COSEAlgorithmIdentifier.ECDSA_SHA_256,
+            COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,
+        ],
     )
     extensions = credential.get("clientExtensionResults")
     prf = (
@@ -381,12 +434,11 @@ def verify_registration(
         prf_salt=secrets.token_bytes(32),
         name=name,
         created_at=now(),
-        active=active,
     )
 
 
 def credential_id(credential: dict[str, Any]) -> bytes:
-    return parse_authentication_credential_json(credential).raw_id
+    return _passkey_library(parse_authentication_credential_json, credential).raw_id
 
 
 def verify_authentication(
@@ -396,18 +448,19 @@ def verify_authentication(
     *,
     allow_missing_user_handle: bool = False,
 ) -> int:
-    parsed = parse_authentication_credential_json(credential)
+    parsed = _passkey_library(parse_authentication_credential_json, credential)
     if passkey.rp_id != challenge.rp_id:
-        raise InvalidAuthenticationResponse("Passkey belongs to another relying party")
+        _reject_passkey("PasskeyRejected")
     if parsed.response.user_handle is None:
         if not allow_missing_user_handle:
-            raise InvalidAuthenticationResponse("Passkey is missing a user handle")
+            _reject_passkey("PasskeyRejected")
     elif parsed.response.user_handle != passkey.user_handle:
-        raise InvalidAuthenticationResponse("Passkey belongs to another user")
-    client_data = parse_client_data_json(parsed.response.client_data_json)
+        _reject_passkey("PasskeyRejected")
+    client_data = _passkey_library(parse_client_data_json, parsed.response.client_data_json)
     if client_data.cross_origin not in {None, False}:
-        raise InvalidAuthenticationResponse("Cross-origin authentication is not allowed")
-    verified = webauthn.verify_authentication_response(
+        _reject_passkey("PasskeyRejected")
+    verified = _passkey_library(
+        webauthn.verify_authentication_response,
         credential=credential,
         expected_challenge=challenge.challenge,
         expected_rp_id=challenge.rp_id,
@@ -421,3 +474,16 @@ def verify_authentication(
         logger.warning("A passkey's sign count went backwards.")
         raise SignCountRegression()
     return new_count
+
+
+def _passkey_library(function: Callable[..., Any], *args, **kwargs) -> Any:
+    try:
+        return function(*args, **kwargs)
+    except (WebAuthnException, ValueError, UnicodeDecodeError) as error:
+        logger.warning("Passkey rejected: %s", type(error).__name__)
+        raise PasskeyRejected() from None
+
+
+def _reject_passkey(class_name: str) -> None:
+    logger.warning("Passkey rejected: %s", class_name)
+    raise PasskeyRejected()

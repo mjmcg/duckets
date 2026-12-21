@@ -41,7 +41,6 @@ TLS_FILES_UNREADABLE = "The TLS certificate or key file can't be read."
 NETWORK_NAMES_WARNING = (
     "No approved names are set (DUCKETS_HOSTS), so requests from other computers will be refused."
 )
-_LOCAL_APPROVED_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 DATA_FOLDER_BUSY = "Duckets is already running on this data folder. Stop it, then try again."
 HOUSEHOLD_NEEDED = "Name a household with --household (see: duckets households)."
 NO_HOUSEHOLD = "No such household."
@@ -486,6 +485,7 @@ def _serve(args) -> int:
         import uvicorn
 
         from duckets.app import create_app
+        from duckets.auth.passkeys import usable_network_rp_ids
 
         app = create_app(settings)
     except DataFolderBusy:
@@ -498,13 +498,15 @@ def _serve(args) -> int:
         print(f"The data folder can't be used ({error.strerror}).", file=sys.stderr)
         return 2
     network_exposed = not _is_loopback(settings.host) or bool(settings.trusted_proxies)
+    app.state.network_exposed = network_exposed
     if network_exposed:
+        usable_rp_ids = usable_network_rp_ids(settings.hosts)
         try:
-            password_ready = app.state.directory.has_password_users()
+            sign_in_ready = app.state.directory.has_usable_sign_in(usable_rp_ids)
         except Exception:
             _close_unserved_app(app)
             raise
-        if not password_ready:
+        if not sign_in_ready:
             _close_unserved_app(app)
             print(NETWORK_REFUSED, file=sys.stderr)
             return 2
@@ -520,7 +522,7 @@ def _serve(args) -> int:
             _close_unserved_app(app)
             print(TLS_FILES_UNREADABLE, file=sys.stderr)
             return 2
-    if network_exposed and not any(host not in _LOCAL_APPROVED_HOSTS for host in settings.hosts):
+    if network_exposed and not usable_network_rp_ids(settings.hosts):
         print(NETWORK_NAMES_WARNING, file=sys.stderr)
 
     print(_serve_banner(settings), flush=True)

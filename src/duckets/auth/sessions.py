@@ -86,8 +86,10 @@ class SessionStore:
         token = secrets.token_urlsafe(32)
         session_id = secrets.token_hex(8)
         device = device.strip()[:100] or "Unknown browser"
-        now = datetime.now(UTC)
+        needs_code = False
+        record = None
         with self.directory.transaction() as connection:
+            now = datetime.now(UTC)
             self.directory._discard_expired_totp_pending(
                 connection,
                 current=totp.now(),
@@ -106,16 +108,20 @@ class SessionStore:
             if row is None or row[0] != expected_password_hash:
                 raise CredentialChanged()
             if bool(row[1]):
-                raise TOTPRequired()
-            record = self._insert_session(
-                connection,
-                token=token,
-                session_id=session_id,
-                user_id=user_id,
-                kind=kind,
-                device=device,
-                now=now,
-            )
+                needs_code = True
+            else:
+                record = self._insert_session(
+                    connection,
+                    token=token,
+                    session_id=session_id,
+                    user_id=user_id,
+                    kind=kind,
+                    device=device,
+                    now=now,
+                )
+        if needs_code:
+            raise TOTPRequired()
+        assert record is not None
         return token, record
 
     def start_passkey(
@@ -141,7 +147,6 @@ class SessionStore:
                   AND rp_id = ?
                   AND user_handle = ?
                   AND public_key = ?
-                  AND active = 1
                   AND ((sign_count = 0 AND ? = 0) OR sign_count < ?)
                 """,
                 (
@@ -173,7 +178,6 @@ class SessionStore:
         self,
         ticket: SignInTicket,
         code: str,
-        current: datetime | None,
         kind: Literal["browser"],
         device: str,
     ) -> tuple[str, SessionRecord] | None:
@@ -182,8 +186,8 @@ class SessionStore:
         device = device.strip()[:100] or "Unknown browser"
         token = secrets.token_urlsafe(32)
         session_id = secrets.token_hex(8)
-        now = datetime.now(UTC)
         with self.directory.transaction() as connection:
+            now = datetime.now(UTC)
             current = totp.now()
             self.directory._discard_expired_totp_pending(
                 connection,
@@ -236,10 +240,10 @@ class SessionStore:
         return token, record
 
     def add_passkey(self, current: SessionRecord, passkey: Passkey) -> None:
-        now = datetime.now(UTC)
-        absolute_cutoff = _stamp(now - _ABSOLUTE_LIFETIME)
-        idle_cutoff = _stamp(now - _IDLE_LIFETIME)
         with self.directory.transaction() as connection:
+            now = datetime.now(UTC)
+            absolute_cutoff = _stamp(now - _ABSOLUTE_LIFETIME)
+            idle_cutoff = _stamp(now - _IDLE_LIFETIME)
             row = (
                 connection.exec_driver_sql(
                     """
@@ -265,6 +269,38 @@ class SessionStore:
             if passkey.user_id != current.user_id:
                 raise CredentialChanged()
             self.directory._insert_passkey(connection, current.user_id, passkey)
+
+    def start_totp(self, current: SessionRecord, secret: str) -> None:
+        with self.directory.transaction() as connection:
+            now = datetime.now(UTC)
+            row = (
+                connection.exec_driver_sql(
+                    """
+                    SELECT *
+                    FROM session
+                    WHERE id = ?
+                      AND user_id = ?
+                      AND started_at > ?
+                      AND last_used_at > ?
+                    """,
+                    (
+                        current.id,
+                        current.user_id,
+                        _stamp(now - _ABSOLUTE_LIFETIME),
+                        _stamp(now - _IDLE_LIFETIME),
+                    ),
+                )
+                .mappings()
+                .first()
+            )
+            if row is None or not self.confirmed(_record(row), now):
+                raise SignedOut()
+            self.directory._start_totp(
+                connection,
+                current.user_id,
+                secret,
+                current=totp.now(),
+            )
 
     def start_first_user(
         self,

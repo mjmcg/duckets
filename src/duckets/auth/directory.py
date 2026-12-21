@@ -153,11 +153,31 @@ class UserDirectory:
                 connection.exec_driver_sql("SELECT EXISTS (SELECT 1 FROM user)").scalar_one()
             )
 
-    def has_password_users(self) -> bool:
+    def new_user_id(self) -> str:
         with self._read() as connection:
-            return bool(
+            return _new_user_id(connection)
+
+    def has_usable_sign_in(self, rp_ids: frozenset[str]) -> bool:
+        with self._read() as connection:
+            if bool(
                 connection.exec_driver_sql(
                     "SELECT EXISTS (SELECT 1 FROM user WHERE password_hash IS NOT NULL)"
+                ).scalar_one()
+            ):
+                return True
+            if not rp_ids:
+                return False
+            placeholders = ", ".join("?" for _rp_id in rp_ids)
+            return bool(
+                connection.exec_driver_sql(
+                    f"""
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM passkey
+                        WHERE rp_id IN ({placeholders})
+                    )
+                    """,
+                    tuple(sorted(rp_ids)),
                 ).scalar_one()
             )
 
@@ -203,12 +223,17 @@ class UserDirectory:
         password: str,
         *,
         connection: Connection | None = None,
+        user_id: str | None = None,
     ) -> str:
         prepared = self.prepare_first_user(email, display_name, password)
         if connection is not None:
-            return self._insert_first_user(connection, *prepared)
+            return self._insert_first_user(connection, *prepared, user_id=user_id)
         with self._transaction() as own_connection:
-            return self._insert_first_user(own_connection, *prepared)
+            return self._insert_first_user(
+                own_connection,
+                *prepared,
+                user_id=user_id,
+            )
 
     @staticmethod
     def prepare_first_user(
@@ -227,10 +252,13 @@ class UserDirectory:
         email: str,
         display_name: str,
         password_hash: str | None,
+        *,
+        user_id: str | None = None,
     ) -> str:
         if connection.exec_driver_sql("SELECT EXISTS (SELECT 1 FROM user)").scalar_one():
             raise SetupComplete()
-        user_id = _new_user_id(connection)
+        if user_id is None:
+            user_id = _new_user_id(connection)
         now = _timestamp()
         connection.exec_driver_sql(
             """
@@ -346,7 +374,7 @@ class UserDirectory:
                     """
                     SELECT *
                     FROM passkey
-                    WHERE user_id = ? AND active = 1
+                    WHERE user_id = ?
                     ORDER BY created_at, id
                     """,
                     (user_id,),
@@ -360,7 +388,7 @@ class UserDirectory:
         with self._read() as connection:
             row = (
                 connection.exec_driver_sql(
-                    "SELECT * FROM passkey WHERE id = ? AND active = 1",
+                    "SELECT * FROM passkey WHERE id = ?",
                     (passkey_id,),
                 )
                 .mappings()
@@ -379,7 +407,7 @@ class UserDirectory:
                 """
                 UPDATE passkey
                 SET name = ?
-                WHERE id = ? AND user_id = ? AND active = 1
+                WHERE id = ? AND user_id = ?
                 """,
                 (name, passkey_id, user_id),
             )
@@ -390,32 +418,40 @@ class UserDirectory:
         user_id: str,
         passkey_id: bytes,
         *,
-        except_session: str | None = None,
+        rp_ids: frozenset[str],
+        except_session: str,
     ) -> bool:
         with self._transaction() as connection:
             row = connection.exec_driver_sql(
                 """
-                SELECT u.password_hash, (
-                    SELECT COUNT(*) FROM passkey WHERE user_id = ? AND active = 1
-                )
+                SELECT password_hash
                 FROM user AS u
-                WHERE u.id = ?
+                WHERE id = ?
                 """,
-                (user_id, user_id),
+                (user_id,),
             ).one_or_none()
             if row is None:
                 raise UnknownUser()
-            password_hash, passkey_count = row
+            password_hash = row[0]
             owned = connection.exec_driver_sql(
-                "SELECT 1 FROM passkey WHERE id = ? AND user_id = ? AND active = 1",
+                "SELECT 1 FROM passkey WHERE id = ? AND user_id = ?",
                 (passkey_id, user_id),
             ).scalar()
             if owned is None:
                 return False
-            if password_hash is None and passkey_count <= 1:
+            if (
+                password_hash is None
+                and _usable_passkey_count(
+                    connection,
+                    user_id,
+                    rp_ids,
+                    excluding=passkey_id,
+                )
+                == 0
+            ):
                 raise LastSignIn()
             result = connection.exec_driver_sql(
-                "DELETE FROM passkey WHERE id = ? AND user_id = ? AND active = 1",
+                "DELETE FROM passkey WHERE id = ? AND user_id = ?",
                 (passkey_id, user_id),
             )
             if result.rowcount == 1:
@@ -430,7 +466,6 @@ class UserDirectory:
                 UPDATE passkey
                 SET sign_count = ?, last_used_at = ?
                 WHERE id = ?
-                  AND active = 1
                   AND ((sign_count = 0 AND ? = 0) OR sign_count < ?)
                 """,
                 (
@@ -446,24 +481,25 @@ class UserDirectory:
     def disable_password(
         self,
         user_id: str,
+        rp_ids: frozenset[str],
         *,
-        except_session: str | None = None,
+        except_session: str,
     ) -> None:
         with self._transaction() as connection:
             row = connection.exec_driver_sql(
                 """
-                SELECT password_hash, (
-                    SELECT COUNT(*) FROM passkey WHERE user_id = ? AND active = 1
-                )
+                SELECT password_hash
                 FROM user
                 WHERE id = ?
                 """,
-                (user_id, user_id),
+                (user_id,),
             ).one_or_none()
             if row is None:
                 raise UnknownUser()
-            _password_hash, passkey_count = row
-            if passkey_count == 0:
+            password_hash = row[0]
+            if password_hash is None:
+                return
+            if _usable_passkey_count(connection, user_id, rp_ids) == 0:
                 raise LastSignIn()
             changed_at = _timestamp()
             connection.exec_driver_sql(
@@ -482,42 +518,41 @@ class UserDirectory:
             )
             _revoke_other_sessions(connection, user_id, except_session)
 
-    def start_totp(
-        self,
+    @staticmethod
+    def _start_totp(
+        connection: Connection,
         user_id: str,
         secret: str,
-        current: datetime | None = None,
+        *,
+        current: datetime,
     ) -> None:
-        with self._transaction() as connection:
-            current = totp.now()
-            self._discard_expired_totp_pending(
-                connection,
-                current=current,
-                user_id=user_id,
-            )
-            password_hash = connection.exec_driver_sql(
-                "SELECT password_hash FROM user WHERE id = ?",
-                (user_id,),
-            ).scalar_one_or_none()
-            if password_hash is None:
-                raise PasswordNeeded()
-            connection.exec_driver_sql(
-                """
-                INSERT INTO totp_pending (user_id, secret, created_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE
-                SET secret = excluded.secret, created_at = excluded.created_at
-                """,
-                (user_id, secret, current.isoformat(timespec="microseconds")),
-            )
+        UserDirectory._discard_expired_totp_pending(
+            connection,
+            current=current,
+            user_id=user_id,
+        )
+        password_hash = connection.exec_driver_sql(
+            "SELECT password_hash FROM user WHERE id = ?",
+            (user_id,),
+        ).scalar_one_or_none()
+        if password_hash is None:
+            raise PasswordNeeded()
+        connection.exec_driver_sql(
+            """
+            INSERT INTO totp_pending (user_id, secret, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE
+            SET secret = excluded.secret, created_at = excluded.created_at
+            """,
+            (user_id, secret, current.isoformat(timespec="microseconds")),
+        )
 
     def finish_totp(
         self,
         user_id: str,
         code: str,
-        current: datetime | None,
         *,
-        except_session: str | None = None,
+        except_session: str,
     ) -> bool:
         with self._transaction() as connection:
             current = totp.now()
@@ -549,45 +584,8 @@ class UserDirectory:
             _revoke_other_sessions(connection, user_id, except_session)
             return True
 
-    def consume_totp(
-        self,
-        user_id: str,
-        code: str,
-        current: datetime | None,
-    ) -> bool:
-        with self._transaction() as connection:
-            current = totp.now()
-            self._discard_expired_totp_pending(
-                connection,
-                current=current,
-                user_id=user_id,
-            )
-            row = connection.exec_driver_sql(
-                "SELECT secret, last_step FROM totp_credential WHERE user_id = ?",
-                (user_id,),
-            ).first()
-            if row is None:
-                return False
-            step = totp.verify(row[0], code, now=current, last_step=row[1])
-            if step is None:
-                return False
-            result = connection.exec_driver_sql(
-                """
-                UPDATE totp_credential
-                SET last_step = ?
-                WHERE user_id = ? AND (last_step IS NULL OR last_step < ?)
-                """,
-                (step, user_id, step),
-            )
-            return result.rowcount == 1
-
     def totp_on(self, user_id: str) -> bool:
-        with self._transaction() as connection:
-            self._discard_expired_totp_pending(
-                connection,
-                current=totp.now(),
-                user_id=user_id,
-            )
+        with self._read() as connection:
             return bool(
                 connection.exec_driver_sql(
                     "SELECT EXISTS (SELECT 1 FROM totp_credential WHERE user_id = ?)",
@@ -596,32 +594,35 @@ class UserDirectory:
             )
 
     def pending_totp_secret(self, user_id: str) -> str | None:
-        with self._transaction() as connection:
-            self._discard_expired_totp_pending(
-                connection,
-                current=totp.now(),
-                user_id=user_id,
-            )
+        current = totp.now()
+        current = current.astimezone(UTC) if current.tzinfo else current.replace(tzinfo=UTC)
+        cutoff = (current - _PENDING_TOTP_LIFETIME).isoformat(timespec="microseconds")
+        with self._read() as connection:
             return connection.exec_driver_sql(
-                "SELECT secret FROM totp_pending WHERE user_id = ?",
-                (user_id,),
+                "SELECT secret FROM totp_pending WHERE user_id = ? AND created_at > ?",
+                (user_id, cutoff),
             ).scalar_one_or_none()
 
     def delete_totp(
         self,
         user_id: str,
         *,
-        except_session: str | None = None,
+        except_session: str,
     ) -> None:
         with self._transaction() as connection:
+            _require_session(connection, user_id, except_session)
             self._discard_expired_totp_pending(
                 connection,
                 current=totp.now(),
                 user_id=user_id,
             )
-            connection.exec_driver_sql("DELETE FROM totp_credential WHERE user_id = ?", (user_id,))
+            removed = connection.exec_driver_sql(
+                "DELETE FROM totp_credential WHERE user_id = ?",
+                (user_id,),
+            ).rowcount
             connection.exec_driver_sql("DELETE FROM totp_pending WHERE user_id = ?", (user_id,))
-            _revoke_other_sessions(connection, user_id, except_session)
+            if removed == 1:
+                _revoke_other_sessions(connection, user_id, except_session)
 
     @staticmethod
     def _discard_expired_totp_pending(
@@ -661,9 +662,9 @@ class UserDirectory:
             INSERT INTO passkey
                 (
                     id, user_id, rp_id, user_handle, public_key, sign_count, prf,
-                    prf_salt, name, created_at, last_used_at, active
+                    prf_salt, name, created_at, last_used_at
                 )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 passkey.id,
@@ -681,7 +682,6 @@ class UserDirectory:
                     if passkey.last_used_at is not None
                     else None
                 ),
-                int(passkey.active),
             ),
         )
 
@@ -904,7 +904,6 @@ def _passkey(row) -> Passkey:
         name=row["name"],
         created_at=_utc_time(row["created_at"]),
         last_used_at=_utc_time(row["last_used_at"]) if row["last_used_at"] is not None else None,
-        active=bool(row["active"]),
     )
 
 
@@ -913,20 +912,52 @@ def _utc_time(value: str) -> datetime:
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
-def _revoke_other_sessions(
+def _usable_passkey_count(
     connection: Connection,
     user_id: str,
-    except_session: str | None,
+    rp_ids: frozenset[str],
+    *,
+    excluding: bytes | None = None,
+) -> int:
+    if not rp_ids:
+        return 0
+    placeholders = ", ".join("?" for _rp_id in rp_ids)
+    exclusions = ""
+    values: tuple[object, ...] = (user_id, *sorted(rp_ids))
+    if excluding is not None:
+        exclusions = " AND id != ?"
+        values = (*values, excluding)
+    return int(
+        connection.exec_driver_sql(
+            f"""
+            SELECT COUNT(*)
+            FROM passkey
+            WHERE user_id = ? AND rp_id IN ({placeholders}){exclusions}
+            """,
+            values,
+        ).scalar_one()
+    )
+
+
+def _require_session(
+    connection: Connection,
+    user_id: str,
+    except_session: str,
 ) -> None:
-    if except_session is None:
-        connection.exec_driver_sql("DELETE FROM session WHERE user_id = ?", (user_id,))
-        return
     exists = connection.exec_driver_sql(
         "SELECT 1 FROM session WHERE id = ? AND user_id = ?",
         (except_session, user_id),
     ).scalar()
     if exists is None:
         raise SignedOut()
+
+
+def _revoke_other_sessions(
+    connection: Connection,
+    user_id: str,
+    except_session: str,
+) -> None:
+    _require_session(connection, user_id, except_session)
     connection.exec_driver_sql(
         "DELETE FROM session WHERE user_id = ? AND id != ?",
         (user_id, except_session),

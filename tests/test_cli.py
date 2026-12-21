@@ -16,6 +16,7 @@ from cryptography.x509.oid import NameOID
 from sqlalchemy import func, select
 
 from duckets.auth.directory import UserDirectory
+from duckets.auth.passkeys import Passkey
 from duckets.cli import main, mask_numbers
 from duckets.households.errors import HouseholdBusy
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
@@ -710,7 +711,7 @@ def test_serve_refuses_network_without_users_or_tls(
     closed = []
     directory = SimpleNamespace(
         has_users=lambda: True,
-        has_password_users=lambda: password_ready,
+        has_usable_sign_in=lambda _rp_ids: password_ready,
         close=lambda: closed.append("directory"),
     )
     households = SimpleNamespace(close=lambda: closed.append("households"))
@@ -736,6 +737,91 @@ def test_serve_refuses_network_without_users_or_tls(
     assert calls == []
 
 
+@pytest.mark.parametrize(("host_approved", "expected"), [(True, 0), (False, 2)])
+def test_serve_network_readiness_counts_only_passkeys_on_configured_hosts(
+    host_approved,
+    expected,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    seen = []
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+    if host_approved:
+        monkeypatch.setenv("DUCKETS_HOSTS", '["passkeys.example.test"]')
+
+    def has_usable_sign_in(rp_ids):
+        seen.append(rp_ids)
+        return "passkeys.example.test" in rp_ids
+
+    directory = SimpleNamespace(
+        has_usable_sign_in=has_usable_sign_in,
+        close=lambda: None,
+    )
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace(close=lambda: None)),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    assert main(["serve"]) == expected
+    assert seen == [
+        frozenset({"passkeys.example.test"}) if host_approved else frozenset(),
+    ]
+    assert application.state.network_exposed is True
+    assert bool(calls) is host_approved
+    capsys.readouterr()
+
+
+def test_serve_network_readiness_excludes_only_localhost_passkey(
+    cli_env_empty,
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+    from duckets.app import create_app
+
+    cli_env_empty.host = "0.0.0.0"
+    cli_env_empty.hosts = ["localhost"]
+    monkeypatch.setenv("DUCKETS_HOSTS", '["localhost"]')
+    application = create_app(cli_env_empty, web_dist=tmp_path / "dist")
+    user_id = application.state.directory.create_user(
+        "localhost-only@example.test",
+        "Localhost Only",
+    )
+    application.state.directory.add_passkey(
+        user_id,
+        Passkey(
+            id=b"localhost-passkey",
+            user_id=user_id,
+            rp_id="localhost",
+            user_handle=bytes.fromhex(user_id),
+            public_key=b"synthetic-public-key",
+            sign_count=0,
+            prf=True,
+            prf_salt=b"l" * 32,
+            name="Localhost passkey",
+            created_at=datetime.now(UTC),
+        ),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    assert main(["serve", "--host", "0.0.0.0"]) == 2
+    assert capsys.readouterr().err.startswith(
+        "Duckets only listens on this computer until someone can sign in and HTTPS is set up"
+    )
+    assert calls == []
+
+
 @pytest.mark.parametrize("port", ["0", "99999"])
 def test_serve_rejects_an_unusable_port(port, monkeypatch, capsys):
     import uvicorn
@@ -755,7 +841,7 @@ def test_serve_prints_localhost(host, monkeypatch, capsys):
 
     from duckets import app as app_module
 
-    application = object()
+    application = SimpleNamespace(state=SimpleNamespace())
     monkeypatch.setattr(app_module, "create_app", lambda settings: application)
     calls = []
     monkeypatch.setattr(
@@ -777,6 +863,7 @@ def test_serve_prints_localhost(host, monkeypatch, capsys):
             },
         )
     ]
+    assert application.state.network_exposed is False
 
 
 def test_serve_prints_the_bound_loopback_address(monkeypatch, capsys):
@@ -784,7 +871,7 @@ def test_serve_prints_the_bound_loopback_address(monkeypatch, capsys):
 
     from duckets import app as app_module
 
-    application = object()
+    application = SimpleNamespace(state=SimpleNamespace())
     monkeypatch.setattr(app_module, "create_app", lambda settings: application)
     calls = []
     monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
@@ -802,7 +889,7 @@ def test_serve_network_with_tls_uses_tls13(tmp_path, monkeypatch, capsys):
     cert, key = _write_tls_pair(tmp_path)
     monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
     monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
-    directory = SimpleNamespace(has_users=lambda: True, has_password_users=lambda: True)
+    directory = SimpleNamespace(has_users=lambda: True, has_usable_sign_in=lambda _rp_ids: True)
     application = SimpleNamespace(
         state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
     )
@@ -834,7 +921,7 @@ def test_serve_trusted_proxy_passes_exact_forwarders(monkeypatch, capsys):
     from duckets import app as app_module
 
     monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
-    directory = SimpleNamespace(has_users=lambda: True, has_password_users=lambda: True)
+    directory = SimpleNamespace(has_users=lambda: True, has_usable_sign_in=lambda _rp_ids: True)
     application = SimpleNamespace(
         state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
     )
@@ -865,7 +952,7 @@ def test_serve_trusted_proxy_with_approved_name_prints_proxy_address(monkeypatch
 
     monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
     monkeypatch.setenv("DUCKETS_HOSTS", '["home.example.test"]')
-    directory = SimpleNamespace(has_users=lambda: True, has_password_users=lambda: True)
+    directory = SimpleNamespace(has_users=lambda: True, has_usable_sign_in=lambda _rp_ids: True)
     application = SimpleNamespace(
         state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
     )
@@ -889,7 +976,7 @@ def test_non_loopback_proxy_requires_and_uses_tls(tmp_path, monkeypatch, capsys)
     monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
     directory = SimpleNamespace(
         has_users=lambda: True,
-        has_password_users=lambda: True,
+        has_usable_sign_in=lambda _rp_ids: True,
     )
     application = SimpleNamespace(
         state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
@@ -922,7 +1009,7 @@ def test_serve_direct_tls_with_approved_name_prints_usable_address(
     monkeypatch.setenv("DUCKETS_HOSTS", '["home.example.test"]')
     directory = SimpleNamespace(
         has_users=lambda: True,
-        has_password_users=lambda: True,
+        has_usable_sign_in=lambda _rp_ids: True,
     )
     application = SimpleNamespace(
         state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
@@ -1005,7 +1092,7 @@ def test_serve_proxy_with_own_tls_uses_proxy_address_without_port(
     monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
     monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
     monkeypatch.setenv("DUCKETS_HOSTS", '["home.example.test"]')
-    directory = SimpleNamespace(has_users=lambda: True, has_password_users=lambda: True)
+    directory = SimpleNamespace(has_users=lambda: True, has_usable_sign_in=lambda _rp_ids: True)
     application = SimpleNamespace(
         state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
     )
@@ -1026,7 +1113,7 @@ def test_serve_network_without_approved_names_warns(monkeypatch, capsys):
     monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
     directory = SimpleNamespace(
         has_users=lambda: True,
-        has_password_users=lambda: True,
+        has_usable_sign_in=lambda _rp_ids: True,
     )
     application = SimpleNamespace(
         state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
@@ -1050,7 +1137,7 @@ def test_serve_loopback_only_approved_name_still_warns(monkeypatch, capsys):
 
     monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
     monkeypatch.setenv("DUCKETS_HOSTS", '["localhost"]')
-    directory = SimpleNamespace(has_users=lambda: True, has_password_users=lambda: True)
+    directory = SimpleNamespace(has_users=lambda: True, has_usable_sign_in=lambda _rp_ids: True)
     application = SimpleNamespace(
         state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
     )
@@ -1066,18 +1153,34 @@ def test_serve_loopback_only_approved_name_still_warns(monkeypatch, capsys):
     )
 
 
-def test_directory_reports_live_password_user(settings):
+def test_directory_reports_usable_sign_in_on_approved_names(settings):
     directory = UserDirectory(settings)
     try:
-        directory.create_user("passwordless@example.test", "Passwordless")
+        user_id = directory.create_user("passwordless@example.test", "Passwordless")
         assert directory.has_users() is True
-        assert directory.has_password_users() is False
+        directory.add_passkey(
+            user_id,
+            Passkey(
+                id=b"synthetic-passkey",
+                user_id=user_id,
+                rp_id="passkeys.example.test",
+                user_handle=bytes.fromhex(user_id),
+                public_key=b"synthetic-public-key",
+                sign_count=0,
+                prf=True,
+                prf_salt=b"p" * 32,
+                name="Synthetic passkey",
+                created_at=datetime.now(UTC),
+            ),
+        )
+        assert directory.has_usable_sign_in(frozenset()) is False
+        assert directory.has_usable_sign_in(frozenset({"passkeys.example.test"})) is True
         directory.create_user(
             "password@example.test",
             "Password User",
             "A-very-uncommon-secret-57391!",
         )
-        assert directory.has_password_users() is True
+        assert directory.has_usable_sign_in(frozenset()) is True
     finally:
         directory.close()
 
@@ -1097,7 +1200,7 @@ def test_serve_missing_tls_file_closes_and_refuses(tmp_path, monkeypatch, capsys
     closed = []
     directory = SimpleNamespace(
         has_users=lambda: True,
-        has_password_users=lambda: True,
+        has_usable_sign_in=lambda _rp_ids: True,
         close=lambda: closed.append("directory"),
     )
     application = SimpleNamespace(
@@ -1126,7 +1229,7 @@ def test_serve_missing_tls_file_prints_no_banner(tmp_path, monkeypatch, capsys):
     application = SimpleNamespace(
         state=SimpleNamespace(
             directory=SimpleNamespace(
-                has_password_users=lambda: True,
+                has_usable_sign_in=lambda _rp_ids: True,
                 close=lambda: None,
             ),
             households=SimpleNamespace(close=lambda: None),
@@ -1193,7 +1296,7 @@ def test_serve_named_pipe_tls_key_is_refused_without_loading(
     application = SimpleNamespace(
         state=SimpleNamespace(
             directory=SimpleNamespace(
-                has_password_users=lambda: True,
+                has_usable_sign_in=lambda _rp_ids: True,
                 close=lambda: closed.append("directory"),
             ),
             households=SimpleNamespace(close=lambda: closed.append("households")),
@@ -1234,7 +1337,7 @@ def test_serve_unloadable_tls_pair_closes_and_refuses(
     closed = []
     directory = SimpleNamespace(
         has_users=lambda: True,
-        has_password_users=lambda: True,
+        has_usable_sign_in=lambda _rp_ids: True,
         close=lambda: closed.append("directory"),
     )
     application = SimpleNamespace(
@@ -1264,12 +1367,12 @@ def test_serve_closes_before_readiness_error(monkeypatch):
 
     closed = []
 
-    def fail():
+    def fail(_rp_ids):
         raise RuntimeError("synthetic readiness failure")
 
     directory = SimpleNamespace(
         has_users=lambda: True,
-        has_password_users=fail,
+        has_usable_sign_in=fail,
         close=lambda: closed.append("directory"),
     )
     application = SimpleNamespace(
