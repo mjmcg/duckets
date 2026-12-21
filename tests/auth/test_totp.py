@@ -548,7 +548,15 @@ def test_failed_ticket_stays_reserved_until_cleanup(settings, tmp_path, monkeypa
             original_release(ticket_id)
 
         monkeypatch.setattr(ceremonies, "release_ticket", pause_before_cleanup)
-        body = {"ticket": tickets[0], "code": _wrong_code(_code(secret, clock[0]))}
+        eligible_codes = {
+            _code(secret, clock[0] + timedelta(seconds=offset)) for offset in (-30, 0, 30)
+        }
+        wrong_code = next(
+            code
+            for code in (f"{candidate:06d}" for candidate in range(4))
+            if code not in eligible_codes
+        )
+        body = {"ticket": tickets[0], "code": wrong_code}
         with ThreadPoolExecutor(max_workers=1) as pool:
             refused_future = pool.submit(client.post, "/api/auth/sign-in/code", json=body)
             assert cleanup_started.wait(5)
