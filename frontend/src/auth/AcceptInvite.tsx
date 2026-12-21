@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { api, ApiError } from "../api/client";
+import { api, ApiError, pageNavigation, publishAuthChange } from "../api/client";
 import { useAuth } from "./AuthGate";
 import { authErrorMessage } from "./messages";
 
@@ -97,7 +97,12 @@ export function AcceptInvite() {
       setDisplayName("");
       setPassword("");
       setWriteComplete(true);
-      await continueAfterWrite();
+      if (state.signed_in) {
+        await continueAfterWrite();
+      } else {
+        publishAuthChange();
+        pageNavigation.load("/");
+      }
     } catch (caught) {
       setError(authErrorMessage(caught));
       setSignInFirst(caught instanceof ApiError && caught.code === "sign_in_first");

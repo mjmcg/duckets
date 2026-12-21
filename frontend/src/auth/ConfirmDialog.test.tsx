@@ -2,7 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
-import { api } from "../api/client";
+import { api, pageNavigation } from "../api/client";
 import { confirmAction } from "./ConfirmDialog";
 
 type Call = {
@@ -456,6 +456,7 @@ test("a passkey confirmation failure does not replay the protected request", asy
 });
 
 test("a signed_out response discards a pending confirmation and stale identity", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   installConfirmFetch();
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
@@ -467,12 +468,12 @@ test("a signed_out response discards a pending confirmation and stale identity",
   await expect(api.get("/api/auth/expired")).rejects.toMatchObject({ code: "signed_out" });
 
   await rejected;
-  expect(await screen.findByRole("heading", { name: "Sign in" })).not.toBeNull();
-  expect(screen.queryByRole("dialog")).toBeNull();
-  expect(window.location.pathname).toBe("/sign-in");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(assign).toHaveBeenCalledWith("/sign-in?next=%2Fh%2Fknown");
 });
 
 test("an explicit sign-out discards the open confirmation", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   installConfirmFetch();
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
@@ -484,7 +485,7 @@ test("an explicit sign-out discards the open confirmation", async () => {
   await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
 
   await rejected;
-  expect(await screen.findByRole("heading", { name: "Sign in" })).not.toBeNull();
+  expect(assign).toHaveBeenCalledWith("/sign-in?next=%2Fh%2Fknown");
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 

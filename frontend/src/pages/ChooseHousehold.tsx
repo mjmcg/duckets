@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Navigate } from "react-router";
 import { api } from "../api/client";
 import { SignOutButton } from "../auth/SignOutButton";
@@ -14,9 +14,13 @@ function storedHouseholdId(): string | null {
 
 export function ChooseHousehold() {
   const query = useHouseholds();
+  const queryClient = useQueryClient();
+  const cachedUser = queryClient.getQueryData<{ is_admin: boolean }>(["auth", "me"]);
   const me = useQuery({
     queryKey: ["auth", "me"],
     queryFn: () => api.get<{ is_admin: boolean }>("/api/auth/me"),
+    initialData: cachedUser,
+    staleTime: Number.POSITIVE_INFINITY,
   });
 
   if (query.isPending) return <p>Loading…</p>;

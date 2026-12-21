@@ -2,6 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import { pageNavigation } from "../api/client";
 import * as webauthn from "./webauthn";
 
 type FetchCall = {
@@ -29,7 +30,6 @@ function installSignInFetch(
   signIn: (call: FetchCall) => Promise<Response> | Response,
   passkeyOptions?: (call: FetchCall) => Promise<Response> | Response,
   setupNeeded = false,
-  refreshFailures = 0,
 ) {
   let signedIn = false;
   const calls: FetchCall[] = [];
@@ -39,13 +39,6 @@ function installSignInFetch(
     calls.push(call);
 
     if (path === "/api/auth/state") {
-      if (signedIn && refreshFailures > 0) {
-        refreshFailures -= 1;
-        return Response.json(
-          { error: { code: "request_timeout", message: "ignored" } },
-          { status: 408 },
-        );
-      }
       return Response.json({ setup_needed: setupNeeded, signed_in: signedIn });
     }
     if (path === "/api/auth/me") return Response.json(appUser());
@@ -142,8 +135,9 @@ test("sign-in before setup links to setup without redirecting", async () => {
   expect(new URLSearchParams(window.location.search).get("next")).toBe("/h/known");
 });
 
-test("signs in with a password and refreshes auth before protected content", async () => {
+test("signs in with a password and loads the checked destination", async () => {
   const user = userEvent.setup();
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   const { calls } = installSignInFetch(() => Response.json({ id: "user-1" }));
   window.history.replaceState({}, "", "/sign-in?next=%2Fh%2Fknown%2Faccounts");
 
@@ -156,8 +150,7 @@ test("signs in with a password and refreshes auth before protected content", asy
   );
   await user.click(screen.getByRole("button", { name: "Sign in" }));
 
-  expect(await screen.findByRole("heading", { name: "Accounts & Imports" })).not.toBeNull();
-  expect(window.location.pathname).toBe("/h/known/accounts");
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/h/known/accounts"));
   expect(calls).toContainEqual({
     method: "POST",
     path: "/api/auth/sign-in",
@@ -167,6 +160,7 @@ test("signs in with a password and refreshes auth before protected content", asy
 
 test("asks for a code and sends only one ticket request at a time", async () => {
   const user = userEvent.setup();
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   let resolveCode!: (response: Response) => void;
   const codeResponse = new Promise<Response>((resolve) => {
     resolveCode = resolve;
@@ -207,7 +201,7 @@ test("asks for a code and sends only one ticket request at a time", async () => 
   expect(window.location.href).not.toContain("kept-only-in-form");
   expect(localStorage.getItem("duckets.signInTicket")).toBeNull();
   resolveCode(Response.json({ id: "user-1" }));
-  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/"));
 });
 
 test("a wrong authenticator code keeps the active ticket in the form", async () => {
@@ -247,8 +241,9 @@ test("a wrong authenticator code keeps the active ticket in the form", async () 
   expect(window.location.href).not.toContain("active-ticket");
 });
 
-test("a completed code sign-in retries only the refresh", async () => {
+test("a successful code sign-in loads the destination and drops the ticket", async () => {
   const user = userEvent.setup();
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   const { calls } = installSignInFetch(
     (call) => {
       if (call.path.endsWith("/sign-in/code")) return new Response(null, { status: 204 });
@@ -262,9 +257,8 @@ test("a completed code sign-in retries only the refresh", async () => {
     },
     undefined,
     false,
-    1,
   );
-  window.history.replaceState({}, "", "/sign-in");
+  window.history.replaceState({}, "", "/sign-in?next=%2Fh%2Fknown%2Faccounts");
 
   render(<App />);
   await user.type(await screen.findByLabelText("Email"), "alex@example.test");
@@ -273,15 +267,8 @@ test("a completed code sign-in retries only the refresh", async () => {
   await user.type(await screen.findByLabelText("Authenticator code"), "123456");
   await user.click(screen.getByRole("button", { name: "Submit code" }));
 
-  expect((await screen.findByRole("alert")).textContent).toBe(
-    "Sign-in succeeded, but Duckets couldn't refresh your session. Try again.",
-  );
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/h/known/accounts"));
   expect(screen.queryByLabelText("Authenticator code")).toBeNull();
-  expect(calls.filter(({ path }) => path.endsWith("/sign-in/code"))).toHaveLength(1);
-
-  await user.click(screen.getByRole("button", { name: "Try again" }));
-
-  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
   expect(calls.filter(({ path }) => path.endsWith("/sign-in/code"))).toHaveLength(1);
 });
 
@@ -326,6 +313,7 @@ test("a passkey failure uses passkey copy and keeps password sign-in available",
 
 test("signs in with a passkey and decodes every WebAuthn input", async () => {
   const user = userEvent.setup();
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   const credential = {
     id: "credential-json-id",
     rawId: Uint8Array.from([9, 10]).buffer,
@@ -352,7 +340,7 @@ test("signs in with a passkey and decodes every WebAuthn input", async () => {
   render(<App />);
   await user.click(await screen.findByRole("button", { name: "Use a passkey" }));
 
-  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/"));
   const options = get.mock.calls[0]![0].publicKey as {
     challenge: BufferSource;
     allowCredentials: Array<{ id: BufferSource }>;
@@ -462,6 +450,7 @@ test("keeps password sign-in available and explains passkey host errors", async 
 
 test("an unsafe next path falls back to the app after sign-in", async () => {
   const user = userEvent.setup();
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   installSignInFetch(() => Response.json({ id: "user-1" }));
   const next = encodeURIComponent("//evil.test/household");
   window.history.replaceState({}, "", `/sign-in?next=${next}`);
@@ -471,7 +460,5 @@ test("an unsafe next path falls back to the app after sign-in", async () => {
   await user.type(screen.getByLabelText("Password"), "a-made-up-password");
   await user.click(screen.getByRole("button", { name: "Sign in" }));
 
-  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
-  expect(window.location.pathname).toBe("/h/known");
-  expect(window.location.search).toBe("");
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/"));
 });

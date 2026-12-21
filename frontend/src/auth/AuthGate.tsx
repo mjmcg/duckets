@@ -1,6 +1,5 @@
 import {
   type QueryClient,
-  useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
 import {
@@ -9,7 +8,6 @@ import {
   type ReactNode,
   useContext,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -18,8 +16,9 @@ import { useLocation, Navigate } from "react-router";
 import {
   api,
   authChangeStorageKey,
-  beginAuthTransition,
   discardPendingConfirmation,
+  pageNavigation,
+  publishAuthChange,
 } from "../api/client";
 import { ConfirmationProvider } from "./ConfirmDialog";
 import { isPublicAuthPath, signInPath } from "./navigation";
@@ -48,7 +47,13 @@ type Props = {
   children: ReactNode;
 };
 
+type AuthSnapshot = {
+  state: AuthState;
+  user: AuthUser | undefined;
+};
+
 const AuthContext = createContext<AuthContextValue | null>(null);
+const authReadSequences = new WeakMap<QueryClient, number>();
 
 function removeProtectedQueries(queryClient: QueryClient): void {
   queryClient.removeQueries({
@@ -58,16 +63,22 @@ function removeProtectedQueries(queryClient: QueryClient): void {
 
 export async function refreshAuth(
   queryClient: QueryClient,
-  publish = true,
-): Promise<void> {
-  beginAuthTransition(publish);
-  removeProtectedQueries(queryClient);
+): Promise<AuthSnapshot | null> {
+  const sequence = (authReadSequences.get(queryClient) ?? 0) + 1;
+  authReadSequences.set(queryClient, sequence);
+  const previousUser = queryClient.getQueryData<AuthUser>(["auth", "me"]);
   const state = await api.get<AuthState>("/api/auth/state");
   let user: AuthUser | undefined;
   if (state.signed_in) user = await api.get<AuthUser>("/api/auth/me");
+  if (authReadSequences.get(queryClient) !== sequence) return null;
+  if (previousUser && previousUser.id !== user?.id) {
+    discardPendingConfirmation();
+    removeProtectedQueries(queryClient);
+  }
   queryClient.setQueryData(["auth", "state"], state);
   if (user) queryClient.setQueryData(["auth", "me"], user);
   else queryClient.removeQueries({ queryKey: ["auth", "me"], exact: true });
+  return { state, user };
 }
 
 export function useAuth(): AuthContextValue {
@@ -79,27 +90,41 @@ export function useAuth(): AuthContextValue {
 export function AuthGate({ children }: Props) {
   const location = useLocation();
   const queryClient = useQueryClient();
-  const [activeUserId, setActiveUserId] = useState<string | null>(null);
-  const [refreshStatus, setRefreshStatus] = useState<"idle" | "pending" | "error">("idle");
+  const currentLocation = useRef(location);
+  currentLocation.current = location;
+  const [snapshot, setSnapshot] = useState<AuthSnapshot | null>(null);
+  const [refreshStatus, setRefreshStatus] = useState<"pending" | "idle" | "error">(
+    "pending",
+  );
   const refreshSequence = useRef(0);
-  const state = useQuery<AuthState>({
-    queryKey: ["auth", "state"],
-    queryFn: () => api.get<AuthState>("/api/auth/state"),
-    retry: false,
-  });
-  const user = useQuery<AuthUser>({
-    queryKey: ["auth", "me"],
-    queryFn: () => api.get<AuthUser>("/api/auth/me"),
-    enabled: state.data?.signed_in === true,
-    retry: false,
-  });
+  const activeUserId = useRef<string | null>(null);
   const refresh = useCallback(
-    async (publish = true) => {
+    async () => {
       const sequence = ++refreshSequence.current;
       setRefreshStatus("pending");
       try {
-        await refreshAuth(queryClient, publish);
-        if (sequence === refreshSequence.current) setRefreshStatus("idle");
+        const next = await refreshAuth(queryClient);
+        if (!next || sequence !== refreshSequence.current) return;
+        const nextUserId = next.user?.id ?? null;
+        const previousUserId = activeUserId.current;
+        if (previousUserId && previousUserId !== nextUserId) {
+          discardPendingConfirmation();
+          removeProtectedQueries(queryClient);
+          publishAuthChange();
+          const currentPath =
+            `${currentLocation.current.pathname}` +
+            `${currentLocation.current.search}` +
+            `${currentLocation.current.hash}`;
+          pageNavigation.load(
+            nextUserId || isPublicAuthPath(currentLocation.current.pathname)
+              ? currentPath
+              : signInPath(currentPath, window.location.origin),
+          );
+          return;
+        }
+        activeUserId.current = nextUserId;
+        setSnapshot(next);
+        setRefreshStatus("idle");
       } catch (error) {
         if (sequence === refreshSequence.current) setRefreshStatus("error");
         throw error;
@@ -109,28 +134,40 @@ export function AuthGate({ children }: Props) {
   );
   const value = useMemo<AuthContextValue | null>(
     () =>
-      state.data
+      snapshot
         ? {
-            state: state.data,
-            user: state.data.signed_in ? user.data : undefined,
+            state: snapshot.state,
+            user: snapshot.user,
             refresh,
           }
         : null,
-    [refresh, state.data, user.data],
+    [refresh, snapshot],
   );
 
   useEffect(() => {
+    void refresh().catch(() => undefined);
+  }, [refresh]);
+
+  useEffect(() => {
     const onSignedOut = () => {
-      beginAuthTransition(false);
       refreshSequence.current += 1;
       setRefreshStatus("idle");
+      discardPendingConfirmation();
       removeProtectedQueries(queryClient);
       queryClient.removeQueries({ queryKey: ["auth", "me"], exact: true });
+      const signedOut: AuthSnapshot = {
+        state: {
+          setup_needed: false,
+          signed_in: false,
+        },
+        user: undefined,
+      };
       queryClient.setQueryData<AuthState>(["auth", "state"], {
         setup_needed: false,
         signed_in: false,
       });
-      setActiveUserId(null);
+      activeUserId.current = null;
+      setSnapshot(signedOut);
     };
     const onAuthChange = (event: StorageEvent) => {
       if (
@@ -140,7 +177,14 @@ export function AuthGate({ children }: Props) {
       ) {
         return;
       }
-      void refresh(false).catch(() => undefined);
+      refreshSequence.current += 1;
+      setRefreshStatus("pending");
+      discardPendingConfirmation();
+      removeProtectedQueries(queryClient);
+      const nextLocation = currentLocation.current;
+      pageNavigation.load(
+        `${nextLocation.pathname}${nextLocation.search}${nextLocation.hash}`,
+      );
     };
     window.addEventListener("duckets:signed-out", onSignedOut);
     window.addEventListener("storage", onAuthChange);
@@ -148,16 +192,7 @@ export function AuthGate({ children }: Props) {
       window.removeEventListener("duckets:signed-out", onSignedOut);
       window.removeEventListener("storage", onAuthChange);
     };
-  }, [queryClient, refresh]);
-
-  useLayoutEffect(() => {
-    const nextUserId = state.data?.signed_in ? user.data?.id ?? null : null;
-    if (nextUserId !== activeUserId) {
-      discardPendingConfirmation();
-      removeProtectedQueries(queryClient);
-      setActiveUserId(nextUserId);
-    }
-  }, [activeUserId, queryClient, state.data?.signed_in, user.data?.id]);
+  }, [queryClient]);
 
   const publicPath = isPublicAuthPath(location.pathname);
 
@@ -175,38 +210,30 @@ export function AuthGate({ children }: Props) {
     );
   }
 
-  if (state.isPending) return <p>Checking sign-in…</p>;
-
-  if (state.isError && (!state.data || !publicPath)) {
+  if (refreshStatus === "error" && !snapshot) {
     return (
       <div>
         <h1>Can't check sign-in</h1>
         <p>Duckets couldn't check sign-in. Try again.</p>
-        <button type="button" onClick={() => void state.refetch()}>
+        <button type="button" onClick={() => void refresh().catch(() => undefined)}>
           Try again
         </button>
       </div>
     );
   }
 
-  if (state.data?.signed_in && user.isPending) return <p>Checking your account…</p>;
-  if (state.data?.signed_in && user.isError && (!user.data || !publicPath)) {
+  if (!snapshot) return <p>Checking sign-in…</p>;
+
+  if (snapshot.state.signed_in && !snapshot.user) {
     return (
       <div>
         <h1>Can't read your account</h1>
         <p>Duckets couldn't read your account. Try again.</p>
-        <button type="button" onClick={() => void user.refetch()}>
+        <button type="button" onClick={() => void refresh().catch(() => undefined)}>
           Try again
         </button>
       </div>
     );
-  }
-  if (
-    state.data?.signed_in &&
-    user.data &&
-    activeUserId !== user.data.id
-  ) {
-    return <p>Checking your account…</p>;
   }
   if (!value) return null;
 
@@ -222,11 +249,11 @@ export function AuthGate({ children }: Props) {
     return <AuthContext.Provider value={value}>{content}</AuthContext.Provider>;
   }
 
-  if (state.data.setup_needed) {
+  if (snapshot.state.setup_needed) {
     return <Navigate to="/setup" replace />;
   }
 
-  if (!state.data.signed_in) {
+  if (!snapshot.state.signed_in) {
     const currentPath = `${location.pathname}${location.search}${location.hash}`;
     return <Navigate to={signInPath(currentPath, window.location.origin)} replace />;
   }

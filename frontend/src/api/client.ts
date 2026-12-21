@@ -17,23 +17,31 @@ export class ApiError extends Error {
   }
 }
 
-export class StaleAuthResponseError extends Error {
-  constructor() {
-    super("The request belongs to an older sign-in session");
-    this.name = "StaleAuthResponseError";
-  }
-}
-
 export type ConfirmationRequest = {
   handled: boolean;
   resolve: () => void;
   reject: (error: unknown) => void;
 };
 
+type PendingRequest = { cancelled: boolean };
+
+const pendingRequests = new Set<PendingRequest>();
+
+export const pageNavigation = {
+  assign(path: string): void {
+    window.location.assign(path);
+  },
+
+  load(path: string): void {
+    for (const request of pendingRequests) request.cancelled = true;
+    discardPendingConfirmation();
+    pageNavigation.assign(path);
+  },
+};
+
 let pendingConfirmation:
   | { promise: Promise<void>; reject: (error: unknown) => void }
   | undefined;
-let authTransition = 0;
 let authChangeSequence = 0;
 
 function retryAfter(response: Response): number | null {
@@ -91,11 +99,8 @@ export function discardPendingConfirmation(): void {
   pending?.reject(new Error("Confirmation discarded"));
 }
 
-export function beginAuthTransition(publish = true): void {
-  authTransition += 1;
-  discardPendingConfirmation();
-  if (!publish || typeof window === "undefined") return;
-
+export function publishAuthChange(): void {
+  if (typeof window === "undefined") return;
   authChangeSequence += 1;
   try {
     window.localStorage.setItem(
@@ -107,8 +112,8 @@ export function beginAuthTransition(publish = true): void {
   }
 }
 
-function requireCurrentAuthTransition(expected: number): void {
-  if (expected !== authTransition) throw new StaleAuthResponseError();
+function requireActiveRequest(request: PendingRequest): void {
+  if (request.cancelled) throw new Error("Page load started");
 }
 
 export function requestConfirmation(): Promise<void> {
@@ -139,55 +144,58 @@ export function requestConfirmation(): Promise<void> {
 }
 
 function redirectAfterSignedOut(): void {
-  beginAuthTransition();
+  publishAuthChange();
   if (typeof window === "undefined") return;
 
   window.dispatchEvent(new CustomEvent("duckets:signed-out"));
-  if (isPublicAuthPath(window.location.pathname)) return;
   const currentPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
-  window.history.replaceState(
-    window.history.state,
-    "",
-    signInPath(currentPath, window.location.origin),
+  pageNavigation.load(
+    isPublicAuthPath(window.location.pathname)
+      ? currentPath
+      : signInPath(currentPath, window.location.origin),
   );
-  window.dispatchEvent(new PopStateEvent("popstate"));
 }
 
 async function request<T>(
   path: string,
   init?: RequestInit,
   allowConfirmation = true,
-  expectedAuthTransition = authTransition,
 ): Promise<T> {
-  requireCurrentAuthTransition(expectedAuthTransition);
-  const response = await fetch(path, init);
-  if (!response.ok) {
-    const error = await responseError(response);
-    requireCurrentAuthTransition(expectedAuthTransition);
-    if (error.status === 401 && error.code === "signed_out") {
-      redirectAfterSignedOut();
-      throw error;
-    }
-    if (
-      allowConfirmation &&
-      error.status === 403 &&
-      error.code === "confirm_required"
-    ) {
-      try {
-        await requestConfirmation();
-      } catch (confirmationError) {
-        if (confirmationError instanceof ApiError) throw confirmationError;
+  const pending: PendingRequest = { cancelled: false };
+  pendingRequests.add(pending);
+  try {
+    const response = await fetch(path, init);
+    requireActiveRequest(pending);
+    if (!response.ok) {
+      const error = await responseError(response);
+      requireActiveRequest(pending);
+      if (error.status === 401 && error.code === "signed_out") {
+        redirectAfterSignedOut();
         throw error;
       }
-      requireCurrentAuthTransition(expectedAuthTransition);
-      return request<T>(path, init, false, expectedAuthTransition);
+      if (
+        allowConfirmation &&
+        error.status === 403 &&
+        error.code === "confirm_required"
+      ) {
+        try {
+          await requestConfirmation();
+        } catch (confirmationError) {
+          if (confirmationError instanceof ApiError) throw confirmationError;
+          throw error;
+        }
+        requireActiveRequest(pending);
+        return request<T>(path, init, false);
+      }
+      throw error;
     }
-    throw error;
+    const text = await response.text();
+    requireActiveRequest(pending);
+    if (text.trim() === "") return undefined as T;
+    return JSON.parse(text) as T;
+  } finally {
+    pendingRequests.delete(pending);
   }
-  const text = await response.text();
-  requireCurrentAuthTransition(expectedAuthTransition);
-  if (text.trim() === "") return undefined as T;
-  return JSON.parse(text) as T;
 }
 
 function checkHouseholdId(id: string): void {

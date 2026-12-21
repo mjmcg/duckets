@@ -1,8 +1,9 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { useNavigate } from "react-router";
-import { api, beginAuthTransition } from "../api/client";
+import { useLocation } from "react-router";
+import { api, pageNavigation, publishAuthChange } from "../api/client";
 import { authErrorMessage } from "./messages";
+import { signInPath } from "./navigation";
 
 type Props = {
   className?: string;
@@ -12,7 +13,7 @@ export function SignOutButton({
   className = "mt-2 text-sm font-medium text-muted underline disabled:opacity-60",
 }: Props) {
   const queryClient = useQueryClient();
-  const navigate = useNavigate();
+  const location = useLocation();
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
@@ -22,10 +23,11 @@ export function SignOutButton({
     setError(null);
     try {
       await api.send<void>("POST", "/api/auth/sign-out");
-      beginAuthTransition();
+      publishAuthChange();
       window.dispatchEvent(new CustomEvent("duckets:signed-out"));
       queryClient.clear();
-      navigate("/sign-in", { replace: true });
+      const currentPath = `${location.pathname}${location.search}${location.hash}`;
+      pageNavigation.load(signInPath(currentPath, window.location.origin));
     } catch (caught) {
       setError(authErrorMessage(caught));
     } finally {

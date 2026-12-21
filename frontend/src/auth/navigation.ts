@@ -36,6 +36,8 @@ export function safeNext(value: string | null, origin: string): string | null {
     return null;
   }
 
+  if (decodedPathname(url.pathname) === null) return null;
+
   if (
     url.origin !== origin ||
     url.pathname.startsWith("//") ||

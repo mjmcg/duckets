@@ -1,15 +1,12 @@
 import { useRef, useState, type FormEvent } from "react";
-import { Link, useNavigate } from "react-router";
-import { api } from "../api/client";
+import { Link } from "react-router";
+import { api, pageNavigation, publishAuthChange } from "../api/client";
 import { useAuth } from "./AuthGate";
 import { authErrorMessage } from "./messages";
 import { createPasskey, passkeysNeedAName } from "./webauthn";
 
 type Method = "passkey" | "password";
 type PasskeyOptions = Record<string, unknown> & { challenge_id: string };
-
-const refreshFailedMessage =
-  "Setup succeeded, but Duckets couldn't refresh your session. Try again.";
 
 function normalizeSetupCode(value: string): string {
   return value.replace(/[-\s]/gu, "").toUpperCase();
@@ -23,8 +20,7 @@ function passkeysAvailable(): boolean {
 }
 
 export function Setup() {
-  const navigate = useNavigate();
-  const { refresh, state } = useAuth();
+  const { state } = useAuth();
   const available = passkeysAvailable();
   const [method, setMethod] = useState<Method>(available ? "passkey" : "password");
   const [code, setCode] = useState("");
@@ -35,28 +31,6 @@ export function Setup() {
   const [writeComplete, setWriteComplete] = useState(false);
   const [pending, setPending] = useState(false);
   const inFlight = useRef(false);
-
-  async function continueAfterWrite() {
-    try {
-      await refresh();
-      navigate("/", { replace: true });
-    } catch {
-      setError(refreshFailedMessage);
-    }
-  }
-
-  async function retryRefresh() {
-    if (inFlight.current) return;
-    inFlight.current = true;
-    setPending(true);
-    setError(null);
-    try {
-      await continueAfterWrite();
-    } finally {
-      inFlight.current = false;
-      setPending(false);
-    }
-  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -89,7 +63,8 @@ export function Setup() {
       setCode("");
       setPassword("");
       setWriteComplete(true);
-      await continueAfterWrite();
+      publishAuthChange();
+      pageNavigation.load("/");
     } catch (caught) {
       setError(authErrorMessage(caught));
     } finally {
@@ -106,21 +81,6 @@ export function Setup() {
           <p className="mt-2 text-sm text-muted">
             Duckets is refreshing your sign-in before it opens.
           </p>
-          {error ? (
-            <>
-              <p className="mt-4 text-sm font-medium" role="alert">
-                {error}
-              </p>
-              <button
-                className="mt-4 w-full rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
-                disabled={pending}
-                type="button"
-                onClick={() => void retryRefresh()}
-              >
-                {pending ? "Refreshing…" : "Try again"}
-              </button>
-            </>
-          ) : null}
         </section>
       </main>
     );

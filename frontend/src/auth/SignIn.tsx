@@ -1,6 +1,6 @@
 import { useRef, useState, type FormEvent } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router";
-import { api, ApiError } from "../api/client";
+import { Link, useSearchParams } from "react-router";
+import { api, ApiError, pageNavigation, publishAuthChange } from "../api/client";
 import { useAuth } from "./AuthGate";
 import { authErrorMessage } from "./messages";
 import { safeNext } from "./navigation";
@@ -8,9 +8,6 @@ import { getPasskey, passkeysNeedAName } from "./webauthn";
 
 type PasskeyOptions = Record<string, unknown> & { challenge_id: string };
 type CredentialKind = "password" | "code" | "passkey";
-
-const refreshFailedMessage =
-  "Sign-in succeeded, but Duckets couldn't refresh your session. Try again.";
 
 function passkeysAvailable(): boolean {
   return (
@@ -21,8 +18,7 @@ function passkeysAvailable(): boolean {
 
 export function SignIn() {
   const [search] = useSearchParams();
-  const navigate = useNavigate();
-  const { refresh, state } = useAuth();
+  const { state } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
@@ -34,35 +30,14 @@ export function SignIn() {
   const destination = safeNext(search.get("next"), window.location.origin) ?? "/";
   const canUsePasskeys = passkeysAvailable();
 
-  async function continueAfterWrite() {
-    try {
-      await refresh();
-      navigate(destination, { replace: true });
-    } catch {
-      setError(refreshFailedMessage);
-    }
-  }
-
-  async function finish() {
+  function finish() {
     setTicket(null);
     setCode("");
     setPassword("");
     setWriteComplete(true);
     setError(null);
-    await continueAfterWrite();
-  }
-
-  async function retryRefresh() {
-    if (inFlight.current) return;
-    inFlight.current = true;
-    setPending(true);
-    setError(null);
-    try {
-      await continueAfterWrite();
-    } finally {
-      inFlight.current = false;
-      setPending(false);
-    }
+    publishAuthChange();
+    pageNavigation.load(destination);
   }
 
   async function run(action: () => Promise<void>, credential: CredentialKind) {
@@ -100,7 +75,7 @@ export function SignIn() {
         }
         throw caught;
       }
-      await finish();
+      finish();
     }, "password");
   }
 
@@ -109,7 +84,7 @@ export function SignIn() {
     if (!ticket) return;
     await run(async () => {
       await api.send("POST", "/api/auth/sign-in/code", { ticket, code });
-      await finish();
+      finish();
     }, "code");
   }
 
@@ -124,7 +99,7 @@ export function SignIn() {
         challenge_id: options.challenge_id,
         passkey,
       });
-      await finish();
+      finish();
     }, "passkey");
   }
 
@@ -150,21 +125,6 @@ export function SignIn() {
           <p className="mt-2 text-sm text-muted">
             Duckets is refreshing your sign-in before it opens.
           </p>
-          {error ? (
-            <>
-              <p className="mt-4 text-sm font-medium" role="alert">
-                {error}
-              </p>
-              <button
-                className="mt-4 w-full rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
-                disabled={pending}
-                type="button"
-                onClick={() => void retryRefresh()}
-              >
-                {pending ? "Refreshing…" : "Try again"}
-              </button>
-            </>
-          ) : null}
         </section>
       </main>
     );

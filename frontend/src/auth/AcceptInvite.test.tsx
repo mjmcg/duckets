@@ -1,7 +1,13 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import { pageNavigation } from "../api/client";
+import { Placeholder } from "../pages/Placeholder";
+import { AcceptInvite } from "./AcceptInvite";
+import { AuthGate, refreshAuth } from "./AuthGate";
 
 type Invite = {
   household_name: string | null;
@@ -38,6 +44,7 @@ function installInviteFetch({
   refreshFailures?: number;
 }) {
   let session = signedIn;
+  let accepted = false;
   const calls: Call[] = [];
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
@@ -48,7 +55,7 @@ function installInviteFetch({
     };
     calls.push(call);
     if (path === "/api/auth/state") {
-      if (session && refreshFailures > 0) {
+      if (accepted && refreshFailures > 0) {
         refreshFailures -= 1;
         return Response.json(
           { error: { code: "request_timeout", message: "ignored" } },
@@ -72,7 +79,10 @@ function installInviteFetch({
     }
     if (path.startsWith("/api/auth/invite/") && call.method === "POST") {
       const response = await accept(call);
-      if (response.ok) session = true;
+      if (response.ok) {
+        accepted = true;
+        session = true;
+      }
       return response;
     }
     throw new Error(`Unexpected fetch: ${call.method} ${path}`);
@@ -86,6 +96,7 @@ function invitePath(token: string): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   localStorage.clear();
   sessionStorage.clear();
@@ -129,8 +140,101 @@ test.each([
   expect(screen.queryByRole("button", { name: "Use a passkey" })).toBeNull();
 });
 
+test.each([
+  ["/invite/private-invite-containment", "Join Known household"],
+  ["/reset/private-reset-containment", "Reset sign-in"],
+])("keeps %s out of query keys, history, storage and console", async (path, heading) => {
+  const token = path.split("/").at(-1)!;
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: false });
+    }
+    if (String(input).startsWith("/api/auth/invite/")) {
+      return Response.json({
+        household_name: "Known household",
+        email: "invited@example.test",
+        role: "member",
+      });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+  const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  window.history.replaceState({}, "", "/");
+
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={[path]}>
+        <AuthGate>
+          <Routes>
+            <Route path="/invite/:token" element={<AcceptInvite />} />
+            <Route path="/reset/:token" element={<Placeholder title="Reset sign-in" />} />
+          </Routes>
+        </AuthGate>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  expect(await screen.findByRole("heading", { name: heading })).not.toBeNull();
+  expect(JSON.stringify(
+    queryClient.getQueryCache().getAll().map(({ queryKey }) => queryKey),
+  )).not.toContain(token);
+  expect(JSON.stringify(window.history.state)).not.toContain(token);
+  expect(JSON.stringify(localStorage)).not.toContain(token);
+  expect(JSON.stringify(sessionStorage)).not.toContain(token);
+  expect(
+    [log, info, warn, error].flatMap((spy) => spy.mock.calls).flat().join(" "),
+  ).not.toContain(token);
+});
+
+test("a same-session auth recheck does not discard an invite preview", async () => {
+  let resolveInvite!: (response: Response) => void;
+  const invite = new Promise<Response>((resolve) => {
+    resolveInvite = resolve;
+  });
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: false });
+    }
+    if (String(input).startsWith("/api/auth/invite/")) return invite;
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/invite/same-session-invite"]}>
+        <AuthGate>
+          <Routes>
+            <Route path="/invite/:token" element={<AcceptInvite />} />
+          </Routes>
+        </AuthGate>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByText("Checking invite…")).not.toBeNull();
+
+  await act(() => refreshAuth(queryClient));
+  resolveInvite(Response.json({
+    household_name: "Known household",
+    email: "invited@example.test",
+    role: "member",
+  }));
+
+  expect(await screen.findByRole("heading", { name: "Join Known household" })).not.toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 test("signs up through a household invite without persisting its token", async () => {
   const user = userEvent.setup();
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   const token = "private-household-token";
   const calls = installInviteFetch({
     invite: {
@@ -146,20 +250,19 @@ test("signs up through a household invite without persisting its token", async (
   await user.type(screen.getByLabelText("Password"), "a-made-up-password");
   await user.click(screen.getByRole("button", { name: "Accept invite" }));
 
-  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/"));
   expect(calls.find(({ method }) => method === "POST")?.body).toEqual({
     display_name: "Invited person",
     password: "a-made-up-password",
   });
-  expect(window.location.pathname).toBe("/h/known");
   expect(JSON.stringify(localStorage)).not.toContain(token);
   expect(JSON.stringify(sessionStorage)).not.toContain(token);
-  expect(window.location.href).not.toContain(token);
   expect(JSON.stringify(window.history.state)).not.toContain(token);
 });
 
 test("accepts an Admin invite and creates the first Admin membership", async () => {
   const user = userEvent.setup();
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   const token = "private-admin-token";
   const calls = installInviteFetch({
     invite: {
@@ -175,18 +278,19 @@ test("accepts an Admin invite and creates the first Admin membership", async () 
   await user.type(screen.getByLabelText("Password"), "a-made-up-password");
   await user.click(screen.getByRole("button", { name: "Accept invite" }));
 
-  expect(await screen.findByRole("heading", { name: "Create a household" })).not.toBeNull();
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/"));
   expect(calls.find(({ method }) => method === "POST")?.body).toEqual({
     display_name: "First Admin",
     password: "a-made-up-password",
   });
-  expect(window.location.href).not.toContain(token);
+  expect(assign).toHaveBeenCalledWith("/");
   expect(JSON.stringify(localStorage)).not.toContain(token);
   expect(JSON.stringify(sessionStorage)).not.toContain(token);
 });
 
 test("a signed-in invited account accepts with an empty body", async () => {
   const user = userEvent.setup();
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   const calls = installInviteFetch({
     signedIn: true,
     invite: {
@@ -205,6 +309,29 @@ test("a signed-in invited account accepts with an empty body", async () => {
 
   expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
   expect(calls.find(({ method }) => method === "POST")?.body).toEqual({});
+  expect(assign).not.toHaveBeenCalled();
+});
+
+test("a successful invite signup loads the app as a new sign-in", async () => {
+  const user = userEvent.setup();
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const calls = installInviteFetch({
+    invite: {
+      household_name: "Known household",
+      email: "invited@example.test",
+      role: "member",
+    },
+  });
+  window.history.replaceState({}, "", invitePath("fresh-signup-token"));
+
+  render(<App />);
+  await user.type(await screen.findByLabelText("Display name"), "Invited person");
+  await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Accept invite" }));
+
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/"));
+  expect(screen.queryByLabelText("Password")).toBeNull();
+  expect(calls.filter(({ method }) => method === "POST")).toHaveLength(1);
 });
 
 test("sign_in_first asks for the bound email without putting the token in next", async () => {
@@ -277,10 +404,11 @@ test("keeps invite acceptance visibly pending and reports household_busy locally
   );
 });
 
-test("an accepted invite retries only the auth refresh", async () => {
+test("a signed-in invite acceptance retries only the auth refresh", async () => {
   const user = userEvent.setup();
   const token = "consumed-invite-token";
   const calls = installInviteFetch({
+    signedIn: true,
     invite: {
       household_name: "Known household",
       email: "invited@example.test",
@@ -291,8 +419,8 @@ test("an accepted invite retries only the auth refresh", async () => {
   window.history.replaceState({}, "", invitePath(token));
 
   render(<App />);
-  await user.type(await screen.findByLabelText("Display name"), "Invited person");
-  await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+  expect(await screen.findByRole("heading", { name: "Join Known household" })).not.toBeNull();
+  expect(screen.queryByLabelText("Password")).toBeNull();
   await user.click(screen.getByRole("button", { name: "Accept invite" }));
 
   expect((await screen.findByRole("alert")).textContent).toBe(

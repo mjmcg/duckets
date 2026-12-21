@@ -3,6 +3,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { pageNavigation } from "../api/client";
 import { ChooseHousehold } from "./ChooseHousehold";
 
 function LocationPage() {
@@ -95,6 +96,7 @@ test("goes to create when the list is empty", async () => {
 });
 
 test("a non-Admin with no households sees an invite message", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   localStorage.setItem("duckets.lastHousehold", "remembered");
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (input === "/api/auth/me") return Response.json({ is_admin: false });
@@ -113,6 +115,6 @@ test("a non-Admin with no households sees an invite message", async () => {
 
   await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
 
-  expect(await screen.findByRole("heading", { name: "/sign-in" })).not.toBeNull();
+  expect(assign).toHaveBeenCalledWith("/sign-in?next=%2F");
   expect(localStorage.getItem("duckets.lastHousehold")).toBe("remembered");
 });

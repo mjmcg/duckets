@@ -267,3 +267,19 @@ test.each(["/INVITE/invite-secret", "/RESET/reset-secret", "/%69nvite/invite-sec
     expect(window.location.search).toBe("");
   },
 );
+
+test("an undecodable invite path never enters next", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: false });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  window.history.replaceState({}, "", "/invite/%");
+
+  render(<App />);
+
+  expect(await screen.findByRole("heading", { name: "Sign in" })).not.toBeNull();
+  expect(window.location.pathname).toBe("/sign-in");
+  expect(new URLSearchParams(window.location.search).get("next")).toBe("/");
+});

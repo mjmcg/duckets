@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { api, ApiError } from "./client";
+import { api, ApiError, pageNavigation } from "./client";
 
 function unreadableResponse(status: number) {
   const response = new Response(null, { status });
@@ -109,6 +109,7 @@ test("preserves a rate-limit wait and a top-level sign-in ticket", async () => {
 });
 
 test("a signed_out response redirects to a safe sign-in next path", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   window.history.replaceState({}, "", "/h/known/accounts?tab=value#detail");
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
     Response.json(
@@ -119,13 +120,13 @@ test("a signed_out response redirects to a safe sign-in next path", async () => 
 
   await expect(api.get("/api/x")).rejects.toMatchObject({ code: "signed_out" });
 
-  expect(window.location.pathname).toBe("/sign-in");
-  expect(new URLSearchParams(window.location.search).get("next")).toBe(
-    "/h/known/accounts?tab=value#detail",
+  expect(assign).toHaveBeenCalledWith(
+    "/sign-in?next=%2Fh%2Fknown%2Faccounts%3Ftab%3Dvalue%23detail",
   );
 });
 
 test("a signed_out response does not leave a public invite screen", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   window.history.replaceState({}, "", "/invite/private-token");
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
     Response.json(
@@ -138,11 +139,11 @@ test("a signed_out response does not leave a public invite screen", async () => 
     code: "signed_out",
   });
 
-  expect(window.location.pathname).toBe("/invite/private-token");
-  expect(window.location.search).toBe("");
+  expect(assign).toHaveBeenCalledWith("/invite/private-token");
 });
 
 test("a signed_out recheck preserves an existing sign-in next destination", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   window.history.replaceState({}, "", "/sign-in?next=%2Fh%2Fknown%2Faccounts");
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
     Response.json(
@@ -153,9 +154,8 @@ test("a signed_out recheck preserves an existing sign-in next destination", asyn
 
   await expect(api.get("/api/auth/state")).rejects.toMatchObject({ code: "signed_out" });
 
-  expect(window.location.pathname).toBe("/sign-in");
-  expect(new URLSearchParams(window.location.search).get("next")).toBe(
-    "/h/known/accounts",
+  expect(assign).toHaveBeenCalledWith(
+    "/sign-in?next=%2Fh%2Fknown%2Faccounts",
   );
 });
 

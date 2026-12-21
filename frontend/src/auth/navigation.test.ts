@@ -17,6 +17,7 @@ test.each([
   "/INVITE/secret-token",
   "/RESET/secret-token",
   "/%69nvite/secret-token",
+  "/invite/%",
   "/%2f%2fevil.test",
   "/%5c%5cevil.test",
   "https://duckets.test/h/known",

@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { pageNavigation } from "../../api/client";
 import { AppShell } from "./AppShell";
 import { usePanel, type PanelSection } from "./PanelContext";
 
@@ -136,13 +137,14 @@ test("shows the signed-in person's name", async () => {
 
 test("signing out clears cached data and leaves protected routes", async () => {
   const user = userEvent.setup();
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   const queryClient = renderShell();
   queryClient.setQueryData(["old-account", "balances"], { secret: "stale" });
   localStorage.setItem("duckets.lastHousehold", "known");
 
   await user.click(screen.getByRole("button", { name: "Sign out" }));
 
-  expect(await screen.findByRole("heading", { name: "Sign in" })).not.toBeNull();
+  expect(assign).toHaveBeenCalledWith("/sign-in?next=%2Fh%2Fknown");
   expect(queryClient.getQueryData(["old-account", "balances"])).toBeUndefined();
   expect(localStorage.getItem("duckets.lastHousehold")).toBe("known");
   expect(fetch).toHaveBeenCalledWith(
