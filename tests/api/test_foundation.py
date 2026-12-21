@@ -325,20 +325,51 @@ def test_approved_host_accepted(settings, web_dist):
 
 
 @pytest.mark.parametrize(
-    ("base_scheme", "forwarded_proto", "host", "expected_status", "expected_code"),
+    ("base_scheme", "forwarding", "host", "expected_status", "expected_code"),
     [
-        ("http", "http", "home.example.test", 400, "https_required"),
-        ("http", "https", "home.example.test", 200, None),
-        ("http", None, "localhost", 200, None),
-        ("http", None, "home.example.test", 400, "https_required"),
-        ("https", None, "home.example.test", 400, "https_required"),
+        (
+            "http",
+            {"X-Forwarded-Proto": "http", "X-Forwarded-For": "203.0.113.9"},
+            "home.example.test",
+            400,
+            "https_required",
+        ),
+        (
+            "http",
+            {"X-Forwarded-Proto": "https", "X-Forwarded-For": "203.0.113.9"},
+            "home.example.test",
+            200,
+            None,
+        ),
+        ("http", {}, "localhost", 200, None),
+        ("http", {}, "home.example.test", 400, "https_required"),
+        ("https", {}, "home.example.test", 400, "https_required"),
+        ("http", {"X-Forwarded-Proto": "http"}, "localhost", 400, "https_required"),
+        ("http", {"X-Forwarded-For": "127.0.0.1"}, "localhost", 400, "https_required"),
+        (
+            "http",
+            {"Forwarded": "for=127.0.0.1;proto=https"},
+            "localhost",
+            400,
+            "https_required",
+        ),
+    ],
+    ids=[
+        "forwarded-http-proto",
+        "trusted-https",
+        "direct-loopback",
+        "direct-approved-host",
+        "https-without-forwarding",
+        "loopback-proto-header-alone",
+        "loopback-for-header-alone",
+        "loopback-forwarded-header-alone",
     ],
 )
 def test_trusted_proxy_requires_https_except_for_direct_loopback(
     settings,
     web_dist,
     base_scheme,
-    forwarded_proto,
+    forwarding,
     host,
     expected_status,
     expected_code,
@@ -351,10 +382,7 @@ def test_trusted_proxy_requires_https_except_for_direct_loopback(
     )
     app = create_app(settings, web_dist=web_dist)
     proxied = ProxyHeadersMiddleware(app, trusted_hosts=settings.trusted_proxies)
-    headers = {"Host": host}
-    if forwarded_proto is not None:
-        headers["X-Forwarded-Proto"] = forwarded_proto
-        headers["X-Forwarded-For"] = "203.0.113.9"
+    headers = {"Host": host, **forwarding}
 
     async def request():
         async with AsyncClient(
@@ -409,36 +437,51 @@ def test_untrusted_peer_cannot_claim_proxy_https(settings, web_dist):
 def test_local_only_defaults_missing_scheme_to_http():
     from duckets.api.security import LocalOnlyMiddleware
 
-    sent = []
+    async def request(host, client, headers):
+        sent = []
+        downstream = []
 
-    async def receive():
-        return {"type": "http.request", "body": b"", "more_body": False}
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
 
-    async def send(message):
-        sent.append(message)
+        async def send(message):
+            sent.append(message)
 
-    async def handler(_scope, _receive, sender):
-        await sender({"type": "http.response.start", "status": 204, "headers": []})
-        await sender({"type": "http.response.body", "body": b""})
+        async def handler(_scope, _receive, sender):
+            downstream.append(True)
+            await sender({"type": "http.response.start", "status": 204, "headers": []})
+            await sender({"type": "http.response.body", "body": b""})
 
-    async def request():
         scope = {
             "type": "http",
             "method": "GET",
             "path": "/api/health",
             "query_string": b"",
-            "headers": [(b"host", b"localhost")],
-            "client": LOOPBACK_CLIENT,
+            "headers": [(b"host", host), *headers],
+            "client": client,
         }
         middleware = LocalOnlyMiddleware(
             handler,
-            hosts=frozenset({"localhost"}),
+            hosts=frozenset({"localhost", "home.example.test"}),
             trusted_proxies=["127.0.0.1"],
         )
         await middleware(scope, receive, send)
+        return sent, downstream
 
-    asyncio.run(request())
-    assert sent[0]["status"] == 204
+    direct_sent, direct_downstream = asyncio.run(request(b"localhost", LOOPBACK_CLIENT, []))
+    assert direct_sent[0]["status"] == 204
+    assert direct_downstream == [True]
+
+    proxied_sent, proxied_downstream = asyncio.run(
+        request(
+            b"home.example.test",
+            ("203.0.113.9", 50000),
+            [(b"x-forwarded-proto", b"https")],
+        )
+    )
+    assert proxied_sent[0]["status"] == 400
+    assert b"https_required" in proxied_sent[1]["body"]
+    assert proxied_downstream == []
 
 
 def test_configured_ipv6_host_accepts_equivalent_spelling(settings, web_dist):
