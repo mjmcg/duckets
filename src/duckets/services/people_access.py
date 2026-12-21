@@ -84,10 +84,15 @@ def _admit_stable_households(
         if any(not registry.is_unlocked(household.id) for household in households):
             raise HouseholdsLocked()
         admitted = _admit_households(households, admit)
-        if registry.ids() == household_ids:
-            return admitted
-        for _household, admission in admitted:
-            admission.release()
+        transferred = False
+        try:
+            if registry.ids() == household_ids:
+                transferred = True
+                return admitted
+        finally:
+            if not transferred:
+                for _household, admission in admitted:
+                    admission.release()
 
 
 @contextmanager

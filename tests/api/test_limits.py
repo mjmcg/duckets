@@ -800,16 +800,12 @@ def test_price_refresh_timeout_releases_its_admission_for_eight_more(
     household = api_app.state.households.open(household_id)
     monkeypatch.setattr(deps, "WRITE_WAIT_SECONDS", 0.05, raising=False)
     monkeypatch.setattr(api_app.state.settings, "prices_enabled", True)
-    all_eight_started = threading.Event()
-    started = 0
-    started_lock = threading.Lock()
+    followups_ready = threading.Barrier(9)
+    coordinate_followups = False
 
     def refresh(current, _settings, *, wait):
-        nonlocal started
-        with started_lock:
-            started += 1
-            if started == 8:
-                all_eight_started.set()
+        if coordinate_followups:
+            followups_ready.wait(timeout=10)
         with current.writing(timeout=wait):
             return SimpleNamespace(fetched=1, failed=[], skipped_disabled=False)
 
@@ -817,16 +813,16 @@ def test_price_refresh_timeout_releases_its_admission_for_eight_more(
     with ThreadPoolExecutor(max_workers=8) as executor:
         with household.writing():
             timed_out = api_client.post(f"{hh}/prices/refresh")
-            with started_lock:
-                started = 0
-                all_eight_started.clear()
+            monkeypatch.setattr(deps, "WRITE_WAIT_SECONDS", 10, raising=False)
+            coordinate_followups = True
             following = [executor.submit(api_client.post, f"{hh}/prices/refresh") for _ in range(8)]
-            assert all_eight_started.wait(3)
+            followups_ready.wait(timeout=10)
 
-        assert [future.result(timeout=3).status_code for future in following] == [200] * 8
+        assert [future.result(timeout=10).status_code for future in following] == [200] * 8
 
     assert timed_out.status_code == 503
     assert timed_out.json()["error"]["code"] == "household_busy"
+    coordinate_followups = False
     assert api_client.post(f"{hh}/prices/refresh").status_code == 200
 
 

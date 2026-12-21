@@ -8,6 +8,7 @@ from sqlalchemy import text
 
 from duckets.auth.directory import LastAdmin, UnknownUser
 from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
+from duckets.households.store import HouseholdListError
 from duckets.services import people_access as people_access_service
 from duckets.services.people_access import (
     accept_admin_invite,
@@ -1096,6 +1097,58 @@ def test_admin_invite_refuses_added_busy_household_before_creating_user(
 
     assert create_calls == []
     assert api_app.state.directory.find("busy-racing-household@example.test") is None
+
+
+def test_admin_invite_releases_admissions_when_registry_recheck_fails(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    email = "registry-recheck@example.test"
+    invited = api_client.post("/api/admin/invites", json={"email": email, "admin": True})
+    token = invited.json()["link"].removeprefix("/invite/")
+    later_id = api_app.state.households.create(
+        "Registry recheck household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    household_ids = api_app.state.households.ids()
+    assert set(household_ids) == {household_id, later_id}
+    ids_calls = 0
+    released = []
+
+    def failing_ids():
+        nonlocal ids_calls
+        ids_calls += 1
+        if ids_calls == 1:
+            return household_ids
+        raise HouseholdListError("synthetic registry recheck failure")
+
+    class Admission:
+        def __init__(self, household_id):
+            self.household_id = household_id
+
+        def release(self):
+            released.append(self.household_id)
+
+    monkeypatch.setattr(api_app.state.households, "ids", failing_ids)
+
+    with pytest.raises(HouseholdListError, match="synthetic registry recheck failure"):
+        accept_admin_invite(
+            api_app.state.households,
+            api_app.state.directory,
+            token,
+            signed_user_id=None,
+            display_name="Registry Recheck",
+            password_hash="synthetic-password-hash",
+            admit=lambda household: Admission(household.id),
+        )
+
+    assert ids_calls == 2
+    assert sorted(released) == sorted(household_ids)
+    assert api_app.state.directory.find(email) is None
 
 
 def test_admin_account_delete_removes_every_link_and_session(
