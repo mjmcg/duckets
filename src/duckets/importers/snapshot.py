@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal, localcontext
+from heapq import heappush, heapreplace
 
 from sqlalchemy import func, inspect, select
 from sqlalchemy.orm import Session
@@ -67,6 +68,44 @@ class SnapshotRefused(Exception):
     """The snapshot cannot be applied to the accounts or securities it matches."""
 
 
+class _ErrorCollector:
+    def __init__(self, limit: int | None) -> None:
+        if limit is not None and limit < 0:
+            raise ValueError("error limit cannot be negative")
+        self._limit = limit
+        self._all: list[SnapshotError] = []
+        self._lowest: list[tuple[int, int, SnapshotError]] = []
+        self.total = 0
+
+    def append(self, error: SnapshotError) -> None:
+        order = self.total
+        self.total += 1
+        if self._limit is None:
+            self._all.append(error)
+            return
+        if self._limit == 0:
+            return
+
+        item = (-error.line, -order, error)
+        if len(self._lowest) < self._limit:
+            heappush(self._lowest, item)
+            return
+        largest_kept = (-self._lowest[0][0], -self._lowest[0][1])
+        if (error.line, order) < largest_kept:
+            heapreplace(self._lowest, item)
+
+    def sorted_errors(self) -> list[SnapshotError]:
+        if self._limit is None:
+            return sorted(self._all, key=lambda error: error.line)
+        return [
+            item[2]
+            for item in sorted(
+                self._lowest,
+                key=lambda item: (-item[0], -item[1]),
+            )
+        ]
+
+
 def template_csv() -> str:
     return (
         f"{TEMPLATE_HEADER}\n"
@@ -76,7 +115,12 @@ def template_csv() -> str:
 
 
 def _number(
-    value: str, column: str, line: int, errors: list[SnapshotError], *, required: bool = True
+    value: str,
+    column: str,
+    line: int,
+    errors: _ErrorCollector,
+    *,
+    required: bool = True,
 ) -> Decimal | None:
     if not value:
         if required:
@@ -88,7 +132,7 @@ def _number(
     return None
 
 
-def _date(value: str, column: str, line: int, errors: list[SnapshotError]) -> date | None:
+def _date(value: str, column: str, line: int, errors: _ErrorCollector) -> date | None:
     if not value:
         errors.append(SnapshotError(line, f"{column} is required"))
         return None
@@ -111,17 +155,18 @@ def _lots_match(units: Decimal, lots: list[SnapshotLot]) -> bool:
         return abs(sum(quantities[1:], Decimal(0)) - units) <= _LOT_TOLERANCE
 
 
-def parse_snapshot(text: str) -> tuple[SnapshotFile, list[SnapshotError]]:
+def _parse(text: str, limit: int | None) -> tuple[SnapshotFile, list[SnapshotError], int]:
     lines = (
         (line, raw)
         for line, raw in enumerate(text.splitlines(), 1)
         if raw.strip() and not raw.lstrip().startswith("#")
     )
     header_line, header = next(lines, (1, ""))
+    errors = _ErrorCollector(limit)
     if header.strip() != TEMPLATE_HEADER:
-        return SnapshotFile(()), [SnapshotError(header_line, "header doesn't match the template")]
+        errors.append(SnapshotError(header_line, "header doesn't match the template"))
+        return SnapshotFile(()), errors.sorted_errors(), errors.total
 
-    errors: list[SnapshotError] = []
     holdings: dict[tuple[str, str, date], tuple[SnapshotRow, list[SnapshotLot]]] = {}
     holdings_with_lot_errors: set[int] = set()
     for line, raw in lines:
@@ -134,7 +179,7 @@ def parse_snapshot(text: str) -> tuple[SnapshotFile, list[SnapshotError]]:
             errors.append(SnapshotError(line, "row doesn't have nine columns"))
             continue
 
-        before = len(errors)
+        before = errors.total
         account, security, units, basis, price, as_of, acquired, lot_units, lot_basis = (
             field.strip() for field in fields
         )
@@ -162,7 +207,7 @@ def parse_snapshot(text: str) -> tuple[SnapshotFile, list[SnapshotError]]:
                 errors.append(SnapshotError(line, "lot has no holding above it"))
             if holding is not None:
                 row, lots = holding
-                if len(errors) != before:
+                if errors.total != before:
                     holdings_with_lot_errors.add(row.line)
                 else:
                     assert lot_date is not None and lot_quantity is not None
@@ -176,7 +221,7 @@ def parse_snapshot(text: str) -> tuple[SnapshotFile, list[SnapshotError]]:
                 errors.append(SnapshotError(line, "cash cannot have a price"))
             if key is not None and key in holdings:
                 errors.append(SnapshotError(line, "duplicate holding"))
-            if len(errors) == before:
+            if errors.total == before:
                 assert key is not None and snapshot_date is not None and quantity is not None
                 row = SnapshotRow(line, account, security, quantity, cost, close, snapshot_date, ())
                 holdings[key] = row, []
@@ -187,7 +232,16 @@ def parse_snapshot(text: str) -> tuple[SnapshotFile, list[SnapshotError]]:
             errors.append(SnapshotError(row.line, "lot units don't add up to the holding's units"))
         else:
             rows.append(replace(row, lots=tuple(lots)))
-    return SnapshotFile(tuple(rows)), sorted(errors, key=lambda error: error.line)
+    return SnapshotFile(tuple(rows)), errors.sorted_errors(), errors.total
+
+
+def parse_snapshot(text: str) -> tuple[SnapshotFile, list[SnapshotError]]:
+    file, errors, _total = _parse(text, None)
+    return file, errors
+
+
+def parse_snapshot_capped(text: str, limit: int) -> tuple[SnapshotFile, list[SnapshotError], int]:
+    return _parse(text, limit)
 
 
 @dataclass(frozen=True)

@@ -648,6 +648,20 @@ def test_money_as_string_kept_exact(api_client, api_db, demo_ids, hh):
     assert saved.monthly_amount.as_tuple() == Decimal("1234.10").as_tuple()
 
 
+@pytest.mark.parametrize("amount", [" abc ", " ", "", "\u00a01"])
+def test_padded_or_empty_money_names_the_field(api_client, demo_ids, amount, hh):
+    response = api_client.post(
+        f"{hh}/income-streams",
+        json=_income(demo_ids) | {"monthly_amount": amount},
+    )
+    assert response.status_code == 422
+    assert response.json()["error"] == {
+        "code": "invalid_number",
+        "field": "monthly_amount",
+        "message": "The request isn't valid.",
+    }
+
+
 @pytest.mark.parametrize("amount", [1234.1, "NaN", "Infinity"])
 def test_money_as_number_refused(api_client, demo_ids, amount, hh):
     _json(

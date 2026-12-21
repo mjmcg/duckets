@@ -589,12 +589,31 @@ def test_frontend_not_built_message(client):
     assert response.text == "Frontend not built. Run: npm --prefix frontend run build"
 
 
-def test_value_error_shape(app, client):
+def test_value_error_shape(app, client, caplog):
     def invalid():
         raise ValueError("account 123456789 is closed")
 
     app.add_api_route("/api/test/error", invalid)
-    response = client.get("/api/test/error")
+    with caplog.at_level("WARNING", logger="duckets"):
+        response = client.get("/api/test/error")
+    assert response.status_code == 422
+    assert response.json() == {
+        "error": {"code": "invalid", "message": "The request isn't valid."},
+    }
+    assert "Rejected input: ValueError" in caplog.messages
+    assert "account 123456789 is closed" not in caplog.text
+
+
+def test_value_error_from_duckets_is_masked(app, client):
+    namespace = {"__name__": "duckets.test_probe"}
+    exec(
+        'def invalid():\n    raise ValueError("account 123456789 is closed")',
+        namespace,
+    )
+
+    app.add_api_route("/api/test/duckets-error", namespace["invalid"])
+    response = client.get("/api/test/duckets-error")
+
     assert response.status_code == 422
     assert response.json() == {
         "error": {"code": "invalid", "message": "account …6789 is closed"},

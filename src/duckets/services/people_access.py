@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from typing import Protocol
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
@@ -26,11 +27,106 @@ from duckets.auth.directory import (
 from duckets.auth.passkeys import Passkey
 from duckets.auth.sessions import SessionRecord, SessionStore
 from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
-from duckets.households.registry import HouseholdRegistry
+from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import household_today
 from duckets.models.access import NotAllowed, Principal, Role
 
 _TOKEN_LIFETIME = timedelta(hours=24)
+
+
+class WriteAdmission(Protocol):
+    def release(self) -> None: ...
+
+
+class _NoWriteAdmission:
+    def release(self) -> None:
+        pass
+
+
+class _AdmissionLease:
+    def __init__(self, admission: WriteAdmission) -> None:
+        self._admission = admission
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        self._admission.release()
+
+
+def _no_write_admission(_household: OpenHousehold) -> WriteAdmission:
+    return _NoWriteAdmission()
+
+
+def _admit_households(
+    households: list[OpenHousehold],
+    admit: Callable[[OpenHousehold], WriteAdmission],
+) -> list[tuple[OpenHousehold, WriteAdmission]]:
+    admitted = []
+    try:
+        for household in households:
+            admitted.append((household, _AdmissionLease(admit(household))))
+    except BaseException:
+        for _household, admission in admitted:
+            admission.release()
+        raise
+    return admitted
+
+
+def _admit_stable_households(
+    registry: HouseholdRegistry,
+    admit: Callable[[OpenHousehold], WriteAdmission],
+) -> list[tuple[OpenHousehold, WriteAdmission]]:
+    while True:
+        household_ids = registry.ids()
+        households = [registry.open(household_id) for household_id in household_ids]
+        if any(not registry.is_unlocked(household.id) for household in households):
+            raise HouseholdsLocked()
+        admitted = _admit_households(households, admit)
+        transferred = False
+        try:
+            if registry.ids() == household_ids:
+                transferred = True
+                return admitted
+        finally:
+            if not transferred:
+                for _household, admission in admitted:
+                    admission.release()
+
+
+@contextmanager
+def _admitted_writing(
+    household: OpenHousehold,
+    admission: WriteAdmission,
+    *,
+    timeout: float | None = 30,
+) -> Iterator[None]:
+    taken = False
+    try:
+        with household.writing(timeout=timeout):
+            admission.release()
+            taken = True
+            yield
+    finally:
+        if not taken:
+            admission.release()
+
+
+@contextmanager
+def _household_writers(
+    households: list[OpenHousehold],
+    admit: Callable[[OpenHousehold], WriteAdmission],
+) -> Iterator[ExitStack]:
+    admissions = _admit_households(households, admit)
+    try:
+        with ExitStack() as stack:
+            for household, admission in admissions:
+                stack.enter_context(_admitted_writing(household, admission))
+            yield stack
+    finally:
+        for _household, admission in admissions:
+            admission.release()
 
 
 class InvalidReset(Exception):
@@ -271,6 +367,7 @@ def accept_admin_invite(
     signed_user_id: str | None,
     display_name: str | None,
     password_hash: str | None,
+    admit: Callable[[OpenHousehold], WriteAdmission] = _no_write_admission,
 ) -> tuple[str, bool]:
     invite = read_admin_invite(directory, token)
     approver = directory.get(invite.created_by)
@@ -281,23 +378,29 @@ def accept_admin_invite(
         if signed_user_id != existing.id:
             raise SignInFirst()
         user_id = existing.id
-        created = False
+        create_user = False
     else:
         if signed_user_id is not None:
             raise SignInFirst()
         if display_name is None or password_hash is None:
             raise InvalidAccessInput("Enter a display name and password.")
-        try:
-            user_id = directory.create_user(
-                invite.email,
-                display_name,
-                password_hash=password_hash,
-            )
-        except EmailTaken:
-            raise SignInFirst() from None
-        created = True
+        user_id = ""
+        create_user = True
+
+    admitted = _admit_stable_households(registry, admit)
+    created = False
 
     try:
+        if create_user:
+            try:
+                user_id = directory.create_user(
+                    invite.email,
+                    display_name,
+                    password_hash=password_hash,
+                )
+            except EmailTaken:
+                raise SignInFirst() from None
+            created = True
 
         def finish_promotion(connection: Connection) -> None:
             now = _stamp(datetime.now(UTC))
@@ -329,11 +432,15 @@ def accept_admin_invite(
             approver=approver.id,
             user_id=user_id,
             finish=finish_promotion,
+            admitted=admitted,
         )
     except BaseException:
         if created:
             directory.delete_user(user_id)
         raise
+    finally:
+        for _household, admission in admitted:
+            admission.release()
     return user_id, created
 
 
@@ -398,6 +505,7 @@ def set_admin(
     approver: str,
     user_id: str,
     value: bool,
+    admit: Callable[[OpenHousehold], WriteAdmission] = _no_write_admission,
 ) -> None:
     user = directory.get(user_id)
     if user is None:
@@ -408,6 +516,7 @@ def set_admin(
             directory,
             approver=approver,
             user_id=user_id,
+            admit=admit,
         )
         return
 
@@ -425,6 +534,7 @@ def set_admin(
         approver=approver,
         user_id=user_id,
         finish=finish_promotion,
+        admit=admit,
     )
 
 
@@ -435,115 +545,126 @@ def _grant_admin_trust(
     approver: str,
     user_id: str,
     finish: Callable[[Connection], None],
+    admit: Callable[[OpenHousehold], WriteAdmission] = _no_write_admission,
+    admitted: list[tuple[OpenHousehold, WriteAdmission]] | None = None,
 ) -> None:
-    households = [registry.open(household_id) for household_id in registry.ids()]
-    if any(not registry.is_unlocked(household.id) for household in households):
-        raise HouseholdsLocked()
-    with ExitStack() as stack:
-        for household in households:
-            stack.enter_context(household.writing(timeout=30))
-        sessions = [stack.enter_context(household.factory()) for household in households]
-        added = []
-        removed = []
-        try:
-            with directory.transaction() as connection:
-                if (
-                    connection.exec_driver_sql(
-                        "SELECT is_admin FROM user WHERE id = ?",
-                        (approver,),
-                    ).scalar_one_or_none()
-                    != 1
-                ):
-                    raise NotAllowed()
-                target_admin = connection.exec_driver_sql(
-                    "SELECT is_admin FROM user WHERE id = ?",
-                    (user_id,),
-                ).scalar_one_or_none()
-                if target_admin is None:
-                    raise UnknownUser()
-                trusted = []
-                for household_session in sessions:
+    if admitted is None:
+        households = [registry.open(household_id) for household_id in registry.ids()]
+        if any(not registry.is_unlocked(household.id) for household in households):
+            raise HouseholdsLocked()
+        admissions = _admit_households(households, admit)
+    else:
+        admissions = admitted
+        households = [household for household, _admission in admissions]
+    try:
+        with ExitStack() as stack:
+            for household, admission in admissions:
+                stack.enter_context(_admitted_writing(household, admission))
+            sessions = [stack.enter_context(household.factory()) for household in households]
+            added = []
+            removed = []
+            try:
+                with directory.transaction() as connection:
                     if (
-                        household_session.execute(
-                            text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
-                            {"user_id": approver},
-                        ).first()
-                        is not None
+                        connection.exec_driver_sql(
+                            "SELECT is_admin FROM user WHERE id = ?",
+                            (approver,),
+                        ).scalar_one_or_none()
+                        != 1
                     ):
-                        trusted.append(household_session)
-                finish(connection)
-                added_at = _stamp(datetime.now(UTC))
-                trusted_sessions = set(trusted)
-                for household_session in trusted:
-                    inserted = household_session.execute(
-                        text(
-                            """
-                            INSERT OR IGNORE INTO install_admin (user_id, added_at)
-                            VALUES (:user_id, :added_at)
-                            """
-                        ),
-                        {"user_id": user_id, "added_at": added_at},
-                    )
-                    if inserted.rowcount == 1:
-                        added.append(household_session)
-                if not target_admin:
+                        raise NotAllowed()
+                    target_admin = connection.exec_driver_sql(
+                        "SELECT is_admin FROM user WHERE id = ?",
+                        (user_id,),
+                    ).scalar_one_or_none()
+                    if target_admin is None:
+                        raise UnknownUser()
+                    trusted = []
                     for household_session in sessions:
-                        if household_session in trusted_sessions:
-                            continue
-                        old_added_at = household_session.execute(
+                        if (
+                            household_session.execute(
+                                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                                {"user_id": approver},
+                            ).first()
+                            is not None
+                        ):
+                            trusted.append(household_session)
+                    finish(connection)
+                    added_at = _stamp(datetime.now(UTC))
+                    trusted_sessions = set(trusted)
+                    for household_session in trusted:
+                        inserted = household_session.execute(
                             text(
                                 """
-                                SELECT added_at
-                                FROM install_admin
-                                WHERE user_id = :user_id
+                                INSERT OR IGNORE INTO install_admin (user_id, added_at)
+                                VALUES (:user_id, :added_at)
                                 """
                             ),
-                            {"user_id": user_id},
-                        ).scalar_one_or_none()
-                        if old_added_at is None:
-                            continue
+                            {"user_id": user_id, "added_at": added_at},
+                        )
+                        if inserted.rowcount == 1:
+                            added.append(household_session)
+                    if not target_admin:
+                        for household_session in sessions:
+                            if household_session in trusted_sessions:
+                                continue
+                            old_added_at = household_session.execute(
+                                text(
+                                    """
+                                    SELECT added_at
+                                    FROM install_admin
+                                    WHERE user_id = :user_id
+                                    """
+                                ),
+                                {"user_id": user_id},
+                            ).scalar_one_or_none()
+                            if old_added_at is None:
+                                continue
+                            household_session.execute(
+                                text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                                {"user_id": user_id},
+                            )
+                            removed.append((household_session, old_added_at))
+                    for household_session in added:
+                        household_session.commit()
+                    for household_session, _old_added_at in removed:
+                        household_session.commit()
+            except BaseException as error:
+                cleanup_errors = []
+                for household_session in reversed(added):
+                    try:
+                        household_session.rollback()
                         household_session.execute(
                             text("DELETE FROM install_admin WHERE user_id = :user_id"),
                             {"user_id": user_id},
                         )
-                        removed.append((household_session, old_added_at))
-                for household_session in added:
-                    household_session.commit()
-                for household_session, _old_added_at in removed:
-                    household_session.commit()
-        except BaseException as error:
-            cleanup_errors = []
-            for household_session in reversed(added):
-                try:
-                    household_session.rollback()
-                    household_session.execute(
-                        text("DELETE FROM install_admin WHERE user_id = :user_id"),
-                        {"user_id": user_id},
-                    )
-                    household_session.commit()
-                except BaseException as cleanup_error:
-                    cleanup_errors.append(cleanup_error)
-            for household_session, old_added_at in reversed(removed):
-                try:
-                    household_session.rollback()
-                    household_session.execute(
-                        text(
-                            """
-                            INSERT OR IGNORE INTO install_admin (user_id, added_at)
-                            VALUES (:user_id, :added_at)
-                            """
-                        ),
-                        {"user_id": user_id, "added_at": old_added_at},
-                    )
-                    household_session.commit()
-                except BaseException as cleanup_error:
-                    cleanup_errors.append(cleanup_error)
-            if cleanup_errors:
-                raise BaseExceptionGroup(
-                    "Admin promotion failed and household trust cleanup failed",
-                    [error, *cleanup_errors],
-                ) from None
-            raise
+                        household_session.commit()
+                    except BaseException as cleanup_error:
+                        cleanup_errors.append(cleanup_error)
+                for household_session, old_added_at in reversed(removed):
+                    try:
+                        household_session.rollback()
+                        household_session.execute(
+                            text(
+                                """
+                                INSERT OR IGNORE INTO install_admin (user_id, added_at)
+                                VALUES (:user_id, :added_at)
+                                """
+                            ),
+                            {"user_id": user_id, "added_at": old_added_at},
+                        )
+                        household_session.commit()
+                    except BaseException as cleanup_error:
+                        cleanup_errors.append(cleanup_error)
+                if cleanup_errors:
+                    raise BaseExceptionGroup(
+                        "Admin promotion failed and household trust cleanup failed",
+                        [error, *cleanup_errors],
+                    ) from None
+                raise
+    finally:
+        for _household, admission in admissions:
+            admission.release()
 
 
 def _remove_admin_trust(
@@ -552,6 +673,7 @@ def _remove_admin_trust(
     *,
     approver: str,
     user_id: str,
+    admit: Callable[[OpenHousehold], WriteAdmission] = _no_write_admission,
 ) -> None:
     households = [registry.open(household_id) for household_id in registry.ids()]
     if any(not registry.is_unlocked(household.id) for household in households):
@@ -574,9 +696,7 @@ def _remove_admin_trust(
             )
         ):
             raise NotAllowed()
-    with ExitStack() as stack:
-        for household in households:
-            stack.enter_context(household.writing(timeout=30))
+    with _household_writers(households, admit) as stack:
         sessions = [stack.enter_context(household.factory()) for household in households]
         removed = []
         try:
@@ -665,6 +785,7 @@ def delete_account(
     *,
     approver: str,
     user_id: str,
+    admit: Callable[[OpenHousehold], WriteAdmission] = _no_write_admission,
 ) -> None:
     user = directory.get(user_id)
     if user is None:
@@ -681,24 +802,28 @@ def delete_account(
     if user.is_admin and directory.admin_count() <= 1:
         raise LastAdmin()
     try:
-        scope_households = [registry.open(household_id) for household_id in scope_ids]
+        scope = set(scope_ids)
+        scope_households = [
+            registry.open(household_id) for household_id in registry.ids() if household_id in scope
+        ]
         for household in scope_households:
             with household.factory() as session:
                 if _removes_last_live_admin(session, directory, user_id):
                     raise LastAdmin()
-        for household in scope_households:
-            with household.writing(timeout=30), household.factory() as session:
-                if _removes_last_live_admin(session, directory, user_id):
-                    raise LastAdmin()
-                session.execute(
-                    text("DELETE FROM membership WHERE user_id = :user_id"),
-                    {"user_id": user_id},
-                )
-                session.execute(
-                    text("DELETE FROM install_admin WHERE user_id = :user_id"),
-                    {"user_id": user_id},
-                )
-                session.commit()
+        with _household_writers(scope_households, admit):
+            for household in scope_households:
+                with household.factory() as session:
+                    if _removes_last_live_admin(session, directory, user_id):
+                        raise LastAdmin()
+                    session.execute(
+                        text("DELETE FROM membership WHERE user_id = :user_id"),
+                        {"user_id": user_id},
+                    )
+                    session.execute(
+                        text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                        {"user_id": user_id},
+                    )
+                    session.commit()
     except (OSError, SQLAlchemyError):
         raise HouseholdUnavailable() from None
     directory.delete_user(user_id)
@@ -849,6 +974,7 @@ def accept_household_invite(
     signed_user_id: str | None,
     display_name: str | None,
     password_hash: str | None,
+    admit: Callable[[OpenHousehold], WriteAdmission] = _no_write_admission,
 ) -> tuple[str, bool]:
     invite = read_household_invite(registry, token)
     existing = directory.find(invite.email)
@@ -856,22 +982,18 @@ def accept_household_invite(
         if signed_user_id != existing.id:
             raise SignInFirst()
         user_id = existing.id
-        created = False
+        create_user = False
     else:
         if signed_user_id is not None:
             raise SignInFirst()
         if display_name is None or password_hash is None:
             raise InvalidAccessInput("Enter a display name and password.")
-        try:
-            user_id = directory.create_user(
-                invite.email,
-                display_name,
-                password_hash=password_hash,
-            )
-        except EmailTaken:
-            raise SignInFirst() from None
-        created = True
+        user_id = ""
+        create_user = True
 
+    household = registry.open(invite.household_id)
+    admission = _AdmissionLease(admit(household))
+    created = False
     link_added = False
 
     def clean_failed_acceptance(error: BaseException) -> None:
@@ -894,8 +1016,17 @@ def accept_household_invite(
 
     cleanup_handled = False
     try:
-        household = registry.open(invite.household_id)
-        with household.writing(timeout=30), household.factory() as session:
+        if create_user:
+            try:
+                user_id = directory.create_user(
+                    invite.email,
+                    display_name,
+                    password_hash=password_hash,
+                )
+            except EmailTaken:
+                raise SignInFirst() from None
+            created = True
+        with _admitted_writing(household, admission), household.factory() as session:
             try:
                 accepted_user = directory.get(user_id)
                 if accepted_user is None:
@@ -987,6 +1118,8 @@ def accept_household_invite(
         if not cleanup_handled:
             clean_failed_acceptance(error)
         raise
+    finally:
+        admission.release()
     return user_id, created
 
 

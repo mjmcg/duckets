@@ -24,7 +24,7 @@ from duckets.importers.pipeline import (
 )
 from duckets.importers.snapshot import (
     SnapshotRefused,
-    parse_snapshot,
+    parse_snapshot_capped,
     preview_snapshot,
     template_csv,
 )
@@ -104,7 +104,7 @@ def _snapshot_response(session: Session, body: bytearray, commit: bool) -> JSONR
         text = body.decode("utf-8-sig")
     except UnicodeDecodeError:
         return error_response(422, "invalid", "The file isn't UTF-8 text.")
-    file, errors = parse_snapshot(text)
+    file, errors, total = parse_snapshot_capped(text, 100)
     if errors:
         return respond(
             {
@@ -113,9 +113,9 @@ def _snapshot_response(session: Session, body: bytearray, commit: bool) -> JSONR
                     "message": "The snapshot has problems.",
                     "lines": [
                         {"line": error.line, "message": mask_numbers(error.message)}
-                        for error in errors[:100]
+                        for error in errors
                     ],
-                    "total": len(errors),
+                    "total": total,
                 }
             },
             status=422,

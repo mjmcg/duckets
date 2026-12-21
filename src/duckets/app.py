@@ -52,6 +52,34 @@ BACKGROUND_WAIT_SECONDS = 30
 logger = logging.getLogger("duckets")
 
 
+class _UvicornErrorFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        exc_info = record.exc_info
+        exception = exc_info[1] if isinstance(exc_info, tuple) and len(exc_info) > 1 else None
+        if exception is not None:
+            record.msg = f"Unexpected error: {type(exception).__name__}"
+        else:
+            if exc_info:
+                record.exc_info = None
+                record.exc_text = None
+            try:
+                message = record.getMessage()
+            except (IndexError, KeyError, TypeError, ValueError):
+                return True
+            if "Traceback (" not in message:
+                return True
+            record.msg = "Unexpected error"
+
+        record.args = ()
+        record.exc_info = None
+        record.exc_text = None
+        record.stack_info = None
+        return True
+
+
+_UVICORN_ERROR_FILTER = _UvicornErrorFilter()
+
+
 class DucketsApp(FastAPI):
     def build_middleware_stack(self) -> ASGIApp:
         return SecurityHeadersMiddleware(super().build_middleware_stack())
@@ -271,6 +299,7 @@ def _install_frontend(app: FastAPI, web_dist: Path) -> None:
 
 
 def create_app(settings: Settings | None = None, web_dist: Path | None = None) -> FastAPI:
+    logging.getLogger("uvicorn.error").addFilter(_UVICORN_ERROR_FILTER)
     settings = settings or Settings()
     households = HouseholdRegistry(settings)
     directory = None
