@@ -703,21 +703,33 @@ class UserDirectory:
                 (int(value), _timestamp(), user_id),
             )
 
-    def delete_user(self, user_id: str) -> None:
-        with self._transaction() as connection:
-            row = connection.exec_driver_sql(
-                "SELECT is_admin FROM user WHERE id = ?",
-                (user_id,),
-            ).first()
-            if row is None:
-                raise UnknownUser()
-            if row[0]:
-                admins = connection.exec_driver_sql(
-                    "SELECT COUNT(*) FROM user WHERE is_admin = 1"
-                ).scalar_one()
-                if admins <= 1:
-                    raise LastAdmin()
-            connection.exec_driver_sql("DELETE FROM user WHERE id = ?", (user_id,))
+    def delete_user(
+        self,
+        user_id: str,
+        *,
+        connection: Connection | None = None,
+    ) -> None:
+        if connection is not None:
+            self._delete_user(connection, user_id)
+            return
+        with self._transaction() as owned_connection:
+            self._delete_user(owned_connection, user_id)
+
+    @staticmethod
+    def _delete_user(connection: Connection, user_id: str) -> None:
+        row = connection.exec_driver_sql(
+            "SELECT is_admin FROM user WHERE id = ?",
+            (user_id,),
+        ).first()
+        if row is None:
+            raise UnknownUser()
+        if row[0]:
+            admins = connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM user WHERE is_admin = 1"
+            ).scalar_one()
+            if admins <= 1:
+                raise LastAdmin()
+        connection.exec_driver_sql("DELETE FROM user WHERE id = ?", (user_id,))
 
     def add_household(self, user_id: str, household_id: str) -> bool:
         if not valid_id(household_id):

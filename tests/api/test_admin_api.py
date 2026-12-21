@@ -1,3 +1,4 @@
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -1334,6 +1335,1403 @@ def test_admin_account_delete_does_not_hold_install_write_while_waiting_for_hous
         assert api_app.state.directory.get(concurrent_id) is not None
         assert api_app.state.directory.get(target.user_id) is None
     finally:
+        pool.shutdown()
+
+
+@pytest.mark.parametrize(
+    "revocation",
+    ["admin", "first-household-trust", "last-household-trust"],
+)
+def test_delete_refuses_revoked_authority_after_wait(
+    api_app,
+    api_client,
+    client_as,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+    revocation,
+):
+    second_id = api_app.state.households.create(
+        "Revocation after deletion wait",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    backup_id = api_app.state.directory.create_user(
+        "delete-revocation-backup@example.test",
+        "Delete Revocation Backup",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=backup_id,
+        value=True,
+    )
+    target = client_as("member")
+    api_app.state.directory.add_household(target.user_id, second_id)
+    second_household = api_app.state.households.open(second_id)
+    with second_household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-21')
+                """
+            ),
+            {"user_id": target.user_id},
+        )
+        session.commit()
+
+    scope_ids = api_app.state.households.ids()
+    assert set(scope_ids) == {household_id, second_id}
+    target_deletes = []
+    listeners = []
+    households = {current_id: api_app.state.households.open(current_id) for current_id in scope_ids}
+
+    for current_id in scope_ids:
+
+        def record_target_delete(
+            _connection,
+            _cursor,
+            statement,
+            parameters,
+            _context,
+            _executemany,
+            _id=current_id,
+        ):
+            normalized = " ".join(statement.casefold().split())
+            values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+            if (
+                values is not None
+                and target.user_id in values
+                and (
+                    normalized.startswith("delete from membership")
+                    or normalized.startswith("delete from install_admin")
+                )
+            ):
+                target_deletes.append(_id)
+
+        event.listen(households[current_id].engine, "before_cursor_execute", record_target_delete)
+        listeners.append((households[current_id].engine, record_target_delete))
+
+    directory_target_deletes = []
+    directory_engine = api_app.state.directory._engine
+    assert directory_engine is not None
+
+    def record_directory_target_delete(
+        _connection,
+        _cursor,
+        statement,
+        parameters,
+        _context,
+        _executemany,
+    ):
+        normalized = " ".join(statement.casefold().split())
+        values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+        if (
+            values is not None
+            and target.user_id in values
+            and normalized.startswith("delete from user")
+        ):
+            directory_target_deletes.append(normalized)
+
+    event.listen(directory_engine, "before_cursor_execute", record_directory_target_delete)
+    listeners.append((directory_engine, record_directory_target_delete))
+
+    def account_state():
+        household_state = []
+        for current_id in scope_ids:
+            with households[current_id].factory() as session:
+                household_state.append(
+                    (
+                        current_id,
+                        tuple(
+                            session.execute(
+                                text(
+                                    """
+                                    SELECT user_id, role, viewer_until
+                                    FROM membership
+                                    ORDER BY user_id
+                                    """
+                                )
+                            )
+                        ),
+                        tuple(
+                            session.execute(
+                                text(
+                                    """
+                                    SELECT user_id, added_at
+                                    FROM install_admin
+                                    ORDER BY user_id
+                                    """
+                                )
+                            )
+                        ),
+                    )
+                )
+        return (
+            api_app.state.directory.get(target.user_id),
+            tuple(api_app.state.directory.household_ids(target.user_id)),
+            tuple(household_state),
+        )
+
+    first_household = households[scope_ids[0]]
+    original_writing = first_household.writing
+    waited = threading.Event()
+    revoked_state = None
+
+    @contextmanager
+    def revoke_at_writer_entry(*args, **kwargs):
+        nonlocal revoked_state
+        if not waited.is_set():
+            if revocation == "admin":
+                api_app.state.directory.set_admin(admin_user_id, False)
+            else:
+                trust_id = scope_ids[0] if revocation == "first-household-trust" else scope_ids[-1]
+                with households[trust_id].factory() as session:
+                    session.execute(
+                        text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                        {"user_id": admin_user_id},
+                    )
+                    session.commit()
+            waited.set()
+            revoked_state = account_state()
+        with original_writing(*args, **kwargs):
+            yield
+
+    monkeypatch.setattr(first_household, "writing", revoke_at_writer_entry)
+
+    try:
+        assert target.get("/api/auth/me").status_code == 200
+
+        refused = api_client.delete(f"/api/admin/users/{target.user_id}")
+
+        assert refused.status_code == 403
+        assert refused.json()["error"]["code"] == "not_allowed"
+        assert waited.is_set()
+        assert revoked_state is not None
+        assert target_deletes == []
+        assert directory_target_deletes == []
+        assert account_state() == revoked_state
+        assert target.get("/api/auth/me").status_code == 200
+    finally:
+        for household_engine, listener in listeners:
+            event.remove(household_engine, "before_cursor_execute", listener)
+
+
+@pytest.mark.parametrize("change", ["growth", "shrinkage", "swap", "promotion"])
+def test_delete_refuses_changed_scope_after_wait(
+    api_app,
+    api_client,
+    client_as,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+    change,
+):
+    second_id = api_app.state.households.create(
+        "Scope change during deletion wait",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    backup_id = api_app.state.directory.create_user(
+        "scope-change-backup@example.test",
+        "Scope Change Backup",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=backup_id,
+        value=True,
+    )
+    target = client_as("member")
+    second_household = api_app.state.households.open(second_id)
+    if change == "shrinkage":
+        api_app.state.directory.add_household(target.user_id, second_id)
+        with second_household.factory() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO membership (user_id, role, viewer_until, created_at)
+                    VALUES (:user_id, 'member', NULL, '2026-12-21')
+                    """
+                ),
+                {"user_id": target.user_id},
+            )
+            session.commit()
+
+    original_scope_ids = api_app.state.directory.household_ids(target.user_id)
+    assert set(original_scope_ids) == (
+        {household_id, second_id} if change == "shrinkage" else {household_id}
+    )
+    writer_scope_ids = [
+        current_id
+        for current_id in api_app.state.households.ids()
+        if current_id in set(original_scope_ids)
+    ]
+    households = {
+        current_id: api_app.state.households.open(current_id) for current_id in writer_scope_ids
+    }
+    target_deletes = []
+    listeners = []
+    for current_id in writer_scope_ids:
+
+        def record_target_delete(
+            _connection,
+            _cursor,
+            statement,
+            parameters,
+            _context,
+            _executemany,
+            _id=current_id,
+        ):
+            normalized = " ".join(statement.casefold().split())
+            values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+            if (
+                values is not None
+                and target.user_id in values
+                and (
+                    normalized.startswith("delete from membership")
+                    or normalized.startswith("delete from install_admin")
+                )
+            ):
+                target_deletes.append(_id)
+
+        event.listen(households[current_id].engine, "before_cursor_execute", record_target_delete)
+        listeners.append((households[current_id].engine, record_target_delete))
+
+    first_household = households[writer_scope_ids[0]]
+    original_writing = first_household.writing
+    changed = threading.Event()
+    changed_state = None
+
+    @contextmanager
+    def change_scope_at_writer_entry(*args, **kwargs):
+        nonlocal changed_state
+        if not changed.is_set():
+            if change in {"growth", "swap"}:
+                api_app.state.directory.add_household(target.user_id, second_id)
+                with second_household.factory() as session:
+                    session.execute(
+                        text(
+                            """
+                            INSERT INTO membership (user_id, role, viewer_until, created_at)
+                            VALUES (:user_id, 'member', NULL, '2026-12-21')
+                            """
+                        ),
+                        {"user_id": target.user_id},
+                    )
+                    session.commit()
+                if change == "swap":
+                    api_app.state.directory.remove_household(target.user_id, household_id)
+            elif change == "shrinkage":
+                api_app.state.directory.remove_household(target.user_id, second_id)
+            else:
+                api_app.state.directory.set_admin(target.user_id, True)
+            changed.set()
+            changed_state = (
+                api_app.state.directory.get(target.user_id),
+                tuple(api_app.state.directory.household_ids(target.user_id)),
+            )
+        with original_writing(*args, **kwargs):
+            yield
+
+    monkeypatch.setattr(first_household, "writing", change_scope_at_writer_entry)
+
+    try:
+        assert target.get("/api/auth/me").status_code == 200
+
+        refused = api_client.delete(f"/api/admin/users/{target.user_id}")
+
+        assert refused.status_code == 403
+        assert refused.json()["error"]["code"] == "not_allowed"
+        assert changed.is_set()
+        assert changed_state is not None
+        assert (
+            api_app.state.directory.get(target.user_id),
+            tuple(api_app.state.directory.household_ids(target.user_id)),
+        ) == changed_state
+        assert target_deletes == []
+        assert target.get("/api/auth/me").status_code == 200
+    finally:
+        for household_engine, listener in listeners:
+            event.remove(household_engine, "before_cursor_execute", listener)
+
+
+def test_delete_rechecks_registered_scope_after_trust_sweep(
+    api_app,
+    api_client,
+    client_as,
+    admin_user_id,
+    monkeypatch,
+):
+    api_app.state.households.create(
+        "Initial scope for late registration",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    target = client_as("member")
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target.user_id,
+        value=True,
+    )
+    scope_ids = api_app.state.households.ids()
+    households = {current_id: api_app.state.households.open(current_id) for current_id in scope_ids}
+    first_household = households[scope_ids[0]]
+    original_writing = first_household.writing
+    original_trusted = people_access_service._admin_trusted_in_households
+    writers_held = threading.Event()
+    late_ids = []
+    target_deletes = []
+    listeners = []
+
+    @contextmanager
+    def observe_writers(*args, **kwargs):
+        with original_writing(*args, **kwargs):
+            writers_held.set()
+            yield
+
+    def register_after_trust_sweep(*args, **kwargs):
+        trusted = original_trusted(*args, **kwargs)
+        if writers_held.is_set() and not late_ids:
+            late_ids.append(
+                api_app.state.households.create(
+                    "Late registered deletion household",
+                    creator=admin_user_id,
+                    admins=[admin_user_id],
+                )
+            )
+        return trusted
+
+    for current_id in scope_ids:
+
+        def record_target_delete(
+            _connection,
+            _cursor,
+            statement,
+            parameters,
+            _context,
+            _executemany,
+            _id=current_id,
+        ):
+            normalized = " ".join(statement.casefold().split())
+            values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+            if (
+                values is not None
+                and target.user_id in values
+                and normalized.startswith("delete from ")
+            ):
+                target_deletes.append(_id)
+
+        event.listen(households[current_id].engine, "before_cursor_execute", record_target_delete)
+        listeners.append((households[current_id].engine, record_target_delete))
+
+    monkeypatch.setattr(first_household, "writing", observe_writers)
+    monkeypatch.setattr(
+        people_access_service,
+        "_admin_trusted_in_households",
+        register_after_trust_sweep,
+    )
+
+    try:
+        refused = api_client.delete(f"/api/admin/users/{target.user_id}")
+
+        assert refused.status_code == 403
+        assert refused.json()["error"]["code"] == "not_allowed"
+        assert len(late_ids) == 1
+        assert late_ids[0] not in scope_ids
+        assert target_deletes == []
+        assert api_app.state.directory.get(target.user_id) is not None
+        assert target.get("/api/auth/me").status_code == 200
+    finally:
+        for household_engine, listener in listeners:
+            event.remove(household_engine, "before_cursor_execute", listener)
+
+
+def test_delete_rechecks_registered_scope_after_last_admin_read(
+    api_app,
+    api_client,
+    client_as,
+    admin_user_id,
+    monkeypatch,
+):
+    api_app.state.households.create(
+        "Initial scope for final deletion check",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    target = client_as("member")
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target.user_id,
+        value=True,
+    )
+    scope_ids = api_app.state.households.ids()
+    households = {current_id: api_app.state.households.open(current_id) for current_id in scope_ids}
+    first_household = households[scope_ids[0]]
+    original_removes_last_live_admin = people_access_service._removes_last_live_admin
+    late_ids = []
+    target_deletes = []
+    listeners = []
+
+    for current_id in scope_ids:
+
+        def record_target_delete(
+            _connection,
+            _cursor,
+            statement,
+            parameters,
+            _context,
+            _executemany,
+            _id=current_id,
+        ):
+            normalized = " ".join(statement.casefold().split())
+            values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+            if (
+                values is not None
+                and target.user_id in values
+                and (
+                    normalized.startswith("delete from membership")
+                    or normalized.startswith("delete from install_admin")
+                )
+            ):
+                target_deletes.append(_id)
+
+        event.listen(households[current_id].engine, "before_cursor_execute", record_target_delete)
+        listeners.append((households[current_id].engine, record_target_delete))
+
+    def account_state():
+        household_state = []
+        for current_id in scope_ids:
+            with households[current_id].factory() as session:
+                household_state.append(
+                    (
+                        current_id,
+                        tuple(
+                            session.execute(
+                                text(
+                                    """
+                                    SELECT user_id, role, viewer_until
+                                    FROM membership
+                                    WHERE user_id = :user_id
+                                    """
+                                ),
+                                {"user_id": target.user_id},
+                            )
+                        ),
+                        tuple(
+                            session.execute(
+                                text(
+                                    """
+                                    SELECT user_id, added_at
+                                    FROM install_admin
+                                    WHERE user_id = :user_id
+                                    """
+                                ),
+                                {"user_id": target.user_id},
+                            )
+                        ),
+                    )
+                )
+        return (
+            api_app.state.directory.get(target.user_id),
+            tuple(api_app.state.directory.household_ids(target.user_id)),
+            tuple(household_state),
+        )
+
+    first_household_reads = 0
+
+    def register_after_last_admin_read(session, directory, user_id):
+        nonlocal first_household_reads
+        removes_last_admin = original_removes_last_live_admin(session, directory, user_id)
+        if user_id == target.user_id and session.get_bind() is first_household.engine:
+            first_household_reads += 1
+            if first_household_reads == 3 and not late_ids:
+                late_ids.append(
+                    api_app.state.households.create(
+                        "Late registration after LastAdmin read",
+                        creator=admin_user_id,
+                        admins=[admin_user_id],
+                    )
+                )
+        return removes_last_admin
+
+    monkeypatch.setattr(
+        people_access_service,
+        "_removes_last_live_admin",
+        register_after_last_admin_read,
+    )
+
+    try:
+        unchanged = account_state()
+
+        refused = api_client.delete(f"/api/admin/users/{target.user_id}")
+
+        assert refused.status_code == 403
+        assert refused.json()["error"]["code"] == "not_allowed"
+        assert len(late_ids) == 1
+        assert late_ids[0] not in scope_ids
+        assert first_household_reads == 3
+        assert target_deletes == []
+        assert account_state() == unchanged
+        assert target.get("/api/auth/me").status_code == 200
+    finally:
+        for household_engine, listener in listeners:
+            event.remove(household_engine, "before_cursor_execute", listener)
+
+
+def test_delete_rechecks_empty_scope_after_authority_sweep(
+    api_app,
+    api_client,
+    household_id,
+    monkeypatch,
+):
+    target_id = api_app.state.directory.create_user(
+        "late-empty-scope@example.test",
+        "Late Empty Scope",
+    )
+    target = _signed_client(api_app, target_id)
+    original_authorized = people_access_service._admin_trusted_for_delete
+    linked_after_sweep = threading.Event()
+
+    def link_after_authority_sweep(
+        registry,
+        connection,
+        issuer,
+        user_id,
+        writer_households,
+    ):
+        authorized = original_authorized(
+            registry,
+            connection,
+            issuer,
+            user_id,
+            writer_households,
+        )
+        if authorized and user_id == target_id and not linked_after_sweep.is_set():
+            connection.exec_driver_sql(
+                """
+                INSERT INTO user_household (user_id, household_id)
+                VALUES (?, ?)
+                """,
+                (target_id, household_id),
+            )
+            linked_after_sweep.set()
+        return authorized
+
+    monkeypatch.setattr(
+        people_access_service,
+        "_admin_trusted_for_delete",
+        link_after_authority_sweep,
+    )
+
+    try:
+        refused = api_client.delete(f"/api/admin/users/{target_id}")
+
+        assert refused.status_code == 403
+        assert refused.json()["error"]["code"] == "not_allowed"
+        assert linked_after_sweep.is_set()
+        assert api_app.state.directory.household_ids(target_id) == []
+        assert api_app.state.directory.get(target_id) is not None
+        assert target.get("/api/auth/me").status_code == 200
+    finally:
+        target.close()
+
+
+def test_delete_refuses_vanished_target_with_household_scope(
+    api_app,
+    api_client,
+    client_as,
+    household_id,
+    monkeypatch,
+):
+    target = client_as("member")
+    household = api_app.state.households.open(household_id)
+    original_writing = household.writing
+    original_delete_user = api_app.state.directory.delete_user
+    removed = threading.Event()
+    target_deletes = []
+
+    @contextmanager
+    def remove_at_writer_entry(*args, **kwargs):
+        if not removed.is_set():
+            original_delete_user(target.user_id)
+            removed.set()
+        with original_writing(*args, **kwargs):
+            yield
+
+    def record_target_delete(
+        _connection,
+        _cursor,
+        statement,
+        parameters,
+        _context,
+        _executemany,
+    ):
+        normalized = " ".join(statement.casefold().split())
+        values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+        if (
+            values is not None
+            and target.user_id in values
+            and normalized.startswith("delete from ")
+        ):
+            target_deletes.append(normalized)
+
+    monkeypatch.setattr(household, "writing", remove_at_writer_entry)
+    event.listen(household.engine, "before_cursor_execute", record_target_delete)
+    try:
+        refused = api_client.delete(f"/api/admin/users/{target.user_id}")
+
+        assert refused.status_code == 404
+        assert refused.json()["error"]["code"] == "unknown_user"
+        assert removed.is_set()
+        assert target_deletes == []
+        assert target.get("/api/auth/me").status_code == 401
+    finally:
+        event.remove(household.engine, "before_cursor_execute", record_target_delete)
+
+
+def test_delete_ignores_stale_link_added_after_wait(
+    api_app,
+    api_client,
+    client_as,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    stale_id = api_app.state.households.create(
+        "Removed deletion-scope household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    api_app.state.households.remove(stale_id)
+    target = client_as("member")
+    household = api_app.state.households.open(household_id)
+    original_writing = household.writing
+    stale_link_added = threading.Event()
+
+    @contextmanager
+    def add_stale_link_at_writer_entry(*args, **kwargs):
+        if not stale_link_added.is_set():
+            assert api_app.state.directory.add_household(target.user_id, stale_id)
+            stale_link_added.set()
+        with original_writing(*args, **kwargs):
+            yield
+
+    monkeypatch.setattr(household, "writing", add_stale_link_at_writer_entry)
+
+    deleted = api_client.delete(f"/api/admin/users/{target.user_id}")
+
+    assert deleted.status_code == 204
+    assert stale_link_added.is_set()
+    assert api_app.state.directory.get(target.user_id) is None
+    assert api_app.state.directory.household_ids(target.user_id) == []
+    assert target.get("/api/auth/me").status_code == 401
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT 1 FROM membership WHERE user_id = :user_id"),
+                {"user_id": target.user_id},
+            ).first()
+            is None
+        )
+
+
+def test_admin_reset_preserves_household_open_read_order(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    second_id = api_app.state.households.create(
+        "Trust read ordering household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    target_id = api_app.state.directory.create_user(
+        "ordered-trust-reset@example.test",
+        "Ordered Trust Reset",
+    )
+    scope_ids = api_app.state.households.ids()
+    assert set(scope_ids) == {household_id, second_id}
+    households = {}
+    for current_id in scope_ids:
+        api_app.state.directory.add_household(target_id, current_id)
+        current = api_app.state.households.open(current_id)
+        households[current_id] = current
+        with current.factory() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO membership (user_id, role, viewer_until, created_at)
+                    VALUES (:user_id, 'member', NULL, '2026-12-21')
+                    """
+                ),
+                {"user_id": target_id},
+            )
+            session.commit()
+
+    observed = []
+    original_open = api_app.state.households.open
+
+    def observe_open(household_id):
+        observed.append(("open", household_id))
+        return original_open(household_id)
+
+    monkeypatch.setattr(api_app.state.households, "open", observe_open)
+    for current_id in scope_ids:
+        original_factory = households[current_id].factory
+
+        @contextmanager
+        def observe_factory(*args, _id=current_id, _factory=original_factory, **kwargs):
+            observed.append(("read", _id))
+            with _factory(*args, **kwargs) as session:
+                yield session
+
+        monkeypatch.setattr(households[current_id], "factory", observe_factory)
+
+    reset = api_client.post(f"/api/admin/users/{target_id}/reset")
+
+    assert reset.status_code == 201
+    assert [kind for kind, _household_id in observed] == [
+        "open",
+        "read",
+        "open",
+        "read",
+    ]
+    assert observed[0][1] == observed[1][1]
+    assert observed[2][1] == observed[3][1]
+    assert {household_id for _kind, household_id in observed} == set(scope_ids)
+
+
+def test_delete_accepts_changed_registry_order_after_wait(
+    api_app,
+    api_client,
+    client_as,
+    admin_user_id,
+    monkeypatch,
+):
+    second_id = api_app.state.households.create(
+        "Reordered deletion scope",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    target = client_as("member")
+    api_app.state.directory.add_household(target.user_id, second_id)
+    second_household = api_app.state.households.open(second_id)
+    with second_household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-21')
+                """
+            ),
+            {"user_id": target.user_id},
+        )
+        session.commit()
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target.user_id,
+        value=True,
+    )
+
+    original_ids = api_app.state.households.ids
+    registry_order = original_ids()
+    expected_order = registry_order.copy()
+    current_order = registry_order.copy()
+    monkeypatch.setattr(api_app.state.households, "ids", lambda: current_order.copy())
+    households = {
+        current_id: api_app.state.households.open(current_id) for current_id in expected_order
+    }
+    entered_writers = []
+    deleted = []
+    listeners = []
+    reordered = threading.Event()
+
+    for current_id in expected_order:
+        household = households[current_id]
+        original_writing = household.writing
+
+        @contextmanager
+        def observe_writing(
+            *args,
+            _id=current_id,
+            _writing=original_writing,
+            **kwargs,
+        ):
+            if not reordered.is_set():
+                current_order.reverse()
+                reordered.set()
+            with _writing(*args, **kwargs):
+                entered_writers.append(_id)
+                yield
+
+        monkeypatch.setattr(household, "writing", observe_writing)
+
+        def record_target_delete(
+            _connection,
+            _cursor,
+            statement,
+            parameters,
+            _context,
+            _executemany,
+            _id=current_id,
+        ):
+            normalized = " ".join(statement.casefold().split())
+            values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+            if (
+                values is not None
+                and target.user_id in values
+                and normalized.startswith("delete from membership")
+            ):
+                deleted.append(_id)
+
+        event.listen(household.engine, "before_cursor_execute", record_target_delete)
+        listeners.append((household.engine, record_target_delete))
+
+    try:
+        response = api_client.delete(f"/api/admin/users/{target.user_id}")
+
+        assert response.status_code == 204
+        assert reordered.is_set()
+        assert entered_writers == expected_order
+        assert deleted == expected_order
+        assert target.get("/api/auth/me").status_code == 401
+    finally:
+        for household_engine, listener in listeners:
+            event.remove(household_engine, "before_cursor_execute", listener)
+
+
+@pytest.mark.parametrize("change", ["growth-from-empty", "shrink-to-empty", "vanished"])
+def test_delete_refuses_changed_scope_at_empty_boundary(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+    change,
+):
+    target_id = api_app.state.directory.create_user(
+        f"{change}@example.test",
+        "Empty Scope Target",
+    )
+    household = api_app.state.households.open(household_id)
+    if change == "shrink-to-empty":
+        api_app.state.directory.add_household(target_id, household_id)
+        with household.factory() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO membership (user_id, role, viewer_until, created_at)
+                    VALUES (:user_id, 'member', NULL, '2026-12-21')
+                    """
+                ),
+                {"user_id": target_id},
+            )
+            session.commit()
+    target = _signed_client(api_app, target_id)
+    original_writers = people_access_service._household_writers
+    original_delete_user = api_app.state.directory.delete_user
+    final_delete_calls = []
+    changed = threading.Event()
+
+    def observe_delete_user(user_id, *, connection=None):
+        final_delete_calls.append((user_id, connection))
+        if connection is None:
+            return original_delete_user(user_id)
+        return original_delete_user(user_id, connection=connection)
+
+    monkeypatch.setattr(api_app.state.directory, "delete_user", observe_delete_user)
+
+    @contextmanager
+    def change_at_writer_entry(households, admit):
+        if not changed.is_set():
+            if change == "growth-from-empty":
+                api_app.state.directory.add_household(target_id, household_id)
+                with household.factory() as session:
+                    session.execute(
+                        text(
+                            """
+                            INSERT INTO membership
+                                (user_id, role, viewer_until, created_at)
+                            VALUES (:user_id, 'member', NULL, '2026-12-21')
+                            """
+                        ),
+                        {"user_id": target_id},
+                    )
+                    session.commit()
+            elif change == "shrink-to-empty":
+                api_app.state.directory.remove_household(target_id, household_id)
+            else:
+                original_delete_user(target_id)
+            changed.set()
+        with original_writers(households, admit) as stack:
+            yield stack
+
+    monkeypatch.setattr(people_access_service, "_household_writers", change_at_writer_entry)
+
+    try:
+        assert target.get("/api/auth/me").status_code == 200
+
+        refused = api_client.delete(f"/api/admin/users/{target_id}")
+
+        if change == "vanished":
+            assert refused.status_code == 404
+            assert refused.json()["error"]["code"] == "unknown_user"
+            assert final_delete_calls == []
+            assert target.get("/api/auth/me").status_code == 401
+        else:
+            assert refused.status_code == 403
+            assert refused.json()["error"]["code"] == "not_allowed"
+            assert api_app.state.directory.get(target_id) is not None
+            assert target.get("/api/auth/me").status_code == 200
+            expected_links = [household_id] if change == "growth-from-empty" else []
+            assert api_app.state.directory.household_ids(target_id) == expected_links
+        assert changed.is_set()
+    finally:
+        target.close()
+
+
+def test_delete_refuses_demoted_authority_with_empty_scope(
+    api_app,
+    api_client,
+    admin_user_id,
+    monkeypatch,
+):
+    backup_id = api_app.state.directory.create_user(
+        "empty-scope-backup@example.test",
+        "Empty Scope Backup",
+    )
+    api_app.state.directory.set_admin(backup_id, True)
+    target_id = api_app.state.directory.create_user(
+        "empty-scope-demotion@example.test",
+        "Empty Scope Demotion",
+    )
+    target = _signed_client(api_app, target_id)
+    original_writers = people_access_service._household_writers
+    demoted = threading.Event()
+
+    @contextmanager
+    def demote_at_writer_entry(households, admit):
+        if not demoted.is_set():
+            api_app.state.directory.set_admin(admin_user_id, False)
+            demoted.set()
+        with original_writers(households, admit) as stack:
+            yield stack
+
+    monkeypatch.setattr(people_access_service, "_household_writers", demote_at_writer_entry)
+
+    try:
+        refused = api_client.delete(f"/api/admin/users/{target_id}")
+
+        assert refused.status_code == 403
+        assert refused.json()["error"]["code"] == "not_allowed"
+        assert demoted.is_set()
+        assert api_app.state.directory.get(target_id) is not None
+        assert target.get("/api/auth/me").status_code == 200
+    finally:
+        target.close()
+
+
+def test_delete_empty_scope_uses_one_install_transaction(
+    api_app,
+    api_client,
+    monkeypatch,
+):
+    target_id = api_app.state.directory.create_user(
+        "empty-scope-success@example.test",
+        "Empty Scope Success",
+    )
+    target = _signed_client(api_app, target_id)
+    original_transaction = api_app.state.directory.transaction
+    original_delete_user = api_app.state.directory.delete_user
+    transactions = []
+    delete_calls = []
+
+    @contextmanager
+    def observe_transaction():
+        with original_transaction() as connection:
+            transactions.append(connection)
+            yield connection
+
+    def observe_delete_user(user_id, *, connection=None):
+        delete_calls.append((user_id, connection))
+        if connection is None:
+            return original_delete_user(user_id)
+        return original_delete_user(user_id, connection=connection)
+
+    monkeypatch.setattr(api_app.state.directory, "transaction", observe_transaction)
+    monkeypatch.setattr(api_app.state.directory, "delete_user", observe_delete_user)
+
+    try:
+        deleted = api_client.delete(f"/api/admin/users/{target_id}")
+
+        assert deleted.status_code == 204
+        assert len(transactions) == 1
+        assert delete_calls == [(target_id, transactions[0])]
+        assert api_app.state.directory.get(target_id) is None
+        assert target.get("/api/auth/me").status_code == 401
+    finally:
+        target.close()
+
+
+def test_delete_busy_install_before_final_authorization_preserves_household(
+    api_app,
+    api_client,
+    client_as,
+    household_id,
+    settings,
+    monkeypatch,
+):
+    target = client_as("member")
+    household = api_app.state.households.open(household_id)
+    target_deletes = []
+    writer_entered = threading.Event()
+    final_transaction_attempted = threading.Event()
+    original_writing = household.writing
+    original_transaction = api_app.state.directory.transaction
+
+    @contextmanager
+    def observe_writer(*args, **kwargs):
+        with original_writing(*args, **kwargs):
+            with sqlite3.connect(settings.install_db_path, isolation_level=None) as blocker:
+                blocker.execute("BEGIN IMMEDIATE")
+                writer_entered.set()
+                yield
+
+    @contextmanager
+    def observe_transaction():
+        final_transaction_attempted.set()
+        with original_transaction() as connection:
+            yield connection
+
+    def record_target_delete(
+        _connection,
+        _cursor,
+        statement,
+        parameters,
+        _context,
+        _executemany,
+    ):
+        normalized = " ".join(statement.casefold().split())
+        values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+        if (
+            values is not None
+            and target.user_id in values
+            and (
+                normalized.startswith("delete from membership")
+                or normalized.startswith("delete from install_admin")
+            )
+        ):
+            target_deletes.append(normalized)
+
+    monkeypatch.setattr(household, "writing", observe_writer)
+    monkeypatch.setattr(api_app.state.directory, "transaction", observe_transaction)
+    event.listen(household.engine, "before_cursor_execute", record_target_delete)
+    try:
+        refused = api_client.delete(f"/api/admin/users/{target.user_id}")
+
+        assert writer_entered.is_set()
+        assert final_transaction_attempted.is_set()
+        assert refused.status_code == 503
+        assert refused.json()["error"]["code"] == "busy_try_again"
+        assert target_deletes == []
+        assert api_app.state.directory.get(target.user_id) is not None
+        assert api_app.state.directory.household_ids(target.user_id) == [household_id]
+        with household.factory() as session:
+            assert (
+                session.execute(
+                    text("SELECT role FROM membership WHERE user_id = :user_id"),
+                    {"user_id": target.user_id},
+                ).scalar_one()
+                == "member"
+            )
+        assert target.get("/api/auth/me").status_code == 200
+    finally:
+        event.remove(household.engine, "before_cursor_execute", record_target_delete)
+
+
+def test_delete_holds_install_writer_through_directory_cleanup(
+    api_app,
+    api_client,
+    client_as,
+    household_id,
+    admin_user_id,
+    settings,
+    monkeypatch,
+):
+    target = client_as("member")
+    household = api_app.state.households.open(household_id)
+    original_transaction = api_app.state.directory.transaction
+    final_transaction_active = threading.Event()
+    final_transaction_released = threading.Event()
+    contention_errors = []
+    lock_at_first_delete = []
+    released_at_second_delete = []
+    active_at_directory_delete = []
+
+    @contextmanager
+    def observe_final_transaction():
+        with original_transaction() as connection:
+            final_transaction_active.set()
+            yield connection
+        final_transaction_released.set()
+
+    def attempt_competing_write():
+        with sqlite3.connect(settings.install_db_path, timeout=0, isolation_level=None) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            blocker.execute(
+                "UPDATE user SET updated_at = updated_at WHERE id = ?",
+                (admin_user_id,),
+            )
+            blocker.rollback()
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = None
+
+    def start_competing_write(
+        _connection,
+        _cursor,
+        statement,
+        parameters,
+        _context,
+        _executemany,
+    ):
+        nonlocal future
+        normalized = " ".join(statement.casefold().split())
+        values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+        if (
+            future is None
+            and values is not None
+            and target.user_id in values
+            and normalized.startswith("delete from membership")
+        ):
+            lock_at_first_delete.append(
+                final_transaction_active.is_set() and not final_transaction_released.is_set()
+            )
+            future = pool.submit(attempt_competing_write)
+            try:
+                future.result(timeout=2)
+            except sqlite3.OperationalError as error:
+                contention_errors.append(str(error))
+        elif (
+            values is not None
+            and target.user_id in values
+            and normalized.startswith("delete from install_admin")
+        ):
+            released_at_second_delete.append(final_transaction_released.is_set())
+
+    def observe_directory_delete(
+        _connection,
+        _cursor,
+        statement,
+        parameters,
+        _context,
+        _executemany,
+    ):
+        normalized = " ".join(statement.casefold().split())
+        values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+        if (
+            values is not None
+            and target.user_id in values
+            and normalized.startswith("delete from user")
+        ):
+            active_at_directory_delete.append(not final_transaction_released.is_set())
+
+    monkeypatch.setattr(
+        api_app.state.directory,
+        "transaction",
+        observe_final_transaction,
+    )
+    event.listen(household.engine, "before_cursor_execute", start_competing_write)
+    directory_engine = api_app.state.directory._engine
+    assert directory_engine is not None
+    event.listen(directory_engine, "before_cursor_execute", observe_directory_delete)
+    try:
+        deleted = api_client.delete(f"/api/admin/users/{target.user_id}")
+
+        assert deleted.status_code == 204
+        assert lock_at_first_delete == [True]
+        assert len(contention_errors) == 1
+        assert "locked" in contention_errors[0].casefold()
+        assert released_at_second_delete == [False]
+        assert active_at_directory_delete == [True]
+        assert final_transaction_released.is_set()
+        assert api_app.state.directory.get(target.user_id) is None
+    finally:
+        event.remove(household.engine, "before_cursor_execute", start_competing_write)
+        event.remove(directory_engine, "before_cursor_execute", observe_directory_delete)
+        pool.shutdown()
+
+
+@pytest.mark.parametrize("order", ["grant-first", "delete-first"])
+def test_delete_orders_final_cleanup_with_household_invite_grant(
+    api_app,
+    api_client,
+    client_as,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+    order,
+):
+    second_id = api_app.state.households.create(
+        "Concurrent deletion grant household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    target = client_as("member")
+    target_user = api_app.state.directory.get(target.user_id)
+    assert target_user is not None
+    invited = api_client.post(
+        f"/api/households/{second_id}/access/invites",
+        json={"email": target_user.email, "role": "member"},
+    )
+    assert invited.status_code == 201
+    invite_id = invited.json()["id"]
+    token = invited.json()["link"].removeprefix("/invite/")
+    first_household = api_app.state.households.open(household_id)
+    second_household = api_app.state.households.open(second_id)
+    original_writers = people_access_service._household_writers
+    original_add = api_app.state.directory.add_household
+    original_delete = api_app.state.directory.delete_user
+    add_attempted = threading.Event()
+    link_added = threading.Event()
+    grant_responses = []
+    grant_future = None
+    pool = ThreadPoolExecutor(max_workers=1)
+
+    def observe_add(user_id, requested_household_id):
+        if user_id == target.user_id and requested_household_id == second_id:
+            add_attempted.set()
+        added = original_add(user_id, requested_household_id)
+        if added and user_id == target.user_id and requested_household_id == second_id:
+            link_added.set()
+        return added
+
+    def observe_delete(user_id, *, connection=None):
+        if order == "delete-first" and user_id == target.user_id and connection is None:
+            assert link_added.wait(2)
+        if connection is None:
+            return original_delete(user_id)
+        return original_delete(user_id, connection=connection)
+
+    @contextmanager
+    def grant_before_deletion_writers(households, admit):
+        if order == "grant-first" and not grant_responses:
+            grant_responses.append(target.post(f"/api/auth/invite/{token}", json={}))
+        with original_writers(households, admit) as stack:
+            yield stack
+
+    def start_grant_before_first_delete(
+        _connection,
+        _cursor,
+        statement,
+        parameters,
+        _context,
+        _executemany,
+    ):
+        nonlocal grant_future
+        normalized = " ".join(statement.casefold().split())
+        values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+        if (
+            order == "delete-first"
+            and grant_future is None
+            and values is not None
+            and target.user_id in values
+            and normalized.startswith("delete from membership")
+        ):
+            grant_future = pool.submit(target.post, f"/api/auth/invite/{token}", json={})
+            assert add_attempted.wait(2)
+
+    monkeypatch.setattr(api_app.state.directory, "add_household", observe_add)
+    monkeypatch.setattr(api_app.state.directory, "delete_user", observe_delete)
+    monkeypatch.setattr(
+        people_access_service,
+        "_household_writers",
+        grant_before_deletion_writers,
+    )
+    event.listen(
+        first_household.engine,
+        "before_cursor_execute",
+        start_grant_before_first_delete,
+    )
+
+    try:
+        deleted = api_client.delete(f"/api/admin/users/{target.user_id}")
+
+        if order == "grant-first":
+            assert len(grant_responses) == 1
+            grant = grant_responses[0]
+            assert deleted.status_code == 403
+            assert deleted.json()["error"]["code"] == "not_allowed"
+            assert grant.status_code == 200
+            assert api_app.state.directory.get(target.user_id) is not None
+            assert api_app.state.directory.household_ids(target.user_id) == sorted(
+                [household_id, second_id]
+            )
+            assert target.get("/api/auth/me").status_code == 200
+            with second_household.factory() as session:
+                assert (
+                    session.execute(
+                        text(
+                            """
+                            SELECT role FROM membership
+                            WHERE user_id = :user_id
+                            """
+                        ),
+                        {"user_id": target.user_id},
+                    ).scalar_one()
+                    == "member"
+                )
+                assert (
+                    session.execute(
+                        text("SELECT used_at FROM invite WHERE id = :invite_id"),
+                        {"invite_id": invite_id},
+                    ).scalar_one()
+                    is not None
+                )
+        else:
+            assert grant_future is not None
+            grant = grant_future.result(timeout=3)
+            assert deleted.status_code == 204
+            assert grant.status_code == 404
+            assert grant.json()["error"]["code"] == "invite_invalid"
+            assert api_app.state.directory.get(target.user_id) is None
+            assert api_app.state.directory.household_ids(target.user_id) == []
+            assert target.get("/api/auth/me").status_code == 401
+            with second_household.factory() as session:
+                assert (
+                    session.execute(
+                        text("SELECT 1 FROM membership WHERE user_id = :user_id"),
+                        {"user_id": target.user_id},
+                    ).first()
+                    is None
+                )
+                assert (
+                    session.execute(
+                        text("SELECT used_at FROM invite WHERE id = :invite_id"),
+                        {"invite_id": invite_id},
+                    ).scalar_one()
+                    is None
+                )
+            assert add_attempted.is_set()
+            assert not link_added.is_set()
+    finally:
+        event.remove(
+            first_household.engine,
+            "before_cursor_execute",
+            start_grant_before_first_delete,
+        )
         pool.shutdown()
 
 

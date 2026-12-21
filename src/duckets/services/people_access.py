@@ -815,22 +815,69 @@ def delete_account(
                 with household.factory() as session:
                     if _removes_last_live_admin(session, directory, user_id):
                         raise LastAdmin()
-            for household in scope_households:
-                with household.factory() as session:
-                    if _removes_last_live_admin(session, directory, user_id):
-                        raise LastAdmin()
-                    session.execute(
-                        text("DELETE FROM membership WHERE user_id = :user_id"),
-                        {"user_id": user_id},
+            with directory.transaction() as connection:
+                if not _admin_trusted_for_delete(
+                    registry,
+                    connection,
+                    approver,
+                    user_id,
+                    scope_households,
+                ):
+                    raise NotAllowed()
+                if scope_households:
+                    _delete_account_from_household(
+                        scope_households[0],
+                        directory,
+                        user_id,
+                        scope_matches_before_delete=lambda: _delete_scope_matches(
+                            registry,
+                            connection,
+                            user_id,
+                            scope_households,
+                        ),
                     )
-                    session.execute(
-                        text("DELETE FROM install_admin WHERE user_id = :user_id"),
-                        {"user_id": user_id},
-                    )
-                    session.commit()
+                    for household in scope_households[1:]:
+                        _delete_account_from_household(household, directory, user_id)
+                elif not _delete_scope_matches(
+                    registry,
+                    connection,
+                    user_id,
+                    scope_households,
+                ):
+                    raise NotAllowed()
+                directory.delete_user(user_id, connection=connection)
     except (OSError, SQLAlchemyError):
         raise HouseholdUnavailable() from None
-    directory.delete_user(user_id)
+
+
+def _delete_account_from_household(
+    household: OpenHousehold,
+    directory: UserDirectory,
+    user_id: str,
+    *,
+    scope_matches_before_delete: Callable[[], bool] | None = None,
+) -> None:
+    with household.factory() as session:
+        try:
+            removes_last_admin = _removes_last_live_admin(session, directory, user_id)
+        except (OSError, SQLAlchemyError):
+            raise HouseholdUnavailable() from None
+        if removes_last_admin:
+            raise LastAdmin()
+        if scope_matches_before_delete is not None and not scope_matches_before_delete():
+            raise NotAllowed()
+        try:
+            session.execute(
+                text("DELETE FROM membership WHERE user_id = :user_id"),
+                {"user_id": user_id},
+            )
+            session.execute(
+                text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": user_id},
+            )
+            session.commit()
+        except (OSError, SQLAlchemyError):
+            raise HouseholdUnavailable() from None
 
 
 def create_invite(
@@ -1514,6 +1561,84 @@ def _admin_trusted_for_target(
                 if not issuer_trusted:
                     trusted = False
     except (OSError, SQLAlchemyError, UnknownHousehold):
+        raise HouseholdUnavailable("Household is unavailable.") from None
+    return trusted
+
+
+def _delete_scope_matches(
+    registry: HouseholdRegistry,
+    connection: Connection,
+    target: str,
+    writer_households: list[OpenHousehold],
+) -> bool:
+    target_is_admin = connection.exec_driver_sql(
+        "SELECT is_admin FROM user WHERE id = ?",
+        (target,),
+    ).scalar_one_or_none()
+    if target_is_admin is None:
+        raise UnknownUser()
+    required_ids = _target_household_ids(
+        registry,
+        connection,
+        target,
+        bool(target_is_admin),
+    )
+    return set(required_ids) == {household.id for household in writer_households}
+
+
+def _admin_trusted_for_delete(
+    registry: HouseholdRegistry,
+    connection: Connection,
+    issuer: str,
+    target: str,
+    writer_households: list[OpenHousehold],
+) -> bool:
+    if not _delete_scope_matches(
+        registry,
+        connection,
+        target,
+        writer_households,
+    ):
+        return False
+    issuer_is_admin = connection.exec_driver_sql(
+        "SELECT is_admin FROM user WHERE id = ?",
+        (issuer,),
+    ).scalar_one_or_none()
+    return _admin_trusted_in_households(
+        issuer,
+        writer_households,
+        issuer_is_admin=bool(issuer_is_admin),
+    )
+
+
+def _admin_trusted_in_households(
+    issuer: str,
+    households: list[OpenHousehold],
+    *,
+    issuer_is_admin: bool,
+) -> bool:
+    if not issuer_is_admin:
+        return False
+    trusted = True
+    try:
+        for household in households:
+            with household.factory() as session:
+                issuer_trusted = (
+                    session.execute(
+                        text(
+                            """
+                            SELECT 1
+                            FROM install_admin
+                            WHERE user_id = :user_id
+                            """
+                        ),
+                        {"user_id": issuer},
+                    ).first()
+                    is not None
+                )
+                if not issuer_trusted:
+                    trusted = False
+    except (OSError, SQLAlchemyError):
         raise HouseholdUnavailable("Household is unavailable.") from None
     return trusted
 
