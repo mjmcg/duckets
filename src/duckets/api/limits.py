@@ -98,7 +98,8 @@ class BodyLimitMiddleware:
             await self._busy(scope, receive, send)
             return
 
-        read_error: _BodyReadError | DirectoryUnavailable | None = None
+        read_error: type[Exception] | None = None
+        read_limit = limit
         try:
             try:
                 body = await self._read_body(
@@ -109,7 +110,9 @@ class BodyLimitMiddleware:
                     session_checked=session_checked,
                 )
             except (_BodyReadError, DirectoryUnavailable) as error:
-                read_error = error
+                read_error = type(error)
+                if isinstance(error, _BodyTooLarge):
+                    read_limit = error.limit
             else:
                 replayed = False
 
@@ -128,15 +131,15 @@ class BodyLimitMiddleware:
         finally:
             self._finish_buffering(address)
 
-        if isinstance(read_error, _BodyDisconnected):
+        if read_error is _BodyDisconnected:
             return
-        if isinstance(read_error, _BodyReadTimeout):
+        if read_error is _BodyReadTimeout:
             await self._request_timeout(scope, receive, send)
             return
-        if isinstance(read_error, _BodyTooLarge):
-            await self._too_large(read_error.limit, scope, receive, send)
+        if read_error is _BodyTooLarge:
+            await self._too_large(read_limit, scope, receive, send)
             return
-        if isinstance(read_error, DirectoryUnavailable):
+        if read_error is DirectoryUnavailable:
             await self._busy(scope, receive, send)
 
     async def _read_body(

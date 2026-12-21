@@ -1,5 +1,7 @@
 import asyncio
+import gc
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Annotated
@@ -171,6 +173,106 @@ def test_buffered_body_message_gap_answers_408(monkeypatch):
         204,
     ]
     assert calls == ["handled"]
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_status"),
+    [
+        ("timeout", 408),
+        ("too-large", 413),
+        ("directory", 503),
+    ],
+)
+def test_read_refusal_drops_staging_before_reply(monkeypatch, failure, expected_status):
+    class TrackedBuffer(bytearray):
+        pass
+
+    buffer_refs = []
+
+    def tracked_buffer():
+        buffer = TrackedBuffer()
+        buffer_refs.append(weakref.ref(buffer))
+        return buffer
+
+    class FailingSessions:
+        def is_live(self, _token, _now):
+            raise OSError("synthetic directory failure")
+
+    async def request():
+        receive_calls = 0
+        refusal_started = asyncio.Event()
+        finish_refusal = asyncio.Event()
+        refusal_sent = []
+        next_sent = []
+        calls = []
+
+        async def failing_receive():
+            nonlocal receive_calls
+            receive_calls += 1
+            if receive_calls == 1:
+                return {"type": "http.request", "body": b"x", "more_body": True}
+            if failure == "timeout":
+                await asyncio.Future()
+            return {"type": "http.request", "body": b"x", "more_body": False}
+
+        async def refusal_send(message):
+            refusal_sent.append(message)
+            if message["type"] == "http.response.start":
+                refusal_started.set()
+                await finish_refusal.wait()
+
+        async def handler(_scope, forwarded, sender):
+            calls.append("handled")
+            await forwarded()
+            await _send_no_content(sender)
+
+        uploads = {SNAPSHOT_PATH: 10} if failure == "directory" else {}
+        middleware = BodyLimitMiddleware(handler, default=1, uploads=uploads)
+        scope = _http_scope(path="/api/test/refused")
+        if failure == "directory":
+            scope = _http_scope(
+                path="/api/households/0123456789abcdef/imports/snapshot",
+                headers=[
+                    (b"cookie", b"duckets_session=synthetic"),
+                    (b"transfer-encoding", b"chunked"),
+                ],
+            )
+            scope["app"] = SimpleNamespace(state=SimpleNamespace(sessions=FailingSessions()))
+
+        refusal = asyncio.create_task(middleware(scope, failing_receive, refusal_send))
+        try:
+            await asyncio.wait_for(refusal_started.wait(), 1)
+            staged_ref = buffer_refs[0]
+
+            async def next_receive():
+                return {"type": "http.request", "body": b"x", "more_body": False}
+
+            async def next_send(message):
+                next_sent.append(message)
+
+            await middleware(
+                _http_scope(path="/api/test/after-refusal"),
+                next_receive,
+                next_send,
+            )
+            gc.collect()
+            assert next_sent[0]["status"] == 204
+            assert staged_ref() is None
+        finally:
+            finish_refusal.set()
+            await refusal
+
+        assert [
+            message["status"]
+            for message in refusal_sent
+            if message["type"] == "http.response.start"
+        ] == [expected_status]
+        assert calls == ["handled"]
+
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.01)
+    monkeypatch.setattr("duckets.api.limits.MAX_BUFFERING_BODIES", 1)
+    monkeypatch.setattr("duckets.api.limits.bytearray", tracked_buffer, raising=False)
+    asyncio.run(request())
 
 
 def test_body_buffering_cap_leaves_no_body_requests_available():
