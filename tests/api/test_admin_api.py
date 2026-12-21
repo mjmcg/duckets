@@ -1524,6 +1524,166 @@ def test_delete_rechecks_all_households_before_first_delete(
         target.close()
 
 
+def test_delete_holds_all_writers_through_successful_deletes(
+    api_app,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    second_id = api_app.state.households.create(
+        "Second successful deletion household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    target_id = api_app.state.directory.create_user(
+        "successful-delete-target@example.test",
+        "Successful Delete Target",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    scope_ids = api_app.state.households.ids()
+    assert set(scope_ids) == {household_id, second_id}
+    for current_id in scope_ids:
+        api_app.state.directory.add_household(target_id, current_id)
+        household = api_app.state.households.open(current_id)
+        with household.factory() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO membership (user_id, role, viewer_until, created_at)
+                    VALUES (:user_id, 'member', NULL, '2026-12-21')
+                    """
+                ),
+                {"user_id": target_id},
+            )
+            session.commit()
+
+    target = _signed_client(api_app, target_id)
+    households = {current_id: api_app.state.households.open(current_id) for current_id in scope_ids}
+    engine_ids = {id(household.engine): current_id for current_id, household in households.items()}
+    writer_owners = {}
+    preflighted = set()
+    target_deletes = []
+    listeners = []
+
+    for current_id in scope_ids:
+        household = households[current_id]
+        original_writing = household.writing
+
+        @contextmanager
+        def observe_writing(
+            *args,
+            _id=current_id,
+            _writing=original_writing,
+            **kwargs,
+        ):
+            with _writing(*args, **kwargs):
+                writer_owners[_id] = threading.get_ident()
+                try:
+                    yield
+                finally:
+                    writer_owners.pop(_id, None)
+
+        monkeypatch.setattr(household, "writing", observe_writing)
+
+        def record_target_delete(
+            _connection,
+            _cursor,
+            statement,
+            parameters,
+            _context,
+            _executemany,
+            _id=current_id,
+        ):
+            normalized = " ".join(statement.casefold().split())
+            values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+            if values is None or target_id not in values:
+                return
+            table = None
+            if normalized.startswith("delete from membership"):
+                table = "membership"
+            elif normalized.startswith("delete from install_admin"):
+                table = "install_admin"
+            if table is None:
+                return
+            if not target_deletes:
+                assert preflighted == set(scope_ids)
+            thread_id = threading.get_ident()
+            assert all(writer_owners.get(scoped_id) == thread_id for scoped_id in scope_ids)
+            target_deletes.append((_id, table))
+
+        event.listen(household.engine, "before_cursor_execute", record_target_delete)
+        listeners.append((household.engine, record_target_delete))
+
+    original_removes_last_live_admin = people_access_service._removes_last_live_admin
+
+    def observe_writer_preflight(session, directory, user_id):
+        thread_id = threading.get_ident()
+        if user_id == target_id and all(
+            writer_owners.get(scoped_id) == thread_id for scoped_id in scope_ids
+        ):
+            preflighted.add(engine_ids[id(session.get_bind())])
+        return original_removes_last_live_admin(session, directory, user_id)
+
+    monkeypatch.setattr(
+        people_access_service,
+        "_removes_last_live_admin",
+        observe_writer_preflight,
+    )
+
+    try:
+        assert target.get("/api/auth/me").status_code == 200
+
+        delete_account(
+            api_app.state.households,
+            api_app.state.directory,
+            approver=admin_user_id,
+            user_id=target_id,
+        )
+
+        expected_deletes = [
+            (current_id, table)
+            for current_id in scope_ids
+            for table in ("membership", "install_admin")
+        ]
+        assert preflighted == set(scope_ids)
+        assert target_deletes == expected_deletes
+        assert api_app.state.directory.get(target_id) is None
+        assert target.get("/api/auth/me").status_code == 401
+        for current_id in scope_ids:
+            with households[current_id].factory() as session:
+                assert (
+                    session.execute(
+                        text("SELECT 1 FROM membership WHERE user_id = :user_id"),
+                        {"user_id": target_id},
+                    ).first()
+                    is None
+                )
+                assert (
+                    session.execute(
+                        text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                        {"user_id": target_id},
+                    ).first()
+                    is None
+                )
+                assert (
+                    session.execute(
+                        text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                        {"user_id": admin_user_id},
+                    ).first()
+                    is not None
+                )
+    finally:
+        for household_engine, listener in listeners:
+            event.remove(household_engine, "before_cursor_execute", listener)
+        target.close()
+
+
 def test_admin_account_delete_retries_a_storage_failure(
     api_app,
     api_client,
