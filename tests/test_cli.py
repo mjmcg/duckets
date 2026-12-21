@@ -772,6 +772,7 @@ def test_serve_network_readiness_counts_only_passkeys_on_configured_hosts(
     assert seen == [
         frozenset({"passkeys.example.test"}) if host_approved else frozenset(),
     ]
+    assert application.state.network_exposed is True
     assert bool(calls) is host_approved
     capsys.readouterr()
 
@@ -840,7 +841,7 @@ def test_serve_prints_localhost(host, monkeypatch, capsys):
 
     from duckets import app as app_module
 
-    application = object()
+    application = SimpleNamespace(state=SimpleNamespace())
     monkeypatch.setattr(app_module, "create_app", lambda settings: application)
     calls = []
     monkeypatch.setattr(
@@ -862,6 +863,7 @@ def test_serve_prints_localhost(host, monkeypatch, capsys):
             },
         )
     ]
+    assert application.state.network_exposed is False
 
 
 def test_serve_prints_the_bound_loopback_address(monkeypatch, capsys):
@@ -869,7 +871,7 @@ def test_serve_prints_the_bound_loopback_address(monkeypatch, capsys):
 
     from duckets import app as app_module
 
-    application = object()
+    application = SimpleNamespace(state=SimpleNamespace())
     monkeypatch.setattr(app_module, "create_app", lambda settings: application)
     calls = []
     monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))

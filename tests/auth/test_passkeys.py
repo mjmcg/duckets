@@ -252,6 +252,57 @@ def test_non_served_passkey_port_is_refused_for_options_and_finish(settings, tmp
     assert refused_options.json()["error"]["code"] == "passkeys_need_a_name"
 
 
+def test_passkey_completion_port_check_precedes_verification_and_storage(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    from duckets.api import auth as auth_module
+
+    host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
+    app = create_app(host_settings, web_dist=tmp_path / "dist")
+    with _client(app, base_url="https://localhost:8443") as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        host = {"Host": "passkeys.example.test:8443"}
+        options = client.post("/api/auth/passkeys/options", headers=host)
+        authenticator = SoftwareAuthenticator()
+        credential = authenticator.register(
+            options.json(),
+            origin="https://passkeys.example.test:8443",
+        )
+        verification_calls = []
+        storage_calls = []
+        verify_registration = auth_module.verify_registration
+        add_passkey = app.state.sessions.add_passkey
+
+        def observed_verification(*args, **kwargs):
+            verification_calls.append(True)
+            return verify_registration(*args, **kwargs)
+
+        def observed_storage(*args, **kwargs):
+            storage_calls.append(True)
+            return add_passkey(*args, **kwargs)
+
+        monkeypatch.setattr(auth_module, "verify_registration", observed_verification)
+        monkeypatch.setattr(app.state.sessions, "add_passkey", observed_storage)
+        client.base_url = "https://localhost:9443"
+        refused = client.post(
+            "/api/auth/passkeys",
+            headers=host,
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "name": "Listener port passkey",
+                "passkey": credential,
+            },
+        )
+
+    assert refused.status_code == 401
+    assert refused.json()["error"]["code"] == "passkey_failed"
+    assert verification_calls == []
+    assert storage_calls == []
+
+
 def test_passkeys_accept_the_port_duckets_is_serving(settings, tmp_path):
     host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
     app = create_app(host_settings, web_dist=tmp_path / "dist")
@@ -1203,6 +1254,69 @@ def test_unapproved_passkey_does_not_keep_password_removable(settings, tmp_path)
         assert refused.json()["error"]["code"] == "last_sign_in"
         current = app.state.directory.get(user.id)
         assert current is not None and current.has_password is True
+
+
+@pytest.mark.parametrize("credential", ["password", "passkey"])
+def test_network_removal_refuses_the_last_non_loopback_sign_in(
+    settings,
+    tmp_path,
+    credential,
+):
+    from duckets.auth.passkeys import Passkey
+
+    host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
+    app = create_app(host_settings, web_dist=tmp_path / "dist")
+    app.state.network_exposed = True
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        local = Passkey(
+            id=b"local-passkey",
+            user_id=user.id,
+            rp_id="localhost",
+            user_handle=bytes.fromhex(user.id),
+            public_key=b"local-public-key",
+            sign_count=0,
+            prf=True,
+            prf_salt=b"l" * 32,
+            name="Local passkey",
+            created_at=datetime.now(UTC),
+        )
+        app.state.directory.add_passkey(user.id, local)
+        if credential == "password":
+            refused = client.delete("/api/auth/password")
+        else:
+            network = Passkey(
+                id=b"network-passkey",
+                user_id=user.id,
+                rp_id="passkeys.example.test",
+                user_handle=bytes.fromhex(user.id),
+                public_key=b"network-public-key",
+                sign_count=0,
+                prf=True,
+                prf_salt=b"n" * 32,
+                name="Network passkey",
+                created_at=datetime.now(UTC) + timedelta(seconds=1),
+            )
+            app.state.directory.add_passkey(user.id, network)
+            with app.state.directory.transaction() as connection:
+                connection.exec_driver_sql(
+                    "UPDATE user SET password_hash = NULL WHERE id = ?",
+                    (user.id,),
+                )
+            passkey_id = base64.urlsafe_b64encode(network.id).decode().rstrip("=")
+            refused = client.delete(f"/api/auth/passkeys/{passkey_id}")
+
+        assert refused.status_code == 409
+        assert refused.json()["error"]["code"] == "last_sign_in"
+        current = app.state.directory.get(user.id)
+        assert current is not None
+        if credential == "password":
+            assert current.has_password is True
+        else:
+            assert app.state.directory.get_passkey(network.id) is not None
 
 
 def test_removing_an_absent_password_keeps_other_sessions(settings, tmp_path):

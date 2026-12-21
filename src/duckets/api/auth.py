@@ -46,6 +46,7 @@ from duckets.auth.passkeys import (
     ceremonies,
     registration_options,
     relying_party,
+    usable_network_rp_ids,
     verify_authentication,
     verify_registration,
 )
@@ -81,6 +82,13 @@ _PASSWORD_MESSAGES = {
     "too_common": "Choose a less common password.",
     "invalid": "The password isn't valid.",
 }
+
+
+def _usable_sign_in_rp_ids(request: Request) -> frozenset[str]:
+    settings = request.app.state.settings
+    if getattr(request.app.state, "network_exposed", False):
+        return usable_network_rp_ids(settings.hosts)
+    return allowed_hosts(settings)
 
 
 class _Input(BaseModel):
@@ -557,7 +565,7 @@ async def delete_password(request: Request) -> Response:
         await run_in_threadpool(
             request.app.state.directory.disable_password,
             user.id,
-            allowed_hosts(request.app.state.settings),
+            _usable_sign_in_rp_ids(request),
             except_session=record.id,
         )
     except LastSignIn:
@@ -828,7 +836,7 @@ async def remove_passkey(request: Request, passkey_id: str) -> Response:
             request.app.state.directory.delete_passkey,
             user.id,
             identifier,
-            rp_ids=allowed_hosts(request.app.state.settings),
+            rp_ids=_usable_sign_in_rp_ids(request),
             except_session=record.id,
         )
     except LastSignIn:

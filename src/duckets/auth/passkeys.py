@@ -7,7 +7,7 @@ import logging
 import secrets
 import threading
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -31,6 +31,7 @@ from webauthn.helpers.structs import (
 
 _LIFETIME = timedelta(minutes=5)
 _MAX_PENDING = 1_000
+LOCAL_PASSKEY_RP_IDS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 logger = logging.getLogger("duckets")
 
@@ -266,6 +267,10 @@ def now() -> datetime:
 
 def account_user_handle(user_id: str) -> bytes:
     return bytes.fromhex(user_id)
+
+
+def usable_network_rp_ids(hosts: Iterable[str]) -> frozenset[str]:
+    return frozenset(host.lower() for host in hosts) - LOCAL_PASSKEY_RP_IDS
 
 
 def relying_party(request) -> tuple[str, str]:
