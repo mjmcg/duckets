@@ -499,10 +499,10 @@ def _serve(args) -> int:
         return 2
     network_exposed = not _is_loopback(settings.host) or bool(settings.trusted_proxies)
     if network_exposed:
+        usable_rp_ids = frozenset(host.lower() for host in settings.hosts)
+        usable_rp_ids -= _LOCAL_APPROVED_HOSTS
         try:
-            sign_in_ready = app.state.directory.has_usable_sign_in(
-                frozenset(host.lower() for host in settings.hosts)
-            )
+            sign_in_ready = app.state.directory.has_usable_sign_in(usable_rp_ids)
         except Exception:
             _close_unserved_app(app)
             raise

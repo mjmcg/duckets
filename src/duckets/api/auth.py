@@ -366,7 +366,7 @@ async def sign_in_code(request: Request, body: _SignInCode) -> JSONResponse:
                 ceremonies.settle_ticket(body.ticket)
             except Exception as error:
                 logger.error("Ticket settlement failed: %s", type(error).__name__)
-                ceremonies.release_ticket(body.ticket)
+                ceremonies.discard_ticket(body.ticket)
 
 
 @router.post("/sign-out", dependencies=[needs(Need.SIGNED_IN)])

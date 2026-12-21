@@ -447,14 +447,11 @@ def test_committed_code_session_survives_ticket_settlement_fault(
             "/api/auth/sign-in",
             json={"email": "admin@example.test", "password": PASSWORD},
         ).json()["ticket"]
-        settle_name = "settle_ticket" if hasattr(ceremonies, "settle_ticket") else "consume_ticket"
-        settle = getattr(ceremonies, settle_name)
 
-        def remove_then_fail(ticket_id):
-            settle(ticket_id)
+        def fail_before_removal(_ticket_id):
             raise RuntimeError("synthetic settlement failure")
 
-        monkeypatch.setattr(ceremonies, settle_name, remove_then_fail)
+        monkeypatch.setattr(ceremonies, "settle_ticket", fail_before_removal)
         with caplog.at_level(logging.ERROR):
             finished = client.post(
                 "/api/auth/sign-in/code",
@@ -475,6 +472,36 @@ def test_committed_code_session_survives_ticket_settlement_fault(
 
     assert "synthetic settlement failure" not in caplog.text
     assert "RuntimeError" in caplog.text
+
+
+def test_expired_idle_ticket_does_not_release_an_active_reservation(monkeypatch):
+    from duckets.auth.passkeys import CeremonyStore
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr("duckets.auth.passkeys.now", lambda: clock[0])
+    store = CeremonyStore()
+    first = store.create_ticket(
+        user_id="0123456789abcdef",
+        email="admin@example.test",
+        expected_password_hash="synthetic-hash",
+    )
+    store.create_ticket(
+        user_id="0123456789abcdef",
+        email="admin@example.test",
+        expected_password_hash="synthetic-hash",
+    )
+    assert store.admit_ticket(first) is not None
+    clock[0] += timedelta(minutes=5, microseconds=1)
+    third = store.create_ticket(
+        user_id="0123456789abcdef",
+        email="admin@example.test",
+        expected_password_hash="synthetic-hash",
+    )
+
+    assert store.admit_ticket(third) is None
+    store.release_ticket(first)
+    assert store.admit_ticket(third) is not None
+    store.release_ticket(third)
 
 
 def test_two_tickets_share_one_account_verification_reservation(
@@ -958,3 +985,41 @@ def test_removing_only_a_pending_totp_secret_keeps_other_sessions(settings, tmp_
         assert removed.status_code == 204
         assert second.get("/api/auth/me").status_code == 200
         assert first.get("/api/auth/me").status_code == 200
+
+
+def test_pending_totp_deletion_rechecks_a_revoked_session(settings, tmp_path, monkeypatch):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        assert client.post("/api/auth/totp/start").status_code == 200
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        current = app.state.sessions.list(user.id)[0]
+        original_transaction = app.state.directory._transaction
+        revoked = False
+
+        @contextmanager
+        def revoke_before_write():
+            nonlocal revoked
+            if not revoked:
+                revoked = True
+                with original_transaction() as connection:
+                    connection.exec_driver_sql(
+                        "DELETE FROM session WHERE id = ?",
+                        (current.id,),
+                    )
+            with original_transaction() as connection:
+                yield connection
+
+        monkeypatch.setattr(app.state.directory, "_transaction", revoke_before_write)
+        refused = client.delete("/api/auth/totp")
+        with original_transaction() as connection:
+            pending = connection.exec_driver_sql(
+                "SELECT secret FROM totp_pending WHERE user_id = ?",
+                (user.id,),
+            ).scalar_one_or_none()
+
+    assert refused.status_code == 401
+    assert refused.json()["error"]["code"] == "signed_out"
+    assert pending is not None

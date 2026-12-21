@@ -610,6 +610,7 @@ class UserDirectory:
         except_session: str,
     ) -> None:
         with self._transaction() as connection:
+            _require_session(connection, user_id, except_session)
             self._discard_expired_totp_pending(
                 connection,
                 current=totp.now(),
@@ -938,7 +939,7 @@ def _usable_passkey_count(
     )
 
 
-def _revoke_other_sessions(
+def _require_session(
     connection: Connection,
     user_id: str,
     except_session: str,
@@ -949,6 +950,14 @@ def _revoke_other_sessions(
     ).scalar()
     if exists is None:
         raise SignedOut()
+
+
+def _revoke_other_sessions(
+    connection: Connection,
+    user_id: str,
+    except_session: str,
+) -> None:
+    _require_session(connection, user_id, except_session)
     connection.exec_driver_sql(
         "DELETE FROM session WHERE user_id = ? AND id != ?",
         (user_id, except_session),

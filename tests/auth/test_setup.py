@@ -43,9 +43,11 @@ def test_setup_code_accepts_lowercase_spaces_and_dashes(monkeypatch):
     assert code.check("\t\n a1b2 - c3d4 - e5f6 \r\n") is True
 
 
-def test_setup_code_serializes_wrong_attempts(monkeypatch):
+def test_setup_code_serializes_wrong_attempts(monkeypatch, capsys):
     from duckets.auth import setup
 
+    codes = iter(("A" * 12, "B" * 12))
+    monkeypatch.setattr(setup.SetupCode, "_new_code", staticmethod(lambda: next(codes)))
     code = setup.SetupCode()
     active = 0
     most_active = 0
@@ -68,6 +70,9 @@ def test_setup_code_serializes_wrong_attempts(monkeypatch):
         assert all(future.result(timeout=5) is False for future in futures)
 
     assert most_active == 1
+    assert code.code == "B" * 12
+    assert code._wrong_tries == 3
+    assert capsys.readouterr().err == ("Duckets setup code: BBBB-BBBB-BBBB (first sign-up only)\n")
 
 
 def test_setup_passkey_options_check_users_off_the_event_loop(

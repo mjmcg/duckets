@@ -776,6 +776,51 @@ def test_serve_network_readiness_counts_only_passkeys_on_configured_hosts(
     capsys.readouterr()
 
 
+def test_serve_network_readiness_excludes_only_localhost_passkey(
+    cli_env_empty,
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+    from duckets.app import create_app
+
+    cli_env_empty.host = "0.0.0.0"
+    cli_env_empty.hosts = ["localhost"]
+    monkeypatch.setenv("DUCKETS_HOSTS", '["localhost"]')
+    application = create_app(cli_env_empty, web_dist=tmp_path / "dist")
+    user_id = application.state.directory.create_user(
+        "localhost-only@example.test",
+        "Localhost Only",
+    )
+    application.state.directory.add_passkey(
+        user_id,
+        Passkey(
+            id=b"localhost-passkey",
+            user_id=user_id,
+            rp_id="localhost",
+            user_handle=bytes.fromhex(user_id),
+            public_key=b"synthetic-public-key",
+            sign_count=0,
+            prf=True,
+            prf_salt=b"l" * 32,
+            name="Localhost passkey",
+            created_at=datetime.now(UTC),
+        ),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    assert main(["serve", "--host", "0.0.0.0"]) == 2
+    assert capsys.readouterr().err.startswith(
+        "Duckets only listens on this computer until someone can sign in and HTTPS is set up"
+    )
+    assert calls == []
+
+
 @pytest.mark.parametrize("port", ["0", "99999"])
 def test_serve_rejects_an_unusable_port(port, monkeypatch, capsys):
     import uvicorn

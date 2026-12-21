@@ -220,6 +220,63 @@ def test_https_default_port_is_removed_from_passkey_origin(settings, tmp_path):
     assert signed_in.status_code == 200
 
 
+def test_non_served_passkey_port_is_refused_for_options_and_finish(settings, tmp_path):
+    host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
+    app = create_app(host_settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        default_host = {"Host": "passkeys.example.test:443"}
+        options = client.post("/api/auth/passkeys/options", headers=default_host)
+        authenticator = SoftwareAuthenticator()
+
+        refused_finish = client.post(
+            "/api/auth/passkeys",
+            headers={"Host": "passkeys.example.test:444"},
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "name": "Wrong port passkey",
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://passkeys.example.test",
+                ),
+            },
+        )
+        refused_options = client.post(
+            "/api/auth/passkeys/options",
+            headers={"Host": "passkeys.example.test:444"},
+        )
+
+    assert refused_finish.status_code == 401
+    assert refused_options.status_code == 409
+    assert refused_options.json()["error"]["code"] == "passkeys_need_a_name"
+
+
+def test_passkeys_accept_the_port_duckets_is_serving(settings, tmp_path):
+    host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
+    app = create_app(host_settings, web_dist=tmp_path / "dist")
+    with _client(app, base_url="https://localhost:8443") as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        host = {"Host": "passkeys.example.test:8443"}
+        options = client.post("/api/auth/passkeys/options", headers=host)
+        authenticator = SoftwareAuthenticator()
+        registered = client.post(
+            "/api/auth/passkeys",
+            headers=host,
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "name": "Served port passkey",
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://passkeys.example.test:8443",
+                ),
+            },
+        )
+
+    assert registered.status_code == 201
+
+
 def test_challenge_single_use_and_expires(settings, tmp_path, monkeypatch):
     from duckets.auth import passkeys
 
@@ -656,6 +713,7 @@ def test_lookup_of_another_ceremony_kind_does_not_consume_it(monkeypatch):
     assert store.take_challenge(ticket, purpose="sign-in") is None
     assert store.read_ticket(ticket) is not None
     assert store.consume_ticket(challenge) is None
+    assert store.discard_ticket(challenge) is None
     assert store.take_challenge(challenge, purpose="sign-in") is not None
 
 

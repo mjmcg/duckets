@@ -216,6 +216,15 @@ class CeremonyStore:
             self._release_ticket(entry)
             return entry
 
+    def discard_ticket(self, ticket_id: str) -> SignInTicket | None:
+        with self._lock:
+            entry = self._entries.get(ticket_id)
+            if not isinstance(entry, SignInTicket):
+                return None
+            del self._entries[ticket_id]
+            self._release_ticket(entry)
+            return entry
+
     def _put(self, key: str, entry: Challenge | SignInTicket) -> None:
         with self._lock:
             self._purge()
@@ -246,8 +255,6 @@ class CeremonyStore:
                 not isinstance(entry, SignInTicket) or entry.in_flight == 0
             ):
                 del self._entries[key]
-                if isinstance(entry, SignInTicket):
-                    self._reserved_accounts.discard(entry.user_id)
 
 
 ceremonies = CeremonyStore()
@@ -289,6 +296,11 @@ def relying_party(request) -> tuple[str, str]:
     else:
         raise PasskeysNeedAName()
     scheme = request.url.scheme.lower()
+    default_port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    server = request.scope.get("server")
+    served_port = server[1] if server is not None and len(server) > 1 else None
+    if port is not None and port != default_port and port != served_port:
+        raise PasskeysNeedAName()
     origin_host = rp_id
     if port is not None and not (
         (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
