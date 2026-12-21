@@ -504,6 +504,181 @@ def test_expired_idle_ticket_does_not_release_an_active_reservation(monkeypatch)
     store.release_ticket(third)
 
 
+def test_failed_ticket_stays_reserved_until_cleanup(settings, tmp_path, monkeypatch):
+    from duckets.auth import totp
+    from duckets.auth.passkeys import ceremonies
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr(totp, "now", lambda: clock[0])
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        started = client.post("/api/auth/totp/start")
+        secret = started.json()["secret"]
+        assert (
+            client.post(
+                "/api/auth/totp/finish",
+                json={"code": _code(secret, clock[0])},
+            ).status_code
+            == 204
+        )
+        client.post("/api/auth/sign-out")
+        clock[0] += timedelta(seconds=30)
+        tickets = [
+            client.post(
+                "/api/auth/sign-in",
+                json={"email": "admin@example.test", "password": PASSWORD},
+            ).json()["ticket"]
+            for _number in range(2)
+        ]
+        unrelated = ceremonies.create_ticket(
+            user_id="fedcba9876543210",
+            email="other@example.test",
+            expected_password_hash="synthetic-hash",
+        )
+        original_release = ceremonies.release_ticket
+        cleanup_started = threading.Event()
+        allow_cleanup = threading.Event()
+
+        def pause_before_cleanup(ticket_id):
+            if ticket_id == tickets[0]:
+                cleanup_started.set()
+                assert allow_cleanup.wait(5)
+            original_release(ticket_id)
+
+        monkeypatch.setattr(ceremonies, "release_ticket", pause_before_cleanup)
+        eligible_codes = {
+            _code(secret, clock[0] + timedelta(seconds=offset)) for offset in (-30, 0, 30)
+        }
+        wrong_code = next(
+            code
+            for code in (f"{candidate:06d}" for candidate in range(4))
+            if code not in eligible_codes
+        )
+        body = {"ticket": tickets[0], "code": wrong_code}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            refused_future = pool.submit(client.post, "/api/auth/sign-in/code", json=body)
+            assert cleanup_started.wait(5)
+            sibling_admitted = ceremonies.admit_ticket(tickets[1])
+            if sibling_admitted is not None:
+                original_release(tickets[1])
+            same_ticket_admitted = ceremonies.admit_ticket(tickets[0])
+            if same_ticket_admitted is not None:
+                original_release(tickets[0])
+            unrelated_admitted = ceremonies.admit_ticket(unrelated)
+            if unrelated_admitted is not None:
+                original_release(unrelated)
+            allow_cleanup.set()
+            refused = refused_future.result(timeout=5)
+
+        sibling_after_cleanup = ceremonies.admit_ticket(tickets[1])
+        if sibling_after_cleanup is not None:
+            original_release(tickets[1])
+
+    assert refused.status_code == 401
+    assert same_ticket_admitted is None
+    assert sibling_admitted is None
+    assert unrelated_admitted is not None
+    assert ceremonies.read_ticket(tickets[1]).failures == 0
+    assert sibling_after_cleanup is not None
+
+
+def test_ticket_failures_keep_reservation_until_fifth_cleanup(monkeypatch):
+    from duckets.auth.passkeys import CeremonyStore
+
+    store = CeremonyStore()
+    first = store.create_ticket(
+        user_id="0123456789abcdef",
+        email="admin@example.test",
+        expected_password_hash="synthetic-hash",
+    )
+    sibling = store.create_ticket(
+        user_id="0123456789abcdef",
+        email="admin@example.test",
+        expected_password_hash="synthetic-hash",
+    )
+    third = store.create_ticket(
+        user_id="0123456789abcdef",
+        email="admin@example.test",
+        expected_password_hash="synthetic-hash",
+    )
+
+    for _failure in range(4):
+        assert store.admit_ticket(first) is not None
+        assert store.failed_ticket(first) is False
+        assert store.admit_ticket(sibling) is None
+        pending = store.read_ticket(sibling)
+        assert pending is not None
+        assert pending.failures == 0
+        store.release_ticket(first)
+
+    assert store.admit_ticket(first) is not None
+    assert store.failed_ticket(first) is True
+    assert store.read_ticket(first) is None
+    assert store.admit_ticket(sibling) is not None
+    store.release_ticket(first)
+    assert store.admit_ticket(third) is None
+    store.release_ticket(sibling)
+    assert store.admit_ticket(third) is not None
+    store.release_ticket(third)
+
+
+def test_expired_failed_ticket_stays_reserved_until_cleanup(monkeypatch):
+    from duckets.auth.passkeys import CeremonyStore
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr("duckets.auth.passkeys.now", lambda: clock[0])
+    store = CeremonyStore()
+    first = store.create_ticket(
+        user_id="0123456789abcdef",
+        email="admin@example.test",
+        expected_password_hash="synthetic-hash",
+    )
+    assert store.admit_ticket(first) is not None
+    assert store.failed_ticket(first) is False
+    clock[0] += timedelta(minutes=5, microseconds=1)
+    sibling = store.create_ticket(
+        user_id="0123456789abcdef",
+        email="admin@example.test",
+        expected_password_hash="synthetic-hash",
+    )
+
+    assert store.admit_ticket(sibling) is None
+    store.release_ticket(first)
+    assert store.admit_ticket(sibling) is not None
+    store.release_ticket(sibling)
+
+
+def test_retryable_failed_ticket_prevents_capacity_eviction(monkeypatch):
+    from duckets.auth.passkeys import CeremonyStore, CeremonyStoreFull
+
+    store = CeremonyStore(limit=1)
+    first = store.create_ticket(
+        user_id="0123456789abcdef",
+        email="admin@example.test",
+        expected_password_hash="synthetic-hash",
+    )
+    assert store.admit_ticket(first) is not None
+    assert store.failed_ticket(first) is False
+
+    with pytest.raises(CeremonyStoreFull):
+        store.create_ticket(
+            user_id="fedcba9876543210",
+            email="other@example.test",
+            expected_password_hash="synthetic-hash",
+        )
+
+    store.release_ticket(first)
+    sibling = store.create_ticket(
+        user_id="fedcba9876543210",
+        email="other@example.test",
+        expected_password_hash="synthetic-hash",
+    )
+    assert store.admit_ticket(sibling) is not None
+    store.release_ticket(sibling)
+
+
 def test_two_tickets_share_one_account_verification_reservation(
     settings,
     tmp_path,

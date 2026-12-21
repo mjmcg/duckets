@@ -189,9 +189,9 @@ class CeremonyStore:
             entry = self._entries.get(ticket_id)
             if not isinstance(entry, SignInTicket):
                 return True
-            self._release_ticket(entry)
             entry.failures += 1
             if entry.failures >= 5:
+                self._release_ticket(entry)
                 del self._entries[ticket_id]
                 return True
             return False
