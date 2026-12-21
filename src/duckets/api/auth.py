@@ -185,11 +185,7 @@ async def setup(request: Request, body: _Setup) -> JSONResponse:
                 verify_registration,
                 challenge,
                 body.passkey,
-                user_id=(
-                    challenge.user_handle.hex()
-                    if challenge.user_handle is not None
-                    else ""
-                ),
+                user_id=(challenge.user_handle.hex() if challenge.user_handle is not None else ""),
                 name="Setup passkey",
             )
         except PasskeyRejected:

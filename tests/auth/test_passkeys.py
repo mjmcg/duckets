@@ -846,27 +846,27 @@ def test_rs256_passkey_sign_in_round_trip(settings, tmp_path):
 
 
 def test_eddsa_registration_is_refused(settings, tmp_path):
-        app = create_app(settings, web_dist=tmp_path / "dist")
-        with _client(app) as client:
-            _setup(client, app.state.setup_code)
-            assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
-            options = client.post("/api/auth/passkeys/options")
-            authenticator = SoftwareAuthenticator("EdDSA")
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        options = client.post("/api/auth/passkeys/options")
+        authenticator = SoftwareAuthenticator("EdDSA")
 
-            refused = client.post(
-                "/api/auth/passkeys",
-                json={
-                    "challenge_id": options.json()["challenge_id"],
-                    "name": "Unsupported EdDSA passkey",
-                    "passkey": authenticator.register(
-                        options.json(),
-                        origin="https://localhost",
-                    ),
-                },
-            )
+        refused = client.post(
+            "/api/auth/passkeys",
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "name": "Unsupported EdDSA passkey",
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
 
-            assert refused.status_code == 401
-            assert client.get("/api/auth/passkeys").json()["passkeys"] == []
+        assert refused.status_code == 401
+        assert client.get("/api/auth/passkeys").json()["passkeys"] == []
 
 
 def test_registration_rp_affinity_is_enforced(settings, tmp_path):

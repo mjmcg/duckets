@@ -969,8 +969,7 @@ def test_auth_responses_are_not_stored(settings, tmp_path):
     assert invalid.status_code == 422
     assert refused.status_code == 401
     assert all(
-        response.headers["cache-control"] == "no-store"
-        for response in (started, invalid, refused)
+        response.headers["cache-control"] == "no-store" for response in (started, invalid, refused)
     )
 
 

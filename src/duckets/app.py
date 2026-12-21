@@ -82,9 +82,7 @@ _UVICORN_ERROR_FILTER = _UvicornErrorFilter()
 
 class DucketsApp(FastAPI):
     def build_middleware_stack(self) -> ASGIApp:
-        return SecurityHeadersMiddleware(
-            AuthNoStoreMiddleware(super().build_middleware_stack())
-        )
+        return SecurityHeadersMiddleware(AuthNoStoreMiddleware(super().build_middleware_stack()))
 
 
 class AuthNoStoreMiddleware:
@@ -92,10 +90,7 @@ class AuthNoStoreMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if (
-            scope["type"] != "http"
-            or not scope.get("path", "").startswith("/api/auth/")
-        ):
+        if scope["type"] != "http" or not scope.get("path", "").startswith("/api/auth/"):
             await self.app(scope, receive, send)
             return
 

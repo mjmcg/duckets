@@ -70,9 +70,7 @@ def test_i0003_removes_inactive_passkeys_and_preserves_the_credential_table(
                 assert connection.exec_driver_sql(
                     "SELECT id, sign_count FROM passkey ORDER BY id"
                 ).all() == [(b"active-passkey", 3)]
-                columns = {
-                    column["name"] for column in inspect(connection).get_columns("passkey")
-                }
+                columns = {column["name"] for column in inspect(connection).get_columns("passkey")}
                 assert "active" not in columns
                 checks = {
                     constraint["name"]
@@ -84,10 +82,13 @@ def test_i0003_removes_inactive_passkeys_and_preserves_the_credential_table(
                 assert not connection.exec_driver_sql("PRAGMA foreign_key_check").all()
 
                 command.downgrade(config, "i0002")
-                assert connection.exec_driver_sql(
-                    "SELECT active FROM passkey WHERE id = ?",
-                    (b"active-passkey",),
-                ).scalar_one() == 1
+                assert (
+                    connection.exec_driver_sql(
+                        "SELECT active FROM passkey WHERE id = ?",
+                        (b"active-passkey",),
+                    ).scalar_one()
+                    == 1
+                )
                 command.upgrade(config, "i0003")
 
             driver.execute("PRAGMA foreign_keys=ON")
@@ -100,11 +101,7 @@ def test_i0003_removes_inactive_passkeys_and_preserves_the_credential_table(
             )
             connection.commit()
             with connection.begin():
-                connection.exec_driver_sql(
-                    "DELETE FROM user WHERE id = '0123456789abcdef'"
-                )
-            assert connection.exec_driver_sql(
-                "SELECT COUNT(*) FROM passkey"
-            ).scalar_one() == 0
+                connection.exec_driver_sql("DELETE FROM user WHERE id = '0123456789abcdef'")
+            assert connection.exec_driver_sql("SELECT COUNT(*) FROM passkey").scalar_one() == 0
     finally:
         engine.dispose()
