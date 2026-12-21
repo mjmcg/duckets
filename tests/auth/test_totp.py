@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import logging
 import struct
 import threading
 import time
@@ -414,6 +415,197 @@ def test_ticket_claim_keeps_losing_correct_code_valid(settings, tmp_path, monkey
         )
 
     assert retry.status_code == 200
+
+
+def test_committed_code_session_survives_ticket_settlement_fault(
+    settings,
+    tmp_path,
+    monkeypatch,
+    caplog,
+):
+    from duckets.auth import totp
+    from duckets.auth.passkeys import ceremonies
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr(totp, "now", lambda: clock[0])
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        started = client.post("/api/auth/totp/start")
+        secret = started.json()["secret"]
+        assert (
+            client.post(
+                "/api/auth/totp/finish",
+                json={"code": _code(secret, clock[0])},
+            ).status_code
+            == 204
+        )
+        client.post("/api/auth/sign-out")
+        clock[0] += timedelta(seconds=30)
+        ticket = client.post(
+            "/api/auth/sign-in",
+            json={"email": "admin@example.test", "password": PASSWORD},
+        ).json()["ticket"]
+        settle_name = "settle_ticket" if hasattr(ceremonies, "settle_ticket") else "consume_ticket"
+        settle = getattr(ceremonies, settle_name)
+
+        def remove_then_fail(ticket_id):
+            result = settle(ticket_id)
+            raise RuntimeError("synthetic settlement failure")
+            return result
+
+        monkeypatch.setattr(ceremonies, settle_name, remove_then_fail)
+        with caplog.at_level(logging.ERROR):
+            finished = client.post(
+                "/api/auth/sign-in/code",
+                json={"ticket": ticket, "code": _code(secret, clock[0])},
+            )
+
+        assert finished.status_code == 200
+        assert finished.cookies.get("duckets_session") is not None
+        assert client.get("/api/auth/me").status_code == 200
+        assert (
+            client.post(
+                "/api/auth/sign-in/code",
+                json={"ticket": ticket, "code": _code(secret, clock[0])},
+            ).status_code
+            == 401
+        )
+
+    assert "synthetic settlement failure" not in caplog.text
+    assert "RuntimeError" in caplog.text
+
+
+def test_two_tickets_share_one_account_verification_reservation(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    from duckets.auth import totp
+    from duckets.auth.passkeys import ceremonies
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr(totp, "now", lambda: clock[0])
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        started = client.post("/api/auth/totp/start")
+        secret = started.json()["secret"]
+        assert (
+            client.post(
+                "/api/auth/totp/finish",
+                json={"code": _code(secret, clock[0])},
+            ).status_code
+            == 204
+        )
+        client.post("/api/auth/sign-out")
+        clock[0] += timedelta(seconds=30)
+        tickets = [
+            client.post(
+                "/api/auth/sign-in",
+                json={"email": "admin@example.test", "password": PASSWORD},
+            ).json()["ticket"]
+            for _number in range(2)
+        ]
+        original_start = app.state.sessions.start_code
+        entered = threading.Event()
+        release = threading.Event()
+        start_lock = threading.Lock()
+        starts = 0
+
+        def coordinate(admitted, code, *args, **kwargs):
+            nonlocal starts
+            with start_lock:
+                starts += 1
+                first = starts == 1
+            if first:
+                entered.set()
+                assert release.wait(5)
+            return original_start(admitted, code, *args, **kwargs)
+
+        monkeypatch.setattr(app.state.sessions, "start_code", coordinate)
+        charges = []
+        original_failed = app.state.sign_in_limiter.failed
+
+        def record_failed(*args, **kwargs):
+            charges.append(args)
+            return original_failed(*args, **kwargs)
+
+        monkeypatch.setattr(app.state.sign_in_limiter, "failed", record_failed)
+        body = {"code": _wrong_code(_code(secret, clock[0]))}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(
+                client.post,
+                "/api/auth/sign-in/code",
+                json={"ticket": tickets[0], **body},
+            )
+            assert entered.wait(5)
+            second = pool.submit(
+                client.post,
+                "/api/auth/sign-in/code",
+                json={"ticket": tickets[1], **body},
+            )
+            second_response = second.result(timeout=5)
+            release.set()
+            first_response = first.result(timeout=5)
+
+        assert first_response.status_code == 401
+        assert second_response.status_code == 401
+        assert starts == 1
+        assert len(charges) == 1
+        for ticket in tickets:
+            assert ceremonies.admit_ticket(ticket) is not None
+            ceremonies.release_ticket(ticket)
+
+
+def test_code_ticket_rechecks_limiter_after_admission(settings, tmp_path, monkeypatch):
+    from duckets.auth import totp
+    from duckets.auth.limits import TooManyAttempts
+    from duckets.auth.passkeys import ceremonies
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr(totp, "now", lambda: clock[0])
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        started = client.post("/api/auth/totp/start")
+        secret = started.json()["secret"]
+        assert (
+            client.post(
+                "/api/auth/totp/finish",
+                json={"code": _code(secret, clock[0])},
+            ).status_code
+            == 204
+        )
+        client.post("/api/auth/sign-out")
+        clock[0] += timedelta(seconds=30)
+        ticket = client.post(
+            "/api/auth/sign-in",
+            json={"email": "admin@example.test", "password": PASSWORD},
+        ).json()["ticket"]
+        original_check = app.state.sign_in_limiter.check
+        checks = 0
+
+        def admit_then_refuse(*args, **kwargs):
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                raise TooManyAttempts(37)
+            return original_check(*args, **kwargs)
+
+        monkeypatch.setattr(app.state.sign_in_limiter, "check", admit_then_refuse)
+        refused = client.post(
+            "/api/auth/sign-in/code",
+            json={"ticket": ticket, "code": _code(secret, clock[0])},
+        )
+
+        assert refused.status_code == 429
+        assert refused.headers["Retry-After"] == "37"
+        assert ceremonies.admit_ticket(ticket) is not None
+        ceremonies.release_ticket(ticket)
 
 
 def test_pending_totp_secret_expires_after_ten_minutes(settings, tmp_path, monkeypatch):

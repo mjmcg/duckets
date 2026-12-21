@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import logging
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any
@@ -36,6 +37,7 @@ from duckets.auth.directory import (
 )
 from duckets.auth.limits import TooManyAttempts, passkey_options_limiter
 from duckets.auth.passkeys import (
+    CeremonyStoreFull,
     PasskeysNeedAName,
     SignCountRegression,
     account_user_handle,
@@ -70,6 +72,7 @@ from duckets.services.people_access import finish_reset as finish_password_reset
 from duckets.text import mask_numbers
 
 router = APIRouter(prefix="/auth")
+logger = logging.getLogger("duckets")
 
 _PASSWORD_MESSAGES = {
     "too_short": "Use at least 12 characters.",
@@ -233,16 +236,19 @@ async def setup_passkey_options(request: Request, body: _SetupPasskeyOptions) ->
         rp_id, origin = relying_party(request)
     except PasskeysNeedAName:
         return _passkeys_need_a_name()
-    return respond(
-        registration_options(
-            rp_id=rp_id,
-            origin=origin,
-            purpose="setup",
-            user_name="Duckets setup",
-            display_name="Duckets first user",
-            user_id=await run_in_threadpool(directory.new_user_id),
+    try:
+        return respond(
+            registration_options(
+                rp_id=rp_id,
+                origin=origin,
+                purpose="setup",
+                user_name="Duckets setup",
+                display_name="Duckets first user",
+                user_id=await run_in_threadpool(directory.new_user_id),
+            )
         )
-    )
+    except CeremonyStoreFull:
+        return _busy()
 
 
 @router.post("/sign-in", dependencies=[needs(Need.PUBLIC)])
@@ -284,11 +290,14 @@ async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
             expected_password_hash=expected_hash,
         )
     except TOTPRequired:
-        ticket = ceremonies.create_ticket(
-            user_id=user.id,
-            email=user.email,
-            expected_password_hash=expected_hash,
-        )
+        try:
+            ticket = ceremonies.create_ticket(
+                user_id=user.id,
+                email=user.email,
+                expected_password_hash=expected_hash,
+            )
+        except CeremonyStoreFull:
+            return _busy()
         return JSONResponse(
             {
                 "error": {
@@ -324,8 +333,12 @@ async def sign_in_code(request: Request, body: _SignInCode) -> JSONResponse:
     admitted = ceremonies.admit_ticket(body.ticket)
     if admitted is None:
         return _sign_in_failed()
-    settled = False
+    started = None
     try:
+        try:
+            limiter.check(key, address, datetime.now(UTC))
+        except TooManyAttempts as error:
+            return _limited(error)
         try:
             started = await run_in_threadpool(
                 request.app.state.sessions.start_code,
@@ -341,23 +354,21 @@ async def sign_in_code(request: Request, body: _SignInCode) -> JSONResponse:
         if started is None:
             limiter.failed(key, address, datetime.now(UTC))
             ceremonies.failed_ticket(body.ticket)
-            settled = True
             return _sign_in_failed()
-        token, record = started
-        consumed = ceremonies.consume_ticket(body.ticket)
-        if consumed is None:
-            await run_in_threadpool(request.app.state.sessions.end, record.id)
-            settled = True
-            limiter.failed(key, address, datetime.now(UTC))
-            return _sign_in_failed()
+        token, _record = started
         limiter.succeeded(key)
-        settled = True
-        response = respond({"id": consumed.user_id})
+        response = respond({"id": admitted.user_id})
         _set_cookie(response, token)
         return response
     finally:
-        if not settled:
+        if started is None:
             ceremonies.release_ticket(body.ticket)
+        else:
+            try:
+                ceremonies.settle_ticket(body.ticket)
+            except Exception as error:
+                logger.error("Ticket settlement failed: %s", type(error).__name__)
+                ceremonies.release_ticket(body.ticket)
 
 
 @router.post("/sign-out", dependencies=[needs(Need.SIGNED_IN)])
@@ -384,11 +395,14 @@ def passkey_sign_in_options(request: Request) -> JSONResponse:
         rp_id, origin = relying_party(request)
     except PasskeysNeedAName:
         return _passkeys_need_a_name()
-    options = authentication_options(
-        rp_id=rp_id,
-        origin=origin,
-        purpose="sign-in",
-    )
+    try:
+        options = authentication_options(
+            rp_id=rp_id,
+            origin=origin,
+            purpose="sign-in",
+        )
+    except CeremonyStoreFull:
+        return _busy()
     return respond(options)
 
 
@@ -561,15 +575,18 @@ async def confirm_options(request: Request) -> JSONResponse:
         rp_id, origin = relying_party(request)
     except PasskeysNeedAName:
         return _passkeys_need_a_name()
-    return respond(
-        authentication_options(
-            rp_id=rp_id,
-            origin=origin,
-            purpose="confirm",
-            user_id=user.id,
-            existing=tuple(passkeys),
+    try:
+        return respond(
+            authentication_options(
+                rp_id=rp_id,
+                origin=origin,
+                purpose="confirm",
+                user_id=user.id,
+                existing=tuple(passkeys),
+            )
         )
-    )
+    except CeremonyStoreFull:
+        return _busy()
 
 
 @router.post("/confirm", dependencies=[needs(Need.SIGNED_IN)])
@@ -692,18 +709,21 @@ async def passkey_options(request: Request) -> JSONResponse:
     except PasskeysNeedAName:
         return _passkeys_need_a_name()
     existing = await run_in_threadpool(request.app.state.directory.list_passkeys, user.id)
-    return respond(
-        registration_options(
-            rp_id=rp_id,
-            origin=origin,
-            purpose="add-passkey",
-            user_name=user.email,
-            display_name=user.display_name,
-            user_id=account_user_handle(user.id),
-            signed_user_id=user.id,
-            existing=tuple(existing),
+    try:
+        return respond(
+            registration_options(
+                rp_id=rp_id,
+                origin=origin,
+                purpose="add-passkey",
+                user_name=user.email,
+                display_name=user.display_name,
+                user_id=account_user_handle(user.id),
+                signed_user_id=user.id,
+                existing=tuple(existing),
+            )
         )
-    )
+    except CeremonyStoreFull:
+        return _busy()
 
 
 @router.post(
@@ -1014,18 +1034,21 @@ async def reset_passkey_options(request: Request, token: str) -> JSONResponse:
         rp_id, origin = relying_party(request)
     except PasskeysNeedAName:
         return _passkeys_need_a_name()
-    return respond(
-        registration_options(
-            rp_id=rp_id,
-            origin=origin,
-            purpose="reset",
-            user_name="Duckets account",
-            display_name="Duckets account",
-            user_id=account_user_handle(grant.user_id),
-            signed_user_id=None,
-            subject=token,
+    try:
+        return respond(
+            registration_options(
+                rp_id=rp_id,
+                origin=origin,
+                purpose="reset",
+                user_name="Duckets account",
+                display_name="Duckets account",
+                user_id=account_user_handle(grant.user_id),
+                signed_user_id=None,
+                subject=token,
+            )
         )
-    )
+    except CeremonyStoreFull:
+        return _busy()
 
 
 @router.post("/reset/{token}", dependencies=[needs(Need.PUBLIC)])
@@ -1204,6 +1227,10 @@ def _limited(error: TooManyAttempts) -> JSONResponse:
         "Too many sign-in attempts. Try again later.",
         headers={"Retry-After": str(error.retry_after_s)},
     )
+
+
+def _busy() -> JSONResponse:
+    return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
 
 
 def _address(request: Request) -> str:

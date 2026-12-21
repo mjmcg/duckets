@@ -45,6 +45,10 @@ class SignCountRegression(Exception):
     pass
 
 
+class CeremonyStoreFull(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class Passkey:
     id: bytes
@@ -89,6 +93,7 @@ class CeremonyStore:
             raise ValueError("Ceremony store limit must be positive.")
         self.limit = limit
         self._entries: OrderedDict[str, Challenge | SignInTicket] = OrderedDict()
+        self._reserved_accounts: set[str] = set()
         self._lock = threading.Lock()
 
     def create_challenge(
@@ -126,12 +131,13 @@ class CeremonyStore:
     ) -> Challenge | None:
         with self._lock:
             self._purge()
-            entry = self._entries.pop(challenge_id, None)
-        if not isinstance(entry, Challenge):
-            return None
-        if entry.purpose != purpose or entry.user_id != user_id or entry.subject != subject:
-            return None
-        return entry
+            entry = self._entries.get(challenge_id)
+            if not isinstance(entry, Challenge):
+                return None
+            del self._entries[challenge_id]
+            if entry.purpose != purpose or entry.user_id != user_id or entry.subject != subject:
+                return None
+            return entry
 
     def create_ticket(
         self,
@@ -167,9 +173,11 @@ class CeremonyStore:
                 or entry.expires_at <= now()
                 or entry.failures >= 5
                 or entry.in_flight != 0
+                or entry.user_id in self._reserved_accounts
             ):
                 return None
             entry.in_flight = 1
+            self._reserved_accounts.add(entry.user_id)
             return entry
 
     def failed_ticket(self, ticket_id: str) -> bool:
@@ -179,8 +187,7 @@ class CeremonyStore:
             entry = self._entries.get(ticket_id)
             if not isinstance(entry, SignInTicket):
                 return True
-            if entry.in_flight > 0:
-                entry.in_flight -= 1
+            self._release_ticket(entry)
             entry.failures += 1
             if entry.failures >= 5:
                 del self._entries[ticket_id]
@@ -192,15 +199,21 @@ class CeremonyStore:
             entry = self._entries.get(ticket_id)
             if not isinstance(entry, SignInTicket):
                 return
-            if entry.in_flight > 0:
-                entry.in_flight -= 1
+            self._release_ticket(entry)
             if entry.expires_at <= now() and entry.in_flight == 0:
                 del self._entries[ticket_id]
 
     def consume_ticket(self, ticket_id: str) -> SignInTicket | None:
+        return self.settle_ticket(ticket_id)
+
+    def settle_ticket(self, ticket_id: str) -> SignInTicket | None:
         with self._lock:
-            entry = self._entries.pop(ticket_id, None)
-        return entry if isinstance(entry, SignInTicket) else None
+            entry = self._entries.get(ticket_id)
+            if not isinstance(entry, SignInTicket):
+                return None
+            del self._entries[ticket_id]
+            self._release_ticket(entry)
+            return entry
 
     def _put(self, key: str, entry: Challenge | SignInTicket) -> None:
         with self._lock:
@@ -215,9 +228,15 @@ class CeremonyStore:
                     None,
                 )
                 if evictable is None:
-                    break
+                    raise CeremonyStoreFull()
                 del self._entries[evictable]
             self._entries[key] = entry
+
+    def _release_ticket(self, entry: SignInTicket) -> None:
+        if entry.in_flight == 0:
+            return
+        entry.in_flight = 0
+        self._reserved_accounts.discard(entry.user_id)
 
     def _purge(self) -> None:
         current = now()
@@ -226,6 +245,8 @@ class CeremonyStore:
                 not isinstance(entry, SignInTicket) or entry.in_flight == 0
             ):
                 del self._entries[key]
+                if isinstance(entry, SignInTicket):
+                    self._reserved_accounts.discard(entry.user_id)
 
 
 ceremonies = CeremonyStore()

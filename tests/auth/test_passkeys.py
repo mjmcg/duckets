@@ -4,6 +4,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 
 from duckets.app import create_app
@@ -542,6 +543,65 @@ def test_challenges_and_tickets_share_the_oldest_first_limit(monkeypatch):
 
     assert store.take_challenge(oldest, purpose="sign-in") is None
     assert store.read_ticket(ticket) is not None
+
+
+def test_lookup_of_another_ceremony_kind_does_not_consume_it(monkeypatch):
+    from duckets.auth.passkeys import CeremonyStore
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr("duckets.auth.passkeys.now", lambda: clock[0])
+    store = CeremonyStore()
+    ticket = store.create_ticket(
+        user_id="0123456789abcdef",
+        email="admin@example.test",
+        expected_password_hash="synthetic-hash",
+    )
+    challenge = store.create_challenge(
+        purpose="sign-in",
+        challenge=b"x" * 32,
+        rp_id="localhost",
+        origin="https://localhost",
+    )
+
+    assert store.take_challenge(ticket, purpose="sign-in") is None
+    assert store.read_ticket(ticket) is not None
+    assert store.consume_ticket(challenge) is None
+    assert store.take_challenge(challenge, purpose="sign-in") is not None
+
+
+def test_store_full_of_in_flight_tickets_refuses_new_options(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    from duckets.auth.passkeys import CeremonyStore
+
+    store = CeremonyStore(limit=2)
+    for number, user_id in enumerate(("0123456789abcdef", "fedcba9876543210")):
+        ticket = store.create_ticket(
+            user_id=user_id,
+            email=f"person-{number}@example.test",
+            expected_password_hash="synthetic-hash",
+        )
+        assert store.admit_ticket(ticket) is not None
+
+    with pytest.raises(Exception) as raised:
+        store.create_challenge(
+            purpose="sign-in",
+            challenge=b"f" * 32,
+            rp_id="localhost",
+            origin="https://localhost",
+        )
+    assert type(raised.value).__name__ == "CeremonyStoreFull"
+
+    monkeypatch.setattr("duckets.api.auth.ceremonies", store)
+    monkeypatch.setattr("duckets.auth.passkeys.ceremonies", store)
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        refused = client.post("/api/auth/passkey/sign-in/options")
+
+    assert refused.status_code == 503
+    assert refused.json()["error"]["code"] == "busy_try_again"
 
 
 def test_reset_revocation_before_passkey_session_insert_refused(
