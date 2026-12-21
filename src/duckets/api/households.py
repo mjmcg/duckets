@@ -73,7 +73,10 @@ def create_household(request: Request, body: _CreateHousehold) -> JSONResponse:
     principal = request.state.principal
     registry = request.app.state.households
     with registry.changing_admins(people_access.ADMIN_CHANGE_WAIT_SECONDS):
-        creator = request.app.state.directory.get(principal.user_id)
+        try:
+            creator = request.app.state.directory.get(principal.user_id)
+        except Exception as error:
+            raise DirectoryUnavailable() from error
         if creator is None or not creator.is_admin:
             raise NotAllowed()
         admins = admin_ids_for_new_household(

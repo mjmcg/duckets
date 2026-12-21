@@ -718,6 +718,17 @@ def _remove_admin_trust(
                 ).scalar_one_or_none()
                 if target_admin is None:
                     raise UnknownUser()
+                if (
+                    target_admin
+                    and approver != user_id
+                    and not _admin_trusted_for_target(
+                        registry,
+                        connection,
+                        approver,
+                        user_id,
+                    )
+                ):
+                    raise NotAllowed()
                 if target_admin and (
                     connection.exec_driver_sql(
                         "SELECT COUNT(*) FROM user WHERE is_admin = 1"

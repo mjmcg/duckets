@@ -3357,10 +3357,9 @@ def test_create_household_waits_for_admin_deletion(
     original_snapshot = households_api.admin_ids_for_new_household
 
     def observe_snapshot(*args, **kwargs):
-        result = original_snapshot(*args, **kwargs)
         snapshot_called.set()
         creation_progress.set()
-        return result
+        return original_snapshot(*args, **kwargs)
 
     event.listen(household.engine, "after_cursor_execute", pause_after_first_write)
     deleter = _signed_client(api_app, admin_user_id)
@@ -3384,8 +3383,9 @@ def test_create_household_waits_for_admin_deletion(
 
             class ObservedLock:
                 def acquire(self, *args, **kwargs):
-                    lock_attempted.set()
-                    creation_progress.set()
+                    if underlying_lock.locked():
+                        lock_attempted.set()
+                        creation_progress.set()
                     return underlying_lock.acquire(*args, **kwargs)
 
                 def release(self):
@@ -3510,8 +3510,9 @@ def test_admin_deletion_waits_for_household_creation(
 
             class ObservedLock:
                 def acquire(self, *args, **kwargs):
-                    lock_attempted.set()
-                    deletion_progress.set()
+                    if underlying_lock.locked():
+                        lock_attempted.set()
+                        deletion_progress.set()
                     return underlying_lock.acquire(*args, **kwargs)
 
                 def release(self):
@@ -3619,8 +3620,9 @@ def test_promotion_waits_for_household_creation(
 
             class ObservedLock:
                 def acquire(self, *args, **kwargs):
-                    lock_attempted.set()
-                    promotion_progress.set()
+                    if underlying_lock.locked():
+                        lock_attempted.set()
+                        promotion_progress.set()
                     return underlying_lock.acquire(*args, **kwargs)
 
                 def release(self):
@@ -3927,7 +3929,11 @@ def test_create_household_refuses_admin_revoked_while_waiting(
 
     class ObservedLock:
         def acquire(self, *args, **kwargs):
-            if revocation_thread is not None and threading.get_ident() != revocation_thread:
+            if (
+                revocation_thread is not None
+                and threading.get_ident() != revocation_thread
+                and underlying_lock.locked()
+            ):
                 creation_attempted.set()
             return underlying_lock.acquire(*args, **kwargs)
 
@@ -3988,3 +3994,71 @@ def test_create_household_refuses_admin_revoked_while_waiting(
     assert creation_result.json()["error"]["code"] == "not_allowed"
     assert not snapshot_called.is_set()
     assert set(api_app.state.households.ids()) == listed_before
+
+
+def test_demotion_rechecks_approver_trust_after_writer_wait(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    target_id = api_app.state.directory.create_user(
+        "demotion-wait-target@example.test",
+        "Demotion Wait Target",
+    )
+    backup_id = api_app.state.directory.create_user(
+        "demotion-wait-backup@example.test",
+        "Demotion Wait Backup",
+    )
+    for user_id in (target_id, backup_id):
+        set_admin(
+            api_app.state.households,
+            api_app.state.directory,
+            approver=admin_user_id,
+            user_id=user_id,
+            value=True,
+        )
+
+    household = api_app.state.households.open(household_id)
+    original_writing = household.writing
+    writer_attempted = threading.Event()
+
+    @contextmanager
+    def observe_writer_wait(*args, **kwargs):
+        writer_attempted.set()
+        with original_writing(*args, **kwargs):
+            yield
+
+    monkeypatch.setattr(household, "writing", observe_writer_wait)
+    expected_trust = None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with original_writing():
+            demotion = pool.submit(
+                api_client.patch,
+                f"/api/admin/users/{target_id}",
+                json={"admin": False},
+            )
+            assert writer_attempted.wait(5)
+            with household.factory() as session:
+                session.execute(
+                    text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                    {"user_id": admin_user_id},
+                )
+                session.commit()
+                expected_trust = {
+                    row[0]
+                    for row in session.execute(text("SELECT user_id FROM install_admin")).all()
+                }
+        response = demotion.result(timeout=5)
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "not_allowed"
+    target = api_app.state.directory.get(target_id)
+    assert target is not None and target.is_admin
+    with household.factory() as session:
+        trusted_admins = {
+            row[0] for row in session.execute(text("SELECT user_id FROM install_admin")).all()
+        }
+    assert expected_trust == {target_id, backup_id}
+    assert trusted_admins == expected_trust

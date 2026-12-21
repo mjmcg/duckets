@@ -1832,8 +1832,9 @@ def test_admin_invite_waits_for_household_creation(
 
             class ObservedLock:
                 def acquire(self, *args, **kwargs):
-                    lock_attempted.set()
-                    acceptance_progress.set()
+                    if underlying_lock.locked():
+                        lock_attempted.set()
+                        acceptance_progress.set()
                     return underlying_lock.acquire(*args, **kwargs)
 
                 def release(self):

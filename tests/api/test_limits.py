@@ -1455,7 +1455,7 @@ def test_account_delete_and_promotion_take_household_writers_in_one_order(
                 with lock_state:
                     if first_admin_lock_thread is None:
                         first_admin_lock_thread = thread_id
-                    elif thread_id != first_admin_lock_thread:
+                    elif thread_id != first_admin_lock_thread and underlying_admin_lock.locked():
                         second_admin_lock_attempted.set()
                 return underlying_admin_lock.acquire(*args, **kwargs)
 
