@@ -8,6 +8,10 @@ function decodedPathname(pathname: string): string | null {
   }
 }
 
+export function isDecodablePath(pathname: string): boolean {
+  return decodedPathname(pathname) !== null;
+}
+
 export function isPublicAuthPath(pathname: string): boolean {
   const decoded = decodedPathname(pathname);
   if (decoded === null) return false;

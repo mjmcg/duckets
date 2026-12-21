@@ -3,6 +3,7 @@ import { useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router";
 import { AcceptInvite } from "./auth/AcceptInvite";
 import { AuthGate } from "./auth/AuthGate";
+import { isDecodablePath } from "./auth/navigation";
 import { SignIn } from "./auth/SignIn";
 import { Setup } from "./auth/Setup";
 import { ApiError } from "./api/client";
@@ -11,7 +12,15 @@ import { ChooseHousehold } from "./pages/ChooseHousehold";
 import { CreateHousehold } from "./pages/CreateHousehold";
 import { Placeholder } from "./pages/Placeholder";
 
-export function App() {
+type Props = {
+  queryClient?: QueryClient;
+};
+
+export function App({ queryClient: suppliedQueryClient }: Props = {}) {
+  if (!isDecodablePath(window.location.pathname)) {
+    window.history.replaceState({}, "", "/");
+  }
+
   const [queryClient] = useState(
     () =>
       new QueryClient({
@@ -26,9 +35,10 @@ export function App() {
         },
       }),
   );
+  const client = suppliedQueryClient ?? queryClient;
 
   return (
-    <QueryClientProvider client={queryClient}>
+    <QueryClientProvider client={client}>
       <BrowserRouter>
         <AuthGate>
           <Routes>

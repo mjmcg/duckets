@@ -20,7 +20,6 @@ export function ChooseHousehold() {
     queryKey: ["auth", "me"],
     queryFn: () => api.get<{ is_admin: boolean }>("/api/auth/me"),
     initialData: cachedUser,
-    staleTime: Number.POSITIVE_INFINITY,
   });
 
   if (query.isPending) return <p>Loading…</p>;

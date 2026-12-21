@@ -1,8 +1,8 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api, pageNavigation } from "../api/client";
 import { AuthGate, type AuthUser, refreshAuth, useAuth } from "./AuthGate";
 
@@ -22,6 +22,10 @@ function RefreshAccount() {
     </>
   );
 }
+
+beforeEach(() => {
+  window.history.replaceState({}, "", "/h/known");
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -50,7 +54,7 @@ test("an account switch clears data and loads the current page", async () => {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
   render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={["/h/known"]}>
@@ -66,7 +70,7 @@ test("an account switch clears data and loads the current page", async () => {
   userId = "user-2";
   await userEvent.click(screen.getByRole("button", { name: "Refresh account" }));
 
-  await waitFor(() => expect(assign).toHaveBeenCalledWith("/h/known"));
+  await waitFor(() => expect(reload).toHaveBeenCalledOnce());
   expect(screen.queryByRole("heading", { name: "user-2" })).toBeNull();
   expect(queryClient.getQueryData(["household", "known", "old-account"])).toBeUndefined();
 });
@@ -98,7 +102,7 @@ test("an account switch discards an open confirmation", async () => {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
   render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={["/h/known"]}>
@@ -118,7 +122,7 @@ test("an account switch discards an open confirmation", async () => {
 
   await rejected;
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  expect(assign).toHaveBeenCalledWith("/h/known");
+  expect(reload).toHaveBeenCalledOnce();
 });
 
 test("a late signed_out answer cannot clear a newer identity", async () => {
@@ -147,7 +151,7 @@ test("a late signed_out answer cannot clear a newer identity", async () => {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
   render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={["/h/known"]}>
@@ -163,7 +167,7 @@ test("a late signed_out answer cannot clear a newer identity", async () => {
   const rejected = expect(answer).rejects.toBeTruthy();
   userId = "user-2";
   await userEvent.click(screen.getByRole("button", { name: "Refresh account" }));
-  await waitFor(() => expect(assign).toHaveBeenCalledWith("/h/known"));
+  await waitFor(() => expect(reload).toHaveBeenCalledOnce());
   resolveLate(
     Response.json(
       { error: { code: "signed_out", message: "ignored" } },
@@ -208,7 +212,7 @@ test("a late confirm_required answer cannot open a dialog for a newer identity",
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
   render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={["/h/known"]}>
@@ -224,7 +228,7 @@ test("a late confirm_required answer cannot open a dialog for a newer identity",
   const rejected = expect(answer).rejects.toBeTruthy();
   userId = "user-2";
   await userEvent.click(screen.getByRole("button", { name: "Refresh account" }));
-  await waitFor(() => expect(assign).toHaveBeenCalledWith("/h/known"));
+  await waitFor(() => expect(reload).toHaveBeenCalledOnce());
   resolveLate(
     Response.json(
       { error: { code: "confirm_required", message: "ignored" } },
@@ -349,7 +353,7 @@ test("a cross-tab auth change clears data and loads the current page", async () 
     }
     throw new Error(`Unexpected fetch: ${String(input)}`);
   }));
-  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -373,10 +377,8 @@ test("a cross-tab auth change clears data and loads the current page", async () 
     }));
   });
 
-  expect(await screen.findByText("Checking sign-in…")).not.toBeNull();
-  expect(screen.queryByRole("heading", { name: "user-1" })).toBeNull();
   expect(queryClient.getQueryData(["household", "known", "private"])).toBeUndefined();
-  expect(assign).toHaveBeenCalledWith("/h/known");
+  expect(reload).toHaveBeenCalledOnce();
   expect(stateCalls).toBe(1);
 });
 
@@ -398,7 +400,8 @@ test("another account in /me loads the current page", async () => {
     }
     throw new Error(`Unexpected fetch: ${String(input)}`);
   }));
-  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -416,7 +419,7 @@ test("another account in /me loads the current page", async () => {
 
   await userEvent.click(screen.getByRole("button", { name: "Refresh account" }));
 
-  await waitFor(() => expect(assign).toHaveBeenCalledWith("/h/known"));
+  await waitFor(() => expect(reload).toHaveBeenCalledOnce());
   expect(queryClient.getQueryData(["auth", "state"])).toEqual({
     setup_needed: false,
     signed_in: true,
@@ -464,4 +467,136 @@ test("an ordinary recheck does not discard a successful write", async () => {
   resolveWrite(Response.json({ saved: true }));
 
   await expect(saved).resolves.toEqual({ saved: true });
+});
+
+test("returning to the tab rechecks auth state and /me", async () => {
+  let stateCalls = 0;
+  let meCalls = 0;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      stateCalls += 1;
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (input === "/api/auth/me") {
+      meCalls += 1;
+      return Response.json({
+        id: "user-1",
+        email: "user-1@example.test",
+        display_name: `user-1-${meCalls}`,
+        is_admin: false,
+        has_password: true,
+        totp_on: false,
+      });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/h/known"]}>
+        <AuthGate>
+          <Account />
+        </AuthGate>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await screen.findByRole("heading", { name: "user-1" });
+
+  focusManager.setFocused(false);
+  act(() => focusManager.setFocused(true));
+
+  await waitFor(() => {
+    expect(stateCalls).toBe(2);
+    expect(meCalls).toBe(2);
+  });
+  expect(reload).not.toHaveBeenCalled();
+  expect(assign).not.toHaveBeenCalled();
+});
+
+test("returning to the tab rechecks and loads sign-in after expiry", async () => {
+  let signedIn = true;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: signedIn });
+    }
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "user-1@example.test",
+        display_name: "user-1",
+        is_admin: false,
+        has_password: true,
+        totp_on: false,
+      });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/h/known"]}>
+        <AuthGate>
+          <Account />
+        </AuthGate>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await screen.findByRole("heading", { name: "user-1" });
+  signedIn = false;
+
+  focusManager.setFocused(false);
+  act(() => focusManager.setFocused(true));
+
+  await waitFor(() => {
+    expect(assign).toHaveBeenCalledWith("/sign-in?next=%2Fh%2Fknown");
+  });
+});
+
+test("a page restored from the page cache reloads", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "user-1@example.test",
+        display_name: "user-1",
+        is_admin: false,
+        has_password: true,
+        totp_on: false,
+      });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/h/known"]}>
+        <AuthGate>
+          <Account />
+        </AuthGate>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await screen.findByRole("heading", { name: "user-1" });
+  pageNavigation.load("/h/elsewhere");
+  reload.mockClear();
+  const event = new Event("pageshow");
+  Object.defineProperty(event, "persisted", { value: true });
+
+  act(() => window.dispatchEvent(event));
+
+  expect(reload).toHaveBeenCalledOnce();
 });

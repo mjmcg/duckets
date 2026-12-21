@@ -26,16 +26,47 @@ export type ConfirmationRequest = {
 type PendingRequest = { cancelled: boolean };
 
 const pendingRequests = new Set<PendingRequest>();
+let leaving = false;
+
+function beginLeaving(): void {
+  if (leaving) return;
+  leaving = true;
+  for (const request of pendingRequests) request.cancelled = true;
+  discardPendingConfirmation();
+}
 
 export const pageNavigation = {
   assign(path: string): void {
     window.location.assign(path);
   },
 
-  load(path: string): void {
-    for (const request of pendingRequests) request.cancelled = true;
-    discardPendingConfirmation();
-    pageNavigation.assign(path);
+  reload(): void {
+    beginLeaving();
+    window.location.reload();
+  },
+
+  load(path?: string): void {
+    if (leaving) return;
+    let destination: { path: string; sameDocument: boolean } | undefined;
+    if (path !== undefined) {
+      const url = new URL(path, window.location.href);
+      if (url.origin !== window.location.origin) {
+        throw new Error("Page navigation must stay on the current origin");
+      }
+      const current = `${window.location.pathname}${window.location.search}`;
+      const checkedPath = `${url.pathname}${url.search}`;
+      destination = {
+        path: checkedPath,
+        sameDocument: checkedPath === current,
+      };
+    }
+
+    beginLeaving();
+    if (destination === undefined || destination.sameDocument) {
+      pageNavigation.reload();
+    } else {
+      pageNavigation.assign(destination.path);
+    }
   },
 };
 
@@ -112,11 +143,16 @@ export function publishAuthChange(): void {
   }
 }
 
+function requireOpenPage(): void {
+  if (leaving) throw new Error("Page is leaving");
+}
+
 function requireActiveRequest(request: PendingRequest): void {
   if (request.cancelled) throw new Error("Page load started");
 }
 
 export function requestConfirmation(): Promise<void> {
+  if (leaving) return Promise.reject(new Error("Page is leaving"));
   if (pendingConfirmation) return pendingConfirmation.promise;
 
   let settleResolve!: () => void;
@@ -161,6 +197,7 @@ async function request<T>(
   init?: RequestInit,
   allowConfirmation = true,
 ): Promise<T> {
+  requireOpenPage();
   const pending: PendingRequest = { cancelled: false };
   pendingRequests.add(pending);
   try {
@@ -196,6 +233,15 @@ async function request<T>(
   } finally {
     pendingRequests.delete(pending);
   }
+}
+
+export function resetPageNavigationForTests(): void {
+  if (import.meta.env.MODE !== "test") {
+    throw new Error("Page navigation can only reset in tests");
+  }
+  leaving = false;
+  pendingRequests.clear();
+  discardPendingConfirmation();
 }
 
 function checkHouseholdId(id: string): void {

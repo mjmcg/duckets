@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { api, ApiError, pageNavigation } from "./client";
+import { api, ApiError, pageNavigation, requestConfirmation } from "./client";
 
 function unreadableResponse(status: number) {
   const response = new Response(null, { status });
@@ -126,7 +126,7 @@ test("a signed_out response redirects to a safe sign-in next path", async () => 
 });
 
 test("a signed_out response does not leave a public invite screen", async () => {
-  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
   window.history.replaceState({}, "", "/invite/private-token");
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
     Response.json(
@@ -139,11 +139,11 @@ test("a signed_out response does not leave a public invite screen", async () => 
     code: "signed_out",
   });
 
-  expect(assign).toHaveBeenCalledWith("/invite/private-token");
+  expect(reload).toHaveBeenCalledOnce();
 });
 
 test("a signed_out recheck preserves an existing sign-in next destination", async () => {
-  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
   window.history.replaceState({}, "", "/sign-in?next=%2Fh%2Fknown%2Faccounts");
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
     Response.json(
@@ -154,9 +154,69 @@ test("a signed_out recheck preserves an existing sign-in next destination", asyn
 
   await expect(api.get("/api/auth/state")).rejects.toMatchObject({ code: "signed_out" });
 
-  expect(assign).toHaveBeenCalledWith(
-    "/sign-in?next=%2Fh%2Fknown%2Faccounts",
+  expect(reload).toHaveBeenCalledOnce();
+});
+
+test("a destination with only a new fragment reloads", () => {
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  window.history.replaceState({}, "", "/h/known#old");
+
+  pageNavigation.load("/h/known#new");
+
+  expect(reload).toHaveBeenCalledOnce();
+  expect(assign).not.toHaveBeenCalled();
+});
+
+test("a different checked destination is assigned without its fragment", () => {
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  window.history.replaceState({}, "", "/h/known");
+
+  pageNavigation.load("/h/other#section");
+
+  expect(assign).toHaveBeenCalledWith("/h/other");
+  expect(reload).not.toHaveBeenCalled();
+});
+
+test("a navigation target outside the current origin is rejected", () => {
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+
+  expect(() => pageNavigation.load("https://example.invalid/h/other")).toThrow(
+    "Page navigation must stay on the current origin",
   );
+  expect(assign).not.toHaveBeenCalled();
+  expect(reload).not.toHaveBeenCalled();
+});
+
+test("a page leaving keeps the first navigation destination", () => {
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  window.history.replaceState({}, "", "/h/known");
+
+  pageNavigation.load("/h/other");
+  pageNavigation.load("/h/final");
+
+  expect(assign).toHaveBeenCalledOnce();
+  expect(assign).toHaveBeenCalledWith("/h/other");
+  expect(reload).not.toHaveBeenCalled();
+});
+
+test("a step started after sign-out sends no request or confirmation", async () => {
+  const fetch = vi.fn();
+  const confirmation = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  window.addEventListener("duckets:confirm-required", confirmation);
+  pageNavigation.load();
+
+  await expect(api.get("/api/x")).rejects.toThrow("Page is leaving");
+  await expect(requestConfirmation()).rejects.toThrow("Page is leaving");
+
+  expect(fetch).not.toHaveBeenCalled();
+  expect(confirmation).not.toHaveBeenCalled();
+  window.removeEventListener("duckets:confirm-required", confirmation);
 });
 
 test("a normal sign-in failure stays on the current screen", async () => {

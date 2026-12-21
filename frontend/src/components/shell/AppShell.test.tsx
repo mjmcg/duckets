@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { pageNavigation } from "../../api/client";
+import { api, pageNavigation } from "../../api/client";
 import { AppShell } from "./AppShell";
 import { usePanel, type PanelSection } from "./PanelContext";
 
@@ -147,6 +147,10 @@ test("signing out clears cached data and leaves protected routes", async () => {
   expect(assign).toHaveBeenCalledWith("/sign-in?next=%2Fh%2Fknown");
   expect(queryClient.getQueryData(["old-account", "balances"])).toBeUndefined();
   expect(localStorage.getItem("duckets.lastHousehold")).toBe("known");
+  const requestCount = vi.mocked(fetch).mock.calls.length;
+
+  await expect(api.get("/api/auth/next-step")).rejects.toThrow("Page is leaving");
+  expect(fetch).toHaveBeenCalledTimes(requestCount);
   expect(fetch).toHaveBeenCalledWith(
     "/api/auth/sign-out",
     expect.objectContaining({ method: "POST" }),

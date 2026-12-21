@@ -1,3 +1,4 @@
+import { QueryClient } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -30,6 +31,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -276,10 +278,57 @@ test("an undecodable invite path never enters next", async () => {
     throw new Error(`Unexpected fetch: ${String(input)}`);
   }));
   window.history.replaceState({}, "", "/invite/%");
+  const replaceState = vi.spyOn(window.history, "replaceState");
 
   render(<App />);
 
+  expect(replaceState).toHaveBeenCalledWith({}, "", "/");
   expect(await screen.findByRole("heading", { name: "Sign in" })).not.toBeNull();
   expect(window.location.pathname).toBe("/sign-in");
   expect(new URLSearchParams(window.location.search).get("next")).toBe("/");
 });
+
+test.each([
+  ["/invite/invite-history-secret", "invite-history-secret", "Join Known household"],
+  ["/reset/reset-history-secret", "reset-history-secret", "Reset sign-in"],
+  ["/invite/%ZZbad-invite-history-secret", "bad-invite-history-secret", "Sign in"],
+])(
+  "real history routing creates no app return entry for %s",
+  async (path, secret, heading) => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (input === "/api/auth/state") {
+        return Response.json({ setup_needed: false, signed_in: false });
+      }
+      if (String(input).startsWith("/api/auth/invite/")) {
+        return Response.json({
+          household_name: "Known household",
+          email: "invited@example.test",
+          role: "member",
+        });
+      }
+      throw new Error(`Unexpected fetch: ${String(input)}`);
+    }));
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    window.history.replaceState({}, "", path);
+    const length = window.history.length;
+
+    render(<App queryClient={queryClient} />);
+
+    expect(await screen.findByRole("heading", { name: heading })).not.toBeNull();
+    expect(window.history.length).toBe(length);
+    expect(JSON.stringify(
+      queryClient.getQueryCache().getAll().map(({ queryKey }) => queryKey),
+    )).not.toContain(secret);
+    expect(JSON.stringify(window.history.state)).not.toContain(secret);
+    expect(JSON.stringify(localStorage)).not.toContain(secret);
+    expect(JSON.stringify(sessionStorage)).not.toContain(secret);
+    expect([log, warn, error].flatMap((spy) => spy.mock.calls).flat().join(" ")).not.toContain(
+      secret,
+    );
+  },
+);
