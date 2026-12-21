@@ -26,6 +26,7 @@ export type ConfirmationRequest = {
 type PendingRequest = { cancelled: boolean };
 
 const pendingRequests = new Set<PendingRequest>();
+const pageLeavingListeners = new Set<() => void>();
 let leaving = false;
 
 function beginLeaving(): void {
@@ -33,9 +34,25 @@ function beginLeaving(): void {
   leaving = true;
   for (const request of pendingRequests) request.cancelled = true;
   discardPendingConfirmation();
+  for (const listener of [...pageLeavingListeners]) listener();
+}
+
+export function isPageLeaving(): boolean {
+  return leaving;
+}
+
+export function subscribeToPageLeaving(listener: () => void): () => void {
+  pageLeavingListeners.add(listener);
+  return () => {
+    pageLeavingListeners.delete(listener);
+  };
 }
 
 export const pageNavigation = {
+  leave(): void {
+    beginLeaving();
+  },
+
   assign(path: string): void {
     window.location.assign(path);
   },
@@ -242,6 +259,7 @@ export function resetPageNavigationForTests(): void {
   leaving = false;
   pendingRequests.clear();
   discardPendingConfirmation();
+  for (const listener of [...pageLeavingListeners]) listener();
 }
 
 function checkHouseholdId(id: string): void {

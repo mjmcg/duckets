@@ -12,14 +12,17 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useSyncExternalStore,
 } from "react";
 import { useLocation, Navigate } from "react-router";
 import {
   api,
   authChangeStorageKey,
   discardPendingConfirmation,
+  isPageLeaving,
   pageNavigation,
   publishAuthChange,
+  subscribeToPageLeaving,
 } from "../api/client";
 import { ConfirmationProvider } from "./ConfirmDialog";
 import { isPublicAuthPath, signInPath } from "./navigation";
@@ -94,6 +97,11 @@ export function AuthGate({ children }: Props) {
   const currentLocation = useRef(location);
   currentLocation.current = location;
   const activeUserId = useRef<string | null>(null);
+  const pageLeaving = useSyncExternalStore(
+    subscribeToPageLeaving,
+    isPageLeaving,
+    isPageLeaving,
+  );
   const auth = useQuery<AuthSnapshot | null>({
     queryKey: ["auth", "snapshot"],
     queryFn: async () =>
@@ -187,6 +195,7 @@ export function AuthGate({ children }: Props) {
     };
     const onPageShow = (event: PageTransitionEvent) => {
       if (!event.persisted) return;
+      pageNavigation.leave();
       discardPendingConfirmation();
       removeProtectedQueries(queryClient);
       pageNavigation.reload();
@@ -203,7 +212,9 @@ export function AuthGate({ children }: Props) {
 
   const publicPath = isPublicAuthPath(location.pathname);
 
-  if ((auth.isPending || (auth.isFetching && !publicPath)) && !identityChanged) {
+  if (pageLeaving) return null;
+
+  if (auth.isPending && !identityChanged) {
     return <p>Checking sign-in…</p>;
   }
 

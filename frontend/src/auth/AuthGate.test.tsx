@@ -1,9 +1,10 @@
 import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { api, pageNavigation } from "../api/client";
+import { api, pageNavigation, requestConfirmation } from "../api/client";
 import { AuthGate, type AuthUser, refreshAuth, useAuth } from "./AuthGate";
 
 function Account() {
@@ -18,6 +19,28 @@ function RefreshAccount() {
       <h1>{user?.id}</h1>
       <button type="button" onClick={() => void refresh().catch(() => undefined)}>
         Refresh account
+      </button>
+    </>
+  );
+}
+
+function DraftWork() {
+  const { user } = useAuth();
+  const [draft, setDraft] = useState("");
+  return (
+    <>
+      <h1>{user?.id}</h1>
+      <label htmlFor="draft-work">Draft work</label>
+      <input
+        id="draft-work"
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+      />
+      <button
+        type="button"
+        onClick={() => void requestConfirmation().catch(() => undefined)}
+      >
+        Open confirmation
       </button>
     </>
   );
@@ -334,7 +357,7 @@ test("a failed auth-state refresh fails closed even with cached signed-in data",
   expect(screen.queryByRole("heading", { name: "user-1" })).toBeNull();
 });
 
-test("a cross-tab auth change clears data and loads the current page", async () => {
+test("after another tab signs out, no protected content renders before the reload", async () => {
   let stateCalls = 0;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     if (input === "/api/auth/state") {
@@ -380,6 +403,8 @@ test("a cross-tab auth change clears data and loads the current page", async () 
   expect(queryClient.getQueryData(["household", "known", "private"])).toBeUndefined();
   expect(reload).toHaveBeenCalledOnce();
   expect(stateCalls).toBe(1);
+  expect(screen.queryByRole("heading", { name: "user-1" })).toBeNull();
+  expect(screen.queryByText("Checking sign-in…")).toBeNull();
 });
 
 test("another account in /me loads the current page", async () => {
@@ -517,6 +542,64 @@ test("returning to the tab rechecks auth state and /me", async () => {
   expect(assign).not.toHaveBeenCalled();
 });
 
+test("returning to the tab keeps a half-filled form and an open confirmation", async () => {
+  let stateCalls = 0;
+  let meCalls = 0;
+  let resolveRecheck!: (response: Response) => void;
+  const recheck = new Promise<Response>((resolve) => {
+    resolveRecheck = resolve;
+  });
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      stateCalls += 1;
+      if (stateCalls === 2) return recheck;
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (input === "/api/auth/me") {
+      meCalls += 1;
+      return Response.json({
+        id: "user-1",
+        email: "user-1@example.test",
+        display_name: "user-1",
+        is_admin: false,
+        has_password: true,
+        totp_on: false,
+      });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/h/known"]}>
+        <AuthGate>
+          <DraftWork />
+        </AuthGate>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await screen.findByRole("heading", { name: "user-1" });
+  const user = userEvent.setup();
+  await user.type(screen.getByLabelText("Draft work"), "Half-filled");
+  await user.click(screen.getByRole("button", { name: "Open confirmation" }));
+  await screen.findByRole("dialog", { name: "Confirm it's you" });
+
+  focusManager.setFocused(false);
+  act(() => focusManager.setFocused(true));
+  await waitFor(() => expect(stateCalls).toBe(2));
+
+  expect((screen.getByLabelText("Draft work") as HTMLInputElement).value).toBe("Half-filled");
+  expect(screen.getByRole("dialog", { name: "Confirm it's you" })).not.toBeNull();
+  expect(screen.queryByText("Checking sign-in…")).toBeNull();
+
+  resolveRecheck(Response.json({ setup_needed: false, signed_in: true }));
+  await waitFor(() => expect(meCalls).toBe(2));
+  expect((screen.getByLabelText("Draft work") as HTMLInputElement).value).toBe("Half-filled");
+  expect(screen.getByRole("dialog", { name: "Confirm it's you" })).not.toBeNull();
+});
+
 test("returning to the tab rechecks and loads sign-in after expiry", async () => {
   let signedIn = true;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
@@ -599,4 +682,45 @@ test("a page restored from the page cache reloads", async () => {
   act(() => window.dispatchEvent(event));
 
   expect(reload).toHaveBeenCalledOnce();
+});
+
+test("a restored page renders nothing protected before the reload", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "user-1@example.test",
+        display_name: "user-1",
+        is_admin: false,
+        has_password: true,
+        totp_on: false,
+      });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/h/known"]}>
+        <AuthGate>
+          <Account />
+        </AuthGate>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await screen.findByRole("heading", { name: "user-1" });
+  const event = new Event("pageshow");
+  Object.defineProperty(event, "persisted", { value: true });
+
+  act(() => window.dispatchEvent(event));
+
+  expect(reload).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("heading", { name: "user-1" })).toBeNull();
+  expect(screen.queryByText("Checking sign-in…")).toBeNull();
 });
