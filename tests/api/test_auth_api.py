@@ -948,6 +948,32 @@ def test_interactive_api_docs_are_disabled(settings, tmp_path):
     assert "/api/auth/setup" in app.openapi()["paths"]
 
 
+def test_auth_responses_are_not_stored(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        assert _setup(client, app.state.setup_code).status_code == 201
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        started = client.post("/api/auth/totp/start")
+        invalid = client.post(
+            "/api/auth/sign-in",
+            json={
+                "email": "admin@example.test",
+                "password": PASSWORD,
+                "unexpected": True,
+            },
+        )
+        client.cookies.clear()
+        refused = client.post("/api/auth/totp/start")
+
+    assert started.status_code == 200
+    assert invalid.status_code == 422
+    assert refused.status_code == 401
+    assert all(
+        response.headers["cache-control"] == "no-store"
+        for response in (started, invalid, refused)
+    )
+
+
 def test_sessions_and_password_change_are_private(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     first = _client(app)
@@ -1473,6 +1499,7 @@ def test_household_password_invite_can_add_and_use_a_passkey(
 
 @pytest.mark.parametrize("kind", ("household", "admin"))
 def test_invite_rejects_passkey_field(
+    api_app,
     signed_in_client,
     anon_client,
     household_id,
@@ -1493,12 +1520,22 @@ def test_invite_rejects_passkey_field(
 
     refused = anon_client.post(
         f"/api/auth/invite/{token}",
-        json={"display_name": "Passkey Field", "passkey": {}},
+        json={
+            "display_name": "Passkey Field",
+            "password": "Strong-passkey-field-secret-8472!",
+            "passkey": {},
+        },
     )
 
     assert refused.status_code == 422
     assert refused.json()["error"]["code"] == "invalid"
     assert anon_client.get(f"/api/auth/invite/{token}").status_code == 200
+    invited_email = (
+        "admin-passkey-field@example.test"
+        if kind == "admin"
+        else "household-passkey-field@example.test"
+    )
+    assert api_app.state.directory.find(invited_email) is None
 
 
 def test_admin_reset_clears_old_passkeys_and_totp(settings, tmp_path):

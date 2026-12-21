@@ -972,6 +972,29 @@ def test_discoverable_user_handle_is_enforced(settings, tmp_path):
     assert refused.status_code == 401
 
 
+def test_passkey_sign_in_requires_a_user_handle(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = _register(client)
+        client.post("/api/auth/sign-out")
+        options = client.post("/api/auth/passkey/sign-in/options")
+        assertion = authenticator.authenticate(options.json(), origin="https://localhost")
+        assertion["response"].pop("userHandle")
+
+        refused = client.post(
+            "/api/auth/passkey/sign-in",
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": assertion,
+            },
+        )
+
+    assert refused.status_code == 401
+    assert refused.json()["error"]["code"] == "sign_in_failed"
+
+
 def test_malformed_passkey_input_is_a_safe_failure(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
@@ -1122,6 +1145,59 @@ def test_unapproved_passkey_does_not_keep_password_removable(settings, tmp_path)
         assert refused.json()["error"]["code"] == "last_sign_in"
         current = app.state.directory.get(user.id)
         assert current is not None and current.has_password is True
+
+
+def test_removing_an_absent_password_keeps_other_sessions(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client, _client(app) as second:
+        setup_options = client.post(
+            "/api/auth/setup/passkey-options",
+            json={"code": app.state.setup_code.code},
+        ).json()
+        authenticator = SoftwareAuthenticator()
+        assert (
+            client.post(
+                "/api/auth/setup",
+                json={
+                    "code": app.state.setup_code.code,
+                    "email": "admin@example.test",
+                    "display_name": "Test Admin",
+                    "challenge_id": setup_options["challenge_id"],
+                    "passkey": authenticator.register(
+                        setup_options,
+                        origin="https://localhost",
+                    ),
+                },
+            ).status_code
+            == 201
+        )
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        confirm_options = client.post("/api/auth/confirm/options").json()
+        assert (
+            client.post(
+                "/api/auth/confirm",
+                json={
+                    "challenge_id": confirm_options["challenge_id"],
+                    "passkey": authenticator.authenticate(
+                        confirm_options,
+                        origin="https://localhost",
+                    ),
+                },
+            ).status_code
+            == 204
+        )
+        token, _record = app.state.sessions.start(
+            user.id,
+            kind="browser",
+            device="Second browser",
+        )
+        second.cookies.set("duckets_session", token)
+
+        removed = client.delete("/api/auth/password")
+
+        assert removed.status_code == 204
+        assert second.get("/api/auth/me").status_code == 200
 
 
 def test_unapproved_remaining_passkey_does_not_allow_last_passkey_removal(
@@ -1351,6 +1427,30 @@ def test_confirm_rechecks_the_account_limiter_after_credential_lookup(
     assert refused.headers["Retry-After"] == "23"
 
 
+def test_confirm_refuses_a_present_wrong_user_handle(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = _register(client)
+        options = client.post("/api/auth/confirm/options")
+        authenticator.user_handle = hashlib.sha256(b"different account").digest()
+
+        refused = client.post(
+            "/api/auth/confirm",
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.authenticate(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+    assert refused.status_code == 401
+    assert refused.json()["error"]["code"] == "passkey_failed"
+
+
 def test_confirm_refuses_another_users_passkey(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
@@ -1469,6 +1569,42 @@ def test_add_passkey_decoder_error_is_a_counted_safe_failure(
     assert len(charges) == 1
     assert charges[0][0] == "passkey:127.0.0.1"
     assert "Passkey rejected: UnicodeDecodeError" in caplog.messages
+
+
+def test_adding_and_renaming_a_passkey_keep_other_sessions(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client, _client(app) as second:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        token, _record = app.state.sessions.start(
+            user.id,
+            kind="browser",
+            device="Second browser",
+        )
+        second.cookies.set("duckets_session", token)
+        authenticator = SoftwareAuthenticator()
+        options = client.post("/api/auth/passkeys/options")
+        added = client.post(
+            "/api/auth/passkeys",
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "name": "Initial name",
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+        assert added.status_code == 201
+        renamed = client.patch(
+            f"/api/auth/passkeys/{added.json()['id']}",
+            json={"name": "Renamed passkey"},
+        )
+
+        assert renamed.status_code == 204
+        assert second.get("/api/auth/me").status_code == 200
 
 
 def test_confirm_decoder_error_is_a_safe_failure(settings, tmp_path):

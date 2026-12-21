@@ -347,7 +347,6 @@ async def sign_in_code(request: Request, body: _SignInCode) -> JSONResponse:
                 request.app.state.sessions.start_code,
                 admitted,
                 body.code,
-                None,
                 kind="browser",
                 device=_device(request),
             )
@@ -855,12 +854,12 @@ async def start_totp(request: Request) -> JSONResponse:
     current = await run_in_threadpool(_signed_in, request)
     if current is None:
         return _sign_in_required()
-    _token, _record, user = current
+    _token, record, user = current
     secret = new_secret()
     try:
         await run_in_threadpool(
-            request.app.state.directory.start_totp,
-            user.id,
+            request.app.state.sessions.start_totp,
+            record,
             secret,
         )
     except PasswordNeeded:
@@ -885,7 +884,6 @@ async def finish_totp(request: Request, body: _TotpCode) -> Response:
         request.app.state.directory.finish_totp,
         user.id,
         body.code,
-        None,
         except_session=record.id,
     )
     if not verified:

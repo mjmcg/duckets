@@ -496,6 +496,9 @@ class UserDirectory:
             ).one_or_none()
             if row is None:
                 raise UnknownUser()
+            password_hash = row[0]
+            if password_hash is None:
+                return
             if _usable_passkey_count(connection, user_id, rp_ids) == 0:
                 raise LastSignIn()
             changed_at = _timestamp()
@@ -515,42 +518,41 @@ class UserDirectory:
             )
             _revoke_other_sessions(connection, user_id, except_session)
 
-    def start_totp(
-        self,
+    @staticmethod
+    def _start_totp(
+        connection: Connection,
         user_id: str,
         secret: str,
-        current: datetime | None = None,
+        *,
+        current: datetime,
     ) -> None:
-        with self._transaction() as connection:
-            current = totp.now()
-            self._discard_expired_totp_pending(
-                connection,
-                current=current,
-                user_id=user_id,
-            )
-            password_hash = connection.exec_driver_sql(
-                "SELECT password_hash FROM user WHERE id = ?",
-                (user_id,),
-            ).scalar_one_or_none()
-            if password_hash is None:
-                raise PasswordNeeded()
-            connection.exec_driver_sql(
-                """
-                INSERT INTO totp_pending (user_id, secret, created_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE
-                SET secret = excluded.secret, created_at = excluded.created_at
-                """,
-                (user_id, secret, current.isoformat(timespec="microseconds")),
-            )
+        UserDirectory._discard_expired_totp_pending(
+            connection,
+            current=current,
+            user_id=user_id,
+        )
+        password_hash = connection.exec_driver_sql(
+            "SELECT password_hash FROM user WHERE id = ?",
+            (user_id,),
+        ).scalar_one_or_none()
+        if password_hash is None:
+            raise PasswordNeeded()
+        connection.exec_driver_sql(
+            """
+            INSERT INTO totp_pending (user_id, secret, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE
+            SET secret = excluded.secret, created_at = excluded.created_at
+            """,
+            (user_id, secret, current.isoformat(timespec="microseconds")),
+        )
 
     def finish_totp(
         self,
         user_id: str,
         code: str,
-        current: datetime | None,
         *,
-        except_session: str | None = None,
+        except_session: str,
     ) -> bool:
         with self._transaction() as connection:
             current = totp.now()
@@ -582,45 +584,8 @@ class UserDirectory:
             _revoke_other_sessions(connection, user_id, except_session)
             return True
 
-    def consume_totp(
-        self,
-        user_id: str,
-        code: str,
-        current: datetime | None,
-    ) -> bool:
-        with self._transaction() as connection:
-            current = totp.now()
-            self._discard_expired_totp_pending(
-                connection,
-                current=current,
-                user_id=user_id,
-            )
-            row = connection.exec_driver_sql(
-                "SELECT secret, last_step FROM totp_credential WHERE user_id = ?",
-                (user_id,),
-            ).first()
-            if row is None:
-                return False
-            step = totp.verify(row[0], code, now=current, last_step=row[1])
-            if step is None:
-                return False
-            result = connection.exec_driver_sql(
-                """
-                UPDATE totp_credential
-                SET last_step = ?
-                WHERE user_id = ? AND (last_step IS NULL OR last_step < ?)
-                """,
-                (step, user_id, step),
-            )
-            return result.rowcount == 1
-
     def totp_on(self, user_id: str) -> bool:
-        with self._transaction() as connection:
-            self._discard_expired_totp_pending(
-                connection,
-                current=totp.now(),
-                user_id=user_id,
-            )
+        with self._read() as connection:
             return bool(
                 connection.exec_driver_sql(
                     "SELECT EXISTS (SELECT 1 FROM totp_credential WHERE user_id = ?)",
@@ -629,22 +594,20 @@ class UserDirectory:
             )
 
     def pending_totp_secret(self, user_id: str) -> str | None:
-        with self._transaction() as connection:
-            self._discard_expired_totp_pending(
-                connection,
-                current=totp.now(),
-                user_id=user_id,
-            )
+        current = totp.now()
+        current = current.astimezone(UTC) if current.tzinfo else current.replace(tzinfo=UTC)
+        cutoff = (current - _PENDING_TOTP_LIFETIME).isoformat(timespec="microseconds")
+        with self._read() as connection:
             return connection.exec_driver_sql(
-                "SELECT secret FROM totp_pending WHERE user_id = ?",
-                (user_id,),
+                "SELECT secret FROM totp_pending WHERE user_id = ? AND created_at > ?",
+                (user_id, cutoff),
             ).scalar_one_or_none()
 
     def delete_totp(
         self,
         user_id: str,
         *,
-        except_session: str | None = None,
+        except_session: str,
     ) -> None:
         with self._transaction() as connection:
             self._discard_expired_totp_pending(
@@ -652,9 +615,13 @@ class UserDirectory:
                 current=totp.now(),
                 user_id=user_id,
             )
-            connection.exec_driver_sql("DELETE FROM totp_credential WHERE user_id = ?", (user_id,))
+            removed = connection.exec_driver_sql(
+                "DELETE FROM totp_credential WHERE user_id = ?",
+                (user_id,),
+            ).rowcount
             connection.exec_driver_sql("DELETE FROM totp_pending WHERE user_id = ?", (user_id,))
-            _revoke_other_sessions(connection, user_id, except_session)
+            if removed == 1:
+                _revoke_other_sessions(connection, user_id, except_session)
 
     @staticmethod
     def _discard_expired_totp_pending(
@@ -974,11 +941,8 @@ def _usable_passkey_count(
 def _revoke_other_sessions(
     connection: Connection,
     user_id: str,
-    except_session: str | None,
+    except_session: str,
 ) -> None:
-    if except_session is None:
-        connection.exec_driver_sql("DELETE FROM session WHERE user_id = ?", (user_id,))
-        return
     exists = connection.exec_driver_sql(
         "SELECT 1 FROM session WHERE id = ? AND user_id = ?",
         (except_session, user_id),

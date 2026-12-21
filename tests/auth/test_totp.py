@@ -633,7 +633,7 @@ def test_pending_totp_secret_expires_after_ten_minutes(settings, tmp_path, monke
     assert pending is None
 
 
-def test_pending_totp_secret_is_discarded_when_next_read(settings, tmp_path, monkeypatch):
+def test_pending_totp_secret_is_expired_without_write_on_read(settings, tmp_path, monkeypatch):
     from duckets.auth import totp
 
     clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
@@ -648,8 +648,167 @@ def test_pending_totp_secret_is_discarded_when_next_read(settings, tmp_path, mon
         clock[0] += timedelta(minutes=10, microseconds=1)
 
         pending = app.state.directory.pending_totp_secret(user.id)
+        with app.state.directory.read() as connection:
+            stored = connection.exec_driver_sql(
+                "SELECT secret FROM totp_pending WHERE user_id = ?",
+                (user.id,),
+            ).scalar_one_or_none()
 
     assert pending is None
+    assert stored is not None
+
+
+def test_me_reads_totp_state_while_an_install_writer_is_held(settings, tmp_path):
+    import sqlite3
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        with sqlite3.connect(settings.install_db_path, isolation_level=None) as database:
+            database.execute("BEGIN IMMEDIATE")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(client.get, "/api/auth/me")
+                try:
+                    response = pending.result(timeout=0.5)
+                except TimeoutError:
+                    response = None
+                finally:
+                    database.execute("ROLLBACK")
+
+    assert response is not None
+    assert response.status_code == 200
+
+
+def test_code_needed_commits_expired_pending_cleanup(settings, tmp_path, monkeypatch):
+    from duckets.auth import totp
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr(totp, "now", lambda: clock[0])
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        started = client.post("/api/auth/totp/start")
+        secret = started.json()["secret"]
+        assert (
+            client.post(
+                "/api/auth/totp/finish",
+                json={"code": _code(secret, clock[0])},
+            ).status_code
+            == 204
+        )
+        assert client.post("/api/auth/totp/start").status_code == 200
+        client.post("/api/auth/sign-out")
+        clock[0] += timedelta(minutes=10, microseconds=1)
+
+        refused = client.post(
+            "/api/auth/sign-in",
+            json={"email": "admin@example.test", "password": PASSWORD},
+        )
+        with app.state.directory.read() as connection:
+            pending = connection.exec_driver_sql(
+                "SELECT secret FROM totp_pending"
+            ).scalar_one_or_none()
+
+    assert refused.status_code == 401
+    assert refused.json()["error"]["code"] == "code_needed"
+    assert pending is None
+
+
+def test_totp_start_rechecks_a_revoked_session_inside_the_write(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        current = app.state.sessions.list(user.id)[0]
+        original_transaction = app.state.directory._transaction
+        revoked = False
+
+        @contextmanager
+        def revoke_before_write():
+            nonlocal revoked
+            if not revoked:
+                revoked = True
+                with original_transaction() as connection:
+                    connection.exec_driver_sql(
+                        "DELETE FROM session WHERE id = ?",
+                        (current.id,),
+                    )
+            with original_transaction() as connection:
+                yield connection
+
+        monkeypatch.setattr(app.state.directory, "_transaction", revoke_before_write)
+        refused = client.post("/api/auth/totp/start")
+        with original_transaction() as connection:
+            pending = connection.exec_driver_sql(
+                "SELECT secret FROM totp_pending WHERE user_id = ?",
+                (user.id,),
+            ).scalar_one_or_none()
+
+    assert refused.status_code == 401
+    assert refused.json()["error"]["code"] == "signed_out"
+    assert pending is None
+
+
+def test_totp_start_reads_expiry_after_waiting_for_the_writer(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    from duckets.api import access
+    from duckets.auth import sessions, totp
+
+    clock = [datetime(2026, 12, 20, 12, 0, tzinfo=UTC)]
+    monkeypatch.setattr(totp, "now", lambda: clock[0])
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz) if tz is not None else clock[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(sessions, "datetime", FrozenDateTime)
+    monkeypatch.setattr(access, "datetime", FrozenDateTime)
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        current = app.state.sessions.list(user.id)[0]
+        app.state.sessions.confirm(current.id, clock[0])
+        original_transaction = app.state.directory._transaction
+        entered = threading.Event()
+        release = threading.Event()
+
+        @contextmanager
+        def wait_before_write():
+            entered.set()
+            assert release.wait(5)
+            with original_transaction() as connection:
+                yield connection
+
+        monkeypatch.setattr(app.state.directory, "_transaction", wait_before_write)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(client.post, "/api/auth/totp/start")
+            assert entered.wait(5)
+            clock[0] += timedelta(minutes=31)
+            release.set()
+            refused = pending.result(timeout=5)
+        with original_transaction() as connection:
+            stored = connection.exec_driver_sql(
+                "SELECT secret FROM totp_pending WHERE user_id = ?",
+                (user.id,),
+            ).scalar_one_or_none()
+
+    assert refused.status_code == 401
+    assert refused.json()["error"]["code"] == "signed_out"
+    assert stored is None
 
 
 def test_pending_totp_secret_is_discarded_on_restart(settings, tmp_path, monkeypatch):
@@ -776,4 +935,26 @@ def test_removing_totp_revokes_other_sessions(settings, tmp_path):
 
         assert removed.status_code == 204
         assert second.get("/api/auth/me").status_code == 401
+        assert first.get("/api/auth/me").status_code == 200
+
+
+def test_removing_only_a_pending_totp_secret_keeps_other_sessions(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as first, _client(app) as second:
+        _setup(first, app.state.setup_code)
+        assert first.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        token, _record = app.state.sessions.start(
+            user.id,
+            kind="browser",
+            device="Second browser",
+        )
+        second.cookies.set("duckets_session", token)
+        assert first.post("/api/auth/totp/start").status_code == 200
+
+        removed = first.delete("/api/auth/totp")
+
+        assert removed.status_code == 204
+        assert second.get("/api/auth/me").status_code == 200
         assert first.get("/api/auth/me").status_code == 200
