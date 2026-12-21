@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import logging
@@ -92,6 +93,36 @@ def test_passkey_sign_in_round_trip(settings, tmp_path):
         assert client.get("/api/auth/me").status_code == 200
 
 
+def test_passkey_sign_in_rechecks_the_account_limiter(settings, tmp_path):
+    from duckets.auth.limits import SignInLimiter
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = _register(client)
+        client.post("/api/auth/sign-out")
+        now = datetime.now(UTC)
+        for _attempt in range(5):
+            app.state.sign_in_limiter.failed("admin@example.test", "127.0.0.1", now)
+        options = client.post("/api/auth/passkey/sign-in/options")
+
+        refused = client.post(
+            "/api/auth/passkey/sign-in",
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.authenticate(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+    assert isinstance(app.state.sign_in_limiter, SignInLimiter)
+    assert refused.status_code == 429
+    assert refused.headers["Retry-After"] == "1"
+
+
 def test_passkey_for_another_host_refused(settings, tmp_path):
     host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
     app = create_app(host_settings, web_dist=tmp_path / "dist")
@@ -145,6 +176,48 @@ def test_challenge_cannot_move_between_approved_hosts(settings, tmp_path):
 
     assert moved.status_code == 401
     assert moved.json()["error"]["code"] == "sign_in_failed"
+
+
+def test_https_default_port_is_removed_from_passkey_origin(settings, tmp_path):
+    host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
+    app = create_app(host_settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        host = {"Host": "passkeys.example.test:443"}
+        options = client.post("/api/auth/passkeys/options", headers=host)
+        authenticator = SoftwareAuthenticator()
+        registered = client.post(
+            "/api/auth/passkeys",
+            headers=host,
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "name": "Default port passkey",
+                "passkey": authenticator.register(
+                    options.json(),
+                    origin="https://passkeys.example.test",
+                ),
+            },
+        )
+        assert registered.status_code == 201
+        client.post("/api/auth/sign-out")
+        sign_in_options = client.post(
+            "/api/auth/passkey/sign-in/options",
+            headers=host,
+        )
+        signed_in = client.post(
+            "/api/auth/passkey/sign-in",
+            headers=host,
+            json={
+                "challenge_id": sign_in_options.json()["challenge_id"],
+                "passkey": authenticator.authenticate(
+                    sign_in_options.json(),
+                    origin="https://passkeys.example.test",
+                ),
+            },
+        )
+
+    assert signed_in.status_code == 200
 
 
 def test_challenge_single_use_and_expires(settings, tmp_path, monkeypatch):
@@ -426,7 +499,22 @@ def test_passkey_only_person_can_confirm_and_add_another(settings, tmp_path):
         assert len(client.get("/api/auth/passkeys").json()["passkeys"]) == 2
 
 
-def test_setup_add_and_reset_share_the_account_user_handle(settings, tmp_path):
+def test_setup_add_and_reset_share_the_account_user_handle(settings, tmp_path, monkeypatch):
+    from duckets.api import auth as auth_api
+
+    original_verify = auth_api.verify_registration
+    on_event_loop = []
+
+    def observe_verify(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_event_loop.append(False)
+        else:
+            on_event_loop.append(True)
+        return original_verify(*args, **kwargs)
+
+    monkeypatch.setattr(auth_api, "verify_registration", observe_verify)
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         setup_options = client.post(
@@ -515,6 +603,8 @@ def test_setup_add_and_reset_share_the_account_user_handle(settings, tmp_path):
         passkeys = app.state.directory.list_passkeys(user.id)
         assert len(passkeys) == 1
         assert passkeys[0].user_handle == expected
+
+    assert on_event_loop == [False, False, False]
 
 
 def test_challenges_and_tickets_share_the_oldest_first_limit(monkeypatch):
@@ -618,6 +708,11 @@ def test_reset_revocation_before_passkey_session_insert_refused(
         assert user is not None
         passkey_id = authenticator.credential_id
         client.post("/api/auth/sign-out")
+        _token, calling_session = app.state.sessions.start(
+            user.id,
+            kind="browser",
+            device="Revocation session",
+        )
         original_atomic_start = getattr(
             app.state.sessions,
             "start_passkey",
@@ -625,7 +720,13 @@ def test_reset_revocation_before_passkey_session_insert_refused(
         )
 
         def revoke_then_start(*args, **kwargs):
-            assert app.state.directory.delete_passkey(user.id, passkey_id)
+            assert app.state.directory.delete_passkey(
+                user.id,
+                passkey_id,
+                rp_ids=frozenset({"localhost"}),
+                except_session=calling_session.id,
+            )
+            app.state.sessions.end(calling_session.id)
             return original_atomic_start(*args, **kwargs)
 
         monkeypatch.setattr(app.state.sessions, "start", revoke_then_start)
@@ -742,6 +843,30 @@ def test_rs256_passkey_sign_in_round_trip(settings, tmp_path):
         )
 
         assert signed_in.status_code == 200
+
+
+def test_eddsa_registration_is_refused(settings, tmp_path):
+        app = create_app(settings, web_dist=tmp_path / "dist")
+        with _client(app) as client:
+            _setup(client, app.state.setup_code)
+            assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+            options = client.post("/api/auth/passkeys/options")
+            authenticator = SoftwareAuthenticator("EdDSA")
+
+            refused = client.post(
+                "/api/auth/passkeys",
+                json={
+                    "challenge_id": options.json()["challenge_id"],
+                    "name": "Unsupported EdDSA passkey",
+                    "passkey": authenticator.register(
+                        options.json(),
+                        origin="https://localhost",
+                    ),
+                },
+            )
+
+            assert refused.status_code == 401
+            assert client.get("/api/auth/passkeys").json()["passkeys"] == []
 
 
 def test_registration_rp_affinity_is_enforced(settings, tmp_path):
@@ -966,6 +1091,92 @@ def test_removing_a_passkey_revokes_other_sessions(settings, tmp_path):
         assert first.get("/api/auth/me").status_code == 200
 
 
+def test_unapproved_passkey_does_not_keep_password_removable(settings, tmp_path):
+    from duckets.auth.passkeys import Passkey
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        app.state.directory.add_passkey(
+            user.id,
+            Passkey(
+                id=b"old-host-passkey",
+                user_id=user.id,
+                rp_id="old.example.test",
+                user_handle=bytes.fromhex(user.id),
+                public_key=b"synthetic-public-key",
+                sign_count=0,
+                prf=True,
+                prf_salt=b"s" * 32,
+                name="Old host passkey",
+                created_at=datetime.now(UTC),
+            ),
+        )
+
+        refused = client.delete("/api/auth/password")
+
+        assert refused.status_code == 409
+        assert refused.json()["error"]["code"] == "last_sign_in"
+        current = app.state.directory.get(user.id)
+        assert current is not None and current.has_password is True
+
+
+def test_unapproved_remaining_passkey_does_not_allow_last_passkey_removal(
+    settings,
+    tmp_path,
+):
+    from duckets.auth.passkeys import Passkey
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        approved = Passkey(
+            id=b"approved-passkey",
+            user_id=user.id,
+            rp_id="localhost",
+            user_handle=bytes.fromhex(user.id),
+            public_key=b"approved-public-key",
+            sign_count=0,
+            prf=True,
+            prf_salt=b"a" * 32,
+            name="Approved passkey",
+            created_at=datetime.now(UTC),
+        )
+        unapproved = Passkey(
+            id=b"unapproved-passkey",
+            user_id=user.id,
+            rp_id="old.example.test",
+            user_handle=bytes.fromhex(user.id),
+            public_key=b"unapproved-public-key",
+            sign_count=0,
+            prf=True,
+            prf_salt=b"u" * 32,
+            name="Unapproved passkey",
+            created_at=datetime.now(UTC) + timedelta(seconds=1),
+        )
+        app.state.directory.add_passkey(user.id, approved)
+        app.state.directory.add_passkey(user.id, unapproved)
+        with app.state.directory.transaction() as connection:
+            connection.exec_driver_sql(
+                "UPDATE user SET password_hash = NULL WHERE id = ?",
+                (user.id,),
+            )
+
+        refused = client.delete(
+            "/api/auth/passkeys/YXBwcm92ZWQtcGFzc2tleQ",
+        )
+
+        assert refused.status_code == 409
+        assert refused.json()["error"]["code"] == "last_sign_in"
+        assert app.state.directory.get_passkey(approved.id) is not None
+
+
 def test_add_challenge_is_bound_to_its_request_host(settings, tmp_path):
     host_settings = settings.model_copy(update={"hosts": ["passkeys.example.test"]})
     app = create_app(host_settings, web_dist=tmp_path / "dist")
@@ -1101,6 +1312,45 @@ def test_confirm_accepts_a_passkey_without_a_user_handle(settings, tmp_path):
     assert confirmed.status_code == 204
 
 
+def test_confirm_rechecks_the_account_limiter_after_credential_lookup(
+    settings,
+    tmp_path,
+    monkeypatch,
+):
+    from duckets.auth.limits import TooManyAttempts
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = _register(client)
+        options = client.post("/api/auth/confirm/options")
+        original_check = app.state.confirm_limiter.check
+        checks = 0
+
+        def refuse_after_lookup(*args, **kwargs):
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                raise TooManyAttempts(23)
+            return original_check(*args, **kwargs)
+
+        monkeypatch.setattr(app.state.confirm_limiter, "check", refuse_after_lookup)
+        refused = client.post(
+            "/api/auth/confirm",
+            json={
+                "challenge_id": options.json()["challenge_id"],
+                "passkey": authenticator.authenticate(
+                    options.json(),
+                    origin="https://localhost",
+                ),
+            },
+        )
+
+    assert refused.status_code == 429
+    assert refused.headers["Retry-After"] == "23"
+
+
 def test_confirm_refuses_another_users_passkey(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
@@ -1183,7 +1433,12 @@ def test_setup_decoder_error_is_a_safe_failure(settings, tmp_path):
     }
 
 
-def test_add_passkey_decoder_error_is_a_safe_failure(settings, tmp_path):
+def test_add_passkey_decoder_error_is_a_counted_safe_failure(
+    settings,
+    tmp_path,
+    monkeypatch,
+    caplog,
+):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         _setup(client, app.state.setup_code)
@@ -1191,18 +1446,29 @@ def test_add_passkey_decoder_error_is_a_safe_failure(settings, tmp_path):
         options = client.post("/api/auth/passkeys/options")
         authenticator = SoftwareAuthenticator()
         credential = authenticator.register(options.json(), origin="https://localhost")
+        charges = []
+        original_failed = app.state.sign_in_limiter.failed
 
-        refused = client.post(
-            "/api/auth/passkeys",
-            json={
-                "challenge_id": options.json()["challenge_id"],
-                "name": "Invalid client data",
-                "passkey": _invalid_client_data(credential),
-            },
-        )
+        def record_failed(*args, **kwargs):
+            charges.append(args)
+            return original_failed(*args, **kwargs)
+
+        monkeypatch.setattr(app.state.sign_in_limiter, "failed", record_failed)
+        with caplog.at_level(logging.WARNING):
+            refused = client.post(
+                "/api/auth/passkeys",
+                json={
+                    "challenge_id": options.json()["challenge_id"],
+                    "name": "Invalid client data",
+                    "passkey": _invalid_client_data(credential),
+                },
+            )
 
     assert refused.status_code == 401
     assert refused.json()["error"]["code"] == "passkey_failed"
+    assert len(charges) == 1
+    assert charges[0][0] == "passkey:127.0.0.1"
+    assert "Passkey rejected: UnicodeDecodeError" in caplog.messages
 
 
 def test_confirm_decoder_error_is_a_safe_failure(settings, tmp_path):

@@ -141,7 +141,6 @@ class SessionStore:
                   AND rp_id = ?
                   AND user_handle = ?
                   AND public_key = ?
-                  AND active = 1
                   AND ((sign_count = 0 AND ? = 0) OR sign_count < ?)
                 """,
                 (

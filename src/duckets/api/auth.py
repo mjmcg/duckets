@@ -14,12 +14,12 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
-from webauthn.helpers.exceptions import WebAuthnException
 
 from duckets.api.access import needs, requires_confirm, signed_in
 from duckets.api.deps import acquire_write_admission
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
+from duckets.api.security import allowed_hosts
 from duckets.auth.directory import (
     CredentialChanged,
     EmailTaken,
@@ -38,6 +38,7 @@ from duckets.auth.directory import (
 from duckets.auth.limits import TooManyAttempts, passkey_options_limiter
 from duckets.auth.passkeys import (
     CeremonyStoreFull,
+    PasskeyRejected,
     PasskeysNeedAName,
     SignCountRegression,
     account_user_handle,
@@ -180,7 +181,8 @@ async def setup(request: Request, body: _Setup) -> JSONResponse:
         if challenge is None or not _challenge_matches_request(request, challenge):
             return _passkey_failed()
         try:
-            passkey = verify_registration(
+            passkey = await run_in_threadpool(
+                verify_registration,
                 challenge,
                 body.passkey,
                 user_id=(
@@ -190,7 +192,8 @@ async def setup(request: Request, body: _Setup) -> JSONResponse:
                 ),
                 name="Setup passkey",
             )
-        except (WebAuthnException, ValueError):
+        except PasskeyRejected:
+            _charge_passkey_registration(request)
             return _passkey_failed()
 
     try:
@@ -421,7 +424,7 @@ async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse
         return _passkey_sign_in_failed()
     try:
         identifier = passkey_credential_id(body.passkey)
-    except (WebAuthnException, ValueError):
+    except PasskeyRejected:
         limiter.failed(key, address, datetime.now(UTC))
         return _passkey_sign_in_failed()
     passkey = await run_in_threadpool(
@@ -431,6 +434,14 @@ async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse
     if passkey is None:
         limiter.failed(key, address, datetime.now(UTC))
         return _passkey_sign_in_failed()
+    account = await run_in_threadpool(request.app.state.directory.get, passkey.user_id)
+    if account is None:
+        limiter.failed(key, address, datetime.now(UTC))
+        return _passkey_sign_in_failed()
+    try:
+        limiter.check(email_key(account.email), address, datetime.now(UTC))
+    except TooManyAttempts as error:
+        return _limited(error)
     try:
         new_sign_count = await run_in_threadpool(
             verify_authentication,
@@ -438,7 +449,7 @@ async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse
             body.passkey,
             passkey,
         )
-    except (WebAuthnException, SignCountRegression, ValueError):
+    except (PasskeyRejected, SignCountRegression):
         limiter.failed(key, address, datetime.now(UTC))
         return _passkey_sign_in_failed()
     try:
@@ -449,7 +460,7 @@ async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse
             kind="browser",
             device=_device(request),
         )
-    except (CredentialChanged, ValueError):
+    except CredentialChanged:
         limiter.failed(key, address, datetime.now(UTC))
         return _passkey_sign_in_failed()
     limiter.succeeded(key)
@@ -551,6 +562,7 @@ async def delete_password(request: Request) -> Response:
         await run_in_threadpool(
             request.app.state.directory.disable_password,
             user.id,
+            allowed_hosts(request.app.state.settings),
             except_session=record.id,
         )
     except LastSignIn:
@@ -636,16 +648,25 @@ async def confirm(request: Request, body: _Confirm) -> Response:
             return _passkey_failed()
         try:
             identifier = passkey_credential_id(body.passkey)
-        except (WebAuthnException, ValueError):
+        except PasskeyRejected:
             limiter.failed(key, address, datetime.now(UTC))
             return _passkey_failed()
         passkey = await run_in_threadpool(
             request.app.state.directory.get_passkey,
             identifier,
         )
-        if passkey is None or passkey.user_id != user.id:
+        account = (
+            await run_in_threadpool(request.app.state.directory.get, passkey.user_id)
+            if passkey is not None
+            else None
+        )
+        if passkey is None or account is None or account.id != user.id:
             limiter.failed(key, address, datetime.now(UTC))
             return _passkey_failed()
+        try:
+            limiter.check(email_key(account.email), address, datetime.now(UTC))
+        except TooManyAttempts as error:
+            return _limited(error)
         try:
             new_sign_count = await run_in_threadpool(
                 verify_authentication,
@@ -654,7 +675,7 @@ async def confirm(request: Request, body: _Confirm) -> Response:
                 passkey,
                 allow_missing_user_handle=True,
             )
-        except (WebAuthnException, SignCountRegression, ValueError):
+        except (PasskeyRejected, SignCountRegression):
             limiter.failed(key, address, datetime.now(UTC))
             return _passkey_failed()
         if not await run_in_threadpool(
@@ -743,13 +764,15 @@ async def add_passkey(request: Request, body: _NamedPasskeyInput) -> JSONRespons
     if challenge is None or not _challenge_matches_request(request, challenge):
         return _passkey_failed()
     try:
-        passkey = verify_registration(
+        passkey = await run_in_threadpool(
+            verify_registration,
             challenge,
             body.passkey,
             user_id=user.id,
             name=body.name,
         )
-    except (WebAuthnException, ValueError):
+    except PasskeyRejected:
+        _charge_passkey_registration(request)
         return _passkey_failed()
     try:
         await run_in_threadpool(request.app.state.sessions.add_passkey, record, passkey)
@@ -810,6 +833,7 @@ async def remove_passkey(request: Request, passkey_id: str) -> Response:
             request.app.state.directory.delete_passkey,
             user.id,
             identifier,
+            rp_ids=allowed_hosts(request.app.state.settings),
             except_session=record.id,
         )
     except LastSignIn:
@@ -1079,13 +1103,15 @@ async def finish_reset(request: Request, token: str, body: _ResetPassword) -> JS
             if challenge is None or not _challenge_matches_request(request, challenge):
                 return _passkey_failed()
             try:
-                passkey = verify_registration(
+                passkey = await run_in_threadpool(
+                    verify_registration,
                     challenge,
                     body.passkey,
                     user_id=grant.user_id,
                     name="Reset passkey",
                 )
-            except (WebAuthnException, ValueError):
+            except PasskeyRejected:
+                _charge_passkey_registration(request)
                 return _passkey_failed()
         session_token, user_id, _record = await run_in_threadpool(
             finish_password_reset,
@@ -1102,8 +1128,6 @@ async def finish_reset(request: Request, token: str, body: _ResetPassword) -> JS
         return error_response(404, "reset_invalid", "That reset link is no longer valid.")
     except WeakPassword as error:
         return error_response(422, error.code, _PASSWORD_MESSAGES[error.code])
-    except WebAuthnException:
-        return _passkey_failed()
     except PasskeyTaken:
         return error_response(409, "passkey_taken", "That passkey is already registered.")
     response = respond({"id": user_id})
@@ -1231,6 +1255,15 @@ def _limited(error: TooManyAttempts) -> JSONResponse:
 
 def _busy() -> JSONResponse:
     return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
+
+
+def _charge_passkey_registration(request: Request) -> None:
+    address = _address(request)
+    request.app.state.sign_in_limiter.failed(
+        f"passkey:{address}",
+        address,
+        datetime.now(UTC),
+    )
 
 
 def _address(request: Request) -> str:

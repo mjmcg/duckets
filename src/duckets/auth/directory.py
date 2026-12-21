@@ -174,7 +174,7 @@ class UserDirectory:
                     SELECT EXISTS (
                         SELECT 1
                         FROM passkey
-                        WHERE active = 1 AND rp_id IN ({placeholders})
+                        WHERE rp_id IN ({placeholders})
                     )
                     """,
                     tuple(sorted(rp_ids)),
@@ -374,7 +374,7 @@ class UserDirectory:
                     """
                     SELECT *
                     FROM passkey
-                    WHERE user_id = ? AND active = 1
+                    WHERE user_id = ?
                     ORDER BY created_at, id
                     """,
                     (user_id,),
@@ -388,7 +388,7 @@ class UserDirectory:
         with self._read() as connection:
             row = (
                 connection.exec_driver_sql(
-                    "SELECT * FROM passkey WHERE id = ? AND active = 1",
+                    "SELECT * FROM passkey WHERE id = ?",
                     (passkey_id,),
                 )
                 .mappings()
@@ -407,7 +407,7 @@ class UserDirectory:
                 """
                 UPDATE passkey
                 SET name = ?
-                WHERE id = ? AND user_id = ? AND active = 1
+                WHERE id = ? AND user_id = ?
                 """,
                 (name, passkey_id, user_id),
             )
@@ -418,32 +418,40 @@ class UserDirectory:
         user_id: str,
         passkey_id: bytes,
         *,
-        except_session: str | None = None,
+        rp_ids: frozenset[str],
+        except_session: str,
     ) -> bool:
         with self._transaction() as connection:
             row = connection.exec_driver_sql(
                 """
-                SELECT u.password_hash, (
-                    SELECT COUNT(*) FROM passkey WHERE user_id = ? AND active = 1
-                )
+                SELECT password_hash
                 FROM user AS u
-                WHERE u.id = ?
+                WHERE id = ?
                 """,
-                (user_id, user_id),
+                (user_id,),
             ).one_or_none()
             if row is None:
                 raise UnknownUser()
-            password_hash, passkey_count = row
+            password_hash = row[0]
             owned = connection.exec_driver_sql(
-                "SELECT 1 FROM passkey WHERE id = ? AND user_id = ? AND active = 1",
+                "SELECT 1 FROM passkey WHERE id = ? AND user_id = ?",
                 (passkey_id, user_id),
             ).scalar()
             if owned is None:
                 return False
-            if password_hash is None and passkey_count <= 1:
+            if (
+                password_hash is None
+                and _usable_passkey_count(
+                    connection,
+                    user_id,
+                    rp_ids,
+                    excluding=passkey_id,
+                )
+                == 0
+            ):
                 raise LastSignIn()
             result = connection.exec_driver_sql(
-                "DELETE FROM passkey WHERE id = ? AND user_id = ? AND active = 1",
+                "DELETE FROM passkey WHERE id = ? AND user_id = ?",
                 (passkey_id, user_id),
             )
             if result.rowcount == 1:
@@ -458,7 +466,6 @@ class UserDirectory:
                 UPDATE passkey
                 SET sign_count = ?, last_used_at = ?
                 WHERE id = ?
-                  AND active = 1
                   AND ((sign_count = 0 AND ? = 0) OR sign_count < ?)
                 """,
                 (
@@ -474,24 +481,22 @@ class UserDirectory:
     def disable_password(
         self,
         user_id: str,
+        rp_ids: frozenset[str],
         *,
-        except_session: str | None = None,
+        except_session: str,
     ) -> None:
         with self._transaction() as connection:
             row = connection.exec_driver_sql(
                 """
-                SELECT password_hash, (
-                    SELECT COUNT(*) FROM passkey WHERE user_id = ? AND active = 1
-                )
+                SELECT password_hash
                 FROM user
                 WHERE id = ?
                 """,
-                (user_id, user_id),
+                (user_id,),
             ).one_or_none()
             if row is None:
                 raise UnknownUser()
-            _password_hash, passkey_count = row
-            if passkey_count == 0:
+            if _usable_passkey_count(connection, user_id, rp_ids) == 0:
                 raise LastSignIn()
             changed_at = _timestamp()
             connection.exec_driver_sql(
@@ -689,9 +694,9 @@ class UserDirectory:
             INSERT INTO passkey
                 (
                     id, user_id, rp_id, user_handle, public_key, sign_count, prf,
-                    prf_salt, name, created_at, last_used_at, active
+                    prf_salt, name, created_at, last_used_at
                 )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 passkey.id,
@@ -709,7 +714,6 @@ class UserDirectory:
                     if passkey.last_used_at is not None
                     else None
                 ),
-                int(passkey.active),
             ),
         )
 
@@ -932,13 +936,39 @@ def _passkey(row) -> Passkey:
         name=row["name"],
         created_at=_utc_time(row["created_at"]),
         last_used_at=_utc_time(row["last_used_at"]) if row["last_used_at"] is not None else None,
-        active=bool(row["active"]),
     )
 
 
 def _utc_time(value: str) -> datetime:
     parsed = datetime.fromisoformat(value)
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _usable_passkey_count(
+    connection: Connection,
+    user_id: str,
+    rp_ids: frozenset[str],
+    *,
+    excluding: bytes | None = None,
+) -> int:
+    if not rp_ids:
+        return 0
+    placeholders = ", ".join("?" for _rp_id in rp_ids)
+    exclusions = ""
+    values: tuple[object, ...] = (user_id, *sorted(rp_ids))
+    if excluding is not None:
+        exclusions = " AND id != ?"
+        values = (*values, excluding)
+    return int(
+        connection.exec_driver_sql(
+            f"""
+            SELECT COUNT(*)
+            FROM passkey
+            WHERE user_id = ? AND rp_id IN ({placeholders}){exclusions}
+            """,
+            values,
+        ).scalar_one()
+    )
 
 
 def _revoke_other_sessions(

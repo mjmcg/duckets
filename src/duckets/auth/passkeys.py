@@ -7,6 +7,7 @@ import logging
 import secrets
 import threading
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -20,10 +21,7 @@ from webauthn.helpers import (
     parse_registration_credential_json,
 )
 from webauthn.helpers.cose import COSEAlgorithmIdentifier
-from webauthn.helpers.exceptions import (
-    InvalidAuthenticationResponse,
-    InvalidRegistrationResponse,
-)
+from webauthn.helpers.exceptions import WebAuthnException
 from webauthn.helpers.structs import (
     AuthenticatorSelectionCriteria,
     PublicKeyCredentialDescriptor,
@@ -49,6 +47,10 @@ class CeremonyStoreFull(Exception):
     pass
 
 
+class PasskeyRejected(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class Passkey:
     id: bytes
@@ -62,7 +64,6 @@ class Passkey:
     name: str
     created_at: datetime
     last_used_at: datetime | None = None
-    active: bool = True
 
 
 @dataclass(frozen=True)
@@ -287,7 +288,13 @@ def relying_party(request) -> tuple[str, str]:
         pass
     else:
         raise PasskeysNeedAName()
-    origin = f"{request.url.scheme.lower()}://{raw_host.lower()}"
+    scheme = request.url.scheme.lower()
+    origin_host = rp_id
+    if port is not None and not (
+        (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    ):
+        origin_host = f"{origin_host}:{port}"
+    origin = f"{scheme}://{origin_host}"
     return rp_id, origin
 
 
@@ -374,20 +381,24 @@ def verify_registration(
     *,
     user_id: str,
     name: str,
-    active: bool = True,
 ) -> Passkey:
     if challenge.user_handle is None:
-        raise InvalidRegistrationResponse("Registration challenge has no user handle")
-    parsed = parse_registration_credential_json(credential)
-    client_data = parse_client_data_json(parsed.response.client_data_json)
+        _reject_passkey("PasskeyRejected")
+    parsed = _passkey_library(parse_registration_credential_json, credential)
+    client_data = _passkey_library(parse_client_data_json, parsed.response.client_data_json)
     if client_data.cross_origin not in {None, False}:
-        raise InvalidRegistrationResponse("Cross-origin registration is not allowed")
-    verified = webauthn.verify_registration_response(
+        _reject_passkey("PasskeyRejected")
+    verified = _passkey_library(
+        webauthn.verify_registration_response,
         credential=credential,
         expected_challenge=challenge.challenge,
         expected_rp_id=challenge.rp_id,
         expected_origin=challenge.origin,
         require_user_verification=True,
+        supported_pub_key_algs=[
+            COSEAlgorithmIdentifier.ECDSA_SHA_256,
+            COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,
+        ],
     )
     extensions = credential.get("clientExtensionResults")
     prf = (
@@ -406,12 +417,11 @@ def verify_registration(
         prf_salt=secrets.token_bytes(32),
         name=name,
         created_at=now(),
-        active=active,
     )
 
 
 def credential_id(credential: dict[str, Any]) -> bytes:
-    return parse_authentication_credential_json(credential).raw_id
+    return _passkey_library(parse_authentication_credential_json, credential).raw_id
 
 
 def verify_authentication(
@@ -421,18 +431,19 @@ def verify_authentication(
     *,
     allow_missing_user_handle: bool = False,
 ) -> int:
-    parsed = parse_authentication_credential_json(credential)
+    parsed = _passkey_library(parse_authentication_credential_json, credential)
     if passkey.rp_id != challenge.rp_id:
-        raise InvalidAuthenticationResponse("Passkey belongs to another relying party")
+        _reject_passkey("PasskeyRejected")
     if parsed.response.user_handle is None:
         if not allow_missing_user_handle:
-            raise InvalidAuthenticationResponse("Passkey is missing a user handle")
+            _reject_passkey("PasskeyRejected")
     elif parsed.response.user_handle != passkey.user_handle:
-        raise InvalidAuthenticationResponse("Passkey belongs to another user")
-    client_data = parse_client_data_json(parsed.response.client_data_json)
+        _reject_passkey("PasskeyRejected")
+    client_data = _passkey_library(parse_client_data_json, parsed.response.client_data_json)
     if client_data.cross_origin not in {None, False}:
-        raise InvalidAuthenticationResponse("Cross-origin authentication is not allowed")
-    verified = webauthn.verify_authentication_response(
+        _reject_passkey("PasskeyRejected")
+    verified = _passkey_library(
+        webauthn.verify_authentication_response,
         credential=credential,
         expected_challenge=challenge.challenge,
         expected_rp_id=challenge.rp_id,
@@ -446,3 +457,16 @@ def verify_authentication(
         logger.warning("A passkey's sign count went backwards.")
         raise SignCountRegression()
     return new_count
+
+
+def _passkey_library(function: Callable[..., Any], *args, **kwargs) -> Any:
+    try:
+        return function(*args, **kwargs)
+    except (WebAuthnException, ValueError, UnicodeDecodeError) as error:
+        logger.warning("Passkey rejected: %s", type(error).__name__)
+        raise PasskeyRejected() from None
+
+
+def _reject_passkey(class_name: str) -> None:
+    logger.warning("Passkey rejected: %s", class_name)
+    raise PasskeyRejected()
