@@ -521,7 +521,7 @@ def test_per_address_body_limit_refuses_fifth_and_releases(monkeypatch):
                 middleware(
                     _http_scope(
                         path=f"/api/test/address/{index}",
-                        client=("203.0.113.9", 50000),
+                        client=("203.0.113.9", 50000 + index),
                     ),
                     held_receive(),
                     ignored_send,
@@ -541,7 +541,7 @@ def test_per_address_body_limit_refuses_fifth_and_releases(monkeypatch):
             await middleware(
                 _http_scope(
                     path="/api/test/address/fifth",
-                    client=("203.0.113.9", 50000),
+                    client=("203.0.113.9", 50004),
                 ),
                 refusing_receive,
                 busy_send,
@@ -579,7 +579,7 @@ def test_per_address_body_limit_refuses_fifth_and_releases(monkeypatch):
         await middleware(
             _http_scope(
                 path="/api/test/address/retry",
-                client=("203.0.113.9", 50000),
+                client=("203.0.113.9", 50005),
             ),
             retry_receive,
             retry_send,
