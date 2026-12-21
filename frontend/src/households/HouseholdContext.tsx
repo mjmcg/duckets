@@ -40,6 +40,10 @@ export function useHouseholdId(): string {
   return id;
 }
 
+export function useOptionalHouseholdId(): string | undefined {
+  return useParams().householdId;
+}
+
 export function useHouseholds() {
   return useQuery({
     queryKey: ["households"],

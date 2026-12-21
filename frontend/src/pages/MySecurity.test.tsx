@@ -1,0 +1,724 @@
+import { QueryClient } from "@tanstack/react-query";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { App } from "../App";
+import { pageNavigation } from "../api/client";
+
+type Call = {
+  path: string;
+  method: string;
+  body: Record<string, unknown> | undefined;
+};
+
+const user = {
+  id: "user-1",
+  email: "alex@example.test",
+  display_name: "Alex",
+  is_admin: true,
+  has_password: true,
+  totp_on: false,
+};
+
+function readCall(input: RequestInfo | URL, init?: RequestInit): Call {
+  return {
+    path: String(input),
+    method: init?.method ?? "GET",
+    body: init?.body
+      ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+      : undefined,
+  };
+}
+
+function installFetch(
+  handle?: (call: Call) => Response | Promise<Response> | undefined,
+) {
+  const calls: Call[] = [];
+  let sessions = [
+    {
+      id: "session-current",
+      kind: "browser",
+      device: "This Mac",
+      started_at: "2026-12-21T12:00:00+00:00",
+      last_used_at: "2026-12-21T17:00:00+00:00",
+      confirmed_at: null,
+      current: true,
+    },
+    {
+      id: "session-phone",
+      kind: "browser",
+      device: "Phone",
+      started_at: "2026-12-20T12:00:00+00:00",
+      last_used_at: "2026-12-21T10:00:00+00:00",
+      confirmed_at: null,
+      current: false,
+    },
+  ];
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = readCall(input, init);
+    calls.push(request);
+    const handled = handle?.(request);
+    if (handled !== undefined) return await handled;
+    if (request.path === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (request.path === "/api/auth/me") return Response.json(user);
+    if (request.path === "/api/auth/passkeys") {
+      return Response.json({
+        passkeys: [
+          {
+            id: "key-1",
+            name: "Desk key",
+            created_at: "2026-12-19T12:00:00+00:00",
+            last_used_at: "2026-12-21T12:00:00+00:00",
+          },
+        ],
+      });
+    }
+    if (request.path === "/api/auth/sessions") return Response.json({ sessions });
+    if (request.path === "/api/admin/users") {
+      return Response.json({
+        users: [
+          {
+            id: "user-1",
+            email: user.email,
+            display_name: user.display_name,
+            is_admin: true,
+            households: [],
+          },
+        ],
+      });
+    }
+    if (request.path === "/api/auth/confirm") {
+      return new Response(null, { status: 204 });
+    }
+    if (
+      request.path === "/api/auth/sessions/session-phone" &&
+      request.method === "DELETE"
+    ) {
+      sessions = sessions.filter(({ id }) => id !== "session-phone");
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`Unexpected fetch: ${request.method} ${request.path}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  return calls;
+}
+
+function mountSecurity() {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  window.history.replaceState({}, "", "/me/security");
+  const view = render(<App queryClient={queryClient} />);
+  return { queryClient, view };
+}
+
+function renderSecurity() {
+  return mountSecurity().queryClient;
+}
+
+beforeEach(() => localStorage.clear());
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  localStorage.clear();
+  sessionStorage.clear();
+});
+
+test("shows the password warning, passkeys, sessions and lone-Admin guidance", async () => {
+  installFetch();
+  renderSecurity();
+
+  expect(await screen.findByRole("heading", { name: "My security" })).not.toBeNull();
+  expect(screen.getByText("Add an authenticator code to protect password sign-in.")).not.toBeNull();
+  expect(await screen.findByText("Desk key")).not.toBeNull();
+  expect(await screen.findByText("This Mac")).not.toBeNull();
+  expect(screen.getByText("This device")).not.toBeNull();
+  expect(screen.getByText("Phone")).not.toBeNull();
+  expect(
+    await screen.findByText(
+      "You're the only Duckets Admin. If you lose your way in, no one can reset it.",
+    ),
+  ).not.toBeNull();
+  expect(screen.getByRole("link", { name: "Add a second Admin." })).not.toBeNull();
+});
+
+test("a non-Admin never loads the lone-Admin account list", async () => {
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/me") {
+      return Response.json({ ...user, is_admin: false });
+    }
+    return undefined;
+  });
+  renderSecurity();
+
+  await screen.findByText("Desk key");
+  expect(calls.filter(({ path }) => path === "/api/admin/users")).toHaveLength(0);
+  expect(screen.queryByText("You're the only Duckets Admin.")).toBeNull();
+});
+
+test("signs out another session and refreshes the list once", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch();
+  renderSecurity();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Sign out Phone" }),
+  );
+
+  await waitFor(() => expect(screen.queryByText("Phone")).toBeNull());
+  expect(
+    calls.filter(
+      ({ path, method }) =>
+        path === "/api/auth/sessions/session-phone" && method === "DELETE",
+    ),
+  ).toHaveLength(1);
+  expect(calls.filter(({ path }) => path === "/api/auth/sessions")).toHaveLength(2);
+});
+
+test("changes the password only after the existing confirmation step", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/password" && request.method === "POST") {
+      return new Response(null, { status: 204 });
+    }
+    return undefined;
+  });
+  renderSecurity();
+
+  await browserUser.type(
+    await screen.findByLabelText("New password"),
+    "a-made-up-new-password",
+  );
+  await browserUser.type(
+    screen.getByLabelText("Current password for this change"),
+    "a-made-up-current-password",
+  );
+  await browserUser.click(screen.getByRole("button", { name: "Change password" }));
+
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  expect(
+    calls.filter(
+      ({ path, method }) => path === "/api/auth/password" && method === "POST",
+    ),
+  ).toHaveLength(0);
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+  await waitFor(() =>
+    expect(
+      calls.filter(
+        ({ path, method }) => path === "/api/auth/password" && method === "POST",
+      ),
+    ).toHaveLength(1),
+  );
+  expect(
+    calls.find(
+      ({ path, method }) => path === "/api/auth/password" && method === "POST",
+    )?.body,
+  ).toEqual({
+    current: "a-made-up-current-password",
+    new: "a-made-up-new-password",
+  });
+});
+
+test("a last passkey refusal is fixed and is not repeated", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/passkeys/key-1" && request.method === "DELETE") {
+      return Response.json(
+        { error: { code: "last_sign_in", message: "ignored server detail" } },
+        { status: 409 },
+      );
+    }
+    return undefined;
+  });
+  renderSecurity();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Remove Desk key" }),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Keep a password or a usable passkey so you can sign in.",
+  );
+  expect(screen.getByText("Desk key")).not.toBeNull();
+  expect(
+    calls.filter(
+      ({ path, method }) =>
+        path === "/api/auth/passkeys/key-1" && method === "DELETE",
+    ),
+  ).toHaveLength(1);
+});
+
+test("keeps an enrollment secret across a same-account recheck and clears it on close", async () => {
+  const browserUser = userEvent.setup();
+  const secret = "TOTP-SYNTHETIC-SECRET";
+  installFetch((request) => {
+    if (request.path === "/api/auth/totp/start" && request.method === "POST") {
+      return Response.json({
+        secret,
+        otpauth_uri: `otpauth://totp/Duckets:${user.email}?secret=${secret}`,
+      });
+    }
+    return undefined;
+  });
+  const queryClient = renderSecurity();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Turn on authenticator code" }),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+  expect(await screen.findByText(secret)).not.toBeNull();
+  expect(screen.getByRole("link", { name: "Open authenticator app" })).not.toBeNull();
+  const cache = JSON.stringify(
+    queryClient.getQueryCache().getAll().map(({ queryKey, state }) => ({
+      queryKey,
+      data: state.data,
+    })),
+  );
+  expect(cache).not.toContain(secret);
+  expect(JSON.stringify(localStorage)).not.toContain(secret);
+  expect(JSON.stringify(sessionStorage)).not.toContain(secret);
+
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: ["auth", "snapshot"] });
+  });
+  expect(screen.getByText(secret)).not.toBeNull();
+
+  await browserUser.click(screen.getByRole("button", { name: "Close enrollment" }));
+  expect(screen.queryByText(secret)).toBeNull();
+});
+
+test("an account change unmounts an enrollment secret", async () => {
+  const browserUser = userEvent.setup();
+  const secret = "ACCOUNT-CHANGE-SECRET";
+  let accountId = "user-1";
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  installFetch((request) => {
+    if (request.path === "/api/auth/me") {
+      return Response.json({ ...user, id: accountId });
+    }
+    if (request.path === "/api/auth/totp/start" && request.method === "POST") {
+      return Response.json({
+        secret,
+        otpauth_uri: `otpauth://totp/Duckets:${user.email}?secret=${secret}`,
+      });
+    }
+    return undefined;
+  });
+  const queryClient = renderSecurity();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Turn on authenticator code" }),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+  expect(await screen.findByText(secret)).not.toBeNull();
+
+  accountId = "user-2";
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: ["auth", "snapshot"] });
+  });
+
+  await waitFor(() => expect(screen.queryByText(secret)).toBeNull());
+  expect(reload).toHaveBeenCalled();
+});
+
+test("adds a named passkey through direct state without caching the credential", async () => {
+  const browserUser = userEvent.setup();
+  const credential = {
+    id: "created-passkey",
+    rawId: Uint8Array.from([1, 2]).buffer,
+    type: "public-key",
+    response: {
+      clientDataJSON: Uint8Array.from([3, 4]).buffer,
+      attestationObject: Uint8Array.from([5, 6]).buffer,
+    },
+    getClientExtensionResults: () => ({}),
+  };
+  vi.stubGlobal("PublicKeyCredential", class {});
+  vi.stubGlobal("navigator", {
+    credentials: {
+      create: vi.fn(async () => credential as unknown as Credential),
+    },
+  });
+  const calls = installFetch((request) => {
+    if (
+      request.path === "/api/auth/passkeys/options" &&
+      request.method === "POST"
+    ) {
+      return Response.json({
+        challenge_id: "add-challenge",
+        challenge: "AQID",
+        rp: { id: "duckets.test", name: "Duckets" },
+        user: { id: "BAUG", name: user.email, displayName: user.display_name },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+      });
+    }
+    if (request.path === "/api/auth/passkeys" && request.method === "POST") {
+      return Response.json({ id: "created-key", name: "Laptop key" }, { status: 201 });
+    }
+    return undefined;
+  });
+  const queryClient = renderSecurity();
+
+  await browserUser.click(await screen.findByRole("button", { name: "Add passkey" }));
+  await browserUser.type(screen.getByLabelText("Passkey name"), "Laptop key");
+  await browserUser.click(screen.getByRole("button", { name: "Save passkey" }));
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+  await waitFor(() =>
+    expect(
+      calls.find(
+        ({ path, method }) => path === "/api/auth/passkeys" && method === "POST",
+      )?.body,
+    ).toMatchObject({
+      name: "Laptop key",
+      challenge_id: "add-challenge",
+      passkey: { id: "created-passkey" },
+    }),
+  );
+  const cache = JSON.stringify(
+    queryClient.getQueryCache().getAll().map(({ queryKey, state }) => ({
+      queryKey,
+      data: state.data,
+    })),
+  );
+  expect(cache).not.toContain("created-passkey");
+  expect(JSON.stringify(localStorage)).not.toContain("created-passkey");
+  expect(JSON.stringify(sessionStorage)).not.toContain("created-passkey");
+});
+
+test("renames a passkey without retrying the write", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) => {
+    if (
+      request.path === "/api/auth/passkeys/key-1" &&
+      request.method === "PATCH"
+    ) {
+      return new Response(null, { status: 204 });
+    }
+    return undefined;
+  });
+  renderSecurity();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Rename Desk key" }),
+  );
+  await browserUser.clear(screen.getByLabelText("New name for Desk key"));
+  await browserUser.type(screen.getByLabelText("New name for Desk key"), "Phone key");
+  await browserUser.click(screen.getByRole("button", { name: "Save name" }));
+
+  await waitFor(() =>
+    expect(
+      calls.filter(
+        ({ path, method }) =>
+          path === "/api/auth/passkeys/key-1" && method === "PATCH",
+      ),
+    ).toHaveLength(1),
+  );
+  expect(
+    calls.find(
+      ({ path, method }) =>
+        path === "/api/auth/passkeys/key-1" && method === "PATCH",
+    )?.body,
+  ).toEqual({ name: "Phone key" });
+});
+
+test("keeps password security available when passkey registration is refused", async () => {
+  const browserUser = userEvent.setup();
+  vi.stubGlobal("PublicKeyCredential", class {});
+  vi.stubGlobal("navigator", { credentials: { create: vi.fn() } });
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/passkeys/options") {
+      return Response.json(
+        { error: { code: "passkeys_need_a_name", message: "ignored server detail" } },
+        { status: 409 },
+      );
+    }
+    return undefined;
+  });
+  renderSecurity();
+
+  await browserUser.click(await screen.findByRole("button", { name: "Add passkey" }));
+  await browserUser.type(screen.getByLabelText("Passkey name"), "Laptop key");
+  await browserUser.click(screen.getByRole("button", { name: "Save passkey" }));
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Passkeys need a supported name and port. You can still use a password.",
+  );
+  expect(screen.getByLabelText("New password")).not.toBeNull();
+  expect(
+    calls.filter(({ path }) => path === "/api/auth/passkeys/options"),
+  ).toHaveLength(1);
+  expect(
+    calls.filter(
+      ({ path, method }) => path === "/api/auth/passkeys" && method === "POST",
+    ),
+  ).toHaveLength(0);
+});
+
+test("keeps password_needed local while starting authenticator enrollment", async () => {
+  const browserUser = userEvent.setup();
+  installFetch((request) => {
+    if (request.path === "/api/auth/totp/start") {
+      return Response.json(
+        { error: { code: "password_needed", message: "ignored server detail" } },
+        { status: 409 },
+      );
+    }
+    return undefined;
+  });
+  renderSecurity();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Turn on authenticator code" }),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Add a password before turning on authenticator codes.",
+  );
+  expect(screen.queryByLabelText("Authenticator code")).toBeNull();
+});
+
+test("keeps code_failed local and never retries authenticator verification", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/totp/start") {
+      return Response.json({
+        secret: "VERIFY-SYNTHETIC-SECRET",
+        otpauth_uri: "otpauth://totp/Duckets:alex@example.test?secret=VERIFY",
+      });
+    }
+    if (request.path === "/api/auth/totp/finish") {
+      return Response.json(
+        { error: { code: "code_failed", message: "ignored server detail" } },
+        { status: 401 },
+      );
+    }
+    return undefined;
+  });
+  renderSecurity();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Turn on authenticator code" }),
+  );
+  let dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+  await browserUser.type(
+    await screen.findByLabelText("Authenticator code"),
+    "123456",
+  );
+  await browserUser.click(screen.getByRole("button", { name: "Verify code" }));
+  dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "That authenticator code isn't correct.",
+  );
+  expect(
+    calls.filter(({ path }) => path === "/api/auth/totp/finish"),
+  ).toHaveLength(1);
+  expect(screen.getByText("VERIFY-SYNTHETIC-SECRET")).not.toBeNull();
+});
+
+test("removing a password explains that authenticator codes turn off", async () => {
+  const browserUser = userEvent.setup();
+  let passwordRemoved = false;
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/me" && passwordRemoved) {
+      return Response.json({ ...user, has_password: false, totp_on: false });
+    }
+    if (request.path === "/api/auth/me") {
+      return Response.json({ ...user, totp_on: true });
+    }
+    if (request.path === "/api/auth/password" && request.method === "DELETE") {
+      passwordRemoved = true;
+      return new Response(null, { status: 204 });
+    }
+    return undefined;
+  });
+  renderSecurity();
+
+  expect(
+    await screen.findByText(
+      "Removing your password also turns off authenticator codes.",
+    ),
+  ).not.toBeNull();
+  await browserUser.click(screen.getByRole("button", { name: "Remove password" }));
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+  await waitFor(() =>
+    expect(
+      calls.filter(
+        ({ path, method }) =>
+          path === "/api/auth/password" && method === "DELETE",
+      ),
+    ).toHaveLength(1),
+  );
+  expect(await screen.findByText("No password is set for your account.")).not.toBeNull();
+});
+
+test("turns authenticator codes off with one confirmed write", async () => {
+  const browserUser = userEvent.setup();
+  let totpOn = true;
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/me") {
+      return Response.json({ ...user, totp_on: totpOn });
+    }
+    if (request.path === "/api/auth/totp" && request.method === "DELETE") {
+      totpOn = false;
+      return new Response(null, { status: 204 });
+    }
+    return undefined;
+  });
+  renderSecurity();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Turn off authenticator code" }),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+  expect(
+    await screen.findByRole("button", { name: "Turn on authenticator code" }),
+  ).not.toBeNull();
+  expect(
+    calls.filter(
+      ({ path, method }) => path === "/api/auth/totp" && method === "DELETE",
+    ),
+  ).toHaveLength(1);
+});
+
+test("a late passkey response after unmount does not refetch or repeat a write", async () => {
+  const browserUser = userEvent.setup();
+  vi.stubGlobal("PublicKeyCredential", class {});
+  vi.stubGlobal("navigator", {
+    credentials: {
+      create: vi.fn(async () =>
+        ({
+          id: "late-passkey",
+          rawId: Uint8Array.from([1]).buffer,
+          type: "public-key",
+          response: {
+            clientDataJSON: Uint8Array.from([2]).buffer,
+            attestationObject: Uint8Array.from([3]).buffer,
+          },
+          getClientExtensionResults: () => ({}),
+        }) as unknown as Credential),
+    },
+  });
+  let resolveWrite!: (response: Response) => void;
+  const write = new Promise<Response>((resolve) => {
+    resolveWrite = resolve;
+  });
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/passkeys/options") {
+      return Response.json({
+        challenge_id: "late-challenge",
+        challenge: "AQID",
+        rp: { id: "duckets.test", name: "Duckets" },
+        user: { id: "BAUG", name: user.email, displayName: user.display_name },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+      });
+    }
+    if (request.path === "/api/auth/passkeys" && request.method === "POST") {
+      return write;
+    }
+    return undefined;
+  });
+  const { view } = mountSecurity();
+
+  await browserUser.click(await screen.findByRole("button", { name: "Add passkey" }));
+  await browserUser.type(screen.getByLabelText("Passkey name"), "Late key");
+  await browserUser.click(screen.getByRole("button", { name: "Save passkey" }));
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+  await waitFor(() =>
+    expect(
+      calls.filter(
+        ({ path, method }) => path === "/api/auth/passkeys" && method === "POST",
+      ),
+    ).toHaveLength(1),
+  );
+  const listReads = calls.filter(
+    ({ path, method }) => path === "/api/auth/passkeys" && method === "GET",
+  ).length;
+
+  view.unmount();
+  await act(async () => {
+    resolveWrite(Response.json({ id: "late-key", name: "Late key" }, { status: 201 }));
+    await Promise.resolve();
+  });
+
+  expect(
+    calls.filter(
+      ({ path, method }) => path === "/api/auth/passkeys" && method === "GET",
+    ).length,
+  ).toBe(listReads);
+  expect(
+    calls.filter(
+      ({ path, method }) => path === "/api/auth/passkeys" && method === "POST",
+    ),
+  ).toHaveLength(1);
+});

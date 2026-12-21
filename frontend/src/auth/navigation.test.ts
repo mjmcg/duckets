@@ -35,3 +35,10 @@ test.each([
 ])("keeps a safe next path %s", (value, expected) => {
   expect(safeNext(value, "https://duckets.test")).toBe(expected);
 });
+
+test.each(["/%61pi/auth/me", "/%41PI/auth/me"])(
+  "next refuses an encoded /api path %s",
+  (value) => {
+    expect(safeNext(value, "https://duckets.test")).toBeNull();
+  },
+);

@@ -145,6 +145,66 @@ test("routes a signed-out person to sign in instead of loading households", asyn
   expect(fetch).not.toHaveBeenCalledWith("/api/households", undefined);
 });
 
+test.each([
+  ["/me/security", "My security"],
+  ["/admin/users", "Duckets Admin"],
+  ["/h/known/settings/people", "People & roles"],
+])("routes %s through the signed-in shell", async (path, heading) => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const request = String(input);
+    if (request === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (request === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "alex@example.test",
+        display_name: "Alex",
+        is_admin: true,
+        has_password: true,
+        totp_on: false,
+      });
+    }
+    if (request === "/api/households") {
+      return Response.json({ households: [{ id: "known", name: "Known" }] });
+    }
+    if (request === "/api/auth/passkeys") return Response.json({ passkeys: [] });
+    if (request === "/api/auth/sessions") return Response.json({ sessions: [] });
+    if (request === "/api/admin/users") {
+      return Response.json({
+        users: [
+          {
+            id: "user-1",
+            email: "alex@example.test",
+            display_name: "Alex",
+            is_admin: true,
+            households: ["known"],
+          },
+        ],
+      });
+    }
+    if (request === "/api/households/known/access/users") {
+      return Response.json({
+        users: [
+          {
+            id: "user-1",
+            display_name: "Alex",
+            role: "admin",
+            viewer_until: null,
+          },
+        ],
+      });
+    }
+    throw new Error(`Unexpected fetch: ${request}`);
+  }));
+  window.history.replaceState({}, "", path);
+
+  render(<App />);
+
+  expect(await screen.findByRole("heading", { name: heading })).not.toBeNull();
+  expect(screen.getByRole("navigation")).not.toBeNull();
+});
+
 test.each([401, 403, 423])(
   "does not retry household queries that return %s",
   async (status) => {
@@ -238,6 +298,30 @@ test("a reset route stays public and is not rewritten to a signed-in destination
 
   expect(await screen.findByRole("heading", { name: "Reset sign-in" })).not.toBeNull();
   expect(window.location.pathname).toBe("/reset/reset-secret");
+});
+
+test("an invalid reset uses fixed local text without changing the route", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: false });
+    }
+    if (input === "/api/auth/reset/expired") {
+      return Response.json(
+        { error: { code: "reset_invalid", message: "private reset detail" } },
+        { status: 404 },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  window.history.replaceState({}, "", "/reset/expired");
+
+  render(<App />);
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "That reset link is no longer valid.",
+  );
+  expect(screen.queryByText("private reset detail")).toBeNull();
+  expect(window.location.pathname).toBe("/reset/expired");
 });
 
 test.each(["/INVITE/invite-secret", "/RESET/reset-secret", "/%69nvite/invite-secret"])(
