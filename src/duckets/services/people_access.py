@@ -74,6 +74,22 @@ def _admit_households(
     return admitted
 
 
+def _admit_stable_households(
+    registry: HouseholdRegistry,
+    admit: Callable[[OpenHousehold], WriteAdmission],
+) -> list[tuple[OpenHousehold, WriteAdmission]]:
+    while True:
+        household_ids = registry.ids()
+        households = [registry.open(household_id) for household_id in household_ids]
+        if any(not registry.is_unlocked(household.id) for household in households):
+            raise HouseholdsLocked()
+        admitted = _admit_households(households, admit)
+        if registry.ids() == household_ids:
+            return admitted
+        for _household, admission in admitted:
+            admission.release()
+
+
 @contextmanager
 def _admitted_writing(
     household: OpenHousehold,
@@ -366,19 +382,8 @@ def accept_admin_invite(
         user_id = ""
         create_user = True
 
-    households = [registry.open(household_id) for household_id in registry.ids()]
-    if any(not registry.is_unlocked(household.id) for household in households):
-        raise HouseholdsLocked()
-    admissions = _admit_households(households, admit)
-    by_household = {household.id: admission for household, admission in admissions}
+    admitted = _admit_stable_households(registry, admit)
     created = False
-
-    def admitted_household(household: OpenHousehold) -> WriteAdmission:
-        admission = by_household.get(household.id)
-        if admission is None:
-            admission = _AdmissionLease(admit(household))
-            by_household[household.id] = admission
-        return admission
 
     try:
         if create_user:
@@ -422,14 +427,14 @@ def accept_admin_invite(
             approver=approver.id,
             user_id=user_id,
             finish=finish_promotion,
-            admit=admitted_household,
+            admitted=admitted,
         )
     except BaseException:
         if created:
             directory.delete_user(user_id)
         raise
     finally:
-        for admission in by_household.values():
+        for _household, admission in admitted:
             admission.release()
     return user_id, created
 
@@ -536,11 +541,16 @@ def _grant_admin_trust(
     user_id: str,
     finish: Callable[[Connection], None],
     admit: Callable[[OpenHousehold], WriteAdmission] = _no_write_admission,
+    admitted: list[tuple[OpenHousehold, WriteAdmission]] | None = None,
 ) -> None:
-    households = [registry.open(household_id) for household_id in registry.ids()]
-    if any(not registry.is_unlocked(household.id) for household in households):
-        raise HouseholdsLocked()
-    admissions = _admit_households(households, admit)
+    if admitted is None:
+        households = [registry.open(household_id) for household_id in registry.ids()]
+        if any(not registry.is_unlocked(household.id) for household in households):
+            raise HouseholdsLocked()
+        admissions = _admit_households(households, admit)
+    else:
+        admissions = admitted
+        households = [household for household, _admission in admissions]
     try:
         with ExitStack() as stack:
             for household, admission in admissions:
@@ -787,7 +797,10 @@ def delete_account(
     if user.is_admin and directory.admin_count() <= 1:
         raise LastAdmin()
     try:
-        scope_households = [registry.open(household_id) for household_id in scope_ids]
+        scope = set(scope_ids)
+        scope_households = [
+            registry.open(household_id) for household_id in registry.ids() if household_id in scope
+        ]
         for household in scope_households:
             with household.factory() as session:
                 if _removes_last_live_admin(session, directory, user_id):

@@ -991,7 +991,7 @@ def test_admin_invite_rejects_an_account_update_that_matches_no_user(
         )
 
 
-def test_admin_invite_admits_a_household_added_during_acceptance(
+def test_admin_invite_admits_a_stable_household_scope_before_creation(
     api_app,
     api_client,
     admin_user_id,
@@ -1027,7 +1027,7 @@ def test_admin_invite_admits_a_household_added_during_acceptance(
     )
 
     assert created
-    assert calls == 2
+    assert calls == 4
     for current_id in (household_id, later_id):
         household = api_app.state.households.open(current_id)
         with household.factory() as session:
@@ -1038,6 +1038,64 @@ def test_admin_invite_admits_a_household_added_during_acceptance(
                 ).first()
                 is not None
             )
+
+
+def test_admin_invite_refuses_added_busy_household_before_creating_user(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    invited = api_client.post(
+        "/api/admin/invites",
+        json={"email": "busy-racing-household@example.test", "admin": True},
+    )
+    token = invited.json()["link"].removeprefix("/invite/")
+    later_id = api_app.state.households.create(
+        "Busy racing admin household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    original_ids = api_app.state.households.ids
+    original_create_user = api_app.state.directory.create_user
+    ids_calls = 0
+    create_calls = []
+
+    def racing_ids():
+        nonlocal ids_calls
+        ids_calls += 1
+        return [household_id] if ids_calls == 1 else original_ids()
+
+    class Admission:
+        def release(self):
+            pass
+
+    def admit(household):
+        if household.id == later_id:
+            raise HouseholdBusy()
+        return Admission()
+
+    def record_create(*args, **kwargs):
+        create_calls.append((args, kwargs))
+        return original_create_user(*args, **kwargs)
+
+    monkeypatch.setattr(api_app.state.households, "ids", racing_ids)
+    monkeypatch.setattr(api_app.state.directory, "create_user", record_create)
+
+    with pytest.raises(HouseholdBusy):
+        accept_admin_invite(
+            api_app.state.households,
+            api_app.state.directory,
+            token,
+            signed_user_id=None,
+            display_name="Busy Racing Household",
+            password_hash="synthetic-password-hash",
+            admit=admit,
+        )
+
+    assert create_calls == []
+    assert api_app.state.directory.find("busy-racing-household@example.test") is None
 
 
 def test_admin_account_delete_removes_every_link_and_session(

@@ -31,6 +31,7 @@ def _raised_directly_in_duckets(error: BaseException) -> bool:
     module = traceback.tb_frame.f_globals.get("__name__", "")
     if not isinstance(module, str) or not module.startswith("duckets."):
         return False
+    # CPython's RAISE_VARARGS distinguishes a direct raise from a failing library call.
     instruction = next(
         (
             instruction

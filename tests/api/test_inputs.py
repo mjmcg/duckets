@@ -53,7 +53,7 @@ def test_decimal_text_requires_plain_ascii_number(value):
         TypeAdapter(DecimalText).validate_python(value)
 
 
-@pytest.mark.parametrize("value", [" abc ", " ", "", "\u00a01"])
+@pytest.mark.parametrize("value", [" abc ", " ", "", "\u00a01", "1 ", "1\u00a0"])
 def test_padded_or_empty_decimal_is_invalid_number_without_parsing(value, monkeypatch):
     def unexpected_parse(*_args):
         pytest.fail("Padded or empty number reached Decimal")

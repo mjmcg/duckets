@@ -1,9 +1,10 @@
 import logging
 
+import pytest
 from fastapi.testclient import TestClient
 
 from duckets.api.access import DirectoryUnavailable, needs
-from duckets.app import create_app
+from duckets.app import _UvicornErrorFilter, create_app
 from duckets.models.access import Need
 
 
@@ -33,7 +34,11 @@ def test_uvicorn_exception_log_names_class_without_details(settings, tmp_path, c
     assert "Traceback" not in caplog.text
 
 
-def test_uvicorn_traceback_message_names_class_without_details(settings, tmp_path, caplog):
+@pytest.mark.parametrize(
+    "last_line",
+    ["RuntimeError: secret 1234", "secret_value_Error: private detail"],
+)
+def test_uvicorn_traceback_message_uses_generic_message(settings, tmp_path, caplog, last_line):
     app = create_app(settings, web_dist=tmp_path / "dist")
     logger = logging.getLogger("uvicorn.error")
     try:
@@ -41,15 +46,15 @@ def test_uvicorn_traceback_message_names_class_without_details(settings, tmp_pat
             logger.error(
                 "Traceback (most recent call last):\n"
                 '  File "server.py", line 1, in run\n'
-                "RuntimeError: secret 1234"
+                f"{last_line}"
             )
     finally:
         _close_app(app)
 
     (record,) = [record for record in caplog.records if record.name == "uvicorn.error"]
-    assert record.getMessage() == "Unexpected error: RuntimeError"
+    assert record.getMessage() == "Unexpected error"
     assert record.args == ()
-    assert "secret 1234" not in caplog.text
+    assert last_line not in caplog.text
     assert "Traceback" not in caplog.text
 
 
@@ -80,6 +85,37 @@ def test_uvicorn_ordinary_log_passes_through(settings, tmp_path, caplog):
     assert record.getMessage() == "Listening on localhost"
     assert record.msg == "Listening on %s"
     assert record.args == ("localhost",)
+
+
+@pytest.mark.parametrize("exc_info", [False, True])
+def test_uvicorn_non_exception_exc_info_passes_through(settings, tmp_path, caplog, exc_info):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    logger = logging.getLogger("uvicorn.error")
+    try:
+        with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+            logger.info("Listening on %s", "localhost", exc_info=exc_info)
+    finally:
+        _close_app(app)
+
+    (record,) = [record for record in caplog.records if record.name == "uvicorn.error"]
+    assert record.getMessage() == "Listening on localhost"
+    assert record.msg == "Listening on %s"
+    assert record.args == ("localhost",)
+    assert not record.exc_info
+
+
+def test_uvicorn_filter_does_not_raise_for_malformed_message_arguments():
+    record = logging.LogRecord(
+        "uvicorn.error",
+        logging.ERROR,
+        "server.py",
+        1,
+        "plain %s %s",
+        (1,),
+        None,
+    )
+
+    assert _UvicornErrorFilter().filter(record) is True
 
 
 def test_create_app_attaches_one_uvicorn_error_filter(settings, tmp_path):

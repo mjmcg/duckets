@@ -2,6 +2,7 @@ import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Annotated
 
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from duckets.api import deps
 from duckets.api.limits import MAX_UPLOAD_BYTES, SNAPSHOT_PATH, BodyLimitMiddleware
+from duckets.services import people_access as people_access_service
 
 BODY_LIMIT = 1_048_576
 DbSession = Annotated[Session, Depends(deps.get_session)]
@@ -403,6 +405,14 @@ def test_invite_acceptance_is_busy_before_creating_a_user(
         json={"email": email, "role": "member"},
     )
     token = created.json()["link"].removeprefix("/invite/")
+    original_create_user = api_app.state.directory.create_user
+    create_calls = []
+
+    def record_create(*args, **kwargs):
+        create_calls.append((args, kwargs))
+        return original_create_user(*args, **kwargs)
+
+    monkeypatch.setattr(api_app.state.directory, "create_user", record_create)
     monkeypatch.setattr("duckets.api.auth.hash_password", lambda _password: "synthetic-hash")
     household = api_app.state.households.open(household_id)
     lock = _RecordingLock()
@@ -441,6 +451,7 @@ def test_invite_acceptance_is_busy_before_creating_a_user(
     assert immediate
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "household_busy"
+    assert create_calls == []
     assert api_app.state.directory.find(email) is None
 
 
@@ -472,6 +483,14 @@ def test_account_delete_is_atomic_before_a_full_second_household(
         )
         session.commit()
 
+    original_target_ids = people_access_service._target_household_ids
+
+    def ordered_target_ids(registry, connection, user_id, target_is_admin):
+        if user_id == target.user_id:
+            return [household_id, second_id]
+        return original_target_ids(registry, connection, user_id, target_is_admin)
+
+    monkeypatch.setattr(people_access_service, "_target_household_ids", ordered_target_ids)
     lock = _RecordingLock()
     monkeypatch.setattr(second, "write_lock", lock)
     monkeypatch.setattr(deps, "WRITE_WAIT_SECONDS", 10, raising=False)
@@ -518,6 +537,114 @@ def test_account_delete_is_atomic_before_a_full_second_household(
                 ).scalar_one()
                 == "member"
             )
+
+
+def test_account_delete_and_promotion_take_household_writers_in_one_order(
+    api_app,
+    admin_user_id,
+    client_as,
+    household_id,
+    monkeypatch,
+):
+    deletion_target = client_as("member")
+    promotion_target = api_app.state.directory.create_user(
+        "ordered-promotion@example.test",
+        "Ordered Promotion",
+    )
+    second_id = api_app.state.households.create(
+        "Second ordered writer household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    registry_order = sorted([household_id, second_id], reverse=True)
+    target_order = list(reversed(registry_order))
+    api_app.state.directory.add_household(deletion_target.user_id, second_id)
+    second = api_app.state.households.open(second_id)
+    with second.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": deletion_target.user_id},
+        )
+        session.commit()
+
+    original_target_ids = people_access_service._target_household_ids
+
+    def target_ids(registry, connection, target, target_is_admin):
+        if target == deletion_target.user_id:
+            return target_order
+        return original_target_ids(registry, connection, target, target_is_admin)
+
+    monkeypatch.setattr(api_app.state.households, "ids", lambda: registry_order.copy())
+    monkeypatch.setattr(people_access_service, "_target_household_ids", target_ids)
+
+    first_ids = []
+    first_ids_lock = threading.Lock()
+    first_ids_ready = threading.Barrier(2)
+    opposite_locks_ready = threading.Barrier(2)
+    local = threading.local()
+    patched_writers = []
+
+    for current_id in registry_order:
+        household = api_app.state.households.open(current_id)
+        original_writing = household.writing
+        patched_writers.append((household, original_writing))
+
+        def controlled_writing(
+            original=original_writing,
+            current_id=current_id,
+            *,
+            timeout=None,
+        ):
+            @contextmanager
+            def writing():
+                first = not getattr(local, "entered", False)
+                different_orders = False
+                if first:
+                    local.entered = True
+                    with first_ids_lock:
+                        first_ids.append(current_id)
+                    first_ids_ready.wait(3)
+                    different_orders = first_ids[0] != first_ids[1]
+                with original(timeout=1):
+                    if first and different_orders:
+                        opposite_locks_ready.wait(3)
+                    yield
+
+            return writing()
+
+        monkeypatch.setattr(household, "writing", controlled_writing)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            deletion = executor.submit(
+                people_access_service.delete_account,
+                api_app.state.households,
+                api_app.state.directory,
+                approver=admin_user_id,
+                user_id=deletion_target.user_id,
+            )
+            promotion = executor.submit(
+                people_access_service.set_admin,
+                api_app.state.households,
+                api_app.state.directory,
+                approver=admin_user_id,
+                user_id=promotion_target,
+                value=True,
+            )
+            deletion.result(timeout=4)
+            promotion.result(timeout=4)
+    finally:
+        for household, original_writing in patched_writers:
+            monkeypatch.setattr(household, "writing", original_writing)
+
+    assert first_ids == [registry_order[0], registry_order[0]]
+    assert api_app.state.directory.get(deletion_target.user_id) is None
+    assert api_app.state.directory.get(promotion_target).is_admin
 
 
 def test_running_price_refresh_releases_waiting_slot(
@@ -671,20 +798,36 @@ def test_price_refresh_timeout_releases_its_admission_for_eight_more(
     monkeypatch,
 ):
     household = api_app.state.households.open(household_id)
-    monkeypatch.setattr(deps, "WRITE_WAIT_SECONDS", 0.01, raising=False)
+    monkeypatch.setattr(deps, "WRITE_WAIT_SECONDS", 0.05, raising=False)
     monkeypatch.setattr(api_app.state.settings, "prices_enabled", True)
+    all_eight_started = threading.Event()
+    started = 0
+    started_lock = threading.Lock()
 
     def refresh(current, _settings, *, wait):
+        nonlocal started
+        with started_lock:
+            started += 1
+            if started == 8:
+                all_eight_started.set()
         with current.writing(timeout=wait):
             return SimpleNamespace(fetched=1, failed=[], skipped_disabled=False)
 
     monkeypatch.setattr("duckets.api.imports.refresh_prices_now", refresh)
-    with household.writing():
-        timed_out = api_client.post(f"{hh}/prices/refresh")
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        with household.writing():
+            timed_out = api_client.post(f"{hh}/prices/refresh")
+            with started_lock:
+                started = 0
+                all_eight_started.clear()
+            following = [executor.submit(api_client.post, f"{hh}/prices/refresh") for _ in range(8)]
+            assert all_eight_started.wait(3)
+
+        assert [future.result(timeout=3).status_code for future in following] == [200] * 8
 
     assert timed_out.status_code == 503
     assert timed_out.json()["error"]["code"] == "household_busy"
-    assert [api_client.post(f"{hh}/prices/refresh").status_code for _ in range(8)] == [200] * 8
+    assert api_client.post(f"{hh}/prices/refresh").status_code == 200
 
 
 def test_exception_handler_keeps_fixed_500_body(api_app, api_client):
