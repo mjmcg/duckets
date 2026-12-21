@@ -451,9 +451,8 @@ def test_committed_code_session_survives_ticket_settlement_fault(
         settle = getattr(ceremonies, settle_name)
 
         def remove_then_fail(ticket_id):
-            result = settle(ticket_id)
+            settle(ticket_id)
             raise RuntimeError("synthetic settlement failure")
-            return result
 
         monkeypatch.setattr(ceremonies, settle_name, remove_then_fail)
         with caplog.at_level(logging.ERROR):
@@ -465,6 +464,7 @@ def test_committed_code_session_survives_ticket_settlement_fault(
         assert finished.status_code == 200
         assert finished.cookies.get("duckets_session") is not None
         assert client.get("/api/auth/me").status_code == 200
+        clock[0] += timedelta(seconds=30)
         assert (
             client.post(
                 "/api/auth/sign-in/code",
