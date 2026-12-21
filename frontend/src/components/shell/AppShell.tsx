@@ -1,4 +1,6 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { Outlet } from "react-router";
+import { SignOutButton } from "../../auth/SignOutButton";
 import { HouseholdSwitcher } from "../../households/HouseholdSwitcher";
 import { Nav } from "./Nav";
 import { PanelProvider, usePanelSections } from "./PanelContext";
@@ -9,10 +11,23 @@ function PagePanel() {
 }
 
 export function AppShell() {
+  const queryClient = useQueryClient();
+  const user = queryClient.getQueryData<{ email: string; display_name: string }>([
+    "auth",
+    "me",
+  ]);
+
   return (
     <PanelProvider>
       <div className="min-h-dvh lg:grid lg:grid-cols-[auto_minmax(0,1fr)_auto]">
         <div className="border-b border-border bg-surface lg:w-56 lg:border-r lg:border-b-0">
+          <header className="border-b border-border px-4 py-3">
+            <p className="font-medium">{user?.display_name ?? "Duckets"}</p>
+            {user?.email ? (
+              <p className="mt-1 break-all text-xs text-muted">{user.email}</p>
+            ) : null}
+            <SignOutButton />
+          </header>
           <HouseholdSwitcher />
           <Nav />
         </div>

@@ -1,11 +1,27 @@
+import { QueryClient } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App";
 
 type Household = { id: string; name: string };
 
 function stubHouseholds(households: Household[]) {
-  const fetch = vi.fn(async () => Response.json({ households }));
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "alex@example.test",
+        display_name: "Alex",
+        is_admin: true,
+      });
+    }
+    if (input === "/api/households") return Response.json({ households });
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  });
   vi.stubGlobal("fetch", fetch);
   return fetch;
 }
@@ -15,6 +31,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -75,3 +92,243 @@ test("an unknown path goes to / and chooses a household", async () => {
   expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
   expect(window.location.pathname).toBe("/h/first");
 });
+
+test("waits for auth state before mounting household routes", async () => {
+  let resolveState!: (response: Response) => void;
+  const state = new Promise<Response>((resolve) => {
+    resolveState = resolve;
+  });
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") return state;
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "alex@example.test",
+        display_name: "Alex",
+        is_admin: true,
+      });
+    }
+    if (input === "/api/households") {
+      return Response.json({ households: [{ id: "first", name: "First" }] });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  window.history.replaceState({}, "", "/h/first");
+
+  render(<App />);
+
+  expect(fetch).toHaveBeenCalledWith("/api/auth/state", undefined);
+  expect(fetch).not.toHaveBeenCalledWith("/api/households", undefined);
+  resolveState(Response.json({ setup_needed: false, signed_in: true }));
+  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+});
+
+test("routes a signed-out person to sign in instead of loading households", async () => {
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: false });
+    }
+    if (input === "/api/households") {
+      throw new Error("The household list must not mount while signed out");
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  window.history.replaceState({}, "", "/h/private");
+
+  render(<App />);
+
+  expect(await screen.findByRole("heading", { name: "Sign in" })).not.toBeNull();
+  expect(window.location.pathname).toBe("/sign-in");
+  expect(new URLSearchParams(window.location.search).get("next")).toBe("/h/private");
+  expect(fetch).not.toHaveBeenCalledWith("/api/households", undefined);
+});
+
+test.each([401, 403, 423])(
+  "does not retry household queries that return %s",
+  async (status) => {
+    let householdCalls = 0;
+    const fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (input === "/api/auth/state") {
+        return Response.json({ setup_needed: false, signed_in: true });
+      }
+      if (input === "/api/auth/me") {
+        return Response.json({
+          id: "user-1",
+          email: "alex@example.test",
+          display_name: "Alex",
+          is_admin: true,
+        });
+      }
+      if (input === "/api/households") {
+        householdCalls += 1;
+        return Response.json(
+          { error: { code: "query_failure", message: "server text" } },
+          { status },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${String(input)}`);
+    });
+    vi.stubGlobal("fetch", fetch);
+    window.history.replaceState({}, "", "/");
+
+    render(<App />);
+
+    expect(await screen.findByText("Duckets can't read the household list.")).not.toBeNull();
+    expect(householdCalls).toBe(1);
+  },
+);
+
+test("a failed auth-state check can retry before any household route mounts", async () => {
+  const user = userEvent.setup();
+  let stateCalls = 0;
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      stateCalls += 1;
+      return stateCalls === 1
+        ? Response.json(
+            { error: { code: "request_timeout", message: "server text" } },
+            { status: 408 },
+          )
+        : Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "alex@example.test",
+        display_name: "Alex",
+        is_admin: true,
+      });
+    }
+    if (input === "/api/households") {
+      return Response.json({ households: [{ id: "known", name: "Known" }] });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  window.history.replaceState({}, "", "/h/known");
+
+  render(<App />);
+
+  expect(await screen.findByRole("heading", { name: "Can't check sign-in" })).not.toBeNull();
+  expect(fetch).not.toHaveBeenCalledWith("/api/households", undefined);
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+});
+
+test("a reset route stays public and is not rewritten to a signed-in destination", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "alex@example.test",
+        display_name: "Alex",
+        is_admin: true,
+      });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  window.history.replaceState({}, "", "/reset/reset-secret");
+
+  render(<App />);
+
+  expect(await screen.findByRole("heading", { name: "Reset sign-in" })).not.toBeNull();
+  expect(window.location.pathname).toBe("/reset/reset-secret");
+});
+
+test.each(["/INVITE/invite-secret", "/RESET/reset-secret", "/%69nvite/invite-secret"])(
+  "a case- or percent-variant public route %s is not rewritten",
+  async (path) => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (input === "/api/auth/state") {
+        return Response.json({ setup_needed: false, signed_in: false });
+      }
+      if (String(input).toLowerCase().includes("/api/auth/invite/")) {
+        return Response.json({
+          household_name: "Known household",
+          email: "invited@example.test",
+          role: "member",
+        });
+      }
+      throw new Error(`Unexpected fetch: ${String(input)}`);
+    }));
+    window.history.replaceState({}, "", path);
+
+    render(<App />);
+
+    if (path.toLowerCase().includes("reset")) {
+      expect(await screen.findByRole("heading", { name: "Reset sign-in" })).not.toBeNull();
+    } else {
+      expect(await screen.findByRole("heading", { name: "Join Known household" })).not.toBeNull();
+    }
+    expect(window.location.pathname).toBe(path);
+    expect(window.location.search).toBe("");
+  },
+);
+
+test("an undecodable invite path never enters next", async () => {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: false });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  window.history.replaceState({}, "", "/invite/%");
+  const replaceState = vi.spyOn(window.history, "replaceState");
+
+  render(<App />);
+
+  expect(replaceState).toHaveBeenCalledWith({}, "", "/");
+  expect(await screen.findByRole("heading", { name: "Sign in" })).not.toBeNull();
+  expect(window.location.pathname).toBe("/sign-in");
+  expect(new URLSearchParams(window.location.search).get("next")).toBe("/");
+});
+
+test.each([
+  ["/invite/invite-history-secret", "invite-history-secret", "Join Known household"],
+  ["/reset/reset-history-secret", "reset-history-secret", "Reset sign-in"],
+  ["/invite/%ZZbad-invite-history-secret", "bad-invite-history-secret", "Sign in"],
+])(
+  "real history routing creates no app return entry for %s",
+  async (path, secret, heading) => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (input === "/api/auth/state") {
+        return Response.json({ setup_needed: false, signed_in: false });
+      }
+      if (String(input).startsWith("/api/auth/invite/")) {
+        return Response.json({
+          household_name: "Known household",
+          email: "invited@example.test",
+          role: "member",
+        });
+      }
+      throw new Error(`Unexpected fetch: ${String(input)}`);
+    }));
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    window.history.replaceState({}, "", path);
+    const length = window.history.length;
+
+    render(<App queryClient={queryClient} />);
+
+    expect(await screen.findByRole("heading", { name: heading })).not.toBeNull();
+    expect(window.history.length).toBe(length);
+    expect(JSON.stringify(
+      queryClient.getQueryCache().getAll().map(({ queryKey }) => queryKey),
+    )).not.toContain(secret);
+    expect(JSON.stringify(window.history.state)).not.toContain(secret);
+    expect(JSON.stringify(localStorage)).not.toContain(secret);
+    expect(JSON.stringify(sessionStorage)).not.toContain(secret);
+    expect([log, warn, error].flatMap((spy) => spy.mock.calls).flat().join(" ")).not.toContain(
+      secret,
+    );
+  },
+);

@@ -1,4 +1,7 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Navigate } from "react-router";
+import { api } from "../api/client";
+import { SignOutButton } from "../auth/SignOutButton";
 import { householdPath, useHouseholds } from "../households/HouseholdContext";
 
 function storedHouseholdId(): string | null {
@@ -11,6 +14,13 @@ function storedHouseholdId(): string | null {
 
 export function ChooseHousehold() {
   const query = useHouseholds();
+  const queryClient = useQueryClient();
+  const cachedUser = queryClient.getQueryData<{ is_admin: boolean }>(["auth", "me"]);
+  const me = useQuery({
+    queryKey: ["auth", "me"],
+    queryFn: () => api.get<{ is_admin: boolean }>("/api/auth/me"),
+    initialData: cachedUser,
+  });
 
   if (query.isPending) return <p>Loading…</p>;
 
@@ -27,6 +37,25 @@ export function ChooseHousehold() {
 
   const households = query.data?.households ?? [];
   if (households.length === 0) {
+    if (me.isPending) return <p>Loading…</p>;
+    if (me.isError) {
+      return (
+        <div>
+          <p>Duckets can't check who can create a household.</p>
+          <button type="button" onClick={() => void me.refetch()}>
+            Try again
+          </button>
+        </div>
+      );
+    }
+    if (!me.data.is_admin) {
+      return (
+        <div>
+          <p>You're not in a household yet. Ask a Duckets Admin to invite you.</p>
+          <SignOutButton />
+        </div>
+      );
+    }
     return <Navigate to="/households/new" replace />;
   }
 

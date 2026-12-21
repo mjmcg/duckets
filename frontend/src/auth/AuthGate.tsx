@@ -1,0 +1,270 @@
+import {
+  type QueryClient,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import {
+  useCallback,
+  createContext,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+} from "react";
+import { useLocation, Navigate } from "react-router";
+import {
+  api,
+  authChangeStorageKey,
+  discardPendingConfirmation,
+  isPageLeaving,
+  pageNavigation,
+  publishAuthChange,
+  subscribeToPageLeaving,
+} from "../api/client";
+import { ConfirmationProvider } from "./ConfirmDialog";
+import { isPublicAuthPath, signInPath } from "./navigation";
+
+export type AuthState = {
+  setup_needed: boolean;
+  signed_in: boolean;
+};
+
+export type AuthUser = {
+  id: string;
+  email: string;
+  display_name: string;
+  is_admin: boolean;
+  has_password: boolean;
+  totp_on: boolean;
+};
+
+type AuthContextValue = {
+  state: AuthState;
+  user: AuthUser | undefined;
+  refresh: () => Promise<void>;
+};
+
+type Props = {
+  children: ReactNode;
+};
+
+type AuthSnapshot = {
+  state: AuthState;
+  user: AuthUser | undefined;
+};
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+const authReadSequences = new WeakMap<QueryClient, number>();
+
+function removeProtectedQueries(queryClient: QueryClient): void {
+  queryClient.removeQueries({
+    predicate: (query) => query.queryKey[0] !== "auth",
+  });
+}
+
+export async function refreshAuth(
+  queryClient: QueryClient,
+): Promise<AuthSnapshot | null> {
+  const sequence = (authReadSequences.get(queryClient) ?? 0) + 1;
+  authReadSequences.set(queryClient, sequence);
+  const previousUser = queryClient.getQueryData<AuthUser>(["auth", "me"]);
+  const state = await api.get<AuthState>("/api/auth/state");
+  let user: AuthUser | undefined;
+  if (state.signed_in) user = await api.get<AuthUser>("/api/auth/me");
+  if (authReadSequences.get(queryClient) !== sequence) return null;
+  if (previousUser && previousUser.id !== user?.id) {
+    discardPendingConfirmation();
+    removeProtectedQueries(queryClient);
+  }
+  queryClient.setQueryData(["auth", "state"], state);
+  if (user) queryClient.setQueryData(["auth", "me"], user);
+  else queryClient.removeQueries({ queryKey: ["auth", "me"], exact: true });
+  return { state, user };
+}
+
+export function useAuth(): AuthContextValue {
+  const auth = useContext(AuthContext);
+  if (!auth) throw new Error("useAuth requires AuthGate");
+  return auth;
+}
+
+export function AuthGate({ children }: Props) {
+  const location = useLocation();
+  const queryClient = useQueryClient();
+  const currentLocation = useRef(location);
+  currentLocation.current = location;
+  const activeUserId = useRef<string | null>(null);
+  const pageLeaving = useSyncExternalStore(
+    subscribeToPageLeaving,
+    isPageLeaving,
+    isPageLeaving,
+  );
+  const auth = useQuery<AuthSnapshot | null>({
+    queryKey: ["auth", "snapshot"],
+    queryFn: async () =>
+      await refreshAuth(queryClient) ??
+      queryClient.getQueryData<AuthSnapshot>(["auth", "snapshot"]) ??
+      null,
+    retry: false,
+  });
+  const snapshot = auth.data ?? null;
+  const nextUserId = snapshot?.user?.id ?? null;
+  const identityChanged =
+    snapshot !== null &&
+    activeUserId.current !== null &&
+    activeUserId.current !== nextUserId;
+  const refresh = useCallback(
+    async () => {
+      const result = await auth.refetch();
+      if (result.error) throw result.error;
+    },
+    [auth.refetch],
+  );
+  const value = useMemo<AuthContextValue | null>(
+    () =>
+      snapshot
+        ? {
+            state: snapshot.state,
+            user: snapshot.user,
+            refresh,
+          }
+        : null,
+    [refresh, snapshot],
+  );
+
+  useLayoutEffect(() => {
+    if (!snapshot) return;
+    if (activeUserId.current === null) {
+      activeUserId.current = nextUserId;
+      return;
+    }
+    if (!identityChanged) return;
+
+    discardPendingConfirmation();
+    removeProtectedQueries(queryClient);
+    publishAuthChange();
+    const currentPath =
+      `${currentLocation.current.pathname}` +
+      `${currentLocation.current.search}` +
+      `${currentLocation.current.hash}`;
+    pageNavigation.load(
+      nextUserId || isPublicAuthPath(currentLocation.current.pathname)
+        ? currentPath
+        : signInPath(currentPath, window.location.origin),
+    );
+  }, [
+    identityChanged,
+    nextUserId,
+    queryClient,
+    snapshot,
+  ]);
+
+  useEffect(() => {
+    const onSignedOut = () => {
+      discardPendingConfirmation();
+      removeProtectedQueries(queryClient);
+      queryClient.removeQueries({ queryKey: ["auth", "me"], exact: true });
+      const signedOut: AuthSnapshot = {
+        state: {
+          setup_needed: false,
+          signed_in: false,
+        },
+        user: undefined,
+      };
+      activeUserId.current = null;
+      queryClient.setQueryData(["auth", "snapshot"], signedOut);
+      queryClient.setQueryData<AuthState>(["auth", "state"], {
+        setup_needed: false,
+        signed_in: false,
+      });
+    };
+    const onAuthChange = (event: StorageEvent) => {
+      if (
+        event.key !== authChangeStorageKey ||
+        event.newValue === null ||
+        (event.storageArea !== null && event.storageArea !== window.localStorage)
+      ) {
+        return;
+      }
+      discardPendingConfirmation();
+      removeProtectedQueries(queryClient);
+      pageNavigation.load();
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      pageNavigation.leave();
+      discardPendingConfirmation();
+      removeProtectedQueries(queryClient);
+      pageNavigation.reload();
+    };
+    window.addEventListener("duckets:signed-out", onSignedOut);
+    window.addEventListener("storage", onAuthChange);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      window.removeEventListener("duckets:signed-out", onSignedOut);
+      window.removeEventListener("storage", onAuthChange);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, [queryClient]);
+
+  const publicPath = isPublicAuthPath(location.pathname);
+
+  if (pageLeaving) return null;
+
+  if (auth.isPending && !identityChanged) {
+    return <p>Checking sign-in…</p>;
+  }
+
+  if (auth.isError && (!snapshot || !publicPath)) {
+    return (
+      <div>
+        <h1>Can't check sign-in</h1>
+        <p>Duckets couldn't check sign-in. Try again.</p>
+        <button type="button" onClick={() => void refresh().catch(() => undefined)}>
+          Try again
+        </button>
+      </div>
+    );
+  }
+
+  if (!snapshot || identityChanged) return <p>Checking sign-in…</p>;
+
+  if (snapshot.state.signed_in && !snapshot.user) {
+    return (
+      <div>
+        <h1>Can't read your account</h1>
+        <p>Duckets couldn't read your account. Try again.</p>
+        <button type="button" onClick={() => void refresh().catch(() => undefined)}>
+          Try again
+        </button>
+      </div>
+    );
+  }
+  if (!value) return null;
+
+  const content = value.user ? (
+    <ConfirmationProvider key={value.user.id} user={value.user}>
+      {children}
+    </ConfirmationProvider>
+  ) : (
+    children
+  );
+
+  if (publicPath) {
+    return <AuthContext.Provider value={value}>{content}</AuthContext.Provider>;
+  }
+
+  if (snapshot.state.setup_needed) {
+    return <Navigate to="/setup" replace />;
+  }
+
+  if (!snapshot.state.signed_in) {
+    const currentPath = `${location.pathname}${location.search}${location.hash}`;
+    return <Navigate to={signInPath(currentPath, window.location.origin)} replace />;
+  }
+
+  return <AuthContext.Provider value={value}>{content}</AuthContext.Provider>;
+}

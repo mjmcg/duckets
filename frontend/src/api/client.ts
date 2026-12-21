@@ -1,14 +1,105 @@
+import { isPublicAuthPath, signInPath } from "../auth/navigation";
+
 type MutationMethod = "POST" | "PUT" | "PATCH" | "DELETE";
+
+export const authChangeStorageKey = "duckets.authChange";
 
 export class ApiError extends Error {
   constructor(
     public readonly status: number,
     public readonly code: string,
     message: string,
+    public readonly retryAfter: number | null = null,
+    public readonly ticket: string | null = null,
   ) {
     super(message);
     this.name = "ApiError";
   }
+}
+
+export type ConfirmationRequest = {
+  handled: boolean;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+};
+
+type PendingRequest = { cancelled: boolean };
+
+const pendingRequests = new Set<PendingRequest>();
+const pageLeavingListeners = new Set<() => void>();
+let leaving = false;
+
+function beginLeaving(): void {
+  if (leaving) return;
+  leaving = true;
+  for (const request of pendingRequests) request.cancelled = true;
+  discardPendingConfirmation();
+  for (const listener of [...pageLeavingListeners]) listener();
+}
+
+export function isPageLeaving(): boolean {
+  return leaving;
+}
+
+export function subscribeToPageLeaving(listener: () => void): () => void {
+  pageLeavingListeners.add(listener);
+  return () => {
+    pageLeavingListeners.delete(listener);
+  };
+}
+
+export const pageNavigation = {
+  leave(): void {
+    beginLeaving();
+  },
+
+  assign(path: string): void {
+    window.location.assign(path);
+  },
+
+  reload(): void {
+    beginLeaving();
+    window.location.reload();
+  },
+
+  load(path?: string): void {
+    if (leaving) return;
+    let destination: { path: string; sameDocument: boolean } | undefined;
+    if (path !== undefined) {
+      const url = new URL(path, window.location.href);
+      if (url.origin !== window.location.origin) {
+        throw new Error("Page navigation must stay on the current origin");
+      }
+      const current = `${window.location.pathname}${window.location.search}`;
+      const checkedPath = `${url.pathname}${url.search}`;
+      destination = {
+        path: checkedPath,
+        sameDocument: checkedPath === current,
+      };
+    }
+
+    beginLeaving();
+    if (destination === undefined || destination.sameDocument) {
+      pageNavigation.reload();
+    } else {
+      pageNavigation.assign(destination.path);
+    }
+  },
+};
+
+let pendingConfirmation:
+  | { promise: Promise<void>; reject: (error: unknown) => void }
+  | undefined;
+let authChangeSequence = 0;
+
+function retryAfter(response: Response): number | null {
+  const raw = response.headers.get("Retry-After");
+  if (raw === null) return null;
+  if (/^\d+$/.test(raw)) return Number(raw);
+
+  const date = Date.parse(raw);
+  if (Number.isNaN(date)) return null;
+  return Math.max(0, Math.ceil((date - Date.now()) / 1000));
 }
 
 async function responseError(response: Response): Promise<ApiError> {
@@ -26,17 +117,149 @@ async function responseError(response: Response): Promise<ApiError> {
       "code" in detail && typeof detail.code === "string" &&
       "message" in detail && typeof detail.message === "string"
     ) {
-      return new ApiError(response.status, detail.code, detail.message);
+      const ticket =
+        detail.code === "code_needed" &&
+        "ticket" in payload &&
+        typeof payload.ticket === "string"
+          ? payload.ticket
+          : null;
+      return new ApiError(
+        response.status,
+        detail.code,
+        detail.message,
+        retryAfter(response),
+        ticket,
+      );
     }
   }
 
-  return new ApiError(response.status, `http_${response.status}`, `HTTP ${response.status}`);
+  return new ApiError(
+    response.status,
+    `http_${response.status}`,
+    `HTTP ${response.status}`,
+    retryAfter(response),
+  );
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, init);
-  if (!response.ok) throw await responseError(response);
-  return response.json();
+export function discardPendingConfirmation(): void {
+  const pending = pendingConfirmation;
+  pendingConfirmation = undefined;
+  pending?.reject(new Error("Confirmation discarded"));
+}
+
+export function publishAuthChange(): void {
+  if (typeof window === "undefined") return;
+  authChangeSequence += 1;
+  try {
+    window.localStorage.setItem(
+      authChangeStorageKey,
+      `${Date.now()}:${authChangeSequence}`,
+    );
+  } catch (error) {
+    console.warn("Duckets could not notify other tabs of the sign-in change", error);
+  }
+}
+
+function requireOpenPage(): void {
+  if (leaving) throw new Error("Page is leaving");
+}
+
+function requireActiveRequest(request: PendingRequest): void {
+  if (request.cancelled) throw new Error("Page load started");
+}
+
+export function requestConfirmation(): Promise<void> {
+  if (leaving) return Promise.reject(new Error("Page is leaving"));
+  if (pendingConfirmation) return pendingConfirmation.promise;
+
+  let settleResolve!: () => void;
+  let settleReject!: (error: unknown) => void;
+  const base = new Promise<void>((resolve, reject) => {
+    settleResolve = resolve;
+    settleReject = reject;
+  });
+  let promise!: Promise<void>;
+  promise = base.finally(() => {
+    if (pendingConfirmation?.promise === promise) pendingConfirmation = undefined;
+  });
+  pendingConfirmation = { promise, reject: settleReject };
+
+  const detail: ConfirmationRequest = {
+    handled: false,
+    resolve: settleResolve,
+    reject: settleReject,
+  };
+  window.dispatchEvent(new CustomEvent("duckets:confirm-required", { detail }));
+  if (!detail.handled) {
+    settleReject(new Error("No confirmation dialog is available"));
+  }
+  return promise;
+}
+
+function redirectAfterSignedOut(): void {
+  publishAuthChange();
+  if (typeof window === "undefined") return;
+
+  window.dispatchEvent(new CustomEvent("duckets:signed-out"));
+  const currentPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  pageNavigation.load(
+    isPublicAuthPath(window.location.pathname)
+      ? currentPath
+      : signInPath(currentPath, window.location.origin),
+  );
+}
+
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  allowConfirmation = true,
+): Promise<T> {
+  requireOpenPage();
+  const pending: PendingRequest = { cancelled: false };
+  pendingRequests.add(pending);
+  try {
+    const response = await fetch(path, init);
+    requireActiveRequest(pending);
+    if (!response.ok) {
+      const error = await responseError(response);
+      requireActiveRequest(pending);
+      if (error.status === 401 && error.code === "signed_out") {
+        redirectAfterSignedOut();
+        throw error;
+      }
+      if (
+        allowConfirmation &&
+        error.status === 403 &&
+        error.code === "confirm_required"
+      ) {
+        try {
+          await requestConfirmation();
+        } catch (confirmationError) {
+          if (confirmationError instanceof ApiError) throw confirmationError;
+          throw error;
+        }
+        requireActiveRequest(pending);
+        return request<T>(path, init, false);
+      }
+      throw error;
+    }
+    const text = await response.text();
+    requireActiveRequest(pending);
+    if (text.trim() === "") return undefined as T;
+    return JSON.parse(text) as T;
+  } finally {
+    pendingRequests.delete(pending);
+  }
+}
+
+export function resetPageNavigationForTests(): void {
+  if (import.meta.env.MODE !== "test") {
+    throw new Error("Page navigation can only reset in tests");
+  }
+  leaving = false;
+  pendingRequests.clear();
+  discardPendingConfirmation();
+  for (const listener of [...pageLeavingListeners]) listener();
 }
 
 function checkHouseholdId(id: string): void {
