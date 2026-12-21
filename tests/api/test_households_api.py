@@ -927,3 +927,48 @@ def test_snapshot_route_keeps_gate_until_body_is_read(
 
     assert response.status_code == 200
     assert seen == [True]
+
+
+def test_create_household_directory_reread_failure_answers_503_without_writing(
+    api_app,
+    api_client,
+    household_id,
+    monkeypatch,
+):
+    directory = api_app.state.directory
+    original_get = directory.get
+    original_create = api_app.state.households.create
+    reads = 0
+    create_calls = 0
+    households_before = set(api_app.state.households.ids())
+
+    def fail_post_wait_read(user_id):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            raise SQLAlchemyError("synthetic post-wait directory failure")
+        return original_get(user_id)
+
+    def observe_create(*args, **kwargs):
+        nonlocal create_calls
+        create_calls += 1
+        return original_create(*args, **kwargs)
+
+    monkeypatch.setattr(directory, "get", fail_post_wait_read)
+    monkeypatch.setattr(api_app.state.households, "create", observe_create)
+
+    response = api_client.post(
+        "/api/households",
+        json={"name": "Directory reread failure"},
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": {
+            "code": "busy_try_again",
+            "message": "Duckets is busy. Try again.",
+        }
+    }
+    assert reads == 2
+    assert create_calls == 0
+    assert set(api_app.state.households.ids()) == households_before

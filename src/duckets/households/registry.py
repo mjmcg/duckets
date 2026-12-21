@@ -87,6 +87,7 @@ class HouseholdRegistry:
         self.settings = settings
         self._households = HouseholdList(settings)
         self._lock = threading.Lock()
+        self._admin_changes_lock = threading.Lock()
         self._state_changed = threading.Condition(self._lock)
         self._closing = False
         self._closed = False
@@ -113,6 +114,18 @@ class HouseholdRegistry:
                     raise _clean_os_error(error) from None
                 raise
             self._owner = owner
+
+    @contextmanager
+    def changing_admins(self, timeout: float) -> Iterator[None]:
+        if self._read_only:
+            raise ReadOnlyRegistry()
+        lock = self._admin_changes_lock
+        if not lock.acquire(timeout=timeout):
+            raise HouseholdBusy("Household is busy.")
+        try:
+            yield
+        finally:
+            lock.release()
 
     def create(
         self,

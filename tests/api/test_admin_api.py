@@ -3314,3 +3314,751 @@ def test_admin_cannot_reset_their_own_sign_in(api_client, admin_user_id):
             ),
         }
     }
+
+
+def test_create_household_waits_for_admin_deletion(
+    api_app,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    from duckets.api import households as households_api
+
+    target_id = api_app.state.directory.create_user(
+        "creation-race-target@example.test",
+        "Creation Race Target",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    household = api_app.state.households.open(household_id)
+    first_write = threading.Event()
+    release_deletion = threading.Event()
+    lock_attempted = threading.Event()
+    snapshot_called = threading.Event()
+    creation_progress = threading.Event()
+
+    def pause_after_first_write(
+        _connection,
+        _cursor,
+        statement,
+        _parameters,
+        _context,
+        _executemany,
+    ):
+        if " ".join(statement.casefold().split()).startswith("delete from membership"):
+            first_write.set()
+            assert release_deletion.wait(5)
+
+    original_snapshot = households_api.admin_ids_for_new_household
+
+    def observe_snapshot(*args, **kwargs):
+        snapshot_called.set()
+        creation_progress.set()
+        return original_snapshot(*args, **kwargs)
+
+    event.listen(household.engine, "after_cursor_execute", pause_after_first_write)
+    deleter = _signed_client(api_app, admin_user_id)
+    creator = _signed_client(api_app, admin_user_id)
+    deletion_result = None
+    creation_result = None
+    observed_before_release = None
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            deletion = pool.submit(
+                deleter.delete,
+                f"/api/admin/users/{target_id}",
+            )
+            assert first_write.wait(5)
+
+            underlying_lock = getattr(
+                api_app.state.households,
+                "_admin_changes_lock",
+                threading.Lock(),
+            )
+
+            class ObservedLock:
+                def acquire(self, *args, **kwargs):
+                    if underlying_lock.locked():
+                        lock_attempted.set()
+                        creation_progress.set()
+                    return underlying_lock.acquire(*args, **kwargs)
+
+                def release(self):
+                    underlying_lock.release()
+
+            monkeypatch.setattr(
+                api_app.state.households,
+                "_admin_changes_lock",
+                ObservedLock(),
+                raising=False,
+            )
+            monkeypatch.setattr(
+                households_api,
+                "admin_ids_for_new_household",
+                observe_snapshot,
+            )
+            creation = pool.submit(
+                creator.post,
+                "/api/households",
+                json={"name": "Creation after deletion"},
+            )
+            assert creation_progress.wait(5)
+            observed_before_release = (
+                lock_attempted.is_set(),
+                snapshot_called.is_set(),
+                creation.done(),
+            )
+            release_deletion.set()
+            deletion_result = deletion.result(timeout=5)
+            creation_result = creation.result(timeout=5)
+    finally:
+        release_deletion.set()
+        event.remove(household.engine, "after_cursor_execute", pause_after_first_write)
+        deleter.close()
+        creator.close()
+
+    assert deletion_result is not None and deletion_result.status_code == 204
+    assert creation_result is not None and creation_result.status_code == 201
+    created_id = creation_result.json()["id"]
+    created_household = api_app.state.households.open(created_id)
+    with created_household.factory() as session:
+        trusted_admins = {
+            row[0] for row in session.execute(text("SELECT user_id FROM install_admin")).all()
+        }
+    assert trusted_admins == {admin_user_id}
+    assert observed_before_release == (True, False, False)
+    assert api_app.state.directory.get(target_id) is None
+    for current_id in api_app.state.households.ids():
+        current = api_app.state.households.open(current_id)
+        with current.factory() as session:
+            assert (
+                session.execute(
+                    text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                    {"user_id": target_id},
+                ).first()
+                is None
+            )
+
+
+def test_admin_deletion_waits_for_household_creation(
+    api_app,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    from duckets.api import households as households_api
+
+    target_id = api_app.state.directory.create_user(
+        "deletion-race-target@example.test",
+        "Deletion Race Target",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    snapshot_read = threading.Event()
+    release_creation = threading.Event()
+    lock_attempted = threading.Event()
+    deletion_started = threading.Event()
+    deletion_progress = threading.Event()
+    original_snapshot = households_api.admin_ids_for_new_household
+    original_delete = people_access_service._delete_account_from_household
+
+    def pause_after_snapshot(*args, **kwargs):
+        result = original_snapshot(*args, **kwargs)
+        snapshot_read.set()
+        assert release_creation.wait(5)
+        return result
+
+    def observe_delete(*args, **kwargs):
+        deletion_started.set()
+        deletion_progress.set()
+        return original_delete(*args, **kwargs)
+
+    monkeypatch.setattr(
+        households_api,
+        "admin_ids_for_new_household",
+        pause_after_snapshot,
+    )
+    creator = _signed_client(api_app, admin_user_id)
+    deleter = _signed_client(api_app, admin_user_id)
+    observed_before_release = None
+    deletion_result = None
+    creation_result = None
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            creation = pool.submit(
+                creator.post,
+                "/api/households",
+                json={"name": "Creation before deletion"},
+            )
+            assert snapshot_read.wait(5)
+
+            underlying_lock = getattr(
+                api_app.state.households,
+                "_admin_changes_lock",
+                threading.Lock(),
+            )
+
+            class ObservedLock:
+                def acquire(self, *args, **kwargs):
+                    if underlying_lock.locked():
+                        lock_attempted.set()
+                        deletion_progress.set()
+                    return underlying_lock.acquire(*args, **kwargs)
+
+                def release(self):
+                    underlying_lock.release()
+
+            monkeypatch.setattr(
+                api_app.state.households,
+                "_admin_changes_lock",
+                ObservedLock(),
+                raising=False,
+            )
+            monkeypatch.setattr(
+                people_access_service,
+                "_delete_account_from_household",
+                observe_delete,
+            )
+            deletion = pool.submit(
+                deleter.delete,
+                f"/api/admin/users/{target_id}",
+            )
+            assert deletion_progress.wait(5)
+            observed_before_release = (
+                lock_attempted.is_set(),
+                deletion_started.is_set(),
+            )
+            release_creation.set()
+            creation_result = creation.result(timeout=5)
+            deletion_result = deletion.result(timeout=5)
+    finally:
+        release_creation.set()
+        creator.close()
+        deleter.close()
+
+    assert creation_result is not None and creation_result.status_code == 201
+    assert deletion_result is not None and deletion_result.status_code == 204
+    assert observed_before_release == (True, False)
+    assert api_app.state.directory.get(target_id) is None
+    for current_id in api_app.state.households.ids():
+        current = api_app.state.households.open(current_id)
+        with current.factory() as session:
+            assert (
+                session.execute(
+                    text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                    {"user_id": target_id},
+                ).first()
+                is None
+            )
+
+
+def test_promotion_waits_for_household_creation(
+    api_app,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    from duckets.api import households as households_api
+
+    target_id = api_app.state.directory.create_user(
+        "promotion-race-target@example.test",
+        "Promotion Race Target",
+    )
+    snapshot_read = threading.Event()
+    release_creation = threading.Event()
+    lock_attempted = threading.Event()
+    promotion_started = threading.Event()
+    promotion_progress = threading.Event()
+    original_snapshot = households_api.admin_ids_for_new_household
+    original_grant = people_access_service._grant_admin_trust
+
+    def pause_after_snapshot(*args, **kwargs):
+        result = original_snapshot(*args, **kwargs)
+        snapshot_read.set()
+        assert release_creation.wait(5)
+        return result
+
+    def observe_promotion(*args, **kwargs):
+        promotion_started.set()
+        promotion_progress.set()
+        return original_grant(*args, **kwargs)
+
+    monkeypatch.setattr(
+        households_api,
+        "admin_ids_for_new_household",
+        pause_after_snapshot,
+    )
+    creator = _signed_client(api_app, admin_user_id)
+    promoter = _signed_client(api_app, admin_user_id)
+    observed_before_release = None
+    promotion_result = None
+    creation_result = None
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            creation = pool.submit(
+                creator.post,
+                "/api/households",
+                json={"name": "Creation before promotion"},
+            )
+            assert snapshot_read.wait(5)
+
+            underlying_lock = getattr(
+                api_app.state.households,
+                "_admin_changes_lock",
+                threading.Lock(),
+            )
+
+            class ObservedLock:
+                def acquire(self, *args, **kwargs):
+                    if underlying_lock.locked():
+                        lock_attempted.set()
+                        promotion_progress.set()
+                    return underlying_lock.acquire(*args, **kwargs)
+
+                def release(self):
+                    underlying_lock.release()
+
+            monkeypatch.setattr(
+                api_app.state.households,
+                "_admin_changes_lock",
+                ObservedLock(),
+                raising=False,
+            )
+            monkeypatch.setattr(
+                people_access_service,
+                "_grant_admin_trust",
+                observe_promotion,
+            )
+            promotion = pool.submit(
+                promoter.patch,
+                f"/api/admin/users/{target_id}",
+                json={"admin": True},
+            )
+            assert promotion_progress.wait(5)
+            observed_before_release = (
+                lock_attempted.is_set(),
+                promotion_started.is_set(),
+            )
+            release_creation.set()
+            creation_result = creation.result(timeout=5)
+            promotion_result = promotion.result(timeout=5)
+    finally:
+        release_creation.set()
+        creator.close()
+        promoter.close()
+
+    assert creation_result is not None and creation_result.status_code == 201
+    assert promotion_result is not None and promotion_result.status_code == 200
+    assert observed_before_release == (True, False)
+    target = api_app.state.directory.get(target_id)
+    assert target is not None and target.is_admin
+    for current_id in api_app.state.households.ids():
+        current = api_app.state.households.open(current_id)
+        with current.factory() as session:
+            assert (
+                session.execute(
+                    text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                    {"user_id": target_id},
+                ).first()
+                is not None
+            )
+
+
+def test_admin_change_lock_timeout_is_busy(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    target_id = api_app.state.directory.create_user(
+        "busy-lock-target@example.test",
+        "Busy Lock Target",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    listed_before = set(api_app.state.households.ids())
+    admin_lock = threading.Lock()
+    assert admin_lock.acquire()
+    monkeypatch.setattr(
+        api_app.state.households,
+        "_admin_changes_lock",
+        admin_lock,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        people_access_service,
+        "ADMIN_CHANGE_WAIT_SECONDS",
+        0.01,
+        raising=False,
+    )
+    try:
+        created = api_client.post(
+            "/api/households",
+            json={"name": "Blocked by Admin lock"},
+        )
+        deleted = api_client.delete(f"/api/admin/users/{target_id}")
+    finally:
+        admin_lock.release()
+
+    assert created.status_code == 503
+    assert created.json()["error"]["code"] == "household_busy"
+    assert deleted.status_code == 503
+    assert deleted.json()["error"]["code"] == "household_busy"
+    assert set(api_app.state.households.ids()) == listed_before
+    target = api_app.state.directory.get(target_id)
+    assert target is not None and target.is_admin
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        assert (
+            session.execute(
+                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": target_id},
+            ).first()
+            is not None
+        )
+
+
+def test_admin_changes_lock_taken_before_writers(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    from duckets.api import admin as admin_api
+
+    api_app.state.households.create(
+        "Lock order household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    deletion_target = api_app.state.directory.create_user(
+        "lock-order-delete@example.test",
+        "Lock Order Delete",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=deletion_target,
+        value=True,
+    )
+    promotion_target = api_app.state.directory.create_user(
+        "lock-order-promote@example.test",
+        "Lock Order Promote",
+    )
+    trace = []
+    underlying_lock = getattr(
+        api_app.state.households,
+        "_admin_changes_lock",
+        threading.Lock(),
+    )
+
+    class ObservedLock:
+        def acquire(self, *args, **kwargs):
+            trace.append("admin-lock")
+            return underlying_lock.acquire(*args, **kwargs)
+
+        def release(self):
+            underlying_lock.release()
+
+    monkeypatch.setattr(
+        api_app.state.households,
+        "_admin_changes_lock",
+        ObservedLock(),
+        raising=False,
+    )
+    original_admit = admin_api.acquire_write_admission
+
+    def observe_admission(*args, **kwargs):
+        trace.append("admission")
+        return original_admit(*args, **kwargs)
+
+    monkeypatch.setattr(
+        admin_api,
+        "acquire_write_admission",
+        observe_admission,
+    )
+    for current_id in api_app.state.households.ids():
+        current = api_app.state.households.open(current_id)
+        original_writing = current.writing
+
+        @contextmanager
+        def observe_writing(
+            *args,
+            _writing=original_writing,
+            **kwargs,
+        ):
+            trace.append("writer")
+            with _writing(*args, **kwargs):
+                yield
+
+        monkeypatch.setattr(current, "writing", observe_writing)
+
+    original_transaction = api_app.state.directory.transaction
+
+    @contextmanager
+    def observe_transaction(*args, **kwargs):
+        trace.append("install-transaction")
+        with original_transaction(*args, **kwargs) as connection:
+            yield connection
+
+    monkeypatch.setattr(
+        api_app.state.directory,
+        "transaction",
+        observe_transaction,
+    )
+
+    operations = [
+        (
+            "deletion",
+            lambda: api_client.delete(
+                f"/api/admin/users/{deletion_target}",
+            ),
+            204,
+        ),
+        (
+            "promotion",
+            lambda: api_client.patch(
+                f"/api/admin/users/{promotion_target}",
+                json={"admin": True},
+            ),
+            200,
+        ),
+        (
+            "creation",
+            lambda: api_client.post(
+                "/api/households",
+                json={"name": "Lock order creation"},
+            ),
+            201,
+        ),
+    ]
+    traces = {}
+    for name, operation, expected_status in operations:
+        trace.clear()
+        response = operation()
+        assert response.status_code == expected_status
+        traces[name] = list(trace)
+
+    for name, current_trace in traces.items():
+        assert current_trace[0] == "admin-lock", (name, current_trace)
+        lock_index = current_trace.index("admin-lock")
+        for index, item in enumerate(current_trace):
+            if item in {"admission", "writer", "install-transaction"}:
+                assert lock_index < index, (name, current_trace)
+    assert set(traces["deletion"]) >= {
+        "admission",
+        "writer",
+        "install-transaction",
+    }
+    assert set(traces["promotion"]) >= {
+        "admission",
+        "writer",
+        "install-transaction",
+    }
+    assert traces["creation"] == ["admin-lock"]
+
+
+def test_admin_changes_lock_refuses_read_only_registry(api_app, monkeypatch):
+    from duckets.households.errors import ReadOnlyRegistry
+
+    monkeypatch.setattr(api_app.state.households, "_read_only", True)
+    with pytest.raises(ReadOnlyRegistry):
+        with api_app.state.households.changing_admins(0):
+            pass
+
+
+@pytest.mark.parametrize("change", ["delete", "demote"])
+def test_create_household_refuses_admin_revoked_while_waiting(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+    change,
+):
+    from duckets.api import households as households_api
+
+    target_id = api_app.state.directory.create_user(
+        f"revoked-creator-{change}@example.test",
+        "Revoked Creator",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    creator = _signed_client(api_app, target_id)
+    household = api_app.state.households.open(household_id)
+    original_writing = household.writing
+    revocation_started = threading.Event()
+    release_revocation = threading.Event()
+    creation_attempted = threading.Event()
+    snapshot_called = threading.Event()
+    revocation_thread = None
+
+    @contextmanager
+    def pause_before_revocation(*args, **kwargs):
+        nonlocal revocation_thread
+        revocation_thread = threading.get_ident()
+        revocation_started.set()
+        assert release_revocation.wait(5)
+        with original_writing(*args, **kwargs):
+            yield
+
+    underlying_lock = api_app.state.households._admin_changes_lock
+
+    class ObservedLock:
+        def acquire(self, *args, **kwargs):
+            if (
+                revocation_thread is not None
+                and threading.get_ident() != revocation_thread
+                and underlying_lock.locked()
+            ):
+                creation_attempted.set()
+            return underlying_lock.acquire(*args, **kwargs)
+
+        def release(self):
+            underlying_lock.release()
+
+    original_snapshot = households_api.admin_ids_for_new_household
+
+    def observe_snapshot(*args, **kwargs):
+        snapshot_called.set()
+        return original_snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(
+        api_app.state.households,
+        "_admin_changes_lock",
+        ObservedLock(),
+    )
+    monkeypatch.setattr(household, "writing", pause_before_revocation)
+    monkeypatch.setattr(
+        households_api,
+        "admin_ids_for_new_household",
+        observe_snapshot,
+    )
+    listed_before = set(api_app.state.households.ids())
+    creation_result = None
+    revocation_result = None
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            if change == "delete":
+                revocation = pool.submit(
+                    api_client.delete,
+                    f"/api/admin/users/{target_id}",
+                )
+            else:
+                revocation = pool.submit(
+                    api_client.patch,
+                    f"/api/admin/users/{target_id}",
+                    json={"admin": False},
+                )
+            assert revocation_started.wait(5)
+            creation = pool.submit(
+                creator.post,
+                "/api/households",
+                json={"name": f"Revoked creator {change}"},
+            )
+            assert creation_attempted.wait(5)
+            assert not creation.done()
+            release_revocation.set()
+            revocation_result = revocation.result(timeout=5)
+            creation_result = creation.result(timeout=5)
+    finally:
+        release_revocation.set()
+        creator.close()
+
+    assert revocation_result is not None
+    assert revocation_result.status_code == (204 if change == "delete" else 200)
+    assert creation_result is not None and creation_result.status_code == 403
+    assert creation_result.json()["error"]["code"] == "not_allowed"
+    assert not snapshot_called.is_set()
+    assert set(api_app.state.households.ids()) == listed_before
+
+
+def test_demotion_rechecks_approver_trust_after_writer_wait(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    target_id = api_app.state.directory.create_user(
+        "demotion-wait-target@example.test",
+        "Demotion Wait Target",
+    )
+    backup_id = api_app.state.directory.create_user(
+        "demotion-wait-backup@example.test",
+        "Demotion Wait Backup",
+    )
+    for user_id in (target_id, backup_id):
+        set_admin(
+            api_app.state.households,
+            api_app.state.directory,
+            approver=admin_user_id,
+            user_id=user_id,
+            value=True,
+        )
+
+    household = api_app.state.households.open(household_id)
+    original_writing = household.writing
+    writer_attempted = threading.Event()
+
+    @contextmanager
+    def observe_writer_wait(*args, **kwargs):
+        writer_attempted.set()
+        with original_writing(*args, **kwargs):
+            yield
+
+    monkeypatch.setattr(household, "writing", observe_writer_wait)
+    expected_trust = None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with original_writing():
+            demotion = pool.submit(
+                api_client.patch,
+                f"/api/admin/users/{target_id}",
+                json={"admin": False},
+            )
+            assert writer_attempted.wait(5)
+            with household.factory() as session:
+                session.execute(
+                    text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                    {"user_id": admin_user_id},
+                )
+                session.commit()
+                expected_trust = {
+                    row[0]
+                    for row in session.execute(text("SELECT user_id FROM install_admin")).all()
+                }
+        response = demotion.result(timeout=5)
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "not_allowed"
+    target = api_app.state.directory.get(target_id)
+    assert target is not None and target.is_admin
+    with household.factory() as session:
+        trusted_admins = {
+            row[0] for row in session.execute(text("SELECT user_id FROM install_admin")).all()
+        }
+    assert expected_trust == {target_id, backup_id}
+    assert trusted_admins == expected_trust

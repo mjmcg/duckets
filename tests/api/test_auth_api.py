@@ -1768,3 +1768,121 @@ def test_reset_decoder_error_is_a_safe_failure(settings, tmp_path):
 
         assert refused.status_code == 401
         assert admin.get(f"/api/auth/reset/{token}").status_code == 200
+
+
+def test_admin_invite_waits_for_household_creation(
+    api_app,
+    api_client,
+    anon_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    from duckets.api import households as households_api
+    from duckets.services import people_access as people_access_service
+
+    invited = api_client.post(
+        "/api/admin/invites",
+        json={"email": "invite-race-target@example.test", "admin": True},
+    )
+    assert invited.status_code == 201
+    token = invited.json()["link"].removeprefix("/invite/")
+    snapshot_read = threading.Event()
+    release_creation = threading.Event()
+    lock_attempted = threading.Event()
+    acceptance_started = threading.Event()
+    acceptance_progress = threading.Event()
+    original_snapshot = households_api.admin_ids_for_new_household
+    original_admit = people_access_service._admit_stable_households
+
+    def pause_after_snapshot(*args, **kwargs):
+        result = original_snapshot(*args, **kwargs)
+        snapshot_read.set()
+        assert release_creation.wait(5)
+        return result
+
+    def observe_admission(*args, **kwargs):
+        acceptance_started.set()
+        acceptance_progress.set()
+        return original_admit(*args, **kwargs)
+
+    monkeypatch.setattr(
+        households_api,
+        "admin_ids_for_new_household",
+        pause_after_snapshot,
+    )
+    creator = _signed_client(api_app, admin_user_id)
+    observed_before_release = None
+    creation_result = None
+    acceptance_result = None
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            creation = pool.submit(
+                creator.post,
+                "/api/households",
+                json={"name": "Creation before Admin invite"},
+            )
+            assert snapshot_read.wait(5)
+
+            underlying_lock = getattr(
+                api_app.state.households,
+                "_admin_changes_lock",
+                threading.Lock(),
+            )
+
+            class ObservedLock:
+                def acquire(self, *args, **kwargs):
+                    if underlying_lock.locked():
+                        lock_attempted.set()
+                        acceptance_progress.set()
+                    return underlying_lock.acquire(*args, **kwargs)
+
+                def release(self):
+                    underlying_lock.release()
+
+            monkeypatch.setattr(
+                api_app.state.households,
+                "_admin_changes_lock",
+                ObservedLock(),
+                raising=False,
+            )
+            monkeypatch.setattr(
+                people_access_service,
+                "_admit_stable_households",
+                observe_admission,
+            )
+            acceptance = pool.submit(
+                anon_client.post,
+                f"/api/auth/invite/{token}",
+                json={
+                    "display_name": "Invite Race Target",
+                    "password": "Invite-race-secret-8472!",
+                },
+            )
+            assert acceptance_progress.wait(5)
+            observed_before_release = (
+                lock_attempted.is_set(),
+                acceptance_started.is_set(),
+            )
+            release_creation.set()
+            creation_result = creation.result(timeout=5)
+            acceptance_result = acceptance.result(timeout=5)
+    finally:
+        release_creation.set()
+        creator.close()
+
+    assert creation_result is not None and creation_result.status_code == 201
+    assert acceptance_result is not None and acceptance_result.status_code == 201
+    assert observed_before_release == (True, False)
+    target = api_app.state.directory.find("invite-race-target@example.test")
+    assert target is not None and target.is_admin
+    for current_id in api_app.state.households.ids():
+        current = api_app.state.households.open(current_id)
+        with current.factory() as session:
+            assert (
+                session.execute(
+                    text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                    {"user_id": target.id},
+                ).first()
+                is not None
+            )
