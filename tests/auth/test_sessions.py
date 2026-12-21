@@ -31,6 +31,45 @@ def test_session_ends_after_30_days_or_12_idle_hours(settings):
         directory.close()
 
 
+def test_is_live_agrees_with_lookup_for_live_and_expired_sessions(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        store = SessionStore(directory)
+        live_user = directory.create_user("live@example.test", "Live person")
+        live_token, live = store.start(live_user, kind="browser", device="Live browser")
+        live_now = live.started_at + timedelta(seconds=1)
+        assert store.lookup(live_token, live_now) is not None
+        assert store.is_live(live_token, live_now)
+
+        idle_user = directory.create_user("idle@example.test", "Idle person")
+        idle_token, idle = store.start(idle_user, kind="browser", device="Idle browser")
+        idle_now = idle.started_at + timedelta(hours=12)
+        assert store.lookup(idle_token, idle_now) is None
+        assert not store.is_live(idle_token, idle_now)
+
+        absolute_user = directory.create_user("absolute@example.test", "Absolute person")
+        absolute_token, absolute = store.start(
+            absolute_user,
+            kind="browser",
+            device="Absolute browser",
+        )
+        next_check = absolute.started_at + timedelta(hours=11)
+        deadline = absolute.started_at + timedelta(days=30)
+        while next_check < deadline - timedelta(seconds=30):
+            assert store.lookup(absolute_token, next_check) is not None
+            next_check += timedelta(hours=11)
+
+        just_before_deadline = deadline - timedelta(seconds=1)
+        assert store.lookup(absolute_token, just_before_deadline) is not None
+        assert store.is_live(absolute_token, just_before_deadline)
+        assert not store.is_live(absolute_token, deadline)
+        assert store.lookup(absolute_token, deadline) is None
+    finally:
+        directory.close()
+
+
 def test_tokens_stored_hashed(settings):
     from duckets.auth.sessions import SessionStore
 

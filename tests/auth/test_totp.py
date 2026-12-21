@@ -311,15 +311,28 @@ def test_ticket_attempt_budget_is_serialized(settings, tmp_path, monkeypatch):
 
         monkeypatch.setattr("duckets.auth.sessions.totp.verify", hold_then_refuse)
         body = {"ticket": ticket, "code": "000000"}
+        attempt_clients = [
+            TestClient(
+                app,
+                base_url="https://localhost",
+                headers=REQUEST_HEADERS,
+                client=(f"127.0.0.{address}", 50000),
+            )
+            for address in range(2, 12)
+        ]
         with ThreadPoolExecutor(max_workers=10) as pool:
-            pending = [
-                pool.submit(client.post, "/api/auth/sign-in/code", json=body)
-                for _attempt in range(10)
-            ]
-            assert one_started.wait(5)
-            time.sleep(0.1)
-            release.set()
-            responses = [future.result(timeout=5) for future in pending]
+            try:
+                pending = [
+                    pool.submit(attempt_client.post, "/api/auth/sign-in/code", json=body)
+                    for attempt_client in attempt_clients
+                ]
+                assert one_started.wait(5)
+                time.sleep(0.1)
+                release.set()
+                responses = [future.result(timeout=5) for future in pending]
+            finally:
+                for attempt_client in attempt_clients:
+                    attempt_client.close()
 
     assert evaluated == 1
     assert all(response.status_code == 401 for response in responses)
