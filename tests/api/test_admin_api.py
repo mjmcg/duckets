@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from duckets.auth.directory import LastAdmin, UnknownUser
 from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
@@ -1366,6 +1366,162 @@ def test_account_delete_skips_unreadable_households_outside_target_scope(
     assert deleted.status_code == 204
     assert api_app.state.directory.get(target.user_id) is None
     assert outside_id not in opened
+
+
+def test_delete_rechecks_all_households_before_first_delete(
+    api_app,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    second_id = api_app.state.households.create(
+        "Second preflight deletion household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    target_id = api_app.state.directory.create_user(
+        "preflight-delete-target@example.test",
+        "Preflight Delete Target",
+    )
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+    scope_ids = api_app.state.households.ids()
+    assert set(scope_ids) == {household_id, second_id}
+    for current_id in scope_ids:
+        api_app.state.directory.add_household(target_id, current_id)
+        household = api_app.state.households.open(current_id)
+        with household.factory() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO membership (user_id, role, viewer_until, created_at)
+                    VALUES (:user_id, 'member', NULL, '2026-12-21')
+                    """
+                ),
+                {"user_id": target_id},
+            )
+            session.commit()
+
+    target = _signed_client(api_app, target_id)
+    target_deletes = []
+    writer_owners = {}
+    raced = False
+    listeners = []
+    households = {current_id: api_app.state.households.open(current_id) for current_id in scope_ids}
+
+    for current_id in scope_ids:
+        household = households[current_id]
+        original_writing = household.writing
+
+        @contextmanager
+        def observe_writing(
+            *args,
+            _id=current_id,
+            _writing=original_writing,
+            **kwargs,
+        ):
+            with _writing(*args, **kwargs):
+                writer_owners[_id] = threading.get_ident()
+                try:
+                    yield
+                finally:
+                    writer_owners.pop(_id, None)
+
+        monkeypatch.setattr(household, "writing", observe_writing)
+
+        def record_target_delete(
+            _connection,
+            _cursor,
+            statement,
+            parameters,
+            _context,
+            _executemany,
+            _id=current_id,
+        ):
+            normalized = " ".join(statement.casefold().split())
+            values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+            if (
+                values is not None
+                and target_id in values
+                and (
+                    normalized.startswith("delete from membership")
+                    or normalized.startswith("delete from install_admin")
+                )
+            ):
+                target_deletes.append(_id)
+
+        event.listen(household.engine, "before_cursor_execute", record_target_delete)
+        listeners.append((household.engine, record_target_delete))
+
+    original_removes_last_live_admin = people_access_service._removes_last_live_admin
+    last_id = scope_ids[-1]
+    last_engine = households[last_id].engine
+
+    def lose_other_admin_on_last_locked_check(session, directory, user_id):
+        nonlocal raced
+        thread_id = threading.get_ident()
+        locked_pass = (
+            not raced
+            and user_id == target_id
+            and session.get_bind() is last_engine
+            and all(writer_owners.get(current_id) == thread_id for current_id in scope_ids)
+        )
+        if locked_pass:
+            raced = True
+            session.execute(
+                text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": admin_user_id},
+            )
+            session.commit()
+        return original_removes_last_live_admin(session, directory, user_id)
+
+    monkeypatch.setattr(
+        people_access_service,
+        "_removes_last_live_admin",
+        lose_other_admin_on_last_locked_check,
+    )
+
+    try:
+        assert target.get("/api/auth/me").status_code == 200
+        with pytest.raises(LastAdmin):
+            delete_account(
+                api_app.state.households,
+                api_app.state.directory,
+                approver=admin_user_id,
+                user_id=target_id,
+            )
+
+        assert raced
+        assert target_deletes == []
+        user = api_app.state.directory.get(target_id)
+        assert user is not None and user.is_admin
+        assert api_app.state.directory.household_ids(target_id) == sorted(scope_ids)
+        assert target.get("/api/auth/me").status_code == 200
+        for current_id in scope_ids:
+            with households[current_id].factory() as session:
+                assert (
+                    session.execute(
+                        text("SELECT role FROM membership WHERE user_id = :user_id"),
+                        {"user_id": target_id},
+                    ).scalar_one()
+                    == "member"
+                )
+                assert (
+                    session.execute(
+                        text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
+                        {"user_id": target_id},
+                    ).first()
+                    is not None
+                )
+    finally:
+        for household_engine, listener in listeners:
+            event.remove(household_engine, "before_cursor_execute", listener)
+        target.close()
 
 
 def test_admin_account_delete_retries_a_storage_failure(

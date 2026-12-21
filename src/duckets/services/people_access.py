@@ -815,6 +815,10 @@ def delete_account(
                 with household.factory() as session:
                     if _removes_last_live_admin(session, directory, user_id):
                         raise LastAdmin()
+            for household in scope_households:
+                with household.factory() as session:
+                    if _removes_last_live_admin(session, directory, user_id):
+                        raise LastAdmin()
                     session.execute(
                         text("DELETE FROM membership WHERE user_id = :user_id"),
                         {"user_id": user_id},
