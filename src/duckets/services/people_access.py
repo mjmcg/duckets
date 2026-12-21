@@ -822,18 +822,29 @@ def delete_account(
                     approver,
                     user_id,
                     scope_households,
-                ) or not _delete_scope_matches(
+                ):
+                    raise NotAllowed()
+                if scope_households:
+                    _delete_account_from_household(
+                        scope_households[0],
+                        directory,
+                        user_id,
+                        scope_matches_before_delete=lambda: _delete_scope_matches(
+                            registry,
+                            connection,
+                            user_id,
+                            scope_households,
+                        ),
+                    )
+                    for household in scope_households[1:]:
+                        _delete_account_from_household(household, directory, user_id)
+                elif not _delete_scope_matches(
                     registry,
                     connection,
                     user_id,
                     scope_households,
                 ):
                     raise NotAllowed()
-                try:
-                    for household in scope_households:
-                        _delete_account_from_household(household, directory, user_id)
-                except (OSError, SQLAlchemyError):
-                    raise HouseholdUnavailable() from None
                 directory.delete_user(user_id, connection=connection)
     except (OSError, SQLAlchemyError):
         raise HouseholdUnavailable() from None
@@ -843,19 +854,30 @@ def _delete_account_from_household(
     household: OpenHousehold,
     directory: UserDirectory,
     user_id: str,
+    *,
+    scope_matches_before_delete: Callable[[], bool] | None = None,
 ) -> None:
     with household.factory() as session:
-        if _removes_last_live_admin(session, directory, user_id):
+        try:
+            removes_last_admin = _removes_last_live_admin(session, directory, user_id)
+        except (OSError, SQLAlchemyError):
+            raise HouseholdUnavailable() from None
+        if removes_last_admin:
             raise LastAdmin()
-        session.execute(
-            text("DELETE FROM membership WHERE user_id = :user_id"),
-            {"user_id": user_id},
-        )
-        session.execute(
-            text("DELETE FROM install_admin WHERE user_id = :user_id"),
-            {"user_id": user_id},
-        )
-        session.commit()
+        if scope_matches_before_delete is not None and not scope_matches_before_delete():
+            raise NotAllowed()
+        try:
+            session.execute(
+                text("DELETE FROM membership WHERE user_id = :user_id"),
+                {"user_id": user_id},
+            )
+            session.execute(
+                text("DELETE FROM install_admin WHERE user_id = :user_id"),
+                {"user_id": user_id},
+            )
+            session.commit()
+        except (OSError, SQLAlchemyError):
+            raise HouseholdUnavailable() from None
 
 
 def create_invite(

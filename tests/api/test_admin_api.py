@@ -1752,6 +1752,140 @@ def test_delete_rechecks_registered_scope_after_trust_sweep(
             event.remove(household_engine, "before_cursor_execute", listener)
 
 
+def test_delete_rechecks_registered_scope_after_last_admin_read(
+    api_app,
+    api_client,
+    client_as,
+    admin_user_id,
+    monkeypatch,
+):
+    api_app.state.households.create(
+        "Initial scope for final deletion check",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    target = client_as("member")
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target.user_id,
+        value=True,
+    )
+    scope_ids = api_app.state.households.ids()
+    households = {current_id: api_app.state.households.open(current_id) for current_id in scope_ids}
+    first_household = households[scope_ids[0]]
+    original_removes_last_live_admin = people_access_service._removes_last_live_admin
+    late_ids = []
+    target_deletes = []
+    listeners = []
+
+    for current_id in scope_ids:
+
+        def record_target_delete(
+            _connection,
+            _cursor,
+            statement,
+            parameters,
+            _context,
+            _executemany,
+            _id=current_id,
+        ):
+            normalized = " ".join(statement.casefold().split())
+            values = tuple(parameters.values()) if isinstance(parameters, dict) else parameters
+            if (
+                values is not None
+                and target.user_id in values
+                and (
+                    normalized.startswith("delete from membership")
+                    or normalized.startswith("delete from install_admin")
+                )
+            ):
+                target_deletes.append(_id)
+
+        event.listen(households[current_id].engine, "before_cursor_execute", record_target_delete)
+        listeners.append((households[current_id].engine, record_target_delete))
+
+    def account_state():
+        household_state = []
+        for current_id in scope_ids:
+            with households[current_id].factory() as session:
+                household_state.append(
+                    (
+                        current_id,
+                        tuple(
+                            session.execute(
+                                text(
+                                    """
+                                    SELECT user_id, role, viewer_until
+                                    FROM membership
+                                    WHERE user_id = :user_id
+                                    """
+                                ),
+                                {"user_id": target.user_id},
+                            )
+                        ),
+                        tuple(
+                            session.execute(
+                                text(
+                                    """
+                                    SELECT user_id, added_at
+                                    FROM install_admin
+                                    WHERE user_id = :user_id
+                                    """
+                                ),
+                                {"user_id": target.user_id},
+                            )
+                        ),
+                    )
+                )
+        return (
+            api_app.state.directory.get(target.user_id),
+            tuple(api_app.state.directory.household_ids(target.user_id)),
+            tuple(household_state),
+        )
+
+    first_household_reads = 0
+
+    def register_after_last_admin_read(session, directory, user_id):
+        nonlocal first_household_reads
+        removes_last_admin = original_removes_last_live_admin(session, directory, user_id)
+        if user_id == target.user_id and session.get_bind() is first_household.engine:
+            first_household_reads += 1
+            if first_household_reads == 3 and not late_ids:
+                late_ids.append(
+                    api_app.state.households.create(
+                        "Late registration after LastAdmin read",
+                        creator=admin_user_id,
+                        admins=[admin_user_id],
+                    )
+                )
+        return removes_last_admin
+
+    monkeypatch.setattr(
+        people_access_service,
+        "_removes_last_live_admin",
+        register_after_last_admin_read,
+    )
+
+    try:
+        unchanged = account_state()
+
+        refused = api_client.delete(f"/api/admin/users/{target.user_id}")
+
+        assert refused.status_code == 403
+        assert refused.json()["error"]["code"] == "not_allowed"
+        assert len(late_ids) == 1
+        assert late_ids[0] not in scope_ids
+        assert first_household_reads == 3
+        assert target_deletes == []
+        assert account_state() == unchanged
+        assert target.get("/api/auth/me").status_code == 200
+    finally:
+        for household_engine, listener in listeners:
+            event.remove(household_engine, "before_cursor_execute", listener)
+
+
 def test_delete_rechecks_empty_scope_after_authority_sweep(
     api_app,
     api_client,
