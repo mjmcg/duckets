@@ -18,9 +18,27 @@ MAX_BODY_BYTES = 1_048_576
 MAX_UPLOAD_BYTES = 10_485_760
 BODY_READ_TIMEOUT = 30
 MAX_BUFFERING_BODIES = 32
+MAX_BUFFERING_PER_ADDRESS = 4
 SNAPSHOT_PATH = r"^/api/households/[0-9a-f]{16}/imports/snapshot$"
 logger = logging.getLogger("duckets")
-_BODYLESS_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+class _BodyReadError(Exception):
+    pass
+
+
+class _BodyReadTimeout(_BodyReadError):
+    pass
+
+
+class _BodyDisconnected(_BodyReadError):
+    pass
+
+
+class _BodyTooLarge(_BodyReadError):
+    def __init__(self, limit: int) -> None:
+        super().__init__()
+        self.limit = limit
 
 
 class BodyLimitMiddleware:
@@ -29,6 +47,7 @@ class BodyLimitMiddleware:
         self.default = default
         self.uploads = tuple((re.compile(pattern), limit) for pattern, limit in uploads.items())
         self._buffering_bodies = 0
+        self._buffering_by_address: dict[str | None, int] = {}
         self._buffering_lock = threading.Lock()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -40,11 +59,21 @@ class BodyLimitMiddleware:
             (limit for pattern, limit in self.uploads if pattern.fullmatch(scope["path"])),
             None,
         )
+        headers = Headers(scope=scope)
+        content_length_values = headers.getlist("content-length")
         lengths = tuple(
-            int(length)
-            for length in Headers(scope=scope).getlist("content-length")
-            if length.isascii() and length.isdigit()
+            int(length) for length in content_length_values if length.isascii() and length.isdigit()
         )
+        malformed_length = len(lengths) != len(content_length_values)
+        has_body = (
+            bool(headers.getlist("transfer-encoding"))
+            or any(length > 0 for length in lengths)
+            or malformed_length
+        )
+        if not has_body:
+            await self.app(scope, receive, send)
+            return
+
         if upload_limit is not None and any(length > upload_limit for length in lengths):
             await self._too_large(upload_limit, scope, receive, send)
             return
@@ -63,99 +92,108 @@ class BodyLimitMiddleware:
             await self._too_large(limit, scope, receive, send)
             return
 
-        if lengths and not any(length > 0 for length in lengths):
-            await self.app(scope, receive, send)
-            return
-
-        pending_message: Message | None = None
-        if not lengths and scope["method"] in _BODYLESS_METHODS:
-            try:
-                pending_message = await asyncio.wait_for(receive(), BODY_READ_TIMEOUT)
-            except TimeoutError:
-                await self._request_timeout(scope, receive, send)
-                return
-            if pending_message["type"] == "http.disconnect":
-                return
-            if pending_message["type"] != "http.request":
-                return
-            if not pending_message.get("body") and not pending_message.get("more_body", False):
-                replayed = False
-                empty_message = pending_message
-
-                async def replay_empty() -> Message:
-                    nonlocal replayed
-                    if not replayed:
-                        replayed = True
-                        return empty_message
-                    return await receive()
-
-                await self.app(scope, replay_empty, send)
-                return
-
-        if not self._start_buffering():
+        client = scope.get("client")
+        address = client[0] if client else None
+        if not self._start_buffering(address):
             await self._busy(scope, receive, send)
             return
 
+        read_error: _BodyReadError | DirectoryUnavailable | None = None
+        try:
+            try:
+                body = await self._read_body(
+                    scope,
+                    receive,
+                    limit=limit,
+                    upload_limit=upload_limit,
+                    session_checked=session_checked,
+                )
+            except (_BodyReadError, DirectoryUnavailable) as error:
+                read_error = error
+            else:
+                replayed = False
+
+                async def replay() -> Message:
+                    nonlocal replayed
+                    if not replayed:
+                        replayed = True
+                        return {
+                            "type": "http.request",
+                            "body": body,
+                            "more_body": False,
+                        }
+                    return await receive()
+
+                await self.app(scope, replay, send)
+        finally:
+            self._finish_buffering(address)
+
+        if isinstance(read_error, _BodyDisconnected):
+            return
+        if isinstance(read_error, _BodyReadTimeout):
+            await self._request_timeout(scope, receive, send)
+            return
+        if isinstance(read_error, _BodyTooLarge):
+            await self._too_large(read_error.limit, scope, receive, send)
+            return
+        if isinstance(read_error, DirectoryUnavailable):
+            await self._busy(scope, receive, send)
+
+    async def _read_body(
+        self,
+        scope: Scope,
+        receive: Receive,
+        *,
+        limit: int,
+        upload_limit: int | None,
+        session_checked: bool,
+    ) -> bytes:
         body = bytearray()
         size = 0
-        try:
-            while True:
-                if pending_message is not None:
-                    message = pending_message
-                    pending_message = None
-                else:
-                    try:
-                        message = await asyncio.wait_for(receive(), BODY_READ_TIMEOUT)
-                    except TimeoutError:
-                        await self._request_timeout(scope, receive, send)
-                        return
-                if message["type"] == "http.disconnect":
-                    return
-                if message["type"] != "http.request":
-                    return
-                body.extend(message.get("body", b""))
-                size += len(message.get("body", b""))
-                if upload_limit is not None and not session_checked and size > self.default:
-                    try:
-                        live_session = await run_in_threadpool(_has_live_session, scope)
-                    except DirectoryUnavailable:
-                        await self._busy(scope, receive, send)
-                        return
-                    limit = upload_limit if live_session else self.default
-                    session_checked = True
-                if size > limit:
-                    await self._too_large(limit, scope, receive, send)
-                    return
-                if not message.get("more_body", False):
-                    break
-        finally:
-            self._finish_buffering()
+        while True:
+            try:
+                message = await asyncio.wait_for(receive(), BODY_READ_TIMEOUT)
+            except TimeoutError as error:
+                raise _BodyReadTimeout() from error
+            if message["type"] == "http.disconnect":
+                raise _BodyDisconnected()
+            if message["type"] != "http.request":
+                raise _BodyDisconnected()
+            chunk = message.get("body", b"")
+            next_size = size + len(chunk)
+            if upload_limit is not None and not session_checked and next_size > self.default:
+                limit = (
+                    upload_limit
+                    if await run_in_threadpool(_has_live_session, scope)
+                    else self.default
+                )
+                session_checked = True
+            if next_size > limit:
+                raise _BodyTooLarge(limit)
+            body.extend(chunk)
+            size = next_size
+            if not message.get("more_body", False):
+                return bytes(body)
 
-        replayed = False
-
-        async def replay() -> Message:
-            nonlocal replayed
-            if not replayed:
-                replayed = True
-                return {
-                    "type": "http.request",
-                    "body": bytes(body),
-                    "more_body": False,
-                }
-            return await receive()
-
-        await self.app(scope, replay, send)
-
-    def _start_buffering(self) -> bool:
+    def _start_buffering(self, address: str | None) -> bool:
         with self._buffering_lock:
-            if self._buffering_bodies >= MAX_BUFFERING_BODIES:
+            if (
+                self._buffering_bodies >= MAX_BUFFERING_BODIES
+                or self._buffering_by_address.get(address, 0) >= MAX_BUFFERING_PER_ADDRESS
+            ):
                 return False
             self._buffering_bodies += 1
+            self._buffering_by_address[address] = self._buffering_by_address.get(address, 0) + 1
             return True
 
-    def _finish_buffering(self) -> None:
+    def _finish_buffering(self, address: str | None) -> None:
         with self._buffering_lock:
             self._buffering_bodies -= 1
+            remaining = self._buffering_by_address[address] - 1
+            if remaining:
+                self._buffering_by_address[address] = remaining
+            else:
+                del self._buffering_by_address[address]
 
     @staticmethod
     async def _busy(scope: Scope, receive: Receive, send: Send) -> None:

@@ -325,17 +325,19 @@ def test_approved_host_accepted(settings, web_dist):
 
 
 @pytest.mark.parametrize(
-    ("forwarded_proto", "host", "expected_status", "expected_code"),
+    ("base_scheme", "forwarded_proto", "host", "expected_status", "expected_code"),
     [
-        ("http", "home.example.test", 400, "https_required"),
-        ("https", "home.example.test", 200, None),
-        (None, "localhost", 200, None),
-        (None, "home.example.test", 400, "https_required"),
+        ("http", "http", "home.example.test", 400, "https_required"),
+        ("http", "https", "home.example.test", 200, None),
+        ("http", None, "localhost", 200, None),
+        ("http", None, "home.example.test", 400, "https_required"),
+        ("https", None, "home.example.test", 400, "https_required"),
     ],
 )
 def test_trusted_proxy_requires_https_except_for_direct_loopback(
     settings,
     web_dist,
+    base_scheme,
     forwarded_proto,
     host,
     expected_status,
@@ -357,7 +359,7 @@ def test_trusted_proxy_requires_https_except_for_direct_loopback(
     async def request():
         async with AsyncClient(
             transport=ASGITransport(app=proxied, client=LOOPBACK_CLIENT),
-            base_url="http://localhost",
+            base_url=f"{base_scheme}://localhost",
         ) as http:
             return await http.get("/api/health", headers=headers)
 
@@ -369,6 +371,74 @@ def test_trusted_proxy_requires_https_except_for_direct_loopback(
     assert response.status_code == expected_status
     if expected_code is not None:
         assert response.json()["error"]["code"] == expected_code
+
+
+def test_untrusted_peer_cannot_claim_proxy_https(settings, web_dist):
+    settings = settings.model_copy(
+        update={
+            "hosts": ["home.example.test"],
+            "trusted_proxies": ["127.0.0.1"],
+        }
+    )
+    app = create_app(settings, web_dist=web_dist)
+    proxied = ProxyHeadersMiddleware(app, trusted_hosts=settings.trusted_proxies)
+
+    async def request():
+        async with AsyncClient(
+            transport=ASGITransport(app=proxied, client=("203.0.113.9", 50000)),
+            base_url="http://localhost",
+        ) as http:
+            return await http.get(
+                "/api/health",
+                headers={
+                    "Host": "home.example.test",
+                    "X-Forwarded-Proto": "https",
+                    "X-Forwarded-For": "127.0.0.1",
+                },
+            )
+
+    try:
+        response = asyncio.run(request())
+    finally:
+        app.state.households.close()
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "https_required"
+
+
+def test_local_only_defaults_missing_scheme_to_http():
+    from duckets.api.security import LocalOnlyMiddleware
+
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    async def handler(_scope, _receive, sender):
+        await sender({"type": "http.response.start", "status": 204, "headers": []})
+        await sender({"type": "http.response.body", "body": b""})
+
+    async def request():
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/health",
+            "query_string": b"",
+            "headers": [(b"host", b"localhost")],
+            "client": LOOPBACK_CLIENT,
+        }
+        middleware = LocalOnlyMiddleware(
+            handler,
+            hosts=frozenset({"localhost"}),
+            trusted_proxies=["127.0.0.1"],
+        )
+        await middleware(scope, receive, send)
+
+    asyncio.run(request())
+    assert sent[0]["status"] == 204
 
 
 def test_configured_ipv6_host_accepts_equivalent_spelling(settings, web_dist):

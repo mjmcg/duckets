@@ -2,6 +2,7 @@
 
 import ipaddress
 import re
+from collections.abc import Sequence
 
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -50,11 +51,11 @@ class LocalOnlyMiddleware:
         self,
         app: ASGIApp,
         hosts: frozenset[str],
-        trusted_proxies: list[str],
+        trusted_proxies: Sequence[str] = (),
     ) -> None:
         self.app = app
         self.hosts = frozenset(host.lower() for host in hosts)
-        self.trusted_proxies = bool(trusted_proxies)
+        self.proxy_headers_enabled = bool(trusted_proxies)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
@@ -68,10 +69,17 @@ class LocalOnlyMiddleware:
                 response = error_response(400, "unknown_host", "This host is not allowed.")
                 await response(scope, receive, send)
                 return
+            forwarded = (
+                headers.getlist("x-forwarded-for"),
+                headers.getlist("x-forwarded-proto"),
+                headers.getlist("forwarded"),
+            )
+            direct = not any(forwarded) and local_client and _is_loopback(host)
+            forwarded_proto = forwarded[1][-1].strip() if forwarded[1] else None
             if (
-                self.trusted_proxies
-                and scope["scheme"] != "https"
-                and not (local_client and _is_loopback(host))
+                self.proxy_headers_enabled
+                and not direct
+                and (scope.get("scheme", "http") != "https" or forwarded_proto != "https")
             ):
                 response = error_response(
                     400,
@@ -119,7 +127,7 @@ class SecurityHeadersMiddleware:
                     and not name.lower().startswith(b"access-control-")
                 ]
                 additions = list(_SECURITY_HEADERS)
-                if scope["scheme"] == "https":
+                if scope.get("scheme", "http") == "https":
                     additions.append((b"strict-transport-security", b"max-age=31536000"))
                 message["headers"] = [*existing, *additions]
             await send(message)

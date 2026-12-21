@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Annotated
 
+import pytest
 from fastapi import Depends, Request
 from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy.orm import Session
@@ -19,8 +20,11 @@ def _http_scope(
     *,
     path="/api/test/body",
     method="POST",
-    headers=(),
+    headers=None,
+    client=("127.0.0.1", 50000),
 ):
+    if headers is None:
+        headers = [(b"transfer-encoding", b"chunked")]
     return {
         "type": "http",
         "method": method,
@@ -28,7 +32,7 @@ def _http_scope(
         "path": path,
         "query_string": b"",
         "headers": list(headers),
-        "client": ("127.0.0.1", 50000),
+        "client": client,
     }
 
 
@@ -81,7 +85,7 @@ def test_buffered_body_is_replayed_as_one_complete_message():
     assert sent[0]["status"] == 204
 
 
-def test_disconnect_before_body_completes_never_calls_app():
+def test_disconnect_before_body_completes_releases_slot(monkeypatch):
     calls = []
     sent = []
     receive_calls = 0
@@ -96,18 +100,31 @@ def test_disconnect_before_body_completes_never_calls_app():
     async def send(message):
         sent.append(message)
 
-    async def handler(_scope, _receive, _send):
+    async def handler(_scope, forwarded, sender):
         calls.append("handled")
+        await forwarded()
+        await _send_no_content(sender)
 
     async def request():
         middleware = BodyLimitMiddleware(handler, default=BODY_LIMIT, uploads={})
         await middleware(_http_scope(), receive, send)
+        assert calls == []
+        assert sent == []
 
+        async def next_receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def next_send(message):
+            sent.append(message)
+
+        await middleware(_http_scope(path="/api/test/after-disconnect"), next_receive, next_send)
+
+    monkeypatch.setattr("duckets.api.limits.MAX_BUFFERING_BODIES", 1)
     asyncio.run(request())
 
     assert receive_calls == 2
-    assert calls == []
-    assert sent == []
+    assert calls == ["handled"]
+    assert sent[0]["status"] == 204
 
 
 def test_buffered_body_message_gap_answers_408(monkeypatch):
@@ -120,27 +137,40 @@ def test_buffered_body_message_gap_answers_408(monkeypatch):
         receive_calls += 1
         if receive_calls == 1:
             return {"type": "http.request", "body": b"part", "more_body": True}
-        await asyncio.sleep(0.1)
-        return {"type": "http.request", "body": b"", "more_body": False}
+        await asyncio.Future()
 
     async def send(message):
         sent.append(message)
 
-    async def handler(_scope, _receive, _send):
+    async def handler(_scope, forwarded, sender):
         calls.append("handled")
+        await forwarded()
+        await _send_no_content(sender)
 
     async def request():
         middleware = BodyLimitMiddleware(handler, default=BODY_LIMIT, uploads={})
         await middleware(_http_scope(), receive, send)
-        return middleware
+        assert sent[0]["status"] == 408
+
+        async def next_receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def next_send(message):
+            sent.append(message)
+
+        await middleware(_http_scope(path="/api/test/after-timeout"), next_receive, next_send)
 
     monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.01, raising=False)
-    middleware = asyncio.run(request())
+    monkeypatch.setattr("duckets.api.limits.MAX_BUFFERING_BODIES", 1)
+    asyncio.run(request())
 
     assert sent[0]["status"] == 408
     assert dict(sent[0]["headers"])[b"connection"] == b"close"
-    assert calls == []
-    assert middleware._buffering_bodies == 0
+    assert [message["status"] for message in sent if message["type"] == "http.response.start"] == [
+        408,
+        204,
+    ]
+    assert calls == ["handled"]
 
 
 def test_body_buffering_cap_leaves_no_body_requests_available():
@@ -181,7 +211,12 @@ def test_body_buffering_cap_leaves_no_body_requests_available():
         tasks = [
             asyncio.create_task(
                 middleware(
-                    _http_scope(path=f"/api/test/body/{index}"), buffered_receive(), send_to_task
+                    _http_scope(
+                        path=f"/api/test/body/{index}",
+                        client=(f"198.51.100.{index + 1}", 50000),
+                    ),
+                    buffered_receive(),
+                    send_to_task,
                 )
             )
             for index in range(32)
@@ -195,7 +230,15 @@ def test_body_buffering_cap_leaves_no_body_requests_available():
             async def busy_send(message):
                 sent_by_busy.append(message)
 
-            await middleware(_http_scope(path="/api/test/body/busy"), refusing_receive, busy_send)
+            await middleware(
+                _http_scope(
+                    path="/api/test/body/busy",
+                    method="GET",
+                    client=("198.51.100.250", 50000),
+                ),
+                refusing_receive,
+                busy_send,
+            )
 
             no_body_sent = []
 
@@ -206,7 +249,7 @@ def test_body_buffering_cap_leaves_no_body_requests_available():
                 no_body_sent.append(message)
 
             await middleware(
-                _http_scope(method="GET", path="/api/test/no-body"),
+                _http_scope(method="POST", path="/api/test/no-body", headers=()),
                 no_body_receive,
                 no_body_send,
             )
@@ -218,13 +261,30 @@ def test_body_buffering_cap_leaves_no_body_requests_available():
             release.set()
             await asyncio.gather(*tasks)
 
-        assert handled == 33
-        assert middleware._buffering_bodies == 0
+        after_release = []
+
+        async def final_receive():
+            return {"type": "http.request", "body": b"x", "more_body": False}
+
+        async def final_send(message):
+            after_release.append(message)
+
+        await middleware(
+            _http_scope(
+                path="/api/test/body/after-release",
+                client=("198.51.100.200", 50000),
+            ),
+            final_receive,
+            final_send,
+        )
+
+        assert handled == 34
+        assert after_release[0]["status"] == 204
 
     asyncio.run(request())
 
 
-def test_buffering_slot_is_released_after_body_limit_refusal():
+def test_buffering_slot_is_released_after_body_limit_refusal(monkeypatch):
     sent = []
 
     async def receive():
@@ -239,19 +299,47 @@ def test_buffering_slot_is_released_after_body_limit_refusal():
     async def request():
         middleware = BodyLimitMiddleware(handler, default=1, uploads={})
         await middleware(_http_scope(), receive, send)
-        return middleware
 
-    middleware = asyncio.run(request())
+        async def handler_after_refusal(scope, forwarded, sender):
+            await forwarded()
+            await _send_no_content(sender)
+
+        middleware.app = handler_after_refusal
+
+        async def next_receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def next_send(message):
+            sent.append(message)
+
+        await middleware(_http_scope(path="/api/test/after-413"), next_receive, next_send)
+
+    monkeypatch.setattr("duckets.api.limits.MAX_BUFFERING_BODIES", 1)
+    asyncio.run(request())
 
     assert sent[0]["status"] == 413
-    assert middleware._buffering_bodies == 0
+    assert [message["status"] for message in sent if message["type"] == "http.response.start"] == [
+        413,
+        204,
+    ]
 
 
-def test_body_limit_still_counts_chunked_body_on_get():
+@pytest.mark.parametrize(
+    ("path", "method"),
+    [
+        ("/api/test/chunked-zero", "POST"),
+        ("/api/test/chunked-zero", "GET"),
+        ("/api/households/0123456789abcdef/imports/snapshot", "DELETE"),
+    ],
+)
+def test_content_length_zero_with_transfer_encoding_is_limited(path, method):
     sent = []
     handled_bodies = []
+    receive_calls = 0
 
     async def receive():
+        nonlocal receive_calls
+        receive_calls += 1
         return {"type": "http.request", "body": b"xx", "more_body": False}
 
     async def send(message):
@@ -263,13 +351,189 @@ def test_body_limit_still_counts_chunked_body_on_get():
         await _send_no_content(sender)
 
     async def request():
-        middleware = BodyLimitMiddleware(handler, default=1, uploads={})
-        await middleware(_http_scope(method="GET"), receive, send)
+        middleware = BodyLimitMiddleware(
+            handler,
+            default=1,
+            uploads={SNAPSHOT_PATH: MAX_UPLOAD_BYTES},
+        )
+        await middleware(
+            _http_scope(
+                path=path,
+                method=method,
+                headers=[
+                    (b"content-length", b"0"),
+                    (b"transfer-encoding", b"chunked"),
+                ],
+            ),
+            receive,
+            send,
+        )
 
     asyncio.run(request())
 
+    assert receive_calls == 1
     assert sent[0]["status"] == 413
     assert handled_bodies == []
+
+
+def test_per_address_body_limit_refuses_fifth_and_releases(monkeypatch):
+    async def request():
+        waiting = 0
+        held = asyncio.Event()
+        release = asyncio.Event()
+        busy_sent = []
+        other_sent = []
+
+        async def handler(_scope, forwarded, sender):
+            await forwarded()
+            await _send_no_content(sender)
+
+        middleware = BodyLimitMiddleware(handler, default=BODY_LIMIT, uploads={})
+
+        def held_receive():
+            calls = 0
+
+            async def receive():
+                nonlocal calls, waiting
+                calls += 1
+                if calls == 1:
+                    return {"type": "http.request", "body": b"x", "more_body": True}
+                waiting += 1
+                if waiting == 4:
+                    held.set()
+                await release.wait()
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            return receive
+
+        async def ignored_send(_message):
+            pass
+
+        tasks = [
+            asyncio.create_task(
+                middleware(
+                    _http_scope(
+                        path=f"/api/test/address/{index}",
+                        client=("203.0.113.9", 50000),
+                    ),
+                    held_receive(),
+                    ignored_send,
+                )
+            )
+            for index in range(4)
+        ]
+        try:
+            await asyncio.wait_for(held.wait(), 1)
+
+            async def refusing_receive():
+                raise AssertionError("The fifth body from one address was read")
+
+            async def busy_send(message):
+                busy_sent.append(message)
+
+            await middleware(
+                _http_scope(
+                    path="/api/test/address/fifth",
+                    client=("203.0.113.9", 50000),
+                ),
+                refusing_receive,
+                busy_send,
+            )
+
+            async def other_receive():
+                return {"type": "http.request", "body": b"x", "more_body": False}
+
+            async def other_send(message):
+                other_sent.append(message)
+
+            await middleware(
+                _http_scope(
+                    path="/api/test/address/other",
+                    client=("203.0.113.10", 50000),
+                ),
+                other_receive,
+                other_send,
+            )
+
+            assert busy_sent[0]["status"] == 503
+            assert other_sent[0]["status"] == 204
+        finally:
+            release.set()
+            await asyncio.gather(*tasks)
+
+        retry_sent = []
+
+        async def retry_receive():
+            return {"type": "http.request", "body": b"x", "more_body": False}
+
+        async def retry_send(message):
+            retry_sent.append(message)
+
+        await middleware(
+            _http_scope(
+                path="/api/test/address/retry",
+                client=("203.0.113.9", 50000),
+            ),
+            retry_receive,
+            retry_send,
+        )
+        assert retry_sent[0]["status"] == 204
+
+    monkeypatch.setattr("duckets.api.limits.MAX_BUFFERING_PER_ADDRESS", 4)
+    asyncio.run(request())
+
+
+def test_body_slot_stays_taken_until_app_returns(monkeypatch):
+    async def request():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        second_sent = []
+        final_sent = []
+
+        async def handler(scope, forwarded, sender):
+            await forwarded()
+            if scope["path"] == "/api/test/waiting":
+                entered.set()
+                await release.wait()
+            await _send_no_content(sender)
+
+        middleware = BodyLimitMiddleware(handler, default=BODY_LIMIT, uploads={})
+
+        async def first_receive():
+            return {"type": "http.request", "body": b"x", "more_body": False}
+
+        async def ignored_send(_message):
+            pass
+
+        first = asyncio.create_task(
+            middleware(_http_scope(path="/api/test/waiting"), first_receive, ignored_send)
+        )
+        await asyncio.wait_for(entered.wait(), 1)
+
+        async def refusing_receive():
+            raise AssertionError("A second body was read while the first app call was active")
+
+        async def second_send(message):
+            second_sent.append(message)
+
+        try:
+            await middleware(_http_scope(path="/api/test/blocked"), refusing_receive, second_send)
+            assert second_sent[0]["status"] == 503
+        finally:
+            release.set()
+            await first
+
+        async def final_receive():
+            return {"type": "http.request", "body": b"x", "more_body": False}
+
+        async def final_send(message):
+            final_sent.append(message)
+
+        await middleware(_http_scope(path="/api/test/after-app"), final_receive, final_send)
+        assert final_sent[0]["status"] == 204
+
+    monkeypatch.setattr("duckets.api.limits.MAX_BUFFERING_BODIES", 1)
+    asyncio.run(request())
 
 
 def test_body_over_limit_refused_without_reading(
@@ -416,7 +680,10 @@ def test_chunked_snapshot_session_lookup_runs_off_event_loop(monkeypatch):
         event_loop_threads.append(threading.get_ident())
         scope = _http_scope(
             path="/api/households/0123456789abcdef/imports/snapshot",
-            headers=[(b"cookie", b"duckets_session=synthetic")],
+            headers=[
+                (b"cookie", b"duckets_session=synthetic"),
+                (b"transfer-encoding", b"chunked"),
+            ],
         )
         middleware = BodyLimitMiddleware(
             handler,
@@ -547,7 +814,10 @@ def test_snapshot_directory_failure_answers_503_without_reading_more_chunks():
     async def request():
         scope = _http_scope(
             path="/api/households/0123456789abcdef/imports/snapshot",
-            headers=[(b"cookie", b"duckets_session=synthetic")],
+            headers=[
+                (b"cookie", b"duckets_session=synthetic"),
+                (b"transfer-encoding", b"chunked"),
+            ],
         )
         scope["app"] = SimpleNamespace(state=SimpleNamespace(sessions=FailingSessions()))
         middleware = BodyLimitMiddleware(

@@ -1,4 +1,5 @@
 import io
+import os
 import ssl
 import sys
 import warnings
@@ -631,6 +632,8 @@ def test_serve_help_documents_forwarded_proto(capsys):
     output = capsys.readouterr().out
     assert "DUCKETS_TRUSTED_PROXIES" in output
     assert "X-Forwarded-Proto" in output
+    assert "X-Forwarded-For" in output
+    assert "public Host" in output
 
 
 def test_cli_refuses_abbreviated_new_options(cli_env, capsys):
@@ -811,10 +814,11 @@ def test_serve_network_with_tls_uses_tls13(tmp_path, monkeypatch, capsys):
     options = calls[0][1]
     assert options["ssl_certfile"] == cert
     assert options["ssl_keyfile"] == key
-    context = options["ssl_context_factory"](
-        SimpleNamespace(),
-        lambda: ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER),
-    )
+
+    def reload_files():
+        raise AssertionError("Uvicorn reloaded the TLS files after preflight")
+
+    context = options["ssl_context_factory"](SimpleNamespace(), reload_files)
     assert context.minimum_version == ssl.TLSVersion.TLSv1_3
     captured = capsys.readouterr()
     assert captured.out == "Duckets is listening on 0.0.0.0:9123\n"
@@ -830,7 +834,6 @@ def test_serve_trusted_proxy_passes_exact_forwarders(monkeypatch, capsys):
     from duckets import app as app_module
 
     monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
-    monkeypatch.setenv("DUCKETS_HOSTS", '["home.example.test"]')
     directory = SimpleNamespace(has_users=lambda: True, has_password_users=lambda: True)
     application = SimpleNamespace(
         state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
@@ -852,7 +855,27 @@ def test_serve_trusted_proxy_passes_exact_forwarders(monkeypatch, capsys):
             },
         )
     ]
-    assert capsys.readouterr().out == "Duckets is running at https://home.example.test\n"
+    capsys.readouterr()
+
+
+def test_serve_trusted_proxy_with_approved_name_prints_proxy_address(monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+    monkeypatch.setenv("DUCKETS_HOSTS", '["home.example.test"]')
+    directory = SimpleNamespace(has_users=lambda: True, has_password_users=lambda: True)
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    assert main(["serve"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Duckets is running at https://home.example.test\n"
+    assert captured.err == ""
 
 
 def test_non_loopback_proxy_requires_and_uses_tls(tmp_path, monkeypatch, capsys):
@@ -940,6 +963,61 @@ def test_serve_loopback_tls_without_approved_name_keeps_https_link(
     assert captured.err == ""
 
 
+def test_serve_loopback_tls_with_approved_name_keeps_local_link(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    cert, key = _write_tls_pair(tmp_path)
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+    monkeypatch.setenv("DUCKETS_HOSTS", '["home.example.test"]')
+    application = SimpleNamespace(
+        state=SimpleNamespace(
+            directory=SimpleNamespace(),
+            households=SimpleNamespace(),
+        )
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    assert main(["serve", "--host", "127.0.0.1", "--port", "9123"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Duckets is running at https://localhost:9123\n"
+    assert captured.err == ""
+
+
+def test_serve_proxy_with_own_tls_uses_proxy_address_without_port(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    cert, key = _write_tls_pair(tmp_path)
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+    monkeypatch.setenv("DUCKETS_HOSTS", '["home.example.test"]')
+    directory = SimpleNamespace(has_users=lambda: True, has_password_users=lambda: True)
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    assert main(["serve", "--host", "0.0.0.0", "--port", "9123"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Duckets is running at https://home.example.test\n"
+    assert captured.err == ""
+
+
 def test_serve_network_without_approved_names_warns(monkeypatch, capsys):
     import uvicorn
 
@@ -959,6 +1037,29 @@ def test_serve_network_without_approved_names_warns(monkeypatch, capsys):
     assert main(["serve"]) == 0
     captured = capsys.readouterr()
     assert captured.out == "Duckets is listening on 127.0.0.1:8423\n"
+    assert captured.err == (
+        "No approved names are set (DUCKETS_HOSTS), so requests from other computers will be "
+        "refused.\n"
+    )
+
+
+def test_serve_loopback_only_approved_name_still_warns(monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+    monkeypatch.setenv("DUCKETS_HOSTS", '["localhost"]')
+    directory = SimpleNamespace(has_users=lambda: True, has_password_users=lambda: True)
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    assert main(["serve"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Duckets is running at https://localhost\n"
     assert captured.err == (
         "No approved names are set (DUCKETS_HOSTS), so requests from other computers will be "
         "refused.\n"
@@ -1013,10 +1114,104 @@ def test_serve_missing_tls_file_closes_and_refuses(tmp_path, monkeypatch, capsys
     monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
 
     assert main(["serve", "--host", "0.0.0.0"]) == 2
+    assert capsys.readouterr().err == ("The TLS certificate or key file can't be read.\n")
+    assert set(closed) == {"directory", "households"}
+
+
+def test_serve_missing_tls_file_prints_no_banner(tmp_path, monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    application = SimpleNamespace(
+        state=SimpleNamespace(
+            directory=SimpleNamespace(
+                has_password_users=lambda: True,
+                close=lambda: None,
+            ),
+            households=SimpleNamespace(close=lambda: None),
+        )
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(tmp_path / "missing-cert.pem"))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(tmp_path / "missing-key.pem"))
+
+    assert main(["serve", "--host", "0.0.0.0"]) == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_tls_loader_supplies_raising_password_callback(tmp_path, monkeypatch):
+    from duckets.cli import _load_tls_files, _TLSKeyPasswordRequired
+
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    cert.write_text("synthetic cert", encoding="utf-8")
+    key.write_text("synthetic key", encoding="utf-8")
+    loaded = []
+
+    class Context:
+        def __init__(self, _protocol):
+            self.minimum_version = None
+
+        def load_cert_chain(self, *, certfile, keyfile, password):
+            loaded.append((certfile, keyfile, password))
+
+    monkeypatch.setattr("duckets.cli.ssl.SSLContext", Context)
+    context = _load_tls_files(cert, key)
+
+    assert context is not None
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_3
+    assert callable(loaded[0][2])
+    with pytest.raises(_TLSKeyPasswordRequired):
+        loaded[0][2]()
+
+
+def test_serve_named_pipe_tls_key_is_refused_without_loading(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    cert, _key = _write_tls_pair(tmp_path)
+    key_fifo = tmp_path / "key.fifo"
+    os.mkfifo(key_fifo)
+    loads = []
+
+    class Context:
+        def __init__(self, _protocol):
+            self.minimum_version = None
+
+        def load_cert_chain(self, *, certfile, keyfile, password):
+            loads.append((certfile, keyfile, password))
+
+    monkeypatch.setattr("duckets.cli.ssl.SSLContext", Context)
+    closed = []
+    application = SimpleNamespace(
+        state=SimpleNamespace(
+            directory=SimpleNamespace(
+                has_password_users=lambda: True,
+                close=lambda: closed.append("directory"),
+            ),
+            households=SimpleNamespace(close=lambda: closed.append("households")),
+        )
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key_fifo))
+
+    assert main(["serve", "--host", "0.0.0.0"]) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == ("The TLS certificate or key file can't be read.\n")
+    assert captured.err == "The TLS certificate or key file can't be read.\n"
     assert set(closed) == {"directory", "households"}
+    assert calls == []
+    assert loads == []
 
 
 @pytest.mark.parametrize("problem", ["mismatch", "encrypted"])
