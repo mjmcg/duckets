@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -422,6 +423,97 @@ def test_passkey_only_person_can_confirm_and_add_another(settings, tmp_path):
 
         assert added.status_code == 201
         assert len(client.get("/api/auth/passkeys").json()["passkeys"]) == 2
+
+
+def test_setup_add_and_reset_share_the_account_user_handle(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        setup_options = client.post(
+            "/api/auth/setup/passkey-options",
+            json={"code": app.state.setup_code.code},
+        ).json()
+        setup = SoftwareAuthenticator()
+        assert (
+            client.post(
+                "/api/auth/setup",
+                json={
+                    "code": app.state.setup_code.code,
+                    "email": "admin@example.test",
+                    "display_name": "Test Admin",
+                    "challenge_id": setup_options["challenge_id"],
+                    "passkey": setup.register(setup_options, origin="https://localhost"),
+                },
+            ).status_code
+            == 201
+        )
+        user = app.state.directory.find("admin@example.test")
+        assert user is not None
+        expected = bytes.fromhex(user.id)
+        assert base64.urlsafe_b64decode(setup_options["user"]["id"] + "==") == expected
+
+        confirm_options = client.post("/api/auth/confirm/options").json()
+        assert (
+            client.post(
+                "/api/auth/confirm",
+                json={
+                    "challenge_id": confirm_options["challenge_id"],
+                    "passkey": setup.authenticate(
+                        confirm_options,
+                        origin="https://localhost",
+                    ),
+                },
+            ).status_code
+            == 204
+        )
+        add_options = client.post("/api/auth/passkeys/options").json()
+        assert base64.urlsafe_b64decode(add_options["user"]["id"] + "==") == expected
+        second = SoftwareAuthenticator()
+        assert (
+            client.post(
+                "/api/auth/passkeys",
+                json={
+                    "challenge_id": add_options["challenge_id"],
+                    "name": "Second passkey",
+                    "passkey": second.register(add_options, origin="https://localhost"),
+                },
+            ).status_code
+            == 201
+        )
+
+        second_admin_id = app.state.directory.create_user(
+            "second-admin@example.test",
+            "Second Admin",
+            PASSWORD,
+        )
+        app.state.directory.set_admin(second_admin_id, True)
+        admin_token, admin_record = app.state.sessions.start(
+            second_admin_id,
+            kind="browser",
+            device="Reset admin",
+        )
+        app.state.sessions.confirm(admin_record.id, datetime.now(UTC))
+        reset_admin = _client(app)
+        reset_admin.cookies.set("duckets_session", admin_token)
+        reset = reset_admin.post(f"/api/admin/users/{user.id}/reset")
+        assert reset.status_code == 201
+        reset_token = reset.json()["link"].removeprefix("/reset/")
+        reset_options = client.post(
+            f"/api/auth/reset/{reset_token}/passkey-options",
+        ).json()
+        assert base64.urlsafe_b64decode(reset_options["user"]["id"] + "==") == expected
+        third = SoftwareAuthenticator()
+        finished = client.post(
+            f"/api/auth/reset/{reset_token}",
+            json={
+                "challenge_id": reset_options["challenge_id"],
+                "passkey": third.register(reset_options, origin="https://localhost"),
+            },
+        )
+
+        assert finished.status_code == 200
+        passkeys = app.state.directory.list_passkeys(user.id)
+        assert len(passkeys) == 1
+        assert passkeys[0].user_handle == expected
 
 
 def test_challenges_and_tickets_share_the_oldest_first_limit(monkeypatch):

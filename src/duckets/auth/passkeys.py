@@ -235,6 +235,10 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
+def account_user_handle(user_id: str) -> bytes:
+    return bytes.fromhex(user_id)
+
+
 def relying_party(request) -> tuple[str, str]:
     raw_host = request.headers.get("host", "")
     try:
@@ -279,7 +283,7 @@ def registration_options(
     existing: tuple[Passkey, ...] = (),
 ) -> dict[str, Any]:
     if isinstance(user_id, str):
-        handle = user_id.encode("ascii")
+        handle = account_user_handle(user_id)
     elif isinstance(user_id, bytes):
         handle = user_id
     else:

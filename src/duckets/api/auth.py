@@ -38,6 +38,7 @@ from duckets.auth.limits import TooManyAttempts, passkey_options_limiter
 from duckets.auth.passkeys import (
     PasskeysNeedAName,
     SignCountRegression,
+    account_user_handle,
     authentication_options,
     ceremonies,
     registration_options,
@@ -179,7 +180,11 @@ async def setup(request: Request, body: _Setup) -> JSONResponse:
             passkey = verify_registration(
                 challenge,
                 body.passkey,
-                user_id="",
+                user_id=(
+                    challenge.user_handle.hex()
+                    if challenge.user_handle is not None
+                    else ""
+                ),
                 name="Setup passkey",
             )
         except (WebAuthnException, ValueError):
@@ -196,6 +201,7 @@ async def setup(request: Request, body: _Setup) -> JSONResponse:
             body.password,
             _device(request),
             passkey=passkey,
+            user_id=passkey.user_handle.hex() if passkey is not None else None,
         )
     except TimeoutError:
         return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
@@ -216,9 +222,9 @@ async def setup(request: Request, body: _Setup) -> JSONResponse:
 
 
 @router.post("/setup/passkey-options", dependencies=[needs(Need.PUBLIC)])
-def setup_passkey_options(request: Request, body: _SetupPasskeyOptions) -> JSONResponse:
+async def setup_passkey_options(request: Request, body: _SetupPasskeyOptions) -> JSONResponse:
     directory = request.app.state.directory
-    if directory.has_users():
+    if await run_in_threadpool(directory.has_users):
         return error_response(409, "setup_complete", "The first user is already set up.")
     code = request.app.state.setup_code
     if code is None or not code.check(body.code):
@@ -234,6 +240,7 @@ def setup_passkey_options(request: Request, body: _SetupPasskeyOptions) -> JSONR
             purpose="setup",
             user_name="Duckets setup",
             display_name="Duckets first user",
+            user_id=await run_in_threadpool(directory.new_user_id),
         )
     )
 
@@ -692,7 +699,7 @@ async def passkey_options(request: Request) -> JSONResponse:
             purpose="add-passkey",
             user_name=user.email,
             display_name=user.display_name,
-            user_id=bytes.fromhex(user.id),
+            user_id=account_user_handle(user.id),
             signed_user_id=user.id,
             existing=tuple(existing),
         )
@@ -1014,7 +1021,7 @@ async def reset_passkey_options(request: Request, token: str) -> JSONResponse:
             purpose="reset",
             user_name="Duckets account",
             display_name="Duckets account",
-            user_id=grant.user_id,
+            user_id=account_user_handle(grant.user_id),
             signed_user_id=None,
             subject=token,
         )

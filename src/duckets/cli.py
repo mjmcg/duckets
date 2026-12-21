@@ -500,11 +500,13 @@ def _serve(args) -> int:
     network_exposed = not _is_loopback(settings.host) or bool(settings.trusted_proxies)
     if network_exposed:
         try:
-            password_ready = app.state.directory.has_password_users()
+            sign_in_ready = app.state.directory.has_usable_sign_in(
+                frozenset(host.lower() for host in settings.hosts)
+            )
         except Exception:
             _close_unserved_app(app)
             raise
-        if not password_ready:
+        if not sign_in_ready:
             _close_unserved_app(app)
             print(NETWORK_REFUSED, file=sys.stderr)
             return 2

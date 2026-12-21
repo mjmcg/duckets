@@ -72,6 +72,7 @@ def start_first_user(
     device: str,
     *,
     passkey: Passkey | None = None,
+    user_id: str | None = None,
 ) -> tuple[str, str, SessionRecord]:
     if (password is None) == (passkey is None):
         raise ValueError("Choose one first sign-in method.")
@@ -90,7 +91,11 @@ def start_first_user(
         adopted = []
         try:
             with sessions.directory.transaction() as connection:
-                user_id = sessions.directory._insert_first_user(connection, *prepared)
+                user_id = sessions.directory._insert_first_user(
+                    connection,
+                    *prepared,
+                    user_id=user_id,
+                )
                 if passkey is not None:
                     sessions.directory._insert_passkey(connection, user_id, passkey)
                 record = sessions._insert_session(

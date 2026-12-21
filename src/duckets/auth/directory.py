@@ -153,11 +153,31 @@ class UserDirectory:
                 connection.exec_driver_sql("SELECT EXISTS (SELECT 1 FROM user)").scalar_one()
             )
 
-    def has_password_users(self) -> bool:
+    def new_user_id(self) -> str:
         with self._read() as connection:
-            return bool(
+            return _new_user_id(connection)
+
+    def has_usable_sign_in(self, rp_ids: frozenset[str]) -> bool:
+        with self._read() as connection:
+            if bool(
                 connection.exec_driver_sql(
                     "SELECT EXISTS (SELECT 1 FROM user WHERE password_hash IS NOT NULL)"
+                ).scalar_one()
+            ):
+                return True
+            if not rp_ids:
+                return False
+            placeholders = ", ".join("?" for _rp_id in rp_ids)
+            return bool(
+                connection.exec_driver_sql(
+                    f"""
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM passkey
+                        WHERE active = 1 AND rp_id IN ({placeholders})
+                    )
+                    """,
+                    tuple(sorted(rp_ids)),
                 ).scalar_one()
             )
 
@@ -203,12 +223,17 @@ class UserDirectory:
         password: str,
         *,
         connection: Connection | None = None,
+        user_id: str | None = None,
     ) -> str:
         prepared = self.prepare_first_user(email, display_name, password)
         if connection is not None:
-            return self._insert_first_user(connection, *prepared)
+            return self._insert_first_user(connection, *prepared, user_id=user_id)
         with self._transaction() as own_connection:
-            return self._insert_first_user(own_connection, *prepared)
+            return self._insert_first_user(
+                own_connection,
+                *prepared,
+                user_id=user_id,
+            )
 
     @staticmethod
     def prepare_first_user(
@@ -227,10 +252,13 @@ class UserDirectory:
         email: str,
         display_name: str,
         password_hash: str | None,
+        *,
+        user_id: str | None = None,
     ) -> str:
         if connection.exec_driver_sql("SELECT EXISTS (SELECT 1 FROM user)").scalar_one():
             raise SetupComplete()
-        user_id = _new_user_id(connection)
+        if user_id is None:
+            user_id = _new_user_id(connection)
         now = _timestamp()
         connection.exec_driver_sql(
             """
