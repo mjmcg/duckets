@@ -10,6 +10,9 @@ type Invite = {
   role: string;
 };
 
+const refreshFailedMessage =
+  "Invite accepted, but Duckets couldn't refresh your session. Try again.";
+
 function roleName(role: string): string {
   if (role === "admin") return "Duckets Admin";
   if (role === "owner") return "Owner";
@@ -26,11 +29,34 @@ export function AcceptInvite() {
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [writeComplete, setWriteComplete] = useState(false);
   const [signInFirst, setSignInFirst] = useState(false);
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState(false);
   const inFlight = useRef(false);
   const invitePath = `/api/auth/invite/${encodeURIComponent(token)}`;
+
+  async function continueAfterWrite() {
+    try {
+      await refresh();
+      navigate("/", { replace: true });
+    } catch {
+      setError(refreshFailedMessage);
+    }
+  }
+
+  async function retryRefresh() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPending(true);
+    setError(null);
+    try {
+      await continueAfterWrite();
+    } finally {
+      inFlight.current = false;
+      setPending(false);
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -68,8 +94,10 @@ export function AcceptInvite() {
             password,
           };
       await api.send("POST", invitePath, body);
-      await refresh();
-      navigate("/", { replace: true });
+      setDisplayName("");
+      setPassword("");
+      setWriteComplete(true);
+      await continueAfterWrite();
     } catch (caught) {
       setError(authErrorMessage(caught));
       setSignInFirst(caught instanceof ApiError && caught.code === "sign_in_first");
@@ -80,6 +108,34 @@ export function AcceptInvite() {
   }
 
   if (loading) return <p className="p-6">Checking invite…</p>;
+
+  if (writeComplete) {
+    return (
+      <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
+        <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
+          <h1 className="text-2xl font-semibold">Invite accepted</h1>
+          <p className="mt-2 text-sm text-muted">
+            Duckets is refreshing your sign-in before it opens.
+          </p>
+          {error ? (
+            <>
+              <p className="mt-4 text-sm font-medium" role="alert">
+                {error}
+              </p>
+              <button
+                className="mt-4 w-full rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
+                disabled={pending}
+                type="button"
+                onClick={() => void retryRefresh()}
+              >
+                {pending ? "Refreshing…" : "Try again"}
+              </button>
+            </>
+          ) : null}
+        </section>
+      </main>
+    );
+  }
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">

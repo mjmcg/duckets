@@ -1,5 +1,5 @@
 import { useRef, useState, type FormEvent } from "react";
-import { useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { api } from "../api/client";
 import { useAuth } from "./AuthGate";
 import { authErrorMessage } from "./messages";
@@ -7,6 +7,9 @@ import { createPasskey, passkeysNeedAName } from "./webauthn";
 
 type Method = "passkey" | "password";
 type PasskeyOptions = Record<string, unknown> & { challenge_id: string };
+
+const refreshFailedMessage =
+  "Setup succeeded, but Duckets couldn't refresh your session. Try again.";
 
 function normalizeSetupCode(value: string): string {
   return value.replace(/[-\s]/gu, "").toUpperCase();
@@ -21,7 +24,7 @@ function passkeysAvailable(): boolean {
 
 export function Setup() {
   const navigate = useNavigate();
-  const { refresh } = useAuth();
+  const { refresh, state } = useAuth();
   const available = passkeysAvailable();
   const [method, setMethod] = useState<Method>(available ? "passkey" : "password");
   const [code, setCode] = useState("");
@@ -29,8 +32,31 @@ export function Setup() {
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [writeComplete, setWriteComplete] = useState(false);
   const [pending, setPending] = useState(false);
   const inFlight = useRef(false);
+
+  async function continueAfterWrite() {
+    try {
+      await refresh();
+      navigate("/", { replace: true });
+    } catch {
+      setError(refreshFailedMessage);
+    }
+  }
+
+  async function retryRefresh() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPending(true);
+    setError(null);
+    try {
+      await continueAfterWrite();
+    } finally {
+      inFlight.current = false;
+      setPending(false);
+    }
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -60,14 +86,58 @@ export function Setup() {
           passkey,
         });
       }
-      await refresh();
-      navigate("/", { replace: true });
+      setCode("");
+      setPassword("");
+      setWriteComplete(true);
+      await continueAfterWrite();
     } catch (caught) {
       setError(authErrorMessage(caught));
     } finally {
       inFlight.current = false;
       setPending(false);
     }
+  }
+
+  if (writeComplete) {
+    return (
+      <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
+        <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
+          <h1 className="text-2xl font-semibold">Setup complete</h1>
+          <p className="mt-2 text-sm text-muted">
+            Duckets is refreshing your sign-in before it opens.
+          </p>
+          {error ? (
+            <>
+              <p className="mt-4 text-sm font-medium" role="alert">
+                {error}
+              </p>
+              <button
+                className="mt-4 w-full rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
+                disabled={pending}
+                type="button"
+                onClick={() => void retryRefresh()}
+              >
+                {pending ? "Refreshing…" : "Try again"}
+              </button>
+            </>
+          ) : null}
+        </section>
+      </main>
+    );
+  }
+
+  if (!state.setup_needed) {
+    return (
+      <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
+        <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
+          <h1 className="text-2xl font-semibold">Duckets is already set up.</h1>
+          <p className="mt-2 text-sm text-muted">Use your Duckets sign-in to continue.</p>
+          <Link className="mt-5 inline-block font-medium underline" to="/sign-in">
+            Sign in
+          </Link>
+        </section>
+      </main>
+    );
   }
 
   return (
@@ -77,6 +147,11 @@ export function Setup() {
         <p className="mt-2 text-sm text-muted">
           Create the first Duckets Admin. A passkey is recommended; a password is available too.
         </p>
+        {passkeysNeedAName(window.location.hostname) ? (
+          <p className="mt-2 text-sm text-muted">
+            Passkeys need a supported name and port. You can still use a password.
+          </p>
+        ) : null}
 
         <form className="mt-6 space-y-4" onSubmit={submit}>
           <div>
@@ -148,11 +223,6 @@ export function Setup() {
           ) : (
             <div className="rounded-lg bg-subtle p-3 text-sm text-muted">
               <p>This browser will ask you to create a passkey for this Duckets install.</p>
-              {passkeysNeedAName(window.location.hostname) ? (
-                <p className="mt-2">
-                  Passkeys need a supported name and port. You can still use a password.
-                </p>
-              ) : null}
             </div>
           )}
 

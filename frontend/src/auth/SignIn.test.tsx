@@ -2,6 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import * as webauthn from "./webauthn";
 
 type FetchCall = {
   method: string;
@@ -27,6 +28,8 @@ function jsonBody(init: RequestInit | undefined): Record<string, unknown> | unde
 function installSignInFetch(
   signIn: (call: FetchCall) => Promise<Response> | Response,
   passkeyOptions?: (call: FetchCall) => Promise<Response> | Response,
+  setupNeeded = false,
+  refreshFailures = 0,
 ) {
   let signedIn = false;
   const calls: FetchCall[] = [];
@@ -36,7 +39,14 @@ function installSignInFetch(
     calls.push(call);
 
     if (path === "/api/auth/state") {
-      return Response.json({ setup_needed: false, signed_in: signedIn });
+      if (signedIn && refreshFailures > 0) {
+        refreshFailures -= 1;
+        return Response.json(
+          { error: { code: "request_timeout", message: "ignored" } },
+          { status: 408 },
+        );
+      }
+      return Response.json({ setup_needed: setupNeeded, signed_in: signedIn });
     }
     if (path === "/api/auth/me") return Response.json(appUser());
     if (path === "/api/households") {
@@ -90,6 +100,7 @@ function bytes(buffer: BufferSource): number[] {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -101,6 +112,34 @@ test("hides the passkey action when WebAuthn is unavailable", async () => {
 
   expect(await screen.findByLabelText("Password")).not.toBeNull();
   expect(screen.queryByRole("button", { name: "Use a passkey" })).toBeNull();
+});
+
+test("shows the IP passkey guidance when WebAuthn is unavailable", async () => {
+  vi.spyOn(webauthn, "passkeysNeedAName").mockReturnValue(true);
+  installSignInFetch(() => Response.json({ id: "user-1" }));
+  window.history.replaceState({}, "", "/sign-in");
+
+  render(<App />);
+
+  expect(await screen.findByText(
+    "Passkeys need a supported name and port. You can still use a password.",
+  )).not.toBeNull();
+  expect(screen.queryByRole("button", { name: "Use a passkey" })).toBeNull();
+});
+
+test("sign-in before setup links to setup without redirecting", async () => {
+  installSignInFetch(() => Response.json({ id: "user-1" }), undefined, true);
+  window.history.replaceState({}, "", "/sign-in?next=%2Fh%2Fknown");
+
+  render(<App />);
+
+  expect(await screen.findByText("Duckets isn't set up yet.")).not.toBeNull();
+  expect(screen.getByRole("link", { name: "Set up Duckets" }).getAttribute("href")).toBe(
+    "/setup",
+  );
+  expect(screen.queryByLabelText("Email")).toBeNull();
+  expect(window.location.pathname).toBe("/sign-in");
+  expect(new URLSearchParams(window.location.search).get("next")).toBe("/h/known");
 });
 
 test("signs in with a password and refreshes auth before protected content", async () => {
@@ -198,7 +237,7 @@ test("a wrong authenticator code keeps the active ticket in the form", async () 
   await user.click(screen.getByRole("button", { name: "Submit code" }));
 
   expect((await screen.findByRole("alert")).textContent).toBe(
-    "That email and password don't match.",
+    "That code isn't right.",
   );
   expect(screen.getByLabelText("Authenticator code")).not.toBeNull();
   expect(calls.filter(({ path }) => path.endsWith("/sign-in/code"))[0]?.body).toEqual({
@@ -206,6 +245,83 @@ test("a wrong authenticator code keeps the active ticket in the form", async () 
     code: "000000",
   });
   expect(window.location.href).not.toContain("active-ticket");
+});
+
+test("a completed code sign-in retries only the refresh", async () => {
+  const user = userEvent.setup();
+  const { calls } = installSignInFetch(
+    (call) => {
+      if (call.path.endsWith("/sign-in/code")) return new Response(null, { status: 204 });
+      return Response.json(
+        {
+          error: { code: "code_needed", message: "ignored" },
+          ticket: "spent-ticket",
+        },
+        { status: 401 },
+      );
+    },
+    undefined,
+    false,
+    1,
+  );
+  window.history.replaceState({}, "", "/sign-in");
+
+  render(<App />);
+  await user.type(await screen.findByLabelText("Email"), "alex@example.test");
+  await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Sign in" }));
+  await user.type(await screen.findByLabelText("Authenticator code"), "123456");
+  await user.click(screen.getByRole("button", { name: "Submit code" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Sign-in succeeded, but Duckets couldn't refresh your session. Try again.",
+  );
+  expect(screen.queryByLabelText("Authenticator code")).toBeNull();
+  expect(calls.filter(({ path }) => path.endsWith("/sign-in/code"))).toHaveLength(1);
+
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+
+  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  expect(calls.filter(({ path }) => path.endsWith("/sign-in/code"))).toHaveLength(1);
+});
+
+test("a passkey failure uses passkey copy and keeps password sign-in available", async () => {
+  const user = userEvent.setup();
+  const credential = {
+    id: "credential-json-id",
+    rawId: Uint8Array.from([9, 10]).buffer,
+    type: "public-key",
+    authenticatorAttachment: "platform",
+    response: {
+      clientDataJSON: Uint8Array.from([11, 12]).buffer,
+      authenticatorData: Uint8Array.from([13, 14]).buffer,
+      signature: Uint8Array.from([15, 16]).buffer,
+      userHandle: Uint8Array.from([17, 18]).buffer,
+    },
+    getClientExtensionResults: () => ({
+      prf: { results: { first: Uint8Array.from([19, 20]).buffer } },
+    }),
+  };
+  const get = vi.fn(async (_options: CredentialRequestOptions) => (
+    credential as unknown as Credential
+  ));
+  vi.stubGlobal("PublicKeyCredential", class {});
+  vi.stubGlobal("navigator", { credentials: { get } });
+  installSignInFetch(() =>
+    Response.json(
+      { error: { code: "sign_in_failed", message: "ignored" } },
+      { status: 401 },
+    ),
+  );
+  window.history.replaceState({}, "", "/sign-in");
+
+  render(<App />);
+  await user.click(await screen.findByRole("button", { name: "Use a passkey" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "That passkey didn't work. Try again or use your password.",
+  );
+  expect(screen.getByLabelText("Password")).not.toBeNull();
 });
 
 test("signs in with a passkey and decodes every WebAuthn input", async () => {

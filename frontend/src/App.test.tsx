@@ -237,3 +237,33 @@ test("a reset route stays public and is not rewritten to a signed-in destination
   expect(await screen.findByRole("heading", { name: "Reset sign-in" })).not.toBeNull();
   expect(window.location.pathname).toBe("/reset/reset-secret");
 });
+
+test.each(["/INVITE/invite-secret", "/RESET/reset-secret", "/%69nvite/invite-secret"])(
+  "a case- or percent-variant public route %s is not rewritten",
+  async (path) => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (input === "/api/auth/state") {
+        return Response.json({ setup_needed: false, signed_in: false });
+      }
+      if (String(input).toLowerCase().includes("/api/auth/invite/")) {
+        return Response.json({
+          household_name: "Known household",
+          email: "invited@example.test",
+          role: "member",
+        });
+      }
+      throw new Error(`Unexpected fetch: ${String(input)}`);
+    }));
+    window.history.replaceState({}, "", path);
+
+    render(<App />);
+
+    if (path.toLowerCase().includes("reset")) {
+      expect(await screen.findByRole("heading", { name: "Reset sign-in" })).not.toBeNull();
+    } else {
+      expect(await screen.findByRole("heading", { name: "Join Known household" })).not.toBeNull();
+    }
+    expect(window.location.pathname).toBe(path);
+    expect(window.location.search).toBe("");
+  },
+);

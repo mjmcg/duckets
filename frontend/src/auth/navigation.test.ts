@@ -12,6 +12,11 @@ test.each([
   "/sign-in",
   "/invite/secret-token",
   "/reset/secret-token",
+  "/SIGN-IN",
+  "/SETUP",
+  "/INVITE/secret-token",
+  "/RESET/secret-token",
+  "/%69nvite/secret-token",
   "/%2f%2fevil.test",
   "/%5c%5cevil.test",
   "https://duckets.test/h/known",
@@ -24,6 +29,8 @@ test.each([
   ["/", "/"],
   ["/h/known", "/h/known"],
   ["/h/known?tab=value#detail", "/h/known?tab=value#detail"],
+  ["/setupx", "/setupx"],
+  ["/sign-inx", "/sign-inx"],
 ])("keeps a safe next path %s", (value, expected) => {
   expect(safeNext(value, "https://duckets.test")).toBe(expected);
 });

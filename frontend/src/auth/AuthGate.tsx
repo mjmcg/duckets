@@ -4,18 +4,25 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import {
+  useCallback,
   createContext,
   type ReactNode,
   useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { useLocation, Navigate } from "react-router";
-import { api, discardPendingConfirmation } from "../api/client";
+import {
+  api,
+  authChangeStorageKey,
+  beginAuthTransition,
+  discardPendingConfirmation,
+} from "../api/client";
 import { ConfirmationProvider } from "./ConfirmDialog";
-import { signInPath } from "./navigation";
+import { isPublicAuthPath, signInPath } from "./navigation";
 
 export type AuthState = {
   setup_needed: boolean;
@@ -42,13 +49,6 @@ type Props = {
 };
 
 const AuthContext = createContext<AuthContextValue | null>(null);
-const publicAuthPaths = ["/setup", "/sign-in", "/invite/", "/reset/"];
-
-function isPublicAuthPath(pathname: string): boolean {
-  return publicAuthPaths.some(
-    (path) => pathname === path.replace(/\/$/, "") || pathname.startsWith(path),
-  );
-}
 
 function removeProtectedQueries(queryClient: QueryClient): void {
   queryClient.removeQueries({
@@ -56,8 +56,11 @@ function removeProtectedQueries(queryClient: QueryClient): void {
   });
 }
 
-export async function refreshAuth(queryClient: QueryClient): Promise<void> {
-  discardPendingConfirmation();
+export async function refreshAuth(
+  queryClient: QueryClient,
+  publish = true,
+): Promise<void> {
+  beginAuthTransition(publish);
   removeProtectedQueries(queryClient);
   const state = await api.get<AuthState>("/api/auth/state");
   let user: AuthUser | undefined;
@@ -77,6 +80,8 @@ export function AuthGate({ children }: Props) {
   const location = useLocation();
   const queryClient = useQueryClient();
   const [activeUserId, setActiveUserId] = useState<string | null>(null);
+  const [refreshStatus, setRefreshStatus] = useState<"idle" | "pending" | "error">("idle");
+  const refreshSequence = useRef(0);
   const state = useQuery<AuthState>({
     queryKey: ["auth", "state"],
     queryFn: () => api.get<AuthState>("/api/auth/state"),
@@ -88,21 +93,37 @@ export function AuthGate({ children }: Props) {
     enabled: state.data?.signed_in === true,
     retry: false,
   });
+  const refresh = useCallback(
+    async (publish = true) => {
+      const sequence = ++refreshSequence.current;
+      setRefreshStatus("pending");
+      try {
+        await refreshAuth(queryClient, publish);
+        if (sequence === refreshSequence.current) setRefreshStatus("idle");
+      } catch (error) {
+        if (sequence === refreshSequence.current) setRefreshStatus("error");
+        throw error;
+      }
+    },
+    [queryClient],
+  );
   const value = useMemo<AuthContextValue | null>(
     () =>
       state.data
         ? {
             state: state.data,
             user: state.data.signed_in ? user.data : undefined,
-            refresh: () => refreshAuth(queryClient),
+            refresh,
           }
         : null,
-    [queryClient, state.data, user.data],
+    [refresh, state.data, user.data],
   );
 
   useEffect(() => {
     const onSignedOut = () => {
-      discardPendingConfirmation();
+      beginAuthTransition(false);
+      refreshSequence.current += 1;
+      setRefreshStatus("idle");
       removeProtectedQueries(queryClient);
       queryClient.removeQueries({ queryKey: ["auth", "me"], exact: true });
       queryClient.setQueryData<AuthState>(["auth", "state"], {
@@ -111,9 +132,23 @@ export function AuthGate({ children }: Props) {
       });
       setActiveUserId(null);
     };
+    const onAuthChange = (event: StorageEvent) => {
+      if (
+        event.key !== authChangeStorageKey ||
+        event.newValue === null ||
+        (event.storageArea !== null && event.storageArea !== window.localStorage)
+      ) {
+        return;
+      }
+      void refresh(false).catch(() => undefined);
+    };
     window.addEventListener("duckets:signed-out", onSignedOut);
-    return () => window.removeEventListener("duckets:signed-out", onSignedOut);
-  }, [queryClient]);
+    window.addEventListener("storage", onAuthChange);
+    return () => {
+      window.removeEventListener("duckets:signed-out", onSignedOut);
+      window.removeEventListener("storage", onAuthChange);
+    };
+  }, [queryClient, refresh]);
 
   useLayoutEffect(() => {
     const nextUserId = state.data?.signed_in ? user.data?.id ?? null : null;
@@ -124,9 +159,25 @@ export function AuthGate({ children }: Props) {
     }
   }, [activeUserId, queryClient, state.data?.signed_in, user.data?.id]);
 
+  const publicPath = isPublicAuthPath(location.pathname);
+
+  if (refreshStatus === "pending" && !publicPath) return <p>Checking sign-in…</p>;
+
+  if (refreshStatus === "error" && !publicPath) {
+    return (
+      <div>
+        <h1>Can't check sign-in</h1>
+        <p>Duckets couldn't check sign-in. Try again.</p>
+        <button type="button" onClick={() => void refresh().catch(() => undefined)}>
+          Try again
+        </button>
+      </div>
+    );
+  }
+
   if (state.isPending) return <p>Checking sign-in…</p>;
 
-  if (state.isError && !state.data) {
+  if (state.isError && (!state.data || !publicPath)) {
     return (
       <div>
         <h1>Can't check sign-in</h1>
@@ -139,7 +190,7 @@ export function AuthGate({ children }: Props) {
   }
 
   if (state.data?.signed_in && user.isPending) return <p>Checking your account…</p>;
-  if (state.data?.signed_in && user.isError) {
+  if (state.data?.signed_in && user.isError && (!user.data || !publicPath)) {
     return (
       <div>
         <h1>Can't read your account</h1>
@@ -167,7 +218,7 @@ export function AuthGate({ children }: Props) {
     children
   );
 
-  if (isPublicAuthPath(location.pathname)) {
+  if (publicPath) {
     return <AuthContext.Provider value={value}>{content}</AuthContext.Provider>;
   }
 

@@ -30,10 +30,12 @@ function installInviteFetch({
   invite,
   signedIn = false,
   accept = () => Response.json({ id: "user-1" }, { status: signedIn ? 200 : 201 }),
+  refreshFailures = 0,
 }: {
   invite: Invite;
   signedIn?: boolean;
   accept?: (call: Call) => Promise<Response> | Response;
+  refreshFailures?: number;
 }) {
   let session = signedIn;
   const calls: Call[] = [];
@@ -46,9 +48,18 @@ function installInviteFetch({
     };
     calls.push(call);
     if (path === "/api/auth/state") {
+      if (session && refreshFailures > 0) {
+        refreshFailures -= 1;
+        return Response.json(
+          { error: { code: "request_timeout", message: "ignored" } },
+          { status: 408 },
+        );
+      }
       return Response.json({ setup_needed: false, signed_in: session });
     }
-    if (path === "/api/auth/me") return Response.json(appUser());
+    if (path === "/api/auth/me") {
+      return Response.json({ ...appUser(), is_admin: invite.role === "admin" });
+    }
     if (path === "/api/households") {
       return Response.json({
         households: invite.household_name
@@ -143,6 +154,35 @@ test("signs up through a household invite without persisting its token", async (
   expect(window.location.pathname).toBe("/h/known");
   expect(JSON.stringify(localStorage)).not.toContain(token);
   expect(JSON.stringify(sessionStorage)).not.toContain(token);
+  expect(window.location.href).not.toContain(token);
+  expect(JSON.stringify(window.history.state)).not.toContain(token);
+});
+
+test("accepts an Admin invite and creates the first Admin membership", async () => {
+  const user = userEvent.setup();
+  const token = "private-admin-token";
+  const calls = installInviteFetch({
+    invite: {
+      household_name: null,
+      email: "admin@example.test",
+      role: "admin",
+    },
+  });
+  window.history.replaceState({}, "", invitePath(token));
+
+  render(<App />);
+  await user.type(await screen.findByLabelText("Display name"), "First Admin");
+  await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Accept invite" }));
+
+  expect(await screen.findByRole("heading", { name: "Create a household" })).not.toBeNull();
+  expect(calls.find(({ method }) => method === "POST")?.body).toEqual({
+    display_name: "First Admin",
+    password: "a-made-up-password",
+  });
+  expect(window.location.href).not.toContain(token);
+  expect(JSON.stringify(localStorage)).not.toContain(token);
+  expect(JSON.stringify(sessionStorage)).not.toContain(token);
 });
 
 test("a signed-in invited account accepts with an empty body", async () => {
@@ -235,4 +275,35 @@ test("keeps invite acceptance visibly pending and reports household_busy locally
     "disabled",
     false,
   );
+});
+
+test("an accepted invite retries only the auth refresh", async () => {
+  const user = userEvent.setup();
+  const token = "consumed-invite-token";
+  const calls = installInviteFetch({
+    invite: {
+      household_name: "Known household",
+      email: "invited@example.test",
+      role: "member",
+    },
+    refreshFailures: 1,
+  });
+  window.history.replaceState({}, "", invitePath(token));
+
+  render(<App />);
+  await user.type(await screen.findByLabelText("Display name"), "Invited person");
+  await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Accept invite" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Invite accepted, but Duckets couldn't refresh your session. Try again.",
+  );
+  expect(screen.queryByLabelText("Password")).toBeNull();
+  expect(calls.filter(({ method }) => method === "POST")).toHaveLength(1);
+
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+
+  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  expect(calls.filter(({ method }) => method === "POST")).toHaveLength(1);
+  expect(window.location.href).not.toContain(token);
 });

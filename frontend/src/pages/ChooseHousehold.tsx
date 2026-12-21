@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Navigate } from "react-router";
 import { api } from "../api/client";
+import { SignOutButton } from "../auth/SignOutButton";
 import { householdPath, useHouseholds } from "../households/HouseholdContext";
 
 function storedHouseholdId(): string | null {
@@ -45,7 +46,12 @@ export function ChooseHousehold() {
       );
     }
     if (!me.data.is_admin) {
-      return <p>You're not in a household yet. Ask a Duckets Admin to invite you.</p>;
+      return (
+        <div>
+          <p>You're not in a household yet. Ask a Duckets Admin to invite you.</p>
+          <SignOutButton />
+        </div>
+      );
     }
     return <Navigate to="/households/new" replace />;
   }

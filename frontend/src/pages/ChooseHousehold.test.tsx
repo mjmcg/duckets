@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ChooseHousehold } from "./ChooseHousehold";
@@ -21,6 +22,7 @@ function renderChooser() {
           <Route path="/" element={<ChooseHousehold />} />
           <Route path="/h/:householdId" element={<LocationPage />} />
           <Route path="/households/new" element={<LocationPage />} />
+          <Route path="/sign-in" element={<LocationPage />} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -93,8 +95,12 @@ test("goes to create when the list is empty", async () => {
 });
 
 test("a non-Admin with no households sees an invite message", async () => {
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+  localStorage.setItem("duckets.lastHousehold", "remembered");
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (input === "/api/auth/me") return Response.json({ is_admin: false });
+    if (input === "/api/auth/sign-out" && init?.method === "POST") {
+      return new Response(null, { status: 204 });
+    }
     return Response.json({ households: [] });
   }));
 
@@ -104,4 +110,9 @@ test("a non-Admin with no households sees an invite message", async () => {
     "You're not in a household yet. Ask a Duckets Admin to invite you.",
   )).not.toBeNull();
   expect(window.location.pathname).not.toBe("/households/new");
+
+  await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+
+  expect(await screen.findByRole("heading", { name: "/sign-in" })).not.toBeNull();
+  expect(localStorage.getItem("duckets.lastHousehold")).toBe("remembered");
 });

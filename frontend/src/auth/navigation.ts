@@ -1,5 +1,22 @@
 const publicAuthPaths = ["/setup", "/sign-in", "/invite", "/reset"];
 
+function decodedPathname(pathname: string): string | null {
+  try {
+    return decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+}
+
+export function isPublicAuthPath(pathname: string): boolean {
+  const decoded = decodedPathname(pathname);
+  if (decoded === null) return false;
+  const normalized = decoded.toLowerCase();
+  return publicAuthPaths.some(
+    (path) => normalized === path || normalized.startsWith(`${path}/`),
+  );
+}
+
 export function safeNext(value: string | null, origin: string): string | null {
   if (
     !value?.startsWith("/") ||
@@ -24,9 +41,7 @@ export function safeNext(value: string | null, origin: string): string | null {
     url.pathname.startsWith("//") ||
     url.pathname === "/api" ||
     url.pathname.startsWith("/api/") ||
-    publicAuthPaths.some(
-      (path) => url.pathname === path || url.pathname.startsWith(`${path}/`),
-    )
+    isPublicAuthPath(url.pathname)
   ) {
     return null;
   }

@@ -138,11 +138,13 @@ test("signing out clears cached data and leaves protected routes", async () => {
   const user = userEvent.setup();
   const queryClient = renderShell();
   queryClient.setQueryData(["old-account", "balances"], { secret: "stale" });
+  localStorage.setItem("duckets.lastHousehold", "known");
 
   await user.click(screen.getByRole("button", { name: "Sign out" }));
 
   expect(await screen.findByRole("heading", { name: "Sign in" })).not.toBeNull();
   expect(queryClient.getQueryData(["old-account", "balances"])).toBeUndefined();
+  expect(localStorage.getItem("duckets.lastHousehold")).toBe("known");
   expect(fetch).toHaveBeenCalledWith(
     "/api/auth/sign-out",
     expect.objectContaining({ method: "POST" }),

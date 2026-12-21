@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import * as webauthn from "./webauthn";
 
 type Call = {
   path: string;
@@ -23,11 +24,15 @@ function appUser() {
 function installSetupFetch({
   setup = () => Response.json({ id: "user-1" }, { status: 201 }),
   options,
+  initiallyComplete = false,
+  refreshFailures = 0,
 }: {
   setup?: (call: Call) => Promise<Response> | Response;
   options?: () => Promise<Response> | Response;
+  initiallyComplete?: boolean;
+  refreshFailures?: number;
 } = {}) {
-  let complete = false;
+  let complete = initiallyComplete;
   const calls: Call[] = [];
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
@@ -38,6 +43,13 @@ function installSetupFetch({
     };
     calls.push(call);
     if (path === "/api/auth/state") {
+      if (complete && refreshFailures > 0) {
+        refreshFailures -= 1;
+        return Response.json(
+          { error: { code: "request_timeout", message: "ignored" } },
+          { status: 408 },
+        );
+      }
       return Response.json({ setup_needed: !complete, signed_in: complete });
     }
     if (path === "/api/auth/me") return Response.json(appUser());
@@ -77,6 +89,7 @@ function installSetupFetch({
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   localStorage.clear();
 });
@@ -108,6 +121,33 @@ test("requires the printed setup code and normalizes it before password setup", 
     display_name: "Alex",
     password: "a-made-up-password",
   });
+});
+
+test("shows the IP passkey guidance without WebAuthn", async () => {
+  vi.spyOn(webauthn, "passkeysNeedAName").mockReturnValue(true);
+  installSetupFetch();
+  window.history.replaceState({}, "", "/setup");
+
+  render(<App />);
+
+  expect(await screen.findByText(
+    "Passkeys need a supported name and port. You can still use a password.",
+  )).not.toBeNull();
+  expect(screen.queryByRole("button", { name: /Use a passkey instead/i })).toBeNull();
+});
+
+test("setup after setup links to sign-in without redirecting", async () => {
+  installSetupFetch({ initiallyComplete: true });
+  window.history.replaceState({}, "", "/setup");
+
+  render(<App />);
+
+  expect(await screen.findByText("Duckets is already set up.")).not.toBeNull();
+  expect(screen.getByRole("link", { name: "Sign in" }).getAttribute("href")).toBe(
+    "/sign-in",
+  );
+  expect(screen.queryByLabelText("Setup code")).toBeNull();
+  expect(window.location.pathname).toBe("/setup");
 });
 
 test("uses a passkey by default and converts all registration input and output", async () => {
@@ -228,6 +268,31 @@ test("renders a fixed setup error instead of server text", async () => {
     "The setup code isn't correct.",
   );
   expect(screen.queryByText("<strong>printed secret-looking text</strong>")).toBeNull();
+});
+
+test("a completed setup retries only the auth refresh", async () => {
+  const user = userEvent.setup();
+  const calls = installSetupFetch({ refreshFailures: 1 });
+  window.history.replaceState({}, "", "/setup");
+
+  render(<App />);
+  await user.type(await screen.findByLabelText("Setup code"), "ABCDEFGH1234");
+  await user.type(screen.getByLabelText("Email"), "alex@example.test");
+  await user.type(screen.getByLabelText("Display name"), "Alex");
+  await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Set up Duckets" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Setup succeeded, but Duckets couldn't refresh your session. Try again.",
+  );
+  expect(screen.queryByLabelText("Setup code")).toBeNull();
+  expect(screen.queryByLabelText("Password")).toBeNull();
+  expect(calls.filter(({ path }) => path === "/api/auth/setup")).toHaveLength(1);
+
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+
+  expect(await screen.findByRole("heading", { name: "Create a household" })).not.toBeNull();
+  expect(calls.filter(({ path }) => path === "/api/auth/setup")).toHaveLength(1);
 });
 
 test("keeps password setup when the server refuses passkeys", async () => {

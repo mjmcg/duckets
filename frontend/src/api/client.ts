@@ -1,6 +1,8 @@
-import { signInPath } from "../auth/navigation";
+import { isPublicAuthPath, signInPath } from "../auth/navigation";
 
 type MutationMethod = "POST" | "PUT" | "PATCH" | "DELETE";
+
+export const authChangeStorageKey = "duckets.authChange";
 
 export class ApiError extends Error {
   constructor(
@@ -15,6 +17,13 @@ export class ApiError extends Error {
   }
 }
 
+export class StaleAuthResponseError extends Error {
+  constructor() {
+    super("The request belongs to an older sign-in session");
+    this.name = "StaleAuthResponseError";
+  }
+}
+
 export type ConfirmationRequest = {
   handled: boolean;
   resolve: () => void;
@@ -24,6 +33,8 @@ export type ConfirmationRequest = {
 let pendingConfirmation:
   | { promise: Promise<void>; reject: (error: unknown) => void }
   | undefined;
+let authTransition = 0;
+let authChangeSequence = 0;
 
 function retryAfter(response: Response): number | null {
   const raw = response.headers.get("Retry-After");
@@ -80,6 +91,26 @@ export function discardPendingConfirmation(): void {
   pending?.reject(new Error("Confirmation discarded"));
 }
 
+export function beginAuthTransition(publish = true): void {
+  authTransition += 1;
+  discardPendingConfirmation();
+  if (!publish || typeof window === "undefined") return;
+
+  authChangeSequence += 1;
+  try {
+    window.localStorage.setItem(
+      authChangeStorageKey,
+      `${Date.now()}:${authChangeSequence}`,
+    );
+  } catch (error) {
+    console.warn("Duckets could not notify other tabs of the sign-in change", error);
+  }
+}
+
+function requireCurrentAuthTransition(expected: number): void {
+  if (expected !== authTransition) throw new StaleAuthResponseError();
+}
+
 export function requestConfirmation(): Promise<void> {
   if (pendingConfirmation) return pendingConfirmation.promise;
 
@@ -108,10 +139,11 @@ export function requestConfirmation(): Promise<void> {
 }
 
 function redirectAfterSignedOut(): void {
-  discardPendingConfirmation();
+  beginAuthTransition();
   if (typeof window === "undefined") return;
 
   window.dispatchEvent(new CustomEvent("duckets:signed-out"));
+  if (isPublicAuthPath(window.location.pathname)) return;
   const currentPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
   window.history.replaceState(
     window.history.state,
@@ -125,10 +157,13 @@ async function request<T>(
   path: string,
   init?: RequestInit,
   allowConfirmation = true,
+  expectedAuthTransition = authTransition,
 ): Promise<T> {
+  requireCurrentAuthTransition(expectedAuthTransition);
   const response = await fetch(path, init);
   if (!response.ok) {
     const error = await responseError(response);
+    requireCurrentAuthTransition(expectedAuthTransition);
     if (error.status === 401 && error.code === "signed_out") {
       redirectAfterSignedOut();
       throw error;
@@ -144,12 +179,15 @@ async function request<T>(
         if (confirmationError instanceof ApiError) throw confirmationError;
         throw error;
       }
-      return request<T>(path, init, false);
+      requireCurrentAuthTransition(expectedAuthTransition);
+      return request<T>(path, init, false, expectedAuthTransition);
     }
     throw error;
   }
-  if (response.status === 204) return undefined as T;
-  return response.json();
+  const text = await response.text();
+  requireCurrentAuthTransition(expectedAuthTransition);
+  if (text.trim() === "") return undefined as T;
+  return JSON.parse(text) as T;
 }
 
 function checkHouseholdId(id: string): void {

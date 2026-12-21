@@ -225,6 +225,120 @@ test("explicit confirm cancellation does not run its protected action", async ()
   expect(action).not.toHaveBeenCalled();
 });
 
+test("traps confirmation focus and restores the invoking control", async () => {
+  const user = userEvent.setup();
+  installConfirmFetch();
+  window.history.replaceState({}, "", "/h/known");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Where You Stand" });
+  const trigger = screen.getByRole("button", { name: "Sign out" });
+  trigger.focus();
+
+  const action = api.send("POST", "/api/protected", { value: 1 });
+  const rejected = expect(action).rejects.toMatchObject({ code: "confirm_required" });
+  const input = await screen.findByLabelText("Current password");
+  expect(document.activeElement).toBe(input);
+
+  await user.tab({ shift: true });
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
+  await user.tab();
+  expect(document.activeElement).toBe(input);
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+  await rejected;
+  expect(document.activeElement).toBe(trigger);
+});
+
+test("focuses the passkey action when password confirmation is unavailable", async () => {
+  vi.stubGlobal("PublicKeyCredential", class {});
+  vi.stubGlobal("navigator", { credentials: { get: vi.fn() } });
+  installConfirmFetch({ hasPassword: false });
+  window.history.replaceState({}, "", "/h/known");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Where You Stand" });
+  const trigger = screen.getByRole("button", { name: "Sign out" });
+  trigger.focus();
+
+  const action = api.send("POST", "/api/protected", { value: 1 });
+  const rejected = expect(action).rejects.toMatchObject({ code: "confirm_required" });
+  const passkey = await screen.findByRole("button", { name: "Use a passkey" });
+
+  expect(document.activeElement).toBe(passkey);
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await rejected;
+  expect(document.activeElement).toBe(trigger);
+});
+
+test("keeps focus in the dialog while confirmation is pending", async () => {
+  const user = userEvent.setup();
+  let resolveConfirm!: (response: Response) => void;
+  const confirmation = new Promise<Response>((resolve) => {
+    resolveConfirm = resolve;
+  });
+  installConfirmFetch({ confirm: () => confirmation });
+  window.history.replaceState({}, "", "/h/known");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Where You Stand" });
+
+  const action = api.send("POST", "/api/protected", { value: 1 });
+  action.catch(() => undefined);
+  await user.type(await screen.findByLabelText("Current password"), "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Confirm" }));
+  const dialog = screen.getByRole("dialog", { name: "Confirm it's you" });
+
+  await user.tab();
+
+  expect(dialog.contains(document.activeElement)).toBe(true);
+  resolveConfirm(
+    Response.json(
+      { error: { code: "confirm_failed", message: "ignored" } },
+      { status: 401 },
+    ),
+  );
+  expect(await screen.findByRole("alert")).not.toBeNull();
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+});
+
+test("keeps focus on a passkey-only dialog while its credential is pending", async () => {
+  const user = userEvent.setup();
+  let resolveCredential!: (credential: Credential) => void;
+  const credentialRequest = new Promise<Credential>((resolve) => {
+    resolveCredential = resolve;
+  });
+  const credential = {
+    id: "pending-confirm-credential",
+    rawId: Uint8Array.from([1, 2]).buffer,
+    type: "public-key",
+    response: {
+      clientDataJSON: Uint8Array.from([3, 4]).buffer,
+      authenticatorData: Uint8Array.from([5, 6]).buffer,
+      signature: Uint8Array.from([7, 8]).buffer,
+      userHandle: null,
+    },
+    getClientExtensionResults: () => ({}),
+  } as unknown as Credential;
+  vi.stubGlobal("PublicKeyCredential", class {});
+  vi.stubGlobal("navigator", {
+    credentials: {
+      get: vi.fn(() => credentialRequest),
+    },
+  });
+  installConfirmFetch({ hasPassword: false });
+  window.history.replaceState({}, "", "/h/known");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Where You Stand" });
+
+  const action = api.send("POST", "/api/protected", { value: 1 });
+  const rejected = expect(action).rejects.toMatchObject({ code: "confirm_required" });
+  await user.click(await screen.findByRole("button", { name: "Use a passkey" }));
+  const dialog = screen.getByRole("dialog", { name: "Confirm it's you" });
+  await user.tab();
+
+  expect(document.activeElement).toBe(dialog);
+  resolveCredential(credential);
+  await rejected;
+});
+
 test("an explicit confirmation prompts again after the previous confirmation", async () => {
   const user = userEvent.setup();
   installConfirmFetch();
@@ -296,6 +410,49 @@ test("a passwordless account can confirm with a passkey", async () => {
     },
   });
   expect(calls.filter(({ path }) => path === "/api/protected")).toHaveLength(2);
+});
+
+test("a passkey confirmation failure does not replay the protected request", async () => {
+  const user = userEvent.setup();
+  const credential = {
+    id: "failed-confirm-credential",
+    rawId: Uint8Array.from([1, 2]).buffer,
+    type: "public-key",
+    response: {
+      clientDataJSON: Uint8Array.from([3, 4]).buffer,
+      authenticatorData: Uint8Array.from([5, 6]).buffer,
+      signature: Uint8Array.from([7, 8]).buffer,
+      userHandle: null,
+    },
+    getClientExtensionResults: () => ({}),
+  };
+  vi.stubGlobal("PublicKeyCredential", class {});
+  vi.stubGlobal("navigator", {
+    credentials: {
+      get: vi.fn(async () => credential as unknown as Credential),
+    },
+  });
+  const calls = installConfirmFetch({
+    hasPassword: false,
+    confirm: () =>
+      Response.json(
+        { error: { code: "passkey_failed", message: "ignored" } },
+        { status: 401 },
+      ),
+  });
+  window.history.replaceState({}, "", "/h/known");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Where You Stand" });
+
+  const action = api.send("POST", "/api/protected", { value: 1 });
+  action.catch(() => undefined);
+  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await user.click(screen.getByRole("button", { name: "Use a passkey" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "That passkey isn't recognised.",
+  );
+  expect(calls.filter(({ path }) => path === "/api/protected")).toHaveLength(1);
 });
 
 test("a signed_out response discards a pending confirmation and stale identity", async () => {

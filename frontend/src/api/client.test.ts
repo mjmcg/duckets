@@ -54,6 +54,15 @@ test("accepts a 204 response without parsing a JSON body", async () => {
   expect(json).not.toHaveBeenCalled();
 });
 
+test("a 200 with an empty body resolves as no content", async () => {
+  const response = new Response(null, { status: 200 });
+  const json = vi.spyOn(response, "json");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+
+  await expect(api.send<void>("POST", "/api/x")).resolves.toBeUndefined();
+  expect(json).not.toHaveBeenCalled();
+});
+
 test("exposes the server's status, error code, and message on ApiError", async () => {
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
     Response.json({ error: { code: "missing_request_header", message: "m" } }, { status: 403 }),
@@ -116,7 +125,7 @@ test("a signed_out response redirects to a safe sign-in next path", async () => 
   );
 });
 
-test("a signed_out response never copies an invite token into next", async () => {
+test("a signed_out response does not leave a public invite screen", async () => {
   window.history.replaceState({}, "", "/invite/private-token");
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
     Response.json(
@@ -129,9 +138,25 @@ test("a signed_out response never copies an invite token into next", async () =>
     code: "signed_out",
   });
 
+  expect(window.location.pathname).toBe("/invite/private-token");
+  expect(window.location.search).toBe("");
+});
+
+test("a signed_out recheck preserves an existing sign-in next destination", async () => {
+  window.history.replaceState({}, "", "/sign-in?next=%2Fh%2Fknown%2Faccounts");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+    Response.json(
+      { error: { code: "signed_out", message: "server text" } },
+      { status: 401 },
+    ),
+  ));
+
+  await expect(api.get("/api/auth/state")).rejects.toMatchObject({ code: "signed_out" });
+
   expect(window.location.pathname).toBe("/sign-in");
-  expect(new URLSearchParams(window.location.search).get("next")).toBe("/");
-  expect(window.location.href).not.toContain("private-token");
+  expect(new URLSearchParams(window.location.search).get("next")).toBe(
+    "/h/known/accounts",
+  );
 });
 
 test("a normal sign-in failure stays on the current screen", async () => {
@@ -265,6 +290,27 @@ test("cancelling confirmation rejects the original error without retrying", asyn
     code: "confirm_required",
   });
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test("a 503 household_unavailable is returned without confirmation or replay", async () => {
+  const fetch = vi.fn().mockResolvedValue(
+    Response.json(
+      { error: { code: "household_unavailable", message: "server text" } },
+      { status: 503 },
+    ),
+  );
+  const confirmation = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  window.addEventListener("duckets:confirm-required", confirmation);
+
+  await expect(api.send("POST", "/api/households/known/open", {})).rejects.toMatchObject({
+    status: 503,
+    code: "household_unavailable",
+  });
+
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(confirmation).not.toHaveBeenCalled();
+  window.removeEventListener("duckets:confirm-required", confirmation);
 });
 
 test("throws ApiError with an HTTP fallback for a non-JSON response", async () => {

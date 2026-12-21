@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { api, ApiError, requestConfirmation, type ConfirmationRequest } from "../api/client";
 import type { AuthUser } from "./AuthGate";
 import { authErrorMessage } from "./messages";
@@ -26,10 +33,14 @@ export async function confirmAction<T>(action: () => Promise<T>): Promise<T> {
 export function ConfirmationProvider({ user, children }: Props) {
   const [request, setRequest] = useState<ConfirmationRequest | null>(null);
   const requestRef = useRef<ConfirmationRequest | null>(null);
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const inFlight = useRef(false);
+  const pendingRef = useRef(false);
+  pendingRef.current = pending;
   const canUsePasskey = passkeysAvailable();
 
   useEffect(() => {
@@ -37,6 +48,8 @@ export function ConfirmationProvider({ user, children }: Props) {
       const detail = (event as CustomEvent<ConfirmationRequest>).detail;
       detail.handled = true;
       requestRef.current = detail;
+      returnFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setPassword("");
       setError(null);
       setRequest(detail);
@@ -55,6 +68,47 @@ export function ConfirmationProvider({ user, children }: Props) {
       requestRef.current = null;
     };
   }, []);
+
+  useLayoutEffect(() => {
+    if (!request) return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const controls = focusableControls(dialog);
+    const initial =
+      dialog.querySelector<HTMLElement>("[data-confirm-initial-focus]") ?? controls[0];
+    initial?.focus();
+    const containFocus = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape" && !pendingRef.current) {
+        event.preventDefault();
+        cancel();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const currentControls = focusableControls(dialog);
+      event.preventDefault();
+      if (currentControls.length === 0) {
+        dialog.focus();
+        return;
+      }
+      const activeIndex = currentControls.indexOf(document.activeElement as HTMLElement);
+      const nextIndex = event.shiftKey
+        ? activeIndex <= 0
+          ? currentControls.length - 1
+          : activeIndex - 1
+        : activeIndex < 0 || activeIndex === currentControls.length - 1
+          ? 0
+          : activeIndex + 1;
+      currentControls[nextIndex]?.focus();
+    };
+    document.addEventListener("keydown", containFocus, true);
+
+    return () => {
+      document.removeEventListener("keydown", containFocus, true);
+      const target = returnFocusRef.current;
+      returnFocusRef.current = null;
+      if (target?.isConnected) target.focus();
+    };
+  }, [request]);
 
   function closeResolved() {
     requestRef.current?.resolve();
@@ -119,7 +173,9 @@ export function ConfirmationProvider({ user, children }: Props) {
             aria-labelledby="confirm-title"
             aria-modal="true"
             className="w-full max-w-sm rounded-2xl border border-border bg-surface p-6 shadow-xl"
+            ref={dialogRef}
             role="dialog"
+            tabIndex={-1}
           >
             <h2 className="text-xl font-semibold" id="confirm-title">
               Confirm it's you
@@ -139,7 +195,7 @@ export function ConfirmationProvider({ user, children }: Props) {
                     className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
                     type="password"
                     autoComplete="current-password"
-                    autoFocus
+                    data-confirm-initial-focus
                     required
                     value={password}
                     onChange={(event) => setPassword(event.target.value)}
@@ -163,6 +219,7 @@ export function ConfirmationProvider({ user, children }: Props) {
               <button
                 className="mt-3 w-full rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
                 disabled={pending}
+                data-confirm-initial-focus
                 type="button"
                 onClick={() => void confirmWithPasskey()}
               >
@@ -187,5 +244,11 @@ export function ConfirmationProvider({ user, children }: Props) {
         </div>
       ) : null}
     </>
+  );
+}
+
+function focusableControls(dialog: HTMLElement): HTMLElement[] {
+  return Array.from(
+    dialog.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled)"),
   );
 }
