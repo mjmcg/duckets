@@ -183,7 +183,14 @@ class CeremonyStore:
             return entry
 
     def failed_ticket(self, ticket_id: str) -> bool:
-        """Count a wrong code and return True when its ticket has been consumed."""
+        """Count a wrong code against a ticket.
+
+        On the fifth wrong code, release and remove the ticket and return True (also True if
+        there is no such ticket). Otherwise return False and leave the ticket admitted and its
+        account reserved, even past expiry and when the store is full. A caller that admitted
+        the ticket must call release_ticket in its cleanup when no session starts, as
+        sign_in_code does.
+        """
         with self._lock:
             self._purge()
             entry = self._entries.get(ticket_id)
