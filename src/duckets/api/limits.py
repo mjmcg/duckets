@@ -176,6 +176,9 @@ class BodyLimitMiddleware:
                 raise _BodyDisconnected()
             if message["type"] != "http.request":
                 raise _BodyDisconnected()
+            # A receive that never yields can return late without wait_for noticing.
+            if clock() >= deadline:
+                raise _BodyReadTimeout()
             chunk = message.get("body", b"")
             next_size = size + len(chunk)
             if upload_limit is not None and not session_checked and next_size > self.default:

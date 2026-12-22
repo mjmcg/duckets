@@ -1936,6 +1936,28 @@ def test_the_deadline_ends_a_body_whose_next_message_is_always_waiting(monkeypat
     asyncio.run(request())
 
 
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ({"type": "http.request", "body": b"x", "more_body": False}, 408),
+        ({"type": "http.disconnect"}, None),
+    ],
+    ids=["final-piece", "disconnect"],
+)
+def test_a_final_piece_received_after_the_deadline_answers_408(monkeypatch, message, expected):
+    async def late():
+        # Blocking, not yielding: the event loop never gets to end the wait at the deadline.
+        time.sleep(0.1)
+        return message
+
+    async def request():
+        middleware = BodyLimitMiddleware(_never_called, default=BODY_LIMIT, uploads={})
+        assert await _answer(middleware, late) == expected
+
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.05)
+    asyncio.run(request())
+
+
 def _snapshot_middleware(app):
     return BodyLimitMiddleware(app, default=BODY_LIMIT, uploads={SNAPSHOT_PATH: MAX_UPLOAD_BYTES})
 
@@ -1994,6 +2016,39 @@ def test_a_signed_in_snapshot_still_ends(monkeypatch, framing):
 
     monkeypatch.setattr("duckets.api.limits._has_live_session", lambda _scope: True)
     monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.1)
+    asyncio.run(request())
+
+
+@pytest.mark.parametrize("framing", ["declared", "chunked"])
+@pytest.mark.parametrize(
+    ("finished_at", "expected"),
+    [(2.499, 204), (2.5, 408), (2.501, 408)],
+    ids=["just-before", "at-the-deadline", "just-after"],
+)
+def test_a_signed_in_snapshot_ends_at_ten_times_the_ordinary_limit(
+    monkeypatch, framing, finished_at, expected
+):
+    first = b"x" * (BODY_LIMIT + 1)
+
+    async def request():
+        now = 0.0
+        # The test moves the event loop's clock itself, so the boundary is exact.
+        asyncio.get_running_loop().time = lambda: now
+        pieces = [(finished_at, b"x", False), (0.0, first, True)]
+
+        async def receive():
+            nonlocal now
+            now, body, more = pieces.pop()
+            return {"type": "http.request", "body": body, "more_body": more}
+
+        app = _read_and_answer if expected == 204 else _never_called
+        headers = _declared(len(first) + 1) if framing == "declared" else CHUNKED
+        status = await _answer(_snapshot_middleware(app), receive, path=SNAPSHOT, headers=headers)
+        assert status == expected
+        assert pieces == []
+
+    monkeypatch.setattr("duckets.api.limits._has_live_session", lambda _scope: True)
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.25)
     asyncio.run(request())
 
 
