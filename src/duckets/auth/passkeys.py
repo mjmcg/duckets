@@ -186,10 +186,10 @@ class CeremonyStore:
         """Count a wrong code against a ticket.
 
         On the fifth wrong code, release and remove the ticket and return True (also True if
-        there is no such ticket). Otherwise return False and leave the ticket admitted and its
-        account reserved, even past expiry and when the store is full. A caller that admitted
-        the ticket must call release_ticket in its cleanup when no session starts, as
-        sign_in_code does.
+        there is no such ticket). Otherwise return False without changing admission: an admitted
+        ticket stays admitted and its account stays reserved, even past expiry and when the store
+        is full. A caller that admitted the ticket must call release_ticket in its cleanup when
+        no session starts, as sign_in_code does.
         """
         with self._lock:
             self._purge()
