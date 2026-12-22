@@ -1,5 +1,12 @@
-import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type RefObject,
+} from "react";
 import { useAuth } from "../auth/AuthGate";
 import { confirmAction } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
@@ -25,19 +32,50 @@ function absoluteOneTimeLink(path: string, prefix: string): string {
   return new URL(path, window.location.origin).href;
 }
 
-function deletedMessage(error: unknown): string {
-  return `${authErrorMessage(error)} Nothing was deleted.`;
+const definiteDeleteRefusalCodes = new Set([
+  "not_allowed",
+  "unknown_user",
+  "cannot_delete_self",
+  "household_busy",
+]);
+
+function accessDenied(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.status === 401 || error.status === 403 || error.status === 423)
+  );
 }
 
-function adminChangeMessage(error: unknown): string {
+function deletedMessage(error: unknown, listCurrent: boolean): string {
+  if (error instanceof ApiError && definiteDeleteRefusalCodes.has(error.code)) {
+    return `${authErrorMessage(error)} Nothing was deleted.`;
+  }
+  if (!listCurrent) {
+    return "Duckets couldn't finish deleting this account. It may have been removed from some households. The list couldn't be refreshed.";
+  }
+  return "Duckets couldn't finish deleting this account. It may have been removed from some households. The list below is current.";
+}
+
+function adminChangeMessage(
+  error: unknown,
+  target: AdminUser,
+  currentUserId: string,
+): string {
   if (error instanceof ApiError && error.code === "households_locked") {
+    if (target.id === currentUserId) {
+      return "Unlock every household before you stop being a Duckets Admin.";
+    }
+    if (target.is_admin) {
+      return "Unlock every household before removing a Duckets Admin.";
+    }
     return "Unlock every household before making a Duckets Admin.";
   }
   return authErrorMessage(error);
 }
 
 export function AdminUsers() {
-  const { user } = useAuth();
+  const { user, refresh } = useAuth();
+  const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
   const [changingAdmin, setChangingAdmin] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AdminUser | null>(null);
@@ -51,11 +89,15 @@ export function AdminUsers() {
   const [resetLink, setResetLink] = useState<string | null>(null);
   const [copying, setCopying] = useState(false);
   const [copyMessage, setCopyMessage] = useState<string | null>(null);
+  const [directoryDenial, setDirectoryDenial] = useState<unknown>(null);
   const inFlight = useRef(false);
   const activeRef = useRef(true);
+  const inviteButtonRef = useRef<HTMLButtonElement | null>(null);
+  const oneTimeReturnFocusRef = useRef<HTMLElement | null>(null);
   const users = useQuery({
     queryKey: ["admin", "users"],
     queryFn: () => api.get<{ users: AdminUser[] }>("/api/admin/users"),
+    enabled: user?.is_admin === true && directoryDenial === null,
   });
 
   useEffect(() => {
@@ -65,23 +107,57 @@ export function AdminUsers() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!accessDenied(users.error)) return;
+    setDirectoryDenial(users.error);
+    setActionError(null);
+    setDeleteTarget(null);
+    setDeleteEmail("");
+    setInviteOpen(false);
+    setInviteEmail("");
+    setInviteLink(null);
+    setResetLink(null);
+    setCopyMessage(null);
+    queryClient.removeQueries({ queryKey: ["admin", "users"] });
+  }, [queryClient, users.error]);
+
   if (!user) return null;
 
+  const directoryCurrent =
+    directoryDenial === null &&
+    users.isSuccess &&
+    users.fetchStatus === "idle";
+  const listedUsers = users.isSuccess ? (users.data?.users ?? []) : [];
+  const currentUserId = user?.id;
+
   async function changeAdmin(target: AdminUser) {
-    if (inFlight.current) return;
+    if (inFlight.current || !directoryCurrent) return;
     inFlight.current = true;
     setChangingAdmin(target.id);
     setActionError(null);
+    let sent = false;
+    let changed = false;
     try {
-      await confirmAction(() =>
-        api.send("PATCH", `/api/admin/users/${encodeURIComponent(target.id)}`, {
+      await confirmAction(() => {
+        sent = true;
+        return api.send("PATCH", `/api/admin/users/${encodeURIComponent(target.id)}`, {
           admin: !target.is_admin,
-        }),
-      );
+        });
+      });
+      changed = true;
+      if (target.id === currentUserId && target.is_admin) await refresh();
     } catch (caught) {
-      if (activeRef.current) setActionError(adminChangeMessage(caught));
+      if (activeRef.current) {
+        setActionError(adminChangeMessage(caught, target, currentUserId ?? ""));
+      }
     } finally {
-      if (activeRef.current) await users.refetch({ cancelRefetch: false });
+      if (
+        sent &&
+        activeRef.current &&
+        !(changed && target.id === currentUserId)
+      ) {
+        await users.refetch({ cancelRefetch: false });
+      }
       inFlight.current = false;
       if (activeRef.current) setChangingAdmin(null);
     }
@@ -89,7 +165,7 @@ export function AdminUsers() {
 
   async function createAdminInvite(event: FormEvent) {
     event.preventDefault();
-    if (inFlight.current) return;
+    if (inFlight.current || !directoryCurrent) return;
     inFlight.current = true;
     setInviting(true);
     setActionError(null);
@@ -103,6 +179,8 @@ export function AdminUsers() {
       );
       created = true;
       if (activeRef.current) {
+        oneTimeReturnFocusRef.current = inviteButtonRef.current;
+        setCopyMessage(null);
         setInviteLink(absoluteOneTimeLink(response.link, "/invite/"));
         setInviteOpen(false);
         setInviteEmail("");
@@ -118,9 +196,10 @@ export function AdminUsers() {
     }
   }
 
-  async function resetSignIn(target: AdminUser) {
-    if (inFlight.current) return;
+  async function resetSignIn(target: AdminUser, returnFocus: HTMLElement) {
+    if (inFlight.current || !directoryCurrent) return;
     inFlight.current = true;
+    oneTimeReturnFocusRef.current = returnFocus;
     setResetting(target.id);
     setActionError(null);
     let created = false;
@@ -133,6 +212,7 @@ export function AdminUsers() {
       );
       created = true;
       if (activeRef.current) {
+        setCopyMessage(null);
         setResetLink(absoluteOneTimeLink(response.link, "/reset/"));
       }
     } catch (caught) {
@@ -159,20 +239,31 @@ export function AdminUsers() {
     inFlight.current = true;
     setDeleting(true);
     setActionError(null);
+    let sent = false;
+    let failure: unknown = null;
     try {
-      await confirmAction(() =>
-        api.send("DELETE", `/api/admin/users/${encodeURIComponent(target.id)}`),
-      );
+      await confirmAction(() => {
+        sent = true;
+        return api.send(
+          "DELETE",
+          `/api/admin/users/${encodeURIComponent(target.id)}`,
+        );
+      });
     } catch (caught) {
-      if (activeRef.current) setActionError(deletedMessage(caught));
+      failure = caught;
     } finally {
-      if (activeRef.current) {
+      let listCurrent = false;
+      if (sent && activeRef.current) {
         setDeleteTarget(null);
         setDeleteEmail("");
-        await users.refetch({ cancelRefetch: false });
+        const refreshed = await users.refetch({ cancelRefetch: false });
+        listCurrent = refreshed.isSuccess;
       }
       inFlight.current = false;
-      if (activeRef.current) setDeleting(false);
+      if (activeRef.current) {
+        setDeleting(false);
+        if (sent && failure) setActionError(deletedMessage(failure, listCurrent));
+      }
     }
   }
 
@@ -202,9 +293,10 @@ export function AdminUsers() {
           </p>
           {actionError ? <p role="alert">{actionError}</p> : null}
         </div>
-        {user.is_admin ? (
+        {directoryCurrent ? (
           <button
             className="rounded-lg bg-ink px-4 py-2 font-medium text-surface"
+            ref={inviteButtonRef}
             type="button"
             onClick={() => setInviteOpen(true)}
           >
@@ -213,13 +305,17 @@ export function AdminUsers() {
         ) : null}
       </div>
 
-      {users.isPending ? <p className="text-sm text-muted">Loading accounts…</p> : null}
-      {users.isError ? (
+      {directoryDenial === null && users.isPending ? (
+        <p className="text-sm text-muted">Loading accounts…</p>
+      ) : null}
+      {directoryDenial !== null ? (
+        <p role="alert">{authErrorMessage(directoryDenial)}</p>
+      ) : users.isError ? (
         <p role="alert">{authErrorMessage(users.error)}</p>
       ) : null}
 
       <ul className="divide-y divide-border rounded-xl border border-border bg-surface">
-        {users.data?.users.map((account) => (
+        {listedUsers.map((account) => (
           <li key={account.id} className="space-y-3 p-5">
             <div className="flex items-start justify-between gap-5">
               <div className="min-w-0">
@@ -239,7 +335,18 @@ export function AdminUsers() {
                 </p>
               </div>
 
-              {account.id !== user.id ? (
+              {directoryCurrent && account.id === user.id && account.is_admin ? (
+                <button
+                  className="text-sm font-medium underline disabled:opacity-60"
+                  disabled={changingAdmin !== null || resetting !== null}
+                  type="button"
+                  onClick={() => void changeAdmin(account)}
+                >
+                  {changingAdmin === account.id
+                    ? "Saving…"
+                    : "Stop being a Duckets Admin"}
+                </button>
+              ) : directoryCurrent && account.id !== user.id ? (
                 <div className="flex flex-wrap justify-end gap-3">
                   <button
                     className="text-sm font-medium underline disabled:opacity-60"
@@ -257,7 +364,7 @@ export function AdminUsers() {
                     className="text-sm font-medium underline disabled:opacity-60"
                     disabled={changingAdmin !== null || resetting !== null}
                     type="button"
-                    onClick={() => void resetSignIn(account)}
+                    onClick={(event) => void resetSignIn(account, event.currentTarget)}
                   >
                     {resetting === account.id
                       ? "Creating…"
@@ -323,59 +430,17 @@ export function AdminUsers() {
       ) : null}
 
       {deleteTarget ? (
-        <div className="fixed inset-0 z-40 grid place-items-center bg-ink/40 p-6">
-          <section
-            aria-labelledby="delete-account-title"
-            aria-modal="true"
-            className="w-full max-w-lg rounded-2xl border border-border bg-surface p-6 shadow-xl"
-            role="dialog"
-          >
-            <h2 className="text-xl font-semibold" id="delete-account-title">
-              Delete account
-            </h2>
-            <p className="mt-2 text-sm text-muted">
-              Type {deleteTarget.email} to continue. Deleting an account can't be undone.
-            </p>
-            <form className="mt-5 space-y-4" onSubmit={deleteAccount}>
-              <div>
-                <label
-                  className="block text-sm font-medium"
-                  htmlFor="delete-account-email"
-                >
-                  Type the account email
-                </label>
-                <input
-                  id="delete-account-email"
-                  className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
-                  autoComplete="off"
-                  disabled={deleting}
-                  value={deleteEmail}
-                  onChange={(event) => setDeleteEmail(event.target.value)}
-                />
-              </div>
-              <div className="flex gap-3">
-                <button
-                  className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
-                  disabled={deleting || deleteEmail !== deleteTarget.email}
-                  type="submit"
-                >
-                  {deleting ? "Deleting…" : "Confirm deletion"}
-                </button>
-                <button
-                  className="text-sm font-medium underline disabled:opacity-60"
-                  disabled={deleting}
-                  type="button"
-                  onClick={() => {
-                    setDeleteTarget(null);
-                    setDeleteEmail("");
-                  }}
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          </section>
-        </div>
+        <DeleteAccountDialog
+          deleting={deleting}
+          email={deleteEmail}
+          target={deleteTarget}
+          onClose={() => {
+            setDeleteTarget(null);
+            setDeleteEmail("");
+          }}
+          onEmailChange={setDeleteEmail}
+          onSubmit={deleteAccount}
+        />
       ) : null}
 
       {inviteLink ? (
@@ -386,6 +451,7 @@ export function AdminUsers() {
           closeLabel="Close invite"
           copying={copying}
           copyMessage={copyMessage}
+          returnFocusRef={oneTimeReturnFocusRef}
           onCopy={() => void copyLink(inviteLink)}
           onClose={() => {
             setInviteLink(null);
@@ -402,6 +468,7 @@ export function AdminUsers() {
           closeLabel="Close reset link"
           copying={copying}
           copyMessage={copyMessage}
+          returnFocusRef={oneTimeReturnFocusRef}
           onCopy={() => void copyLink(resetLink)}
           onClose={() => {
             setResetLink(null);
@@ -413,6 +480,80 @@ export function AdminUsers() {
   );
 }
 
+function DeleteAccountDialog({
+  target,
+  email,
+  deleting,
+  onEmailChange,
+  onSubmit,
+  onClose,
+}: {
+  target: AdminUser;
+  email: string;
+  deleting: boolean;
+  onEmailChange: (email: string) => void;
+  onSubmit: (event: FormEvent) => void;
+  onClose: () => void;
+}) {
+  const dialogRef = useDialogFocus({ pending: deleting, onClose });
+
+  return (
+    <div className="fixed inset-0 z-40 grid place-items-center bg-ink/40 p-6">
+      <section
+        aria-labelledby="delete-account-title"
+        aria-modal="true"
+        className="w-full max-w-lg rounded-2xl border border-border bg-surface p-6 shadow-xl"
+        ref={dialogRef}
+        role="dialog"
+        tabIndex={-1}
+      >
+        <h2 className="text-xl font-semibold" id="delete-account-title">
+          Delete account
+        </h2>
+        <p className="mt-2 text-sm text-muted">
+          Type {target.email} to continue. Deleting an account can't be undone.
+        </p>
+        <form className="mt-5 space-y-4" onSubmit={onSubmit}>
+          <div>
+            <label
+              className="block text-sm font-medium"
+              htmlFor="delete-account-email"
+            >
+              Type the account email
+            </label>
+            <input
+              id="delete-account-email"
+              className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+              autoComplete="off"
+              data-dialog-initial-focus
+              disabled={deleting}
+              value={email}
+              onChange={(event) => onEmailChange(event.target.value)}
+            />
+          </div>
+          <div className="flex gap-3">
+            <button
+              className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
+              disabled={deleting || email !== target.email}
+              type="submit"
+            >
+              {deleting ? "Deleting…" : "Confirm deletion"}
+            </button>
+            <button
+              className="text-sm font-medium underline disabled:opacity-60"
+              disabled={deleting}
+              type="button"
+              onClick={onClose}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
+  );
+}
+
 function OneTimeDialog({
   title,
   label,
@@ -420,6 +561,7 @@ function OneTimeDialog({
   closeLabel,
   copying,
   copyMessage,
+  returnFocusRef,
   onCopy,
   onClose,
 }: {
@@ -429,16 +571,21 @@ function OneTimeDialog({
   closeLabel: string;
   copying: boolean;
   copyMessage: string | null;
+  returnFocusRef: RefObject<HTMLElement | null>;
   onCopy: () => void;
   onClose: () => void;
 }) {
+  const dialogRef = useDialogFocus({ onClose, returnFocusRef });
+
   return (
     <div className="fixed inset-0 z-40 grid place-items-center bg-ink/40 p-6">
       <section
         aria-label={title}
         aria-modal="true"
         className="w-full max-w-lg rounded-2xl border border-border bg-surface p-6 shadow-xl"
+        ref={dialogRef}
         role="dialog"
+        tabIndex={-1}
       >
         <h2 className="text-xl font-semibold" id={`${label}-title`}>
           {title}
@@ -455,6 +602,7 @@ function OneTimeDialog({
         <input
           id={`${label}-input`}
           className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2 font-mono text-sm"
+          data-dialog-initial-focus
           readOnly
           value={link}
           onFocus={(event) => event.currentTarget.select()}
@@ -479,5 +627,75 @@ function OneTimeDialog({
         {copyMessage ? <p className="mt-3 text-sm">{copyMessage}</p> : null}
       </section>
     </div>
+  );
+}
+
+function useDialogFocus({
+  pending = false,
+  returnFocusRef,
+  onClose,
+}: {
+  pending?: boolean;
+  returnFocusRef?: RefObject<HTMLElement | null>;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const pendingRef = useRef(pending);
+  onCloseRef.current = onClose;
+  pendingRef.current = pending;
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const restoreFocus =
+      returnFocusRef?.current ??
+      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    const controls = focusableControls(dialog);
+    const initial =
+      dialog.querySelector<HTMLElement>("[data-dialog-initial-focus]") ?? controls[0];
+    initial?.focus();
+
+    const containFocus = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape" && !pendingRef.current) {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      event.preventDefault();
+      const currentControls = focusableControls(dialog);
+      if (currentControls.length === 0) {
+        dialog.focus();
+        return;
+      }
+      const activeIndex = currentControls.indexOf(
+        document.activeElement as HTMLElement,
+      );
+      const nextIndex = event.shiftKey
+        ? activeIndex <= 0
+          ? currentControls.length - 1
+          : activeIndex - 1
+        : activeIndex < 0 || activeIndex === currentControls.length - 1
+          ? 0
+          : activeIndex + 1;
+      currentControls[nextIndex]?.focus();
+    };
+    dialog.addEventListener("keydown", containFocus, true);
+
+    return () => {
+      dialog.removeEventListener("keydown", containFocus, true);
+      if (restoreFocus?.isConnected) restoreFocus.focus();
+    };
+  }, [returnFocusRef]);
+
+  return dialogRef;
+}
+
+function focusableControls(dialog: HTMLElement): HTMLElement[] {
+  return Array.from(
+    dialog.querySelectorAll<HTMLElement>(
+      "button:not(:disabled), input:not(:disabled), select:not(:disabled), a[href]",
+    ),
   );
 }

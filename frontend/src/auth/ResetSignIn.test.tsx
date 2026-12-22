@@ -1,6 +1,6 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, expect, test, vi } from "vitest";
 import { pageNavigation } from "../api/client";
 import { ResetSignIn } from "./ResetSignIn";
@@ -25,10 +25,22 @@ function renderReset() {
   window.history.replaceState({}, "", "/reset/reset-token");
   return render(
     <MemoryRouter initialEntries={["/reset/reset-token"]}>
+      <ResetHarness />
+    </MemoryRouter>,
+  );
+}
+
+function ResetHarness() {
+  const navigate = useNavigate();
+  return (
+    <>
+      <button type="button" onClick={() => void navigate("/reset/next-reset-token")}>
+        Open another reset
+      </button>
       <Routes>
         <Route path="/reset/:token" element={<ResetSignIn />} />
       </Routes>
-    </MemoryRouter>,
+    </>
   );
 }
 
@@ -162,7 +174,7 @@ test("keeps password reset available when the passkey origin is refused", async 
   ).toHaveLength(1);
 });
 
-test("a late reset response after unmount does not navigate or repeat a write", async () => {
+test("a late reset response after unmount navigates once for its committed identity", async () => {
   const user = userEvent.setup();
   const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   let resolveWrite!: (response: Response) => void;
@@ -190,5 +202,101 @@ test("a late reset response after unmount does not navigate or repeat a write", 
   await new Promise((resolve) => setTimeout(resolve, 0));
 
   expect(writes).toBe(1);
-  expect(assign).not.toHaveBeenCalled();
+  expect(assign).toHaveBeenCalledTimes(1);
+  expect(assign).toHaveBeenCalledWith("/");
+});
+
+test("changing reset links clears the password draft and allows the new grant", async () => {
+  const user = userEvent.setup();
+  const calls: Call[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = call(input, init);
+    calls.push(request);
+    if (request.method === "GET" && request.path.startsWith("/api/auth/reset/")) {
+      return validReset();
+    }
+    throw new Error(`Unexpected fetch: ${request.method} ${request.path}`);
+  }));
+  renderReset();
+
+  const password = await screen.findByLabelText("New password") as HTMLInputElement;
+  await user.type(password, "a-made-up-reset-password");
+  await user.click(screen.getByRole("button", { name: "Open another reset" }));
+
+  await waitFor(() =>
+    expect(
+      calls.some(
+        ({ path, method }) =>
+          path === "/api/auth/reset/next-reset-token" && method === "GET",
+      ),
+    ).toBe(true),
+  );
+  expect((screen.getByLabelText("New password") as HTMLInputElement).value).toBe("");
+  expect(screen.getByRole("button", { name: "Reset with password" })).toHaveProperty(
+    "disabled",
+    false,
+  );
+});
+
+test("credential work from an old reset never submits after the route changes", async () => {
+  const user = userEvent.setup();
+  let resolveCredential!: (credential: Credential) => void;
+  const credential = new Promise<Credential>((resolve) => {
+    resolveCredential = resolve;
+  });
+  const create = vi.fn(() => credential);
+  vi.stubGlobal("PublicKeyCredential", class {});
+  vi.stubGlobal("navigator", { credentials: { create } });
+  const calls: Call[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = call(input, init);
+    calls.push(request);
+    if (request.method === "GET" && request.path.startsWith("/api/auth/reset/")) {
+      return validReset();
+    }
+    if (
+      request.path === "/api/auth/reset/reset-token/passkey-options" &&
+      request.method === "POST"
+    ) {
+      return Response.json({
+        challenge_id: "old-reset-challenge",
+        challenge: "AQID",
+        rp: { id: "duckets.test", name: "Duckets" },
+        user: { id: "BAUG", name: "Duckets account", displayName: "Duckets account" },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+      });
+    }
+    throw new Error(`Unexpected fetch: ${request.method} ${request.path}`);
+  }));
+  renderReset();
+
+  await user.click(
+    await screen.findByRole("button", { name: "Reset with a passkey" }),
+  );
+  await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+  await user.click(screen.getByRole("button", { name: "Open another reset" }));
+  await act(async () => {
+    resolveCredential({
+      id: "old-reset-credential",
+      rawId: Uint8Array.from([1]).buffer,
+      type: "public-key",
+      response: {
+        clientDataJSON: Uint8Array.from([2]).buffer,
+        attestationObject: Uint8Array.from([3]).buffer,
+      },
+      getClientExtensionResults: () => ({}),
+    } as unknown as Credential);
+    await Promise.resolve();
+  });
+
+  expect(
+    calls.filter(
+      ({ path, method }) =>
+        path === "/api/auth/reset/reset-token" && method === "POST",
+    ),
+  ).toHaveLength(0);
+  expect(screen.getByRole("button", { name: "Reset with a passkey" })).toHaveProperty(
+    "disabled",
+    false,
+  );
 });

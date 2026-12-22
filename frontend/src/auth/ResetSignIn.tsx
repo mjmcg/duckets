@@ -4,7 +4,7 @@ import { api, pageNavigation, publishAuthChange } from "../api/client";
 import { authErrorMessage } from "./messages";
 import { createPasskey } from "./webauthn";
 
-type Reset = { expires_at: string };
+type Reset = { expires_at: string; path: string };
 type PasskeyOptions = Record<string, unknown> & { challenge_id: string };
 
 function passkeysAvailable(): boolean {
@@ -21,7 +21,8 @@ export function ResetSignIn() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const inFlight = useRef(false);
+  const inFlight = useRef<symbol | null>(null);
+  const grantRef = useRef(0);
   const activeRef = useRef(true);
   const resetPath = `/api/auth/reset/${encodeURIComponent(token)}`;
   const canUsePasskeys = passkeysAvailable();
@@ -35,50 +36,64 @@ export function ResetSignIn() {
 
   useEffect(() => {
     let active = true;
+    const grant = grantRef.current + 1;
+    grantRef.current = grant;
+    inFlight.current = null;
     setLoading(true);
     setReset(null);
+    setPassword("");
     setError(null);
+    setPending(false);
     void api
-      .get<Reset>(resetPath)
+      .get<Omit<Reset, "path">>(resetPath)
       .then((result) => {
-        if (active) setReset(result);
+        if (active && grantRef.current === grant) {
+          setReset({ ...result, path: resetPath });
+        }
       })
       .catch((caught: unknown) => {
-        if (active) setError(authErrorMessage(caught));
+        if (active && grantRef.current === grant) {
+          setError(authErrorMessage(caught));
+        }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (active && grantRef.current === grant) setLoading(false);
       });
     return () => {
       active = false;
     };
   }, [resetPath]);
 
-  async function run(action: () => Promise<void>) {
+  async function run(action: (grant: number) => Promise<void>) {
     if (inFlight.current) return;
-    inFlight.current = true;
+    const operation = Symbol("reset");
+    const grant = grantRef.current;
+    inFlight.current = operation;
     setPending(true);
     setError(null);
     try {
-      await action();
+      await action(grant);
     } catch (caught) {
-      if (activeRef.current) setError(authErrorMessage(caught));
+      if (activeRef.current && grantRef.current === grant) {
+        setError(authErrorMessage(caught));
+      }
     } finally {
-      inFlight.current = false;
-      if (activeRef.current) setPending(false);
+      if (inFlight.current === operation) {
+        inFlight.current = null;
+        if (activeRef.current && grantRef.current === grant) setPending(false);
+      }
     }
   }
 
   function finish() {
-    if (!activeRef.current) return;
-    setPassword("");
+    if (activeRef.current) setPassword("");
     publishAuthChange();
     pageNavigation.load("/");
   }
 
   async function resetPassword(event: FormEvent) {
     event.preventDefault();
-    if (!reset) return;
+    if (reset?.path !== resetPath) return;
     await run(async () => {
       await api.send("POST", resetPath, { password });
       finish();
@@ -86,15 +101,15 @@ export function ResetSignIn() {
   }
 
   async function resetWithPasskey() {
-    if (!reset) return;
-    await run(async () => {
+    if (reset?.path !== resetPath) return;
+    await run(async (grant) => {
       const options = await api.send<PasskeyOptions>(
         "POST",
         `${resetPath}/passkey-options`,
       );
-      if (!activeRef.current) return;
+      if (!activeRef.current || grantRef.current !== grant) return;
       const passkey = await createPasskey(options);
-      if (!activeRef.current) return;
+      if (!activeRef.current || grantRef.current !== grant) return;
       await api.send("POST", resetPath, {
         challenge_id: options.challenge_id,
         passkey,
@@ -108,7 +123,7 @@ export function ResetSignIn() {
       <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
         <h1 className="text-2xl font-semibold">Reset sign-in</h1>
         {loading ? <p className="mt-3 text-sm text-muted">Checking reset link…</p> : null}
-        {reset ? (
+        {reset?.path === resetPath ? (
           <>
             <p className="mt-3 text-sm text-muted">Choose a new way to sign in.</p>
             <form className="mt-6 space-y-4" onSubmit={resetPassword}>

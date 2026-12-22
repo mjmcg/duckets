@@ -187,6 +187,168 @@ test.each([
   )).toHaveLength(0);
 });
 
+test("a trusted Admin's row points management to the Admin page", async () => {
+  const people: Person[] = [
+    {
+      id: "admin-viewer",
+      display_name: "Admin Viewer",
+      role: "admin",
+      viewer_until: null,
+    },
+    {
+      id: "admin-target",
+      display_name: "Admin Target",
+      role: "admin",
+      viewer_until: null,
+    },
+    {
+      id: "member-1",
+      display_name: "Member One",
+      role: "member",
+      viewer_until: null,
+    },
+  ];
+  installFetch({
+    me: {
+      id: "admin-viewer",
+      email: "admin@example.test",
+      display_name: "Admin Viewer",
+      is_admin: true,
+      has_password: true,
+      totp_on: false,
+    },
+    people,
+  });
+  mountPeople();
+
+  const target = (await screen.findByText("Admin Target")).closest("li");
+  expect(target).not.toBeNull();
+  expect(within(target!).getByText("Duckets Admin")).not.toBeNull();
+  expect(
+    within(target!).getByText(
+      "Duckets Admins have full access. Change this on the Admin page.",
+    ),
+  ).not.toBeNull();
+  expect(within(target!).queryByRole("button")).toBeNull();
+});
+
+test("a roster denial discards cached names and every management control", async () => {
+  let denied = false;
+  const calls = installFetch({
+    handle: (request) => {
+      if (
+        request.path === "/api/households/known/access/users" &&
+        denied
+      ) {
+        return Response.json(
+          { error: { code: "not_allowed", message: "ignored" } },
+          { status: 403 },
+        );
+      }
+      return undefined;
+    },
+  });
+  const { queryClient } = mountPeople();
+  await screen.findByText("Member One");
+
+  denied = true;
+  await act(async () => {
+    await queryClient.refetchQueries({
+      queryKey: ["household", "known", "access", "users"],
+    });
+  });
+
+  expect((await screen.findByRole("alert")).textContent).toBe("You can't do that here.");
+  expect(screen.queryByText("Member One")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Invite person" })).toBeNull();
+  expect(queryClient.getQueryData(["household", "known", "access", "users"])).toBeUndefined();
+  expect(
+    calls.filter(
+      ({ path }) => path === "/api/households/known/access/users",
+    ),
+  ).toHaveLength(2);
+});
+
+test("a role recheck closes invite and role drafts that are no longer allowed", async () => {
+  const browserUser = userEvent.setup();
+  let people = basePeople;
+  installFetch({
+    handle: (request) => {
+      if (request.path === "/api/households/known/access/users") {
+        return Response.json({ users: people });
+      }
+      return undefined;
+    },
+  });
+  const { queryClient } = mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Invite person" }),
+  );
+  await browserUser.click(
+    screen.getByRole("button", { name: "Change role for Member One" }),
+  );
+  expect(
+    screen.getByRole("heading", { name: "Invite someone to this household" }),
+  ).not.toBeNull();
+  expect(screen.getByLabelText("Role for Member One")).not.toBeNull();
+
+  people = basePeople.map((person) =>
+    person.id === "user-1" ? { ...person, role: "member" } : person,
+  );
+  await act(async () => {
+    await queryClient.refetchQueries({
+      queryKey: ["household", "known", "access", "users"],
+    });
+  });
+
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Invite person" })).toBeNull(),
+  );
+  expect(
+    screen.queryByRole("heading", { name: "Invite someone to this household" }),
+  ).toBeNull();
+  expect(screen.queryByLabelText("Role for Member One")).toBeNull();
+  expect(screen.getByText("Member One")).not.toBeNull();
+});
+
+test("a role recheck closes a target that becomes a Duckets Admin", async () => {
+  const browserUser = userEvent.setup();
+  let people = basePeople;
+  installFetch({
+    handle: (request) => {
+      if (request.path === "/api/households/known/access/users") {
+        return Response.json({ users: people });
+      }
+      return undefined;
+    },
+  });
+  const { queryClient } = mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Change role for Member One" }),
+  );
+  people = basePeople.map((person) =>
+    person.id === "member-1" ? { ...person, role: "admin" } : person,
+  );
+  await act(async () => {
+    await queryClient.refetchQueries({
+      queryKey: ["household", "known", "access", "users"],
+    });
+  });
+
+  await waitFor(() =>
+    expect(screen.queryByLabelText("Role for Member One")).toBeNull(),
+  );
+  const memberRow = screen.getByText("Member One").closest("li");
+  expect(within(memberRow!).queryByRole("button")).toBeNull();
+  expect(
+    within(memberRow!).getByText(
+      "Duckets Admins have full access. Change this on the Admin page.",
+    ),
+  ).not.toBeNull();
+});
+
 test("an invite link stays component-local and survives a same-account recheck", async () => {
   const browserUser = userEvent.setup();
   const token = "people-invite-token";
@@ -229,6 +391,7 @@ test("an invite link stays component-local and survives a same-account recheck",
 
   const dialog = await screen.findByRole("dialog", { name: "Invite ready" });
   const link = within(dialog).getByLabelText("Invite link") as HTMLInputElement;
+  expect(document.activeElement).toBe(link);
   expect(link.value).toBe(`${window.location.origin}/invite/${token}`);
   expect(writeText).not.toHaveBeenCalled();
   const cache = JSON.stringify(
@@ -251,8 +414,18 @@ test("an invite link stays component-local and survives a same-account recheck",
   expect(screen.getByRole("dialog", { name: "Invite ready" })).not.toBeNull();
   expect((screen.getByLabelText("Invite link") as HTMLInputElement).value).toContain(token);
 
-  await browserUser.click(screen.getByRole("button", { name: "Close invite" }));
+  link.focus();
+  await browserUser.tab({ shift: true });
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Close invite" }),
+  );
+  await browserUser.tab();
+  expect(document.activeElement).toBe(link);
+  await browserUser.keyboard("{Escape}");
   expect(screen.queryByRole("dialog", { name: "Invite ready" })).toBeNull();
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Invite person" }),
+  );
   expect(
     calls.filter(
       ({ path, method }) =>
@@ -399,7 +572,7 @@ test("removes a person only after confirmation and refreshes the list", async ()
   ).toHaveLength(2);
 });
 
-test("session removal stops after a failure and refreshes before another try", async () => {
+test("session removal stops after a busy failure and refreshes before another try", async () => {
   const browserUser = userEvent.setup();
   const deleted: string[] = [];
   const calls = installFetch({
@@ -444,6 +617,109 @@ test("session removal stops after a failure and refreshes before another try", a
       ({ path }) => path === "/api/households/known/access/users",
     ),
   ).toHaveLength(2);
+});
+
+test("a session that ended concurrently is confirmed gone before the rest continue", async () => {
+  const browserUser = userEvent.setup();
+  const deleted: string[] = [];
+  let sessionReads = 0;
+  const calls = installFetch({
+    handle: (request) => {
+      if (
+        request.path ===
+        "/api/households/known/access/users/member-1/sessions"
+      ) {
+        sessionReads += 1;
+        return Response.json({
+          sessions: [
+            { id: "member-session-1" },
+            ...(sessionReads === 1 ? [{ id: "member-session-2" }] : []),
+            { id: "member-session-3" },
+          ],
+        });
+      }
+      if (request.path.startsWith("/api/households/known/access/sessions/")) {
+        const id = request.path.split("/").at(-1)!;
+        deleted.push(id);
+        return id === "member-session-2"
+          ? Response.json(
+              { error: { code: "unknown_session", message: "ignored" } },
+              { status: 404 },
+            )
+          : new Response(null, { status: 204 });
+      }
+      return undefined;
+    },
+  });
+  mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", {
+      name: "Sign out Member One everywhere",
+    }),
+  );
+
+  await waitFor(() =>
+    expect(deleted).toEqual([
+      "member-session-1",
+      "member-session-2",
+      "member-session-3",
+    ]),
+  );
+  expect(sessionReads).toBe(2);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(
+    calls.filter(
+      ({ path }) => path === "/api/households/known/access/users",
+    ),
+  ).toHaveLength(2);
+});
+
+test("an unreadable session 404 is not treated as a successful sign-out", async () => {
+  const browserUser = userEvent.setup();
+  const deleted: string[] = [];
+  let sessionReads = 0;
+  installFetch({
+    handle: (request) => {
+      if (
+        request.path ===
+        "/api/households/known/access/users/member-1/sessions"
+      ) {
+        sessionReads += 1;
+        return Response.json({
+          sessions: [
+            { id: "member-session-1" },
+            { id: "member-session-2" },
+            { id: "member-session-3" },
+          ],
+        });
+      }
+      if (request.path.startsWith("/api/households/known/access/sessions/")) {
+        const id = request.path.split("/").at(-1)!;
+        deleted.push(id);
+        return id === "member-session-2"
+          ? Response.json(
+              { error: { code: "unknown_session", message: "ignored" } },
+              { status: 404 },
+            )
+          : new Response(null, { status: 204 });
+      }
+      return undefined;
+    },
+  });
+  mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", {
+      name: "Sign out Member One everywhere",
+    }),
+  );
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Something went wrong. Try again.",
+  );
+  expect(sessionReads).toBe(2);
+  expect(deleted).toEqual(["member-session-1", "member-session-2"]);
 });
 
 test("a late invite response after unmount never mounts or refetches from the old page", async () => {

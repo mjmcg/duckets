@@ -1,8 +1,8 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useState } from "react";
+import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router";
 import { AcceptInvite } from "./auth/AcceptInvite";
-import { AuthGate } from "./auth/AuthGate";
+import { AuthGate, useAuth } from "./auth/AuthGate";
 import { isDecodablePath } from "./auth/navigation";
 import { ResetSignIn } from "./auth/ResetSignIn";
 import { SignIn } from "./auth/SignIn";
@@ -55,7 +55,7 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
             <Route path="/households/new" element={<CreateHousehold />} />
             <Route element={<AppShell />}>
               <Route path="/me/security" element={<MySecurity />} />
-              <Route path="/admin/users" element={<AdminUsers />} />
+              <Route path="/admin/users" element={<AdminRoute />} />
             </Route>
             <Route path="/h/:householdId" element={<HouseholdLayout />}>
               <Route index element={<Placeholder title="Where You Stand" />} />
@@ -69,4 +69,20 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
       </BrowserRouter>
     </QueryClientProvider>
   );
+}
+
+function AdminRoute() {
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+
+  useEffect(() => {
+    if (!user?.is_admin) {
+      queryClient.removeQueries({ queryKey: ["admin", "users"] });
+    }
+  }, [queryClient, user?.is_admin]);
+
+  if (!user?.is_admin) {
+    return <p role="alert">You can't do that here.</p>;
+  }
+  return <AdminUsers />;
 }

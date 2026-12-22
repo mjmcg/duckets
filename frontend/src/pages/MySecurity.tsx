@@ -5,7 +5,7 @@ import { useAuth } from "../auth/AuthGate";
 import { confirmAction } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
 import { createPasskey } from "../auth/webauthn";
-import { api } from "../api/client";
+import { api, ApiError } from "../api/client";
 
 type Passkey = {
   id: string;
@@ -41,6 +41,10 @@ function canCreatePasskeys(): boolean {
     typeof window.PublicKeyCredential !== "undefined" &&
     typeof navigator.credentials?.create === "function"
   );
+}
+
+function outcomeMayHaveCommitted(error: unknown): boolean {
+  return !(error instanceof ApiError && error.status >= 400 && error.status < 500);
 }
 
 export function MySecurity() {
@@ -87,12 +91,44 @@ export function MySecurity() {
     };
   }, []);
 
+  useEffect(() => {
+    if (user?.has_password === false) setCurrentPassword("");
+    if (enrollment && (user?.has_password === false || user?.totp_on === true)) {
+      setEnrollment(null);
+      setTotpCode("");
+    }
+  }, [enrollment, user?.has_password, user?.totp_on]);
+
   if (!user) return null;
 
-  const listedAdmins = admins.data?.users.filter(({ is_admin }) => is_admin) ?? [];
+  const listedAdmins =
+    admins.isSuccess
+      ? admins.data.users.filter(({ is_admin }) => is_admin)
+      : [];
   const loneAdmin =
     listedAdmins.length === 1 && listedAdmins[0].id === user.id;
   const hasPassword = user.has_password;
+
+  async function reconcileCredentialState(options: {
+    account?: boolean;
+    passkeys?: boolean;
+  } = {}): Promise<unknown | null> {
+    let accountError: unknown = null;
+    if (options.account !== false) {
+      try {
+        await refresh();
+      } catch (caught) {
+        accountError = caught;
+      }
+    }
+    if (activeRef.current) {
+      await sessions.refetch({ cancelRefetch: false });
+    }
+    if (options.passkeys && activeRef.current) {
+      await passkeys.refetch({ cancelRefetch: false });
+    }
+    return accountError;
+  }
 
   async function changePassword(event: FormEvent) {
     event.preventDefault();
@@ -100,23 +136,36 @@ export function MySecurity() {
     inFlight.current = true;
     setSavingPassword(true);
     setActionError(null);
+    let sent = false;
+    let completed = false;
+    let failure: unknown = null;
     try {
-      await confirmAction(() =>
-        api.send("POST", "/api/auth/password", {
+      await confirmAction(async () => {
+        sent = true;
+        await api.send("POST", "/api/auth/password", {
           ...(hasPassword ? { current: currentPassword } : {}),
           new: newPassword,
-        }),
-      );
-      if (activeRef.current) {
-        await refresh();
-        setCurrentPassword("");
-        setNewPassword("");
-      }
+        });
+      });
+      completed = true;
     } catch (caught) {
-      if (activeRef.current) setActionError(authErrorMessage(caught));
+      failure = caught;
     } finally {
+      let reconcileError: unknown = null;
+      if (sent && activeRef.current) {
+        if (completed || outcomeMayHaveCommitted(failure)) {
+          setCurrentPassword("");
+          setNewPassword("");
+        }
+        reconcileError = await reconcileCredentialState();
+      }
       inFlight.current = false;
-      if (activeRef.current) setSavingPassword(false);
+      if (activeRef.current) {
+        setSavingPassword(false);
+        if ((sent && failure !== null) || reconcileError !== null) {
+          setActionError(authErrorMessage(failure ?? reconcileError));
+        }
+      }
     }
   }
 
@@ -144,20 +193,33 @@ export function MySecurity() {
     inFlight.current = true;
     setVerifyingTotp(true);
     setActionError(null);
+    let sent = false;
+    let completed = false;
+    let failure: unknown = null;
     try {
-      await confirmAction(() =>
-        api.send("POST", "/api/auth/totp/finish", { code: totpCode }),
-      );
-      if (activeRef.current) {
-        setEnrollment(null);
-        setTotpCode("");
-        await refresh();
-      }
+      await confirmAction(async () => {
+        sent = true;
+        await api.send("POST", "/api/auth/totp/finish", { code: totpCode });
+      });
+      completed = true;
     } catch (caught) {
-      if (activeRef.current) setActionError(authErrorMessage(caught));
+      failure = caught;
     } finally {
+      let reconcileError: unknown = null;
+      if (sent && activeRef.current) {
+        if (completed || outcomeMayHaveCommitted(failure)) {
+          setEnrollment(null);
+          setTotpCode("");
+        }
+        reconcileError = await reconcileCredentialState();
+      }
       inFlight.current = false;
-      if (activeRef.current) setVerifyingTotp(false);
+      if (activeRef.current) {
+        setVerifyingTotp(false);
+        if ((sent && failure !== null) || reconcileError !== null) {
+          setActionError(authErrorMessage(failure ?? reconcileError));
+        }
+      }
     }
   }
 
@@ -166,14 +228,33 @@ export function MySecurity() {
     inFlight.current = true;
     setTurningOffTotp(true);
     setActionError(null);
+    let sent = false;
+    let completed = false;
+    let failure: unknown = null;
     try {
-      await confirmAction(() => api.send("DELETE", "/api/auth/totp"));
-      if (activeRef.current) await refresh();
+      await confirmAction(async () => {
+        sent = true;
+        await api.send("DELETE", "/api/auth/totp");
+      });
+      completed = true;
     } catch (caught) {
-      if (activeRef.current) setActionError(authErrorMessage(caught));
+      failure = caught;
     } finally {
+      let reconcileError: unknown = null;
+      if (sent && activeRef.current) {
+        if (completed || outcomeMayHaveCommitted(failure)) {
+          setEnrollment(null);
+          setTotpCode("");
+        }
+        reconcileError = await reconcileCredentialState();
+      }
       inFlight.current = false;
-      if (activeRef.current) setTurningOffTotp(false);
+      if (activeRef.current) {
+        setTurningOffTotp(false);
+        if ((sent && failure !== null) || reconcileError !== null) {
+          setActionError(authErrorMessage(failure ?? reconcileError));
+        }
+      }
     }
   }
 
@@ -182,18 +263,35 @@ export function MySecurity() {
     inFlight.current = true;
     setRemovingPassword(true);
     setActionError(null);
+    let sent = false;
+    let completed = false;
+    let failure: unknown = null;
     try {
-      await confirmAction(() => api.send("DELETE", "/api/auth/password"));
-      if (activeRef.current) {
-        await refresh();
-        setCurrentPassword("");
-        setNewPassword("");
-      }
+      await confirmAction(async () => {
+        sent = true;
+        await api.send("DELETE", "/api/auth/password");
+      });
+      completed = true;
     } catch (caught) {
-      if (activeRef.current) setActionError(authErrorMessage(caught));
+      failure = caught;
     } finally {
+      let reconcileError: unknown = null;
+      if (sent && activeRef.current) {
+        if (completed || outcomeMayHaveCommitted(failure)) {
+          setEnrollment(null);
+          setTotpCode("");
+          setCurrentPassword("");
+          setNewPassword("");
+        }
+        reconcileError = await reconcileCredentialState({ passkeys: true });
+      }
       inFlight.current = false;
-      if (activeRef.current) setRemovingPassword(false);
+      if (activeRef.current) {
+        setRemovingPassword(false);
+        if ((sent && failure !== null) || reconcileError !== null) {
+          setActionError(authErrorMessage(failure ?? reconcileError));
+        }
+      }
     }
   }
 
@@ -202,19 +300,33 @@ export function MySecurity() {
     inFlight.current = true;
     setRemovingPasskey(passkey.id);
     setActionError(null);
+    let sent = false;
+    let failure: unknown = null;
     try {
-      await confirmAction(() =>
-        api.send(
+      await confirmAction(async () => {
+        sent = true;
+        await api.send(
           "DELETE",
           `/api/auth/passkeys/${encodeURIComponent(passkey.id)}`,
-        ),
-      );
+        );
+      });
     } catch (caught) {
-      if (activeRef.current) setActionError(authErrorMessage(caught));
+      failure = caught;
     } finally {
-      if (activeRef.current) await passkeys.refetch({ cancelRefetch: false });
+      let reconcileError: unknown = null;
+      if (sent && activeRef.current) {
+        reconcileError = await reconcileCredentialState({
+          account: false,
+          passkeys: true,
+        });
+      }
       inFlight.current = false;
-      if (activeRef.current) setRemovingPasskey(null);
+      if (activeRef.current) {
+        setRemovingPasskey(null);
+        if ((sent && failure !== null) || reconcileError !== null) {
+          setActionError(authErrorMessage(failure ?? reconcileError));
+        }
+      }
     }
   }
 
@@ -312,7 +424,8 @@ export function MySecurity() {
         </div>
         {user.has_password && !user.totp_on ? (
           <p className="rounded-lg bg-subtle p-3 text-sm">
-            Add an authenticator code to protect password sign-in.
+            With only a password, anyone who learns it can get in. Add an authenticator
+            code on your security page to stop that.
           </p>
         ) : null}
         <form className="space-y-4" onSubmit={changePassword}>
@@ -437,7 +550,10 @@ export function MySecurity() {
               className="block text-sm font-medium underline disabled:opacity-60"
               disabled={startingTotp}
               type="button"
-              onClick={() => setEnrollment(null)}
+              onClick={() => {
+                setEnrollment(null);
+                setTotpCode("");
+              }}
             >
               Close enrollment
             </button>
