@@ -3,6 +3,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import { pageNavigation } from "../api/client";
 
 type Call = {
   path: string;
@@ -144,6 +145,7 @@ test.each([
   "a delete refusal %s/%s is fixed, refreshed and not repeated",
   async (status, code, expected) => {
     const browserUser = userEvent.setup();
+    const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
     const calls = installFetch((request) => {
       if (
         request.path === "/api/admin/users/target-1" &&
@@ -189,8 +191,9 @@ test.each([
           path === "/api/admin/users/target-1" && method === "DELETE",
       ),
     ).toHaveLength(1);
-    expect(calls.filter(({ path }) => path === "/api/admin/users")).toHaveLength(2);
+    expect(calls.filter(({ path }) => path === "/api/admin/users")).toHaveLength(3);
     expect(window.location.pathname).toBe("/admin/users");
+    expect(assign).not.toHaveBeenCalled();
   },
 );
 
@@ -242,7 +245,7 @@ test.each([
           path === "/api/admin/users/target-1" && method === "DELETE",
       ),
     ).toHaveLength(1);
-    expect(calls.filter(({ path }) => path === "/api/admin/users")).toHaveLength(2);
+    expect(calls.filter(({ path }) => path === "/api/admin/users")).toHaveLength(3);
   },
 );
 
@@ -365,6 +368,7 @@ test("the signed-in Admin can step down after the last-Admin check", async () =>
 
 test("a successful step-down clears Admin UI after a same-account refresh", async () => {
   const browserUser = userEvent.setup();
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   let isAdmin = true;
   const calls = installFetch((request) => {
     if (request.path === "/api/auth/me") {
@@ -393,12 +397,64 @@ test("a successful step-down clears Admin UI after a same-account refresh", asyn
   );
   await confirmCurrent(browserUser);
 
-  expect((await screen.findByRole("alert")).textContent).toBe("You can't do that here.");
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/me/security"));
   expect(screen.queryByText("target@example.test")).toBeNull();
   expect(calls.filter(({ path }) => path === "/api/auth/me")).toHaveLength(2);
 });
 
-test("a direct non-Admin visit never loads the Admin directory", async () => {
+test("a confirmation for an account that changed sends nothing", async () => {
+  const browserUser = userEvent.setup();
+  let directory = users;
+  const calls = installFetch((request) => {
+    if (request.path === "/api/admin/users") {
+      return Response.json({ users: directory });
+    }
+    if (
+      request.path === "/api/admin/users/target-1" &&
+      request.method === "DELETE"
+    ) {
+      return new Response(null, { status: 204 });
+    }
+    return undefined;
+  });
+  mountAdmin();
+
+  await browserUser.click(
+    await screen.findByRole("button", {
+      name: "Delete account for Target Person",
+    }),
+  );
+  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  await browserUser.type(
+    within(deletion).getByLabelText("Type the account email"),
+    "target@example.test",
+  );
+  await browserUser.click(
+    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+  );
+  const confirmation = await screen.findByRole("dialog", {
+    name: "Confirm it's you",
+  });
+  directory = users.filter(({ id }) => id !== "target-1");
+  await browserUser.type(
+    within(confirmation).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(confirmation).getByRole("button", { name: "Confirm" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "This person's access changed. Nothing was sent.",
+  );
+  expect(
+    calls.filter(
+      ({ path, method }) =>
+        path === "/api/admin/users/target-1" && method === "DELETE",
+    ),
+  ).toHaveLength(0);
+});
+
+test("a direct non-Admin visit loads My security without the Admin directory", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   const calls = installFetch((request) => {
     if (request.path === "/api/auth/me") {
       return Response.json({
@@ -414,11 +470,12 @@ test("a direct non-Admin visit never loads the Admin directory", async () => {
   });
   mountAdmin();
 
-  expect((await screen.findByRole("alert")).textContent).toBe("You can't do that here.");
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/me/security"));
   expect(calls.filter(({ path }) => path === "/api/admin/users")).toHaveLength(0);
 });
 
-test("an Admin directory denial discards cached rows and controls", async () => {
+test("losing Duckets Admin access loads My security", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   let denied = false;
   const calls = installFetch((request) => {
     if (request.path === "/api/admin/users" && denied) {
@@ -437,12 +494,11 @@ test("an Admin directory denial discards cached rows and controls", async () => 
     await queryClient.refetchQueries({ queryKey: ["admin", "users"] });
   });
 
-  expect((await screen.findByRole("alert")).textContent).toBe("You can't do that here.");
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/me/security"));
   expect(screen.queryByText("target@example.test")).toBeNull();
   expect(
     screen.queryByRole("button", { name: "Delete account for Target Person" }),
   ).toBeNull();
-  expect(queryClient.getQueryData(["admin", "users"])).toBeUndefined();
   expect(calls.filter(({ path }) => path === "/api/admin/users")).toHaveLength(2);
 });
 
@@ -469,6 +525,162 @@ test("the delete dialog contains focus, closes on Escape and restores it", async
 
   expect(screen.queryByRole("dialog", { name: "Delete account" })).toBeNull();
   expect(document.activeElement).toBe(trigger);
+});
+
+test("the refresh after a delete is a new read", async () => {
+  const browserUser = userEvent.setup();
+  let resolveBackground!: (response: Response) => void;
+  const background = new Promise<Response>((resolve) => {
+    resolveBackground = resolve;
+  });
+  let directoryReads = 0;
+  const calls = installFetch((request) => {
+    if (request.path === "/api/admin/users") {
+      directoryReads += 1;
+      return directoryReads === 2
+        ? background
+        : Response.json({ users });
+    }
+    if (
+      request.path === "/api/admin/users/target-1" &&
+      request.method === "DELETE"
+    ) {
+      return Response.json(
+        { error: { code: "server_error", message: "ignored" } },
+        { status: 500 },
+      );
+    }
+    return undefined;
+  });
+  const { queryClient } = mountAdmin();
+  await screen.findByText("Target Person");
+  await browserUser.click(
+    screen.getByRole("button", { name: "Delete account for Target Person" }),
+  );
+  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  await browserUser.type(
+    within(deletion).getByLabelText("Type the account email"),
+    "target@example.test",
+  );
+
+  const backgroundRead = queryClient.refetchQueries({
+    queryKey: ["admin", "users"],
+  });
+  await waitFor(() => expect(directoryReads).toBe(2));
+  await browserUser.click(
+    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+  );
+  await confirmCurrent(browserUser);
+
+  await waitFor(() => expect(directoryReads).toBe(4));
+  expect(
+    calls.filter(
+      ({ path, method }) =>
+        path === "/api/admin/users/target-1" && method === "DELETE",
+    ),
+  ).toHaveLength(1);
+  resolveBackground(Response.json({ users }));
+  await backgroundRead;
+});
+
+test("an uncertain delete reports a refresh failure instead of calling it current", async () => {
+  const browserUser = userEvent.setup();
+  let directoryReads = 0;
+  installFetch((request) => {
+    if (request.path === "/api/admin/users") {
+      directoryReads += 1;
+      if (directoryReads >= 3) {
+        return Response.json(
+          { error: { code: "household_unavailable", message: "ignored" } },
+          { status: 503 },
+        );
+      }
+      return Response.json({ users });
+    }
+    if (
+      request.path === "/api/admin/users/target-1" &&
+      request.method === "DELETE"
+    ) {
+      return Response.json(
+        { error: { code: "server_error", message: "ignored" } },
+        { status: 500 },
+      );
+    }
+    return undefined;
+  });
+  mountAdmin();
+
+  await browserUser.click(
+    await screen.findByRole("button", {
+      name: "Delete account for Target Person",
+    }),
+  );
+  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  await browserUser.type(
+    within(deletion).getByLabelText("Type the account email"),
+    "target@example.test",
+  );
+  await browserUser.click(
+    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+  );
+  await confirmCurrent(browserUser);
+
+  expect(
+    await screen.findByText(
+      "Duckets couldn't finish deleting this account. It may have been removed from some households. The list couldn't be refreshed.",
+      {},
+      { timeout: 3_000 },
+    ),
+  ).not.toBeNull();
+});
+
+test("a pending delete keeps focus in its dialog", async () => {
+  const browserUser = userEvent.setup();
+  let resolveDelete!: (response: Response) => void;
+  const deletionWrite = new Promise<Response>((resolve) => {
+    resolveDelete = resolve;
+  });
+  const calls = installFetch((request) => {
+    if (
+      request.path === "/api/admin/users/target-1" &&
+      request.method === "DELETE"
+    ) {
+      return deletionWrite;
+    }
+    return undefined;
+  });
+  mountAdmin();
+
+  await browserUser.click(
+    await screen.findByRole("button", {
+      name: "Delete account for Target Person",
+    }),
+  );
+  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  await browserUser.type(
+    within(deletion).getByLabelText("Type the account email"),
+    "target@example.test",
+  );
+  await browserUser.click(
+    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+  );
+  await confirmCurrent(browserUser);
+  await waitFor(() =>
+    expect(
+      calls.filter(
+        ({ path, method }) =>
+          path === "/api/admin/users/target-1" && method === "DELETE",
+      ),
+    ).toHaveLength(1),
+  );
+
+  await waitFor(() => expect(document.activeElement).toBe(deletion));
+  await browserUser.tab();
+  expect(document.activeElement).toBe(deletion);
+  await browserUser.tab({ shift: true });
+  expect(document.activeElement).toBe(deletion);
+
+  resolveDelete(new Response(null, { status: 204 }));
 });
 
 test("an Admin invite link stays local and clears on close", async () => {

@@ -232,6 +232,58 @@ test("changes the password only after the existing confirmation step", async () 
   expect(calls.filter(({ path }) => path === "/api/auth/sessions")).toHaveLength(2);
 });
 
+test("credential reconciliation starts a session read after the write", async () => {
+  const browserUser = userEvent.setup();
+  let resolveBackground!: (response: Response) => void;
+  const background = new Promise<Response>((resolve) => {
+    resolveBackground = resolve;
+  });
+  let sessionReads = 0;
+  installFetch((request) => {
+    if (request.path === "/api/auth/sessions") {
+      sessionReads += 1;
+      return sessionReads === 2
+        ? background
+        : Response.json({ sessions: [] });
+    }
+    if (request.path === "/api/auth/password" && request.method === "POST") {
+      return new Response(null, { status: 204 });
+    }
+    return undefined;
+  });
+  const queryClient = renderSecurity();
+  await screen.findByRole("heading", { name: "My security" });
+  await waitFor(() => expect(sessionReads).toBe(1));
+
+  const backgroundRead = queryClient.refetchQueries({
+    queryKey: ["security", "sessions"],
+  });
+  await waitFor(() => expect(sessionReads).toBe(2));
+  await browserUser.type(
+    screen.getByLabelText("New password"),
+    "a-made-up-new-password",
+  );
+  await browserUser.type(
+    screen.getByLabelText("Current password for this change"),
+    "a-made-up-current-password",
+  );
+  await browserUser.click(screen.getByRole("button", { name: "Change password" }));
+  const confirmation = await screen.findByRole("dialog", {
+    name: "Confirm it's you",
+  });
+  await browserUser.type(
+    within(confirmation).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(
+    within(confirmation).getByRole("button", { name: "Confirm" }),
+  );
+
+  await waitFor(() => expect(sessionReads).toBe(3));
+  resolveBackground(Response.json({ sessions: [] }));
+  await backgroundRead;
+});
+
 test("a last passkey refusal is fixed and is not repeated", async () => {
   const browserUser = userEvent.setup();
   const calls = installFetch((request) => {

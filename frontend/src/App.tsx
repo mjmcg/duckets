@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router";
 import { AcceptInvite } from "./auth/AcceptInvite";
@@ -7,7 +7,7 @@ import { isDecodablePath } from "./auth/navigation";
 import { ResetSignIn } from "./auth/ResetSignIn";
 import { SignIn } from "./auth/SignIn";
 import { Setup } from "./auth/Setup";
-import { ApiError } from "./api/client";
+import { ApiError, pageNavigation } from "./api/client";
 import { AppShell } from "./components/shell/AppShell";
 import { HouseholdLayout } from "./households/HouseholdContext";
 import { AdminUsers } from "./pages/AdminUsers";
@@ -73,16 +73,11 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
 
 function AdminRoute() {
   const { user } = useAuth();
-  const queryClient = useQueryClient();
 
   useEffect(() => {
-    if (!user?.is_admin) {
-      queryClient.removeQueries({ queryKey: ["admin", "users"] });
-    }
-  }, [queryClient, user?.is_admin]);
+    if (user && !user.is_admin) pageNavigation.load("/me/security");
+  }, [user]);
 
-  if (!user?.is_admin) {
-    return <p role="alert">You can't do that here.</p>;
-  }
+  if (!user?.is_admin) return null;
   return <AdminUsers />;
 }

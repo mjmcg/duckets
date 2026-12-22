@@ -3,6 +3,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import { pageNavigation } from "../api/client";
 
 type Call = {
   path: string;
@@ -107,10 +108,11 @@ function installFetch({
   return calls;
 }
 
-function mountPeople() {
-  const queryClient = new QueryClient({
+function mountPeople(
+  queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
-  });
+  }),
+) {
   window.history.replaceState({}, "", "/h/known/settings/people");
   const view = render(<App queryClient={queryClient} />);
   return { queryClient, view };
@@ -232,7 +234,39 @@ test("a trusted Admin's row points management to the Admin page", async () => {
   expect(within(target!).queryByRole("button")).toBeNull();
 });
 
-test("a roster denial discards cached names and every management control", async () => {
+test("a household that disappears loads the chooser without retrying", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: 3,
+        retryDelay: 0,
+      },
+    },
+  });
+  const calls = installFetch({
+    handle: (request) => {
+      if (request.path === "/api/households/known/access/users") {
+        return Response.json(
+          { error: { code: "unknown_household", message: "ignored" } },
+          { status: 404 },
+        );
+      }
+      return undefined;
+    },
+  });
+  mountPeople(queryClient);
+
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/"));
+  expect(
+    calls.filter(
+      ({ path }) => path === "/api/households/known/access/users",
+    ),
+  ).toHaveLength(1);
+});
+
+test("a role change on the People page loads the household home", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   let denied = false;
   const calls = installFetch({
     handle: (request) => {
@@ -258,10 +292,7 @@ test("a roster denial discards cached names and every management control", async
     });
   });
 
-  expect((await screen.findByRole("alert")).textContent).toBe("You can't do that here.");
-  expect(screen.queryByText("Member One")).toBeNull();
-  expect(screen.queryByRole("button", { name: "Invite person" })).toBeNull();
-  expect(queryClient.getQueryData(["household", "known", "access", "users"])).toBeUndefined();
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/h/known"));
   expect(
     calls.filter(
       ({ path }) => path === "/api/households/known/access/users",
@@ -349,13 +380,24 @@ test("a role recheck closes a target that becomes a Duckets Admin", async () => 
   ).not.toBeNull();
 });
 
-test("an invite link stays component-local and survives a same-account recheck", async () => {
+test("a 503 on the people list keeps an issued invite link", async () => {
   const browserUser = userEvent.setup();
   const token = "people-invite-token";
   const writeText = vi.fn(async () => undefined);
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   vi.stubGlobal("navigator", { clipboard: { writeText } });
+  let rosterUnavailable = false;
   const calls = installFetch({
     handle: (request) => {
+      if (
+        request.path === "/api/households/known/access/users" &&
+        rosterUnavailable
+      ) {
+        return Response.json(
+          { error: { code: "household_busy", message: "ignored" } },
+          { status: 503 },
+        );
+      }
       if (
         request.path === "/api/households/known/access/invites" &&
         request.method === "POST"
@@ -414,6 +456,18 @@ test("an invite link stays component-local and survives a same-account recheck",
   expect(screen.getByRole("dialog", { name: "Invite ready" })).not.toBeNull();
   expect((screen.getByLabelText("Invite link") as HTMLInputElement).value).toContain(token);
 
+  rosterUnavailable = true;
+  await act(async () => {
+    await queryClient.refetchQueries({
+      queryKey: ["household", "known", "access", "users"],
+    });
+  });
+  expect(assign).not.toHaveBeenCalled();
+  expect(screen.getByRole("dialog", { name: "Invite ready" })).not.toBeNull();
+  expect((screen.getByLabelText("Invite link") as HTMLInputElement).value).toContain(
+    token,
+  );
+
   link.focus();
   await browserUser.tab({ shift: true });
   expect(document.activeElement).toBe(
@@ -432,6 +486,55 @@ test("an invite link stays component-local and survives a same-account recheck",
         path === "/api/households/known/access/invites" && method === "POST",
     ),
   ).toHaveLength(1);
+});
+
+test("a confirmation for a person who became an Admin sends nothing", async () => {
+  const browserUser = userEvent.setup();
+  let people = basePeople;
+  const calls = installFetch({
+    handle: (request) => {
+      if (request.path === "/api/households/known/access/users") {
+        return Response.json({ users: people });
+      }
+      if (
+        request.path === "/api/households/known/access/users/member-1" &&
+        request.method === "PATCH"
+      ) {
+        return new Response(null, { status: 204 });
+      }
+      return undefined;
+    },
+  });
+  mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Change role for Member One" }),
+  );
+  await browserUser.click(
+    screen.getByRole("button", { name: "Save role for Member One" }),
+  );
+  const confirmation = await screen.findByRole("dialog", {
+    name: "Confirm it's you",
+  });
+  people = basePeople.map((person) =>
+    person.id === "member-1" ? { ...person, role: "admin" } : person,
+  );
+  await browserUser.type(
+    within(confirmation).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(confirmation).getByRole("button", { name: "Confirm" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "This person's access changed. Nothing was sent.",
+  );
+  expect(
+    calls.filter(
+      ({ path, method }) =>
+        path === "/api/households/known/access/users/member-1" &&
+        method === "PATCH",
+    ),
+  ).toHaveLength(0);
 });
 
 test("changing a member to View Only includes the end date", async () => {
@@ -480,6 +583,7 @@ test("changing a member to View Only includes the end date", async () => {
 
 test("a role refusal stays on the page with fixed text and one write", async () => {
   const browserUser = userEvent.setup();
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   const calls = installFetch({
     handle: (request) => {
       if (
@@ -515,6 +619,7 @@ test("a role refusal stays on the page with fixed text and one write", async () 
 
   expect((await screen.findByRole("alert")).textContent).toBe("You can't do that here.");
   expect(window.location.pathname).toBe("/h/known/settings/people");
+  expect(assign).not.toHaveBeenCalled();
   expect(
     calls.filter(
       ({ path, method }) =>
@@ -569,7 +674,7 @@ test("removes a person only after confirmation and refreshes the list", async ()
     calls.filter(
       ({ path }) => path === "/api/households/known/access/users",
     ),
-  ).toHaveLength(2);
+  ).toHaveLength(3);
 });
 
 test("session removal stops after a busy failure and refreshes before another try", async () => {

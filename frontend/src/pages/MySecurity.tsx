@@ -122,10 +122,10 @@ export function MySecurity() {
       }
     }
     if (activeRef.current) {
-      await sessions.refetch({ cancelRefetch: false });
+      await sessions.refetch({ cancelRefetch: true });
     }
     if (options.passkeys && activeRef.current) {
-      await passkeys.refetch({ cancelRefetch: false });
+      await passkeys.refetch({ cancelRefetch: true });
     }
     return accountError;
   }
@@ -358,7 +358,7 @@ export function MySecurity() {
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) await passkeys.refetch({ cancelRefetch: false });
+      if (activeRef.current) await passkeys.refetch({ cancelRefetch: true });
       inFlight.current = false;
       if (activeRef.current) setSavingPasskey(false);
     }
@@ -381,7 +381,7 @@ export function MySecurity() {
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) await passkeys.refetch({ cancelRefetch: false });
+      if (activeRef.current) await passkeys.refetch({ cancelRefetch: true });
       inFlight.current = false;
       if (activeRef.current) setSavingRename(false);
     }
@@ -397,7 +397,7 @@ export function MySecurity() {
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) await sessions.refetch({ cancelRefetch: false });
+      if (activeRef.current) await sessions.refetch({ cancelRefetch: true });
       inFlight.current = false;
       if (activeRef.current) setEndingSession(null);
     }

@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   useEffect,
   useLayoutEffect,
@@ -9,8 +9,8 @@ import {
 import { useAuth } from "../auth/AuthGate";
 import { confirmAction } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
-import { api, ApiError } from "../api/client";
-import { useHouseholdId } from "../households/HouseholdContext";
+import { api, ApiError, pageNavigation } from "../api/client";
+import { householdPath, useHouseholdId } from "../households/HouseholdContext";
 
 type Person = {
   id: string;
@@ -38,6 +38,27 @@ function roleName(role: Person["role"]): string {
   return "View only";
 }
 
+function roleOptionsFor(role: Person["role"] | undefined): HouseholdRole[] {
+  return role === "admin"
+    ? ["owner", "member", "view_only"]
+    : ["member", "view_only"];
+}
+
+function mayActOn(
+  viewer: Person | undefined,
+  viewerId: string,
+  target: Person | undefined,
+): target is Person {
+  if (!viewer || !target || target.id === viewerId || target.role === "admin") {
+    return false;
+  }
+  if (viewer.role === "admin") return true;
+  return (
+    viewer.role === "owner" &&
+    (target.role === "member" || target.role === "view_only")
+  );
+}
+
 function absoluteInviteLink(path: string): string {
   if (!path.startsWith("/invite/") || path.includes("\\")) {
     throw new Error("The invite link was not usable");
@@ -48,17 +69,14 @@ function absoluteInviteLink(path: string): string {
 function accessDenied(error: unknown): boolean {
   return (
     error instanceof ApiError &&
-    (error.status === 401 ||
-      error.status === 403 ||
-      error.status === 404 ||
-      error.status === 423)
+    (error.status === 404 ||
+      (error.status === 403 && error.code === "not_allowed"))
   );
 }
 
 export function PeopleAccess() {
   const householdId = useHouseholdId();
   const { user } = useAuth();
-  const queryClient = useQueryClient();
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<HouseholdRole>("member");
@@ -74,7 +92,6 @@ export function PeopleAccess() {
   const [removingPerson, setRemovingPerson] = useState<string | null>(null);
   const [signingOutPerson, setSigningOutPerson] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [rosterDenial, setRosterDenial] = useState<unknown>(null);
   const inFlight = useRef(false);
   const activeRef = useRef(true);
   const inviteButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -82,7 +99,8 @@ export function PeopleAccess() {
   const people = useQuery({
     queryKey: ["household", householdId, "access", "users"],
     queryFn: () => api.get<{ users: Person[] }>(`${basePath}/users`),
-    enabled: rosterDenial === null,
+    retry: (failureCount, error) =>
+      !accessDenied(error) && failureCount < 1,
   });
 
   useEffect(() => {
@@ -94,41 +112,25 @@ export function PeopleAccess() {
 
   useEffect(() => {
     if (!accessDenied(people.error)) return;
-    setRosterDenial(people.error);
-    setActionError(null);
-    setInviteOpen(false);
-    setInviteEmail("");
-    setInviteRole("member");
-    setInviteUntil("");
-    setInviteLink(null);
-    setCopyMessage(null);
-    setRoleTarget(null);
-    setRoleUntil("");
-    queryClient.removeQueries({
-      queryKey: ["household", householdId, "access", "users"],
-    });
-  }, [householdId, people.error, queryClient]);
+    pageNavigation.load(
+      people.error instanceof ApiError && people.error.status === 404
+        ? "/"
+        : householdPath(householdId),
+    );
+  }, [householdId, people.error]);
 
-  const listedPeople = people.isSuccess ? people.data.users : [];
+  const listedPeople = people.data?.users ?? [];
   const current = listedPeople.find(({ id }) => id === user?.id);
   const canManage =
     current?.role === "admin" || current?.role === "owner";
   const managementCurrent =
-    rosterDenial === null &&
     canManage &&
     people.isSuccess &&
     people.fetchStatus === "idle";
   const canActOn = (person: Person) => {
-    if (!managementCurrent || person.id === user?.id || person.role === "admin") {
-      return false;
-    }
-    if (current?.role === "admin") return true;
-    return person.role === "member" || person.role === "view_only";
+    return managementCurrent && mayActOn(current, user?.id ?? "", person);
   };
-  const roleOptions: HouseholdRole[] =
-    current?.role === "admin"
-      ? ["owner", "member", "view_only"]
-      : ["member", "view_only"];
+  const roleOptions = roleOptionsFor(current?.role);
 
   useEffect(() => {
     if (!canManage) {
@@ -170,6 +172,7 @@ export function PeopleAccess() {
   ]);
 
   if (!user) return null;
+  const currentUserId = user.id;
 
   async function createInvite(event: FormEvent) {
     event.preventDefault();
@@ -197,7 +200,7 @@ export function PeopleAccess() {
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) await people.refetch({ cancelRefetch: false });
+      if (activeRef.current) await people.refetch({ cancelRefetch: true });
       inFlight.current = false;
       if (activeRef.current) setInvitePending(false);
     }
@@ -246,27 +249,51 @@ export function PeopleAccess() {
     inFlight.current = true;
     setRolePending(true);
     setActionError(null);
-    const body = {
-      role: roleValue,
-      ...(roleValue === "view_only"
-        ? { viewer_until: roleUntil || null }
-        : roleTarget.role === "view_only"
-          ? { viewer_until: null }
-          : {}),
-    };
+    let sent = false;
+    let accessChanged = false;
     try {
-      await confirmAction(() =>
-        api.send(
+      await confirmAction(async () => {
+        const refreshed = await people.refetch({ cancelRefetch: true });
+        const freshUsers = refreshed.data?.users;
+        const freshViewer = freshUsers?.find(({ id }) => id === currentUserId);
+        const freshTarget = freshUsers?.find(({ id }) => id === roleTarget.id);
+        if (!refreshed.isSuccess || !freshUsers) {
+          throw refreshed.error ?? new Error("The people list couldn't be refreshed");
+        }
+        const freshOptions = roleOptionsFor(freshViewer?.role);
+        if (
+          !mayActOn(freshViewer, currentUserId, freshTarget) ||
+          !freshOptions.includes(roleValue)
+        ) {
+          accessChanged = true;
+          return;
+        }
+        sent = true;
+        await api.send(
           "PATCH",
-          `${basePath}/users/${encodeURIComponent(roleTarget.id)}`,
-          body,
-        ),
-      );
-      if (activeRef.current) setRoleTarget(null);
+          `${basePath}/users/${encodeURIComponent(freshTarget.id)}`,
+          {
+            role: roleValue,
+            ...(roleValue === "view_only"
+              ? { viewer_until: roleUntil || null }
+              : freshTarget.role === "view_only"
+                ? { viewer_until: null }
+                : {}),
+          },
+        );
+      });
+      if (activeRef.current) {
+        setRoleTarget(null);
+        if (accessChanged) {
+          setActionError("This person's access changed. Nothing was sent.");
+        }
+      }
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) await people.refetch({ cancelRefetch: false });
+      if (sent && activeRef.current) {
+        await people.refetch({ cancelRefetch: true });
+      }
       inFlight.current = false;
       if (activeRef.current) setRolePending(false);
     }
@@ -277,17 +304,36 @@ export function PeopleAccess() {
     inFlight.current = true;
     setRemovingPerson(person.id);
     setActionError(null);
+    let sent = false;
+    let accessChanged = false;
     try {
-      await confirmAction(() =>
-        api.send(
+      await confirmAction(async () => {
+        const refreshed = await people.refetch({ cancelRefetch: true });
+        const freshUsers = refreshed.data?.users;
+        const freshViewer = freshUsers?.find(({ id }) => id === currentUserId);
+        const freshTarget = freshUsers?.find(({ id }) => id === person.id);
+        if (!refreshed.isSuccess || !freshUsers) {
+          throw refreshed.error ?? new Error("The people list couldn't be refreshed");
+        }
+        if (!mayActOn(freshViewer, currentUserId, freshTarget)) {
+          accessChanged = true;
+          return;
+        }
+        sent = true;
+        await api.send(
           "DELETE",
-          `${basePath}/users/${encodeURIComponent(person.id)}`,
-        ),
-      );
+          `${basePath}/users/${encodeURIComponent(freshTarget.id)}`,
+        );
+      });
+      if (accessChanged && activeRef.current) {
+        setActionError("This person's access changed. Nothing was sent.");
+      }
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) await people.refetch({ cancelRefetch: false });
+      if (sent && activeRef.current) {
+        await people.refetch({ cancelRefetch: true });
+      }
       inFlight.current = false;
       if (activeRef.current) setRemovingPerson(null);
     }
@@ -327,7 +373,7 @@ export function PeopleAccess() {
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) await people.refetch({ cancelRefetch: false });
+      if (activeRef.current) await people.refetch({ cancelRefetch: true });
       inFlight.current = false;
       if (activeRef.current) setSigningOutPerson(null);
     }
@@ -343,12 +389,15 @@ export function PeopleAccess() {
           </p>
           {actionError ? <p role="alert">{actionError}</p> : null}
         </div>
-        {managementCurrent ? (
+        {canManage ? (
           <button
-            className="rounded-lg bg-ink px-4 py-2 font-medium text-surface"
+            className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+            aria-disabled={!managementCurrent}
             ref={inviteButtonRef}
             type="button"
-            onClick={() => setInviteOpen(true)}
+            onClick={() => {
+              if (managementCurrent) setInviteOpen(true);
+            }}
           >
             Invite person
           </button>
@@ -361,12 +410,10 @@ export function PeopleAccess() {
         </p>
       ) : null}
 
-      {rosterDenial === null && people.isPending ? (
+      {people.isPending ? (
         <p className="text-sm text-muted">Loading people…</p>
       ) : null}
-      {rosterDenial !== null ? (
-        <p role="alert">{authErrorMessage(rosterDenial)}</p>
-      ) : people.isError ? (
+      {people.isError ? (
         <p role="alert">{authErrorMessage(people.error)}</p>
       ) : null}
       <ul className="divide-y divide-border rounded-xl border border-border bg-surface">

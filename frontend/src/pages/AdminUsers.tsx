@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   useEffect,
   useLayoutEffect,
@@ -10,7 +10,7 @@ import {
 import { useAuth } from "../auth/AuthGate";
 import { confirmAction } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
-import { api, ApiError } from "../api/client";
+import { api, ApiError, pageNavigation } from "../api/client";
 
 type AdminUser = {
   id: string;
@@ -42,7 +42,8 @@ const definiteDeleteRefusalCodes = new Set([
 function accessDenied(error: unknown): boolean {
   return (
     error instanceof ApiError &&
-    (error.status === 401 || error.status === 403 || error.status === 423)
+    error.status === 403 &&
+    error.code === "not_allowed"
   );
 }
 
@@ -75,7 +76,6 @@ function adminChangeMessage(
 
 export function AdminUsers() {
   const { user, refresh } = useAuth();
-  const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
   const [changingAdmin, setChangingAdmin] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AdminUser | null>(null);
@@ -89,7 +89,6 @@ export function AdminUsers() {
   const [resetLink, setResetLink] = useState<string | null>(null);
   const [copying, setCopying] = useState(false);
   const [copyMessage, setCopyMessage] = useState<string | null>(null);
-  const [directoryDenial, setDirectoryDenial] = useState<unknown>(null);
   const inFlight = useRef(false);
   const activeRef = useRef(true);
   const inviteButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -97,7 +96,9 @@ export function AdminUsers() {
   const users = useQuery({
     queryKey: ["admin", "users"],
     queryFn: () => api.get<{ users: AdminUser[] }>("/api/admin/users"),
-    enabled: user?.is_admin === true && directoryDenial === null,
+    enabled: user?.is_admin === true,
+    retry: (failureCount, error) =>
+      !accessDenied(error) && failureCount < 1,
   });
 
   useEffect(() => {
@@ -108,26 +109,15 @@ export function AdminUsers() {
   }, []);
 
   useEffect(() => {
-    if (!accessDenied(users.error)) return;
-    setDirectoryDenial(users.error);
-    setActionError(null);
-    setDeleteTarget(null);
-    setDeleteEmail("");
-    setInviteOpen(false);
-    setInviteEmail("");
-    setInviteLink(null);
-    setResetLink(null);
-    setCopyMessage(null);
-    queryClient.removeQueries({ queryKey: ["admin", "users"] });
-  }, [queryClient, users.error]);
+    if (accessDenied(users.error)) pageNavigation.load("/me/security");
+  }, [users.error]);
 
   if (!user) return null;
 
   const directoryCurrent =
-    directoryDenial === null &&
     users.isSuccess &&
     users.fetchStatus === "idle";
-  const listedUsers = users.isSuccess ? (users.data?.users ?? []) : [];
+  const listedUsers = users.data?.users ?? [];
   const currentUserId = user?.id;
 
   async function changeAdmin(target: AdminUser) {
@@ -156,7 +146,7 @@ export function AdminUsers() {
         activeRef.current &&
         !(changed && target.id === currentUserId)
       ) {
-        await users.refetch({ cancelRefetch: false });
+        await users.refetch({ cancelRefetch: true });
       }
       inFlight.current = false;
       if (activeRef.current) setChangingAdmin(null);
@@ -189,7 +179,7 @@ export function AdminUsers() {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (!created && activeRef.current) {
-        await users.refetch({ cancelRefetch: false });
+        await users.refetch({ cancelRefetch: true });
       }
       inFlight.current = false;
       if (activeRef.current) setInviting(false);
@@ -219,7 +209,7 @@ export function AdminUsers() {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (!created && activeRef.current) {
-        await users.refetch({ cancelRefetch: false });
+        await users.refetch({ cancelRefetch: true });
       }
       inFlight.current = false;
       if (activeRef.current) setResetting(null);
@@ -240,13 +230,32 @@ export function AdminUsers() {
     setDeleting(true);
     setActionError(null);
     let sent = false;
+    let revalidated = false;
+    let accessChanged = false;
     let failure: unknown = null;
     try {
-      await confirmAction(() => {
+      await confirmAction(async () => {
+        revalidated = true;
+        const refreshed = await users.refetch({ cancelRefetch: true });
+        const freshUsers = refreshed.data?.users;
+        if (!refreshed.isSuccess || !freshUsers) {
+          throw refreshed.error ?? new Error("The account list couldn't be refreshed");
+        }
+        const currentAdmin = freshUsers.find(({ id }) => id === currentUserId);
+        const freshTarget = freshUsers.find(({ id }) => id === target.id);
+        if (
+          currentAdmin?.is_admin !== true ||
+          !freshTarget ||
+          freshTarget.id === currentUserId ||
+          freshTarget.email !== target.email
+        ) {
+          accessChanged = true;
+          return;
+        }
         sent = true;
-        return api.send(
+        await api.send(
           "DELETE",
-          `/api/admin/users/${encodeURIComponent(target.id)}`,
+          `/api/admin/users/${encodeURIComponent(freshTarget.id)}`,
         );
       });
     } catch (caught) {
@@ -256,13 +265,22 @@ export function AdminUsers() {
       if (sent && activeRef.current) {
         setDeleteTarget(null);
         setDeleteEmail("");
-        const refreshed = await users.refetch({ cancelRefetch: false });
+        const refreshed = await users.refetch({ cancelRefetch: true });
         listCurrent = refreshed.isSuccess;
+      } else if (accessChanged && activeRef.current) {
+        setDeleteTarget(null);
+        setDeleteEmail("");
       }
       inFlight.current = false;
       if (activeRef.current) {
         setDeleting(false);
-        if (sent && failure) setActionError(deletedMessage(failure, listCurrent));
+        if (accessChanged) {
+          setActionError("This person's access changed. Nothing was sent.");
+        } else if (sent && failure !== null) {
+          setActionError(deletedMessage(failure, listCurrent));
+        } else if (revalidated && failure !== null) {
+          setActionError(authErrorMessage(failure));
+        }
       }
     }
   }
@@ -305,12 +323,10 @@ export function AdminUsers() {
         ) : null}
       </div>
 
-      {directoryDenial === null && users.isPending ? (
+      {users.isPending ? (
         <p className="text-sm text-muted">Loading accounts…</p>
       ) : null}
-      {directoryDenial !== null ? (
-        <p role="alert">{authErrorMessage(directoryDenial)}</p>
-      ) : users.isError ? (
+      {users.isError ? (
         <p role="alert">{authErrorMessage(users.error)}</p>
       ) : null}
 
@@ -647,6 +663,17 @@ function useDialogFocus({
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
+    if (
+      pending &&
+      dialog &&
+      !dialog.contains(document.activeElement)
+    ) {
+      dialog.focus();
+    }
+  });
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
     if (!dialog) return;
     const restoreFocus =
       returnFocusRef?.current ??
@@ -681,10 +708,10 @@ function useDialogFocus({
           : activeIndex + 1;
       currentControls[nextIndex]?.focus();
     };
-    dialog.addEventListener("keydown", containFocus, true);
+    document.addEventListener("keydown", containFocus, true);
 
     return () => {
-      dialog.removeEventListener("keydown", containFocus, true);
+      document.removeEventListener("keydown", containFocus, true);
       if (restoreFocus?.isConnected) restoreFocus.focus();
     };
   }, [returnFocusRef]);
