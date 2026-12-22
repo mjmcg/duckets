@@ -102,15 +102,17 @@ Data steward (below).
   This repo is public, so before approving, the Planner or Lead:
   1. checks the text against the brief, its rulings and the Integrator's corrections;
   2. runs `python3 scripts/guard/datacheck.py msg <file>`, with the denylist (only the guard
-     reads it), and `gitleaks dir --redact <file>` on the exact title and body; anything but
-     exit 0 from both stops it;
-  3. reads it for names, amounts, paths and any security gap that isn't fixed yet.
+     reads it), and `gitleaks dir --redact --ignore-gitleaks-allow <file>` on the exact title
+     and body; anything but exit 0 from both stops it, and so does a line containing `>8`,
+     where the first command stops reading;
+  3. reads all of it for names, amounts, paths, keys, tokens and any security gap that isn't
+     fixed yet.
 
-  The owner sees the text first if the guard flags it, the work departs from the brief, it names
-  a consequence or a security risk the owner hasn't seen, or there's any doubt. The approved text
-  goes under `## Approved` in the Notebook's `Duckets/tasks/pr/<task>.md`, and the pull request
-  opens with exactly that text: through the Integrator, or by the Planner or Lead where there
-  isn't one.
+  The owner sees the text first if either scan flags it, the work departs from the brief, it
+  names a consequence or a security risk the owner hasn't seen, or there's any doubt. The
+  approved text goes under `## Approved` in the Notebook's `Duckets/tasks/pr/<task>.md`, and the
+  pull request opens with exactly that text: through the Integrator, or by the Planner or Lead
+  where there isn't one.
 - Commit messages follow the existing style (`fix(engine): ...`, `test(engine): ...`,
   `docs(engine): ...`): a short subject, then a body saying why. End each message with a trailer
   naming the agent and model, for example `Agent: Hermes (GPT-6.2 Sol)`. A commit you haven't
