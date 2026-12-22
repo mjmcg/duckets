@@ -4,7 +4,6 @@ import {
   useRef,
   useState,
   type FormEvent,
-  type ReactNode,
 } from "react";
 import { useLocation } from "react-router";
 import { api, ApiError, requestConfirmation, type ConfirmationRequest } from "../api/client";
@@ -14,7 +13,6 @@ import { getPasskey } from "./webauthn";
 
 type Props = {
   user: AuthUser;
-  children: ReactNode;
 };
 
 type PasskeyOptions = Record<string, unknown> & { challenge_id: string };
@@ -31,7 +29,7 @@ export async function confirmAction<T>(action: () => Promise<T>): Promise<T> {
   return action();
 }
 
-export function ConfirmationProvider({ user, children }: Props) {
+export function ConfirmationProvider({ user }: Props) {
   const { pathname } = useLocation();
   const shownPath = useRef(pathname);
   const [request, setRequest] = useState<ConfirmationRequest | null>(null);
@@ -193,7 +191,6 @@ export function ConfirmationProvider({ user, children }: Props) {
 
   return (
     <>
-      {children}
       {request ? (
         <div className="fixed inset-0 z-50 grid place-items-center bg-ink/40 p-6">
           <section

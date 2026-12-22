@@ -112,6 +112,12 @@ export function AuthGate({ children }: Props) {
       queryClient.getQueryData<AuthSnapshot>(["auth", "snapshot"]) ??
       null,
     retry: false,
+    // Offline, a check fails instead of waiting: the notice shows and `refresh` finishes.
+    networkMode: "always",
+    refetchOnReconnect: true,
+    // Only after a failed check, with a page to keep. React Query pauses it out of view.
+    refetchInterval: ({ state }) =>
+      state.status === "error" && state.data ? 30_000 : false,
   });
   const snapshot = auth.data ?? null;
   const nextUserId = snapshot?.user?.id ?? null;
@@ -235,7 +241,7 @@ export function AuthGate({ children }: Props) {
     return <p>Checking sign-in…</p>;
   }
 
-  if (auth.isError && (!snapshot || !publicPath)) {
+  if (auth.isError && !snapshot) {
     return (
       <div>
         <h1>Can't check sign-in</h1>
@@ -262,26 +268,40 @@ export function AuthGate({ children }: Props) {
   }
   if (!value) return null;
 
-  const content = value.user ? (
-    <ConfirmationProvider key={value.user.id} user={value.user}>
-      {children}
-    </ConfirmationProvider>
-  ) : (
-    children
-  );
-
-  if (publicPath) {
-    return <AuthContext.Provider value={value}>{content}</AuthContext.Provider>;
-  }
-
-  if (snapshot.state.setup_needed) {
+  if (!publicPath && snapshot.state.setup_needed) {
     return <Navigate to="/setup" replace />;
   }
 
-  if (!snapshot.state.signed_in) {
+  if (!publicPath && !snapshot.state.signed_in) {
     const currentPath = `${location.pathname}${location.search}${location.hash}`;
     return <Navigate to={signInPath(currentPath, window.location.origin)} replace />;
   }
 
-  return <AuthContext.Provider value={value}>{content}</AuthContext.Provider>;
+  const showNotice = auth.isError && !publicPath;
+
+  // The page keeps its place in the tree whatever comes after it: moving it would remount it and
+  // empty its fields. The confirmation stays after it, as the last dialog in the document.
+  return (
+    <AuthContext.Provider value={value}>
+      {children}
+      {value.user ? <ConfirmationProvider key={value.user.id} user={value.user} /> : null}
+      {/* Its height is room at the end of the page, so the notice hides nothing. */}
+      <div className={showNotice ? "h-40" : undefined} role="status">
+        {showNotice ? (
+          <div className="fixed inset-x-0 bottom-0 z-30 flex flex-wrap items-center justify-center gap-3 border-t border-border bg-surface p-4 shadow-xl">
+            <p className="text-sm font-medium">
+              Can't check sign-in. Duckets will keep trying.
+            </p>
+            <button
+              className="rounded-lg border border-border bg-surface px-4 py-2 text-sm font-medium"
+              type="button"
+              onClick={() => void refresh().catch(() => undefined)}
+            >
+              Try again
+            </button>
+          </div>
+        ) : null}
+      </div>
+    </AuthContext.Provider>
+  );
 }

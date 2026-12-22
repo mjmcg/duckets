@@ -247,7 +247,11 @@ async function request<T>(
     if (!response.ok) {
       const error = await responseError(response);
       requireActiveRequest(pending);
-      if (error.status === 401 && error.code === "signed_out") {
+      // `sign_in_required`: the session ended part way through the request.
+      if (
+        error.status === 401 &&
+        (error.code === "signed_out" || error.code === "sign_in_required")
+      ) {
         redirectAfterSignedOut();
         throw error;
       }

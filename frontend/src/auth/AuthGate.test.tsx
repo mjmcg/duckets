@@ -1,4 +1,9 @@
-import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  focusManager,
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
@@ -51,6 +56,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
+  focusManager.setFocused(undefined);
+  onlineManager.setOnline(true);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   localStorage.clear();
@@ -312,49 +320,262 @@ test("an older auth refresh cannot overwrite a newer refresh", async () => {
   expect(queryClient.getQueryData<AuthUser>(["auth", "me"])?.id).toBe("user-2");
 });
 
-test("a failed auth-state refresh fails closed even with cached signed-in data", async () => {
-  let stateCalls = 0;
+const noticeText = "Can't check sign-in. Duckets will keep trying.";
+
+type Answer = () => Response | Promise<Response>;
+
+const unavailable: Answer = () =>
+  Response.json(
+    { error: { code: "household_unavailable", message: "ignored" } },
+    { status: 503 },
+  );
+
+const unreachable: Answer = () => Promise.reject(new TypeError("Failed to fetch"));
+
+// A gate around a page with a field. The test changes the server's answers as it goes.
+function renderDraft({
+  path = "/h/known",
+  ...first
+}: { path?: string; signedIn?: boolean; state?: Answer } = {}) {
+  const account = { id: "user-1", is_admin: true };
+  const server: { signedIn: boolean; state?: Answer; me?: Answer } = {
+    signedIn: true,
+    ...first,
+  };
+  let checks = 0;
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     if (input === "/api/auth/state") {
-      stateCalls += 1;
-      return stateCalls === 1
-        ? Response.json({ setup_needed: false, signed_in: true })
-        : Response.json(
-            { error: { code: "request_timeout", message: "ignored" } },
-            { status: 408 },
-          );
+      checks += 1;
+      return server.state?.() ??
+        Response.json({ setup_needed: false, signed_in: server.signedIn });
     }
     if (input === "/api/auth/me") {
-      return Response.json({
-        id: "user-1",
-        email: "user-1@example.test",
-        display_name: "user-1",
-        is_admin: false,
-        has_password: true,
-        totp_on: false,
-      });
+      return server.me?.() ??
+        Response.json({
+          ...account,
+          email: `${account.id}@example.test`,
+          display_name: account.id,
+          has_password: true,
+          totp_on: false,
+        });
     }
     throw new Error(`Unexpected fetch: ${String(input)}`);
   }));
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
   render(
-    <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={["/h/known"]}>
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter initialEntries={[path]}>
         <AuthGate>
-          <RefreshAccount />
+          <DraftWork />
         </AuthGate>
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  await screen.findByRole("heading", { name: "user-1" });
-  queryClient.setQueryData(["household", "known", "private"], "private data");
+  return { account, server, checks: () => checks };
+}
 
-  await userEvent.click(screen.getByRole("button", { name: "Refresh account" }));
+function returnToWindow() {
+  act(() => {
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+  });
+}
+
+async function settle() {
+  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+}
+
+async function typeDraft() {
+  const draft = await screen.findByLabelText("Draft work") as HTMLInputElement;
+  await userEvent.type(draft, "Half-filled");
+  return draft;
+}
+
+function expectSameDraft(draft: HTMLInputElement) {
+  expect(screen.getByLabelText("Draft work")).toBe(draft);
+  expect(draft.value).toBe("Half-filled");
+}
+
+test.each([
+  ["/state answers 503", { state: unavailable }],
+  ["/state can't be reached", { state: unreachable }],
+  ["/me answers 503", { me: unavailable }],
+])(
+  "a failed recheck keeps the page, what's typed and an open confirmation (%s)",
+  async (_name, failure) => {
+    const { server } = renderDraft();
+    const draft = await typeDraft();
+    await userEvent.click(screen.getByRole("button", { name: "Open confirmation" }));
+    await screen.findByRole("dialog", { name: "Confirm it's you" });
+
+    Object.assign(server, failure);
+    returnToWindow();
+
+    expect((await screen.findByText(noticeText)).closest("[role=status]")).not.toBeNull();
+    expectSameDraft(draft);
+    expect(screen.getByRole("dialog", { name: "Confirm it's you" })).not.toBeNull();
+
+    Object.assign(server, { state: undefined, me: undefined });
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+
+    await waitFor(() => expect(screen.queryByText(noticeText)).toBeNull());
+    expect(screen.getByRole("status").textContent).toBe("");
+    expectSameDraft(draft);
+    expect(screen.getByRole("dialog", { name: "Confirm it's you" })).not.toBeNull();
+  },
+);
+
+test("a failed recheck tries again every 30 seconds until it gets an answer", async () => {
+  vi.useFakeTimers();
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  const { server, checks } = renderDraft();
+  await pass(0);
+  expect(screen.getByRole("heading", { name: "user-1" })).not.toBeNull();
+  await pass(120_000);
+  expect(checks()).toBe(1);
+
+  server.state = unavailable;
+  returnToWindow();
+  await pass(0);
+  expect(checks()).toBe(2);
+  await pass(29_000);
+  expect(checks()).toBe(2);
+  await pass(1_000);
+  expect(checks()).toBe(3);
+
+  act(() => focusManager.setFocused(false));
+  await pass(120_000);
+  expect(checks()).toBe(3);
+
+  act(() => focusManager.setFocused(true));
+  await pass(0);
+  expect(checks()).toBe(4);
+  server.state = undefined;
+  await pass(30_000);
+  expect(checks()).toBe(5);
+  await pass(1);
+  expect(screen.queryByText(noticeText)).toBeNull();
+  await pass(120_000);
+  expect(checks()).toBe(5);
+});
+
+test.each<[string, (gate: ReturnType<typeof renderDraft>) => void, string]>([
+  [
+    "signed out",
+    ({ server }) => {
+      server.signedIn = false;
+    },
+    "/sign-in?next=%2Fh%2Fknown",
+  ],
+  [
+    "signed out part way through",
+    ({ server }) => {
+      server.me = () =>
+        Response.json(
+          { error: { code: "sign_in_required", message: "ignored" } },
+          { status: 401 },
+        );
+    },
+    "/sign-in?next=%2Fh%2Fknown",
+  ],
+  [
+    "someone else",
+    ({ account }) => {
+      account.id = "user-2";
+    },
+    "/h/known",
+  ],
+  [
+    "no longer an Admin",
+    ({ account }) => {
+      account.is_admin = false;
+    },
+    "/h/known",
+  ],
+])("after a failed recheck, an answer of %s takes the page away", async (_name, change, loaded) => {
+  const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+  const gate = renderDraft();
+  const draft = await typeDraft();
+  gate.server.state = unavailable;
+  returnToWindow();
+  await screen.findByText(noticeText);
+  expect(load).not.toHaveBeenCalled();
+
+  gate.server.state = undefined;
+  change(gate);
+  await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+
+  await waitFor(() => expect(load).toHaveBeenCalledWith(loaded));
+  expect(draft.isConnected).toBe(false);
+  expect(screen.queryByDisplayValue("Half-filled")).toBeNull();
+  expect(screen.queryByRole("heading", { name: /^user-/ })).toBeNull();
+});
+
+test("a failed recheck while offline shows the notice, and Try again asks again", async () => {
+  const { server, checks } = renderDraft();
+  const draft = await typeDraft();
+  server.state = unreachable;
+  act(() => onlineManager.setOnline(false));
+  returnToWindow();
+
+  await screen.findByText(noticeText);
+  expect(checks()).toBe(2);
+  await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+
+  await waitFor(() => expect(checks()).toBe(3));
+  await settle();
+  expect(screen.getByText(noticeText)).not.toBeNull();
+  expectSameDraft(draft);
+});
+
+test("reconnecting checks at once", async () => {
+  const { server, checks } = renderDraft();
+  const draft = await typeDraft();
+  server.state = unreachable;
+  act(() => onlineManager.setOnline(false));
+  returnToWindow();
+  await screen.findByText(noticeText);
+
+  server.state = undefined;
+  act(() => onlineManager.setOnline(true));
+
+  await waitFor(() => expect(screen.queryByText(noticeText)).toBeNull());
+  expect(checks()).toBe(3);
+  expectSameDraft(draft);
+});
+
+test("signing in doesn't remount the page", async () => {
+  const { server } = renderDraft({ path: "/reset/made-up-token", signedIn: false });
+  const draft = await typeDraft();
+
+  server.signedIn = true;
+  returnToWindow();
+
+  await screen.findByRole("heading", { name: "user-1" });
+  expectSameDraft(draft);
+});
+
+test("the first check failing shows the retry screen", async () => {
+  const { server } = renderDraft({ state: unavailable });
 
   expect(await screen.findByRole("heading", { name: "Can't check sign-in" })).not.toBeNull();
-  expect(screen.queryByRole("heading", { name: "user-1" })).toBeNull();
+  expect(screen.queryByText(noticeText)).toBeNull();
+  expect(screen.queryByLabelText("Draft work")).toBeNull();
+
+  server.state = undefined;
+  await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(await screen.findByLabelText("Draft work")).not.toBeNull();
+});
+
+test("a public page shows no notice", async () => {
+  const { server, checks } = renderDraft({ path: "/reset/made-up-token", signedIn: false });
+  const draft = await typeDraft();
+  server.state = unavailable;
+  returnToWindow();
+  await waitFor(() => expect(checks()).toBe(2));
+  await settle();
+
+  expect(screen.getByRole("status").textContent).toBe("");
+  expectSameDraft(draft);
 });
 
 test("after another tab signs out, no protected content renders before the reload", async () => {
