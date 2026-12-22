@@ -19,6 +19,8 @@ MAX_UPLOAD_BYTES = 10_485_760
 BODY_READ_TIMEOUT = 30
 MAX_BUFFERING_BODIES = 32
 MAX_BUFFERING_PER_ADDRESS = 4
+SMALL_BODY_BYTES = 65_536
+MAX_SMALL_BODIES_PER_ADDRESS = 4
 SNAPSHOT_PATH = r"^/api/households/[0-9a-f]{16}/imports/snapshot$"
 logger = logging.getLogger("duckets")
 
@@ -47,7 +49,7 @@ class BodyLimitMiddleware:
         self.default = default
         self.uploads = tuple((re.compile(pattern), limit) for pattern, limit in uploads.items())
         self._buffering_bodies = 0
-        self._buffering_by_address: dict[str | None, int] = {}
+        self._buffering_by_address: dict[tuple[str | None, bool], int] = {}
         self._buffering_lock = threading.Lock()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -94,7 +96,14 @@ class BodyLimitMiddleware:
 
         client = scope.get("client")
         address = client[0] if client else None
-        if not self._start_buffering(address):
+        # Small bodies skip the shared slots, so nobody can block sign-in by filling them.
+        small = (
+            not headers.getlist("transfer-encoding")
+            and not malformed_length
+            and len(lengths) == 1
+            and lengths[0] <= SMALL_BODY_BYTES
+        )
+        if not self._start_buffering(address, small):
             await self._busy(scope, receive, send)
             return
 
@@ -129,7 +138,7 @@ class BodyLimitMiddleware:
 
                 await self.app(scope, replay, send)
         finally:
-            self._finish_buffering(address)
+            self._finish_buffering(address, small)
 
         if read_error is _BodyDisconnected:
             return
@@ -153,9 +162,14 @@ class BodyLimitMiddleware:
     ) -> bytes:
         body = bytearray()
         size = 0
+        clock = asyncio.get_running_loop().time
+        started = clock()
         while True:
+            # The deadline is for the whole body, and moves when the session check raises the limit.
+            deadline = started + BODY_READ_TIMEOUT * limit / self.default
             try:
-                message = await asyncio.wait_for(receive(), BODY_READ_TIMEOUT)
+                # With no time left, wait_for times out even if a message is waiting.
+                message = await asyncio.wait_for(receive(), deadline - clock())
             except TimeoutError as error:
                 raise _BodyReadTimeout() from error
             if message["type"] == "http.disconnect":
@@ -178,25 +192,28 @@ class BodyLimitMiddleware:
             if not message.get("more_body", False):
                 return bytes(body)
 
-    def _start_buffering(self, address: str | None) -> bool:
+    def _start_buffering(self, address: str | None, small: bool) -> bool:
+        per_address = MAX_SMALL_BODIES_PER_ADDRESS if small else MAX_BUFFERING_PER_ADDRESS
         with self._buffering_lock:
-            if (
-                self._buffering_bodies >= MAX_BUFFERING_BODIES
-                or self._buffering_by_address.get(address, 0) >= MAX_BUFFERING_PER_ADDRESS
-            ):
+            held = self._buffering_by_address.get((address, small), 0)
+            if held >= per_address:
                 return False
-            self._buffering_bodies += 1
-            self._buffering_by_address[address] = self._buffering_by_address.get(address, 0) + 1
+            if not small:
+                if self._buffering_bodies >= MAX_BUFFERING_BODIES:
+                    return False
+                self._buffering_bodies += 1
+            self._buffering_by_address[address, small] = held + 1
             return True
 
-    def _finish_buffering(self, address: str | None) -> None:
+    def _finish_buffering(self, address: str | None, small: bool) -> None:
         with self._buffering_lock:
-            self._buffering_bodies -= 1
-            remaining = self._buffering_by_address[address] - 1
+            if not small:
+                self._buffering_bodies -= 1
+            remaining = self._buffering_by_address[address, small] - 1
             if remaining:
-                self._buffering_by_address[address] = remaining
+                self._buffering_by_address[address, small] = remaining
             else:
-                del self._buffering_by_address[address]
+                del self._buffering_by_address[address, small]
 
     @staticmethod
     async def _busy(scope: Scope, receive: Receive, send: Send) -> None:
