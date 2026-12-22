@@ -1,10 +1,11 @@
 import asyncio
 import gc
 import threading
+import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
 from typing import Annotated
 
@@ -1679,6 +1680,512 @@ def test_price_refresh_timeout_releases_its_admission_for_eight_more(
     assert timed_out.json()["error"]["code"] == "household_busy"
     coordinate_followups = False
     assert api_client.post(f"{hh}/prices/refresh").status_code == 200
+
+
+CHUNKED = ((b"transfer-encoding", b"chunked"),)
+SNAPSHOT = "/api/households/0123456789abcdef/imports/snapshot"
+
+
+def _declared(length):
+    return ((b"content-length", str(length).encode()),)
+
+
+def _one_message(body=b"x"):
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return receive
+
+
+async def _unread():
+    raise AssertionError("A refused body was read")
+
+
+async def _answer(app, receive, **scope):
+    """The status `app` answers with, or None if it answers nothing."""
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    await asyncio.wait_for(app(_http_scope(**scope), receive, send), 5)
+    return sent[0]["status"] if sent else None
+
+
+async def _read_and_answer(_scope, forwarded, sender):
+    await forwarded()
+    await _send_no_content(sender)
+
+
+async def _never_called(_scope, _receive, _send):
+    raise AssertionError("The app was called")
+
+
+@asynccontextmanager
+async def _held_bodies(app, scopes):
+    """Keep one unfinished body in progress for each scope."""
+    waiting = 0
+    held = asyncio.Event()
+    release = asyncio.Event()
+
+    def receiver():
+        started = False
+
+        async def receive():
+            nonlocal started, waiting
+            if not started:
+                started = True
+                return {"type": "http.request", "body": b"x", "more_body": True}
+            waiting += 1
+            if waiting == len(scopes):
+                held.set()
+            await release.wait()
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        return receive
+
+    async def ignored_send(_message):
+        pass
+
+    tasks = [asyncio.create_task(app(scope, receiver(), ignored_send)) for scope in scopes]
+    try:
+        await asyncio.wait_for(held.wait(), 2)
+        yield
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), 5)
+
+
+def _scopes(count, headers, *, address=None):
+    return [
+        _http_scope(headers=headers, client=(address or f"198.51.100.{index + 1}", 50000 + index))
+        for index in range(count)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("held", "address"), [(32, None), (4, "203.0.113.9")], ids=["every-slot", "own-slots"]
+)
+def test_small_declared_bodies_pass_while_every_slot_is_held(held, address):
+    async def request():
+        middleware = BodyLimitMiddleware(_read_and_answer, default=BODY_LIMIT, uploads={})
+        sender = {"client": ("203.0.113.9", 51000)}
+        async with _held_bodies(middleware, _scopes(held, CHUNKED, address=address)):
+            small = await _answer(
+                middleware, _one_message(b"x" * 65_536), headers=_declared(65_536), **sender
+            )
+            # The small body has ended: it mustn't have given back a slot it never took.
+            larger = await _answer(middleware, _unread, headers=_declared(65_537), **sender)
+        assert (small, larger) == (204, 503)
+
+    asyncio.run(request())
+
+
+def test_small_bodies_have_no_total():
+    async def request():
+        middleware = BodyLimitMiddleware(_read_and_answer, default=BODY_LIMIT, uploads={})
+        async with _held_bodies(middleware, _scopes(40, _declared(65_536))):
+            for headers in (_declared(1), CHUNKED):
+                assert (
+                    await _answer(
+                        middleware, _one_message(), headers=headers, client=("203.0.113.9", 50000)
+                    )
+                    == 204
+                )
+
+    asyncio.run(request())
+
+
+def test_an_address_has_its_own_small_body_limit():
+    async def request():
+        middleware = BodyLimitMiddleware(_read_and_answer, default=BODY_LIMIT, uploads={})
+        own = {"client": ("203.0.113.9", 51000)}
+        other = {"client": ("203.0.113.10", 51000)}
+        small = _declared(65_536)
+        async with _held_bodies(middleware, _scopes(4, small, address="203.0.113.9")):
+            assert await _answer(middleware, _unread, headers=small, **own) == 503
+            assert await _answer(middleware, _one_message(), headers=small, **other) == 204
+            assert await _answer(middleware, _one_message(), headers=CHUNKED, **own) == 204
+            # Neither the refusal nor the chunked body gave back a small body's place.
+            assert await _answer(middleware, _unread, headers=small, **own) == 503
+
+    asyncio.run(request())
+
+
+@pytest.mark.parametrize("ending", ["answered", "timeout", "disconnect", "app-raises"])
+def test_the_small_body_count_is_free_again_however_a_body_ends(monkeypatch, ending):
+    async def stalled():
+        await asyncio.Future()
+
+    async def disconnected():
+        return {"type": "http.disconnect"}
+
+    async def failing(_scope, _receive, _send):
+        raise RuntimeError("synthetic failure")
+
+    async def request():
+        app = failing if ending == "app-raises" else _read_and_answer
+        middleware = BodyLimitMiddleware(app, default=BODY_LIMIT, uploads={})
+        receive = {"timeout": stalled, "disconnect": disconnected}.get(ending, _one_message())
+        small = _declared(10)
+        for _ in range(4):
+            if ending == "app-raises":
+                with pytest.raises(RuntimeError, match="synthetic failure"):
+                    await _answer(middleware, receive, headers=small)
+            else:
+                expected = {"timeout": 408, "disconnect": None}.get(ending, 204)
+                assert await _answer(middleware, receive, headers=small) == expected
+
+        middleware.app = _read_and_answer
+        monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 30)
+        async with _held_bodies(middleware, _scopes(4, small, address="127.0.0.1")):
+            assert await _answer(middleware, _unread, headers=small) == 503
+
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.05)
+    asyncio.run(request())
+
+
+def test_an_address_has_at_most_eight_bodies_in_the_app():
+    async def request():
+        entered = 0
+        full = asyncio.Event()
+        release = asyncio.Event()
+
+        async def handler(_scope, forwarded, sender):
+            nonlocal entered
+            await forwarded()
+            entered += 1
+            if entered == 8:
+                full.set()
+            await release.wait()
+            await _send_no_content(sender)
+
+        middleware = BodyLimitMiddleware(handler, default=BODY_LIMIT, uploads={})
+        tasks = [
+            asyncio.create_task(_answer(middleware, _one_message(), headers=headers))
+            for headers in [_declared(10), CHUNKED] * 4
+        ]
+        try:
+            await asyncio.wait_for(full.wait(), 2)
+            for headers in (_declared(10), CHUNKED, _declared(65_537)):
+                assert await _answer(middleware, _unread, headers=headers) == 503
+        finally:
+            release.set()
+            statuses = await asyncio.wait_for(asyncio.gather(*tasks), 5)
+        assert statuses == [204] * 8
+
+    asyncio.run(request())
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        (*_declared(10), *CHUNKED),
+        (*_declared(10), *_declared(10)),
+        ((b"content-length", b"10x"),),
+        (*_declared(10), (b"content-length", b"10x")),
+    ],
+    ids=["length-and-chunked", "repeated-length", "malformed-length", "one-malformed-of-two"],
+)
+def test_framing_that_needs_a_slot_still_takes_one(headers):
+    async def request():
+        middleware = BodyLimitMiddleware(_read_and_answer, default=BODY_LIMIT, uploads={})
+        async with _held_bodies(middleware, _scopes(32, CHUNKED)):
+            assert (
+                await _answer(middleware, _unread, headers=headers, client=("203.0.113.9", 50000))
+                == 503
+            )
+
+    asyncio.run(request())
+
+
+@pytest.mark.parametrize("headers", [CHUNKED, _declared(65_536)], ids=["chunked", "small"])
+def test_a_trickled_body_answers_408_at_the_deadline(monkeypatch, headers):
+    async def trickle():
+        await asyncio.sleep(0.03)
+        return {"type": "http.request", "body": b"x", "more_body": True}
+
+    async def request():
+        middleware = BodyLimitMiddleware(_never_called, default=BODY_LIMIT, uploads={})
+        assert await _answer(middleware, trickle, headers=headers) == 408
+        middleware.app = _read_and_answer
+        assert await _answer(middleware, _one_message(), headers=headers) == 204
+
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.2)
+    monkeypatch.setattr("duckets.api.limits.MAX_BUFFERING_BODIES", 1)
+    monkeypatch.setattr("duckets.api.limits.MAX_SMALL_BODIES_PER_ADDRESS", 1, raising=False)
+    asyncio.run(request())
+
+
+def test_the_deadline_ends_a_body_whose_next_message_is_always_waiting(monkeypatch):
+    messages = 0
+
+    async def ready():
+        nonlocal messages
+        messages += 1
+        # It never yields to the event loop, so the test itself has to bound the read.
+        assert messages < 100, "The read went on past its deadline"
+        time.sleep(0.01)
+        return {"type": "http.request", "body": b"x", "more_body": True}
+
+    async def request():
+        middleware = BodyLimitMiddleware(_never_called, default=BODY_LIMIT, uploads={})
+        assert await _answer(middleware, ready) == 408
+
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.1)
+    asyncio.run(request())
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ({"type": "http.request", "body": b"x", "more_body": False}, 408),
+        ({"type": "http.disconnect"}, None),
+    ],
+    ids=["final-piece", "disconnect"],
+)
+def test_a_final_piece_received_after_the_deadline_answers_408(monkeypatch, message, expected):
+    async def late():
+        # Blocking, not yielding: the event loop never gets to end the wait at the deadline.
+        time.sleep(0.1)
+        return message
+
+    async def request():
+        middleware = BodyLimitMiddleware(_never_called, default=BODY_LIMIT, uploads={})
+        assert await _answer(middleware, late) == expected
+
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.05)
+    asyncio.run(request())
+
+
+def _snapshot_middleware(app):
+    return BodyLimitMiddleware(app, default=BODY_LIMIT, uploads={SNAPSHOT_PATH: MAX_UPLOAD_BYTES})
+
+
+@pytest.mark.parametrize("framing", ["declared", "chunked"])
+def test_a_signed_in_snapshot_has_ten_times_as_long(monkeypatch, framing):
+    chunks = [b"a" * (BODY_LIMIT + 1), *(bytes([index]) * 1000 for index in range(15))]
+    whole = b"".join(chunks)
+    received = []
+
+    async def handler(_scope, forwarded, sender):
+        received.append((await forwarded())["body"])
+        await _send_no_content(sender)
+
+    async def request():
+        pending = iter(chunks)
+
+        async def receive():
+            await asyncio.sleep(0.03)
+            chunk = next(pending, b"")
+            return {"type": "http.request", "body": chunk, "more_body": bool(chunk)}
+
+        headers = _declared(len(whole)) if framing == "declared" else CHUNKED
+        status = await _answer(
+            _snapshot_middleware(handler), receive, path=SNAPSHOT, headers=headers
+        )
+        assert status == 204
+
+    monkeypatch.setattr("duckets.api.limits._has_live_session", lambda _scope: True)
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.2)
+    asyncio.run(request())
+
+    assert received == [whole]
+
+
+@pytest.mark.parametrize("framing", ["declared", "chunked"])
+def test_a_signed_in_snapshot_still_ends(monkeypatch, framing):
+    async def request():
+        started = False
+
+        async def endless():
+            nonlocal started
+            if not started:
+                started = True
+                return {"type": "http.request", "body": b"x" * (BODY_LIMIT + 1), "more_body": True}
+            await asyncio.sleep(0.03)
+            return {"type": "http.request", "body": b"x", "more_body": True}
+
+        headers = _declared(MAX_UPLOAD_BYTES) if framing == "declared" else CHUNKED
+        begun = time.monotonic()
+        status = await _answer(
+            _snapshot_middleware(_never_called), endless, path=SNAPSHOT, headers=headers
+        )
+        assert status == 408
+        assert time.monotonic() - begun > 0.9
+
+    monkeypatch.setattr("duckets.api.limits._has_live_session", lambda _scope: True)
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.1)
+    asyncio.run(request())
+
+
+def _middleware_clock(monkeypatch):
+    """A clock for the middleware's deadline only: `_answer`'s limit stays on the real one."""
+    clock = SimpleNamespace(now=0.0)
+    loop = SimpleNamespace(time=lambda: clock.now)
+    monkeypatch.setattr(
+        "duckets.api.limits.asyncio",
+        SimpleNamespace(get_running_loop=lambda: loop, wait_for=asyncio.wait_for),
+    )
+    return clock
+
+
+@pytest.mark.parametrize("framing", ["declared", "chunked"])
+@pytest.mark.parametrize(
+    ("finished_at", "expected"),
+    [(2.499, 204), (2.5, 408), (2.501, 408)],
+    ids=["just-before", "at-the-deadline", "just-after"],
+)
+def test_a_signed_in_snapshot_ends_at_ten_times_the_ordinary_limit(
+    monkeypatch, framing, finished_at, expected
+):
+    clock = _middleware_clock(monkeypatch)
+    first = b"x" * (BODY_LIMIT + 1)
+
+    async def request():
+        pieces = [(finished_at, b"x", False), (0.0, first, True)]
+
+        async def receive():
+            clock.now, body, more = pieces.pop()
+            return {"type": "http.request", "body": body, "more_body": more}
+
+        app = _read_and_answer if expected == 204 else _never_called
+        headers = _declared(len(first) + 1) if framing == "declared" else CHUNKED
+        status = await _answer(_snapshot_middleware(app), receive, path=SNAPSHOT, headers=headers)
+        assert status == expected
+        assert pieces == []
+
+    monkeypatch.setattr("duckets.api.limits._has_live_session", lambda _scope: True)
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.25)
+    asyncio.run(request())
+
+
+def test_a_sender_that_goes_quiet_is_waited_for_only_until_the_deadline(monkeypatch):
+    clock = _middleware_clock(monkeypatch)
+    waits = []
+
+    async def recorded_wait_for(awaitable, timeout):
+        waits.append(timeout)
+        return await asyncio.wait_for(awaitable, timeout)
+
+    async def one_late_piece():
+        if clock.now:
+            await asyncio.Future()
+        clock.now = 29.875
+        return {"type": "http.request", "body": b"x", "more_body": True}
+
+    async def request():
+        middleware = BodyLimitMiddleware(_never_called, default=BODY_LIMIT, uploads={})
+        assert await _answer(middleware, one_late_piece) == 408
+
+    monkeypatch.setattr("duckets.api.limits.asyncio.wait_for", recorded_wait_for)
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 30)
+    asyncio.run(request())
+
+    assert waits == [30, 0.125]
+
+
+def test_a_declared_snapshot_without_a_session_is_refused_unread():
+    async def request():
+        status = await _answer(
+            _snapshot_middleware(_never_called),
+            _unread,
+            path=SNAPSHOT,
+            headers=_declared(BODY_LIMIT + 1),
+        )
+        assert status == 413
+
+    asyncio.run(request())
+
+
+@pytest.mark.parametrize(
+    ("live", "timeout", "expected", "expected_reads"),
+    [(True, 0.2, 204, 3), (True, 0.04, 408, 1), (False, 0.2, 413, 1)],
+    ids=["moved-deadline", "past-moved-deadline", "no-session"],
+)
+def test_the_deadline_can_pass_during_the_session_check(
+    monkeypatch, live, timeout, expected, expected_reads
+):
+    reads = 0
+
+    def slow_lookup(_scope):
+        time.sleep(0.6)
+        return live
+
+    async def request():
+        messages = iter([(b"x" * (BODY_LIMIT + 1), True), (b"x", True), (b"x", False)])
+
+        async def receive():
+            nonlocal reads
+            reads += 1
+            body, more = next(messages)
+            return {"type": "http.request", "body": body, "more_body": more}
+
+        app = _read_and_answer if expected == 204 else _never_called
+        assert await _answer(_snapshot_middleware(app), receive, path=SNAPSHOT) == expected
+
+    monkeypatch.setattr("duckets.api.limits._has_live_session", slow_lookup)
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", timeout)
+    asyncio.run(request())
+
+    # With the time used up, not even a waiting message is read.
+    assert reads == expected_reads
+
+
+def test_a_snapshot_received_in_time_is_accepted_when_the_session_check_ends_late(monkeypatch):
+    # The deadline is for how long the sender takes, not for how long Duckets' own check does.
+    clock = _middleware_clock(monkeypatch)
+    whole = b"x" * (BODY_LIMIT + 1)
+    received = []
+
+    def late_lookup(_scope):
+        clock.now = 100.0
+        return True
+
+    async def handler(_scope, forwarded, sender):
+        received.append((await forwarded())["body"])
+        await _send_no_content(sender)
+
+    async def request():
+        middleware = _snapshot_middleware(handler)
+        assert await _answer(middleware, _one_message(whole), path=SNAPSHOT) == 204
+
+    monkeypatch.setattr("duckets.api.limits._has_live_session", late_lookup)
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.25)
+    asyncio.run(request())
+
+    assert received == [whole]
+    assert clock.now == 100.0
+
+
+def test_sign_in_is_answered_while_every_slot_is_held(api_app, admin_user_id):
+    api_app.state.directory.set_password(admin_user_id, "Correct-uncommon-secret-8472!")
+    base = [(b"host", b"localhost"), (b"x-duckets-request", b"1"), *CHUNKED]
+
+    async def request():
+        # Only loopback addresses get past the host check to the limiter.
+        scopes = [
+            _http_scope(headers=base, client=(f"127.0.0.{index + 2}", 50000)) for index in range(32)
+        ]
+        async with _held_bodies(api_app, scopes):
+            refused = await _answer(api_app, _unread, headers=base, client=("127.0.0.1", 50000))
+            assert refused == 503, "All 32 slots should be held"
+            async with AsyncClient(
+                transport=ASGITransport(app=api_app, client=("127.0.0.1", 50000)),
+                base_url="https://localhost",
+                headers={"X-Duckets-Request": "1"},
+            ) as client:
+                return await asyncio.wait_for(
+                    client.post(
+                        "/api/auth/sign-in",
+                        json={"email": "admin@example.test", "password": "Wrong-secret-8472!"},
+                    ),
+                    5,
+                )
+
+    response = asyncio.run(request())
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "sign_in_failed"
 
 
 def test_exception_handler_keeps_fixed_500_body(api_app, api_client):
