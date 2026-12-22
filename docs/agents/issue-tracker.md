@@ -19,7 +19,7 @@ brief; it has the brief template, the status values and the workflow.
 ## When a skill says "publish to the issue tracker"
 
 Only a Planner does this: write a brief from the template in the tasks `README.md`, add its row to
-that file's task table, then commit and push the Notebook. Any other role stops and asks the owner.
+`~/Code/Notebook/Duckets/ROADMAP.md`, then commit and push the Notebook. Any other role stops and asks the owner.
 
 ## When a skill says "fetch the relevant ticket"
 
