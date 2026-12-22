@@ -2019,6 +2019,17 @@ def test_a_signed_in_snapshot_still_ends(monkeypatch, framing):
     asyncio.run(request())
 
 
+def _middleware_clock(monkeypatch):
+    """A clock for the middleware's deadline only: `_answer`'s limit stays on the real one."""
+    clock = SimpleNamespace(now=0.0)
+    loop = SimpleNamespace(time=lambda: clock.now)
+    monkeypatch.setattr(
+        "duckets.api.limits.asyncio",
+        SimpleNamespace(get_running_loop=lambda: loop, wait_for=asyncio.wait_for),
+    )
+    return clock
+
+
 @pytest.mark.parametrize("framing", ["declared", "chunked"])
 @pytest.mark.parametrize(
     ("finished_at", "expected"),
@@ -2028,17 +2039,14 @@ def test_a_signed_in_snapshot_still_ends(monkeypatch, framing):
 def test_a_signed_in_snapshot_ends_at_ten_times_the_ordinary_limit(
     monkeypatch, framing, finished_at, expected
 ):
+    clock = _middleware_clock(monkeypatch)
     first = b"x" * (BODY_LIMIT + 1)
 
     async def request():
-        now = 0.0
-        # The test moves the event loop's clock itself, so the boundary is exact.
-        asyncio.get_running_loop().time = lambda: now
         pieces = [(finished_at, b"x", False), (0.0, first, True)]
 
         async def receive():
-            nonlocal now
-            now, body, more = pieces.pop()
+            clock.now, body, more = pieces.pop()
             return {"type": "http.request", "body": body, "more_body": more}
 
         app = _read_and_answer if expected == 204 else _never_called
@@ -2066,11 +2074,15 @@ def test_a_declared_snapshot_without_a_session_is_refused_unread():
 
 
 @pytest.mark.parametrize(
-    ("live", "timeout", "expected"),
-    [(True, 0.2, 204), (True, 0.04, 408), (False, 0.2, 413)],
+    ("live", "timeout", "expected", "expected_reads"),
+    [(True, 0.2, 204, 3), (True, 0.04, 408, 1), (False, 0.2, 413, 1)],
     ids=["moved-deadline", "past-moved-deadline", "no-session"],
 )
-def test_the_deadline_can_pass_during_the_session_check(monkeypatch, live, timeout, expected):
+def test_the_deadline_can_pass_during_the_session_check(
+    monkeypatch, live, timeout, expected, expected_reads
+):
+    reads = 0
+
     def slow_lookup(_scope):
         time.sleep(0.6)
         return live
@@ -2079,6 +2091,8 @@ def test_the_deadline_can_pass_during_the_session_check(monkeypatch, live, timeo
         messages = iter([(b"x" * (BODY_LIMIT + 1), True), (b"x", True), (b"x", False)])
 
         async def receive():
+            nonlocal reads
+            reads += 1
             body, more = next(messages)
             return {"type": "http.request", "body": body, "more_body": more}
 
@@ -2088,6 +2102,35 @@ def test_the_deadline_can_pass_during_the_session_check(monkeypatch, live, timeo
     monkeypatch.setattr("duckets.api.limits._has_live_session", slow_lookup)
     monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", timeout)
     asyncio.run(request())
+
+    # With the time used up, not even a waiting message is read.
+    assert reads == expected_reads
+
+
+def test_a_snapshot_received_in_time_is_accepted_when_the_session_check_ends_late(monkeypatch):
+    # The deadline is for how long the sender takes, not for how long Duckets' own check does.
+    clock = _middleware_clock(monkeypatch)
+    whole = b"x" * (BODY_LIMIT + 1)
+    received = []
+
+    def late_lookup(_scope):
+        clock.now = 100.0
+        return True
+
+    async def handler(_scope, forwarded, sender):
+        received.append((await forwarded())["body"])
+        await _send_no_content(sender)
+
+    async def request():
+        middleware = _snapshot_middleware(handler)
+        assert await _answer(middleware, _one_message(whole), path=SNAPSHOT) == 204
+
+    monkeypatch.setattr("duckets.api.limits._has_live_session", late_lookup)
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 0.25)
+    asyncio.run(request())
+
+    assert received == [whole]
+    assert clock.now == 100.0
 
 
 def test_sign_in_is_answered_while_every_slot_is_held(api_app, admin_user_id):
