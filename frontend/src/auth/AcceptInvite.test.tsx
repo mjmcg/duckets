@@ -39,6 +39,7 @@ function installInviteFetch({
   households = invite.household_name ? [{ id: "known", name: invite.household_name }] : [],
   accept = () => Response.json({ id: "user-1" }, { status: signedIn ? 200 : 201 }),
   refreshFailures = 0,
+  invitesByPath = {},
 }: {
   invite: Invite;
   signedIn?: boolean;
@@ -46,6 +47,7 @@ function installInviteFetch({
   households?: Array<{ id: string; name: string }>;
   accept?: (call: Call) => Promise<Response> | Response;
   refreshFailures?: number;
+  invitesByPath?: Record<string, Invite>;
 }) {
   let session = signedIn;
   let accepted = false;
@@ -81,7 +83,7 @@ function installInviteFetch({
       return new Response(null, { status: 204 });
     }
     if (path.startsWith("/api/auth/invite/") && call.method === "GET") {
-      return Response.json(invite);
+      return Response.json(invitesByPath[path] ?? invite);
     }
     if (path.startsWith("/api/auth/invite/") && call.method === "POST") {
       const response = await accept(call);
@@ -524,4 +526,46 @@ test("a signed-in invite acceptance retries only the auth refresh", async () => 
   expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
   expect(calls.filter(({ method }) => method === "POST")).toHaveLength(1);
   expect(window.location.href).not.toContain(token);
+});
+
+test("a late answer about one invite doesn't change another's page", async () => {
+  const user = userEvent.setup();
+  let answer!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => {
+    answer = resolve;
+  });
+  installInviteFetch({
+    invite: { household_name: "Other household", email: "other@example.test", role: "member" },
+    invitesByPath: { "/api/auth/invite/own-token": memberInvite },
+    signedIn: true,
+    accept: () => held,
+  });
+  window.history.replaceState({}, "", invitePath("own-token"));
+  window.history.pushState({}, "", invitePath("other-token"));
+  render(<App />);
+  await user.click(await screen.findByRole("button", { name: "Accept invite" }));
+  // Back moves to the other invite without loading the page afresh.
+  await act(async () => {
+    const popped = new Promise((resolve) =>
+      window.addEventListener("popstate", resolve, { once: true }),
+    );
+    window.history.back();
+    await popped;
+  });
+  expect(await screen.findByRole("heading", { name: "Join Known household" })).not.toBeNull();
+
+  await act(async () => {
+    answer(
+      Response.json(
+        { error: { code: "sign_in_first", message: "server text" } },
+        { status: 409 },
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Sign out to accept this invite" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Accept invite" })).toHaveProperty("disabled", false);
 });

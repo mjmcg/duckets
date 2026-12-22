@@ -20,6 +20,7 @@ import {
   authChangeStorageKey,
   discardPendingConfirmation,
   isPageLeaving,
+  noteVisit,
   pageNavigation,
   publishAuthChange,
   subscribeToPageLeaving,
@@ -140,6 +141,11 @@ export function AuthGate({ children }: Props) {
         : null,
     [refresh, snapshot],
   );
+
+  // Each path drawn is a new visit: a request left behind can't ask to be confirmed.
+  useLayoutEffect(() => {
+    noteVisit(location.pathname);
+  }, [location.pathname]);
 
   useLayoutEffect(() => {
     if (!snapshot) return;

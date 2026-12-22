@@ -42,6 +42,8 @@ export function ConfirmationProvider({ user, children }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const inFlight = useRef<ConfirmationRequest | null>(null);
+  // Ends the browser's passkey prompt, which would otherwise outlive the dialog.
+  const passkeyPrompt = useRef<AbortController | null>(null);
   const pendingRef = useRef(false);
   pendingRef.current = pending;
   const canUsePasskey = passkeysAvailable();
@@ -49,6 +51,7 @@ export function ConfirmationProvider({ user, children }: Props) {
   function discard() {
     requestRef.current?.reject(new Error("Confirmation discarded"));
     requestRef.current = null;
+    passkeyPrompt.current?.abort();
     inFlight.current = null;
     setRequest(null);
     setPassword("");
@@ -74,6 +77,7 @@ export function ConfirmationProvider({ user, children }: Props) {
       window.removeEventListener("duckets:signed-out", discard);
       requestRef.current?.reject(new Error("Confirmation discarded"));
       requestRef.current = null;
+      passkeyPrompt.current?.abort();
     };
   }, []);
 
@@ -177,7 +181,8 @@ export function ConfirmationProvider({ user, children }: Props) {
     await confirm(async (stillOpen) => {
       const options = await api.send<PasskeyOptions>("POST", "/api/auth/confirm/options");
       if (!stillOpen()) return;
-      const passkey = await getPasskey(options);
+      passkeyPrompt.current = new AbortController();
+      const passkey = await getPasskey(options, passkeyPrompt.current.signal);
       if (!stillOpen()) return;
       await api.send("POST", "/api/auth/confirm", {
         challenge_id: options.challenge_id,

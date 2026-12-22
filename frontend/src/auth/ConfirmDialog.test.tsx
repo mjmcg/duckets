@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
-import { api, pageNavigation } from "../api/client";
+import { api, authChangeStorageKey, pageNavigation } from "../api/client";
 import { confirmAction } from "./ConfirmDialog";
 
 type Call = {
@@ -87,15 +87,18 @@ async function openWithHistory(previous = "/h/known/accounts") {
   await screen.findByRole("heading", { name: "Where You Stand" });
 }
 
-async function goBack() {
+async function traverse(go: () => void) {
   await act(async () => {
     const popped = new Promise((resolve) =>
       window.addEventListener("popstate", resolve, { once: true }),
     );
-    window.history.back();
+    go();
     await popped;
   });
 }
+
+const goBack = () => traverse(() => window.history.back());
+const goForward = () => traverse(() => window.history.forward());
 
 async function settle() {
   await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
@@ -128,6 +131,7 @@ test("confirms once and retries the protected request with the same body", async
   await screen.findByRole("heading", { name: "Where You Stand" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
+  action.catch(() => undefined);
   expect(await screen.findByRole("dialog", { name: "Confirm it's you" })).not.toBeNull();
   await user.type(screen.getByLabelText("Current password"), "a-made-up-password");
   await user.click(screen.getByRole("button", { name: "Confirm" }));
@@ -141,38 +145,81 @@ test("confirms once and retries the protected request with the same body", async
   });
 });
 
-test("several confirm_required answers share one dialog and one confirmation", async () => {
-  const user = userEvent.setup();
-  const protectedAttempts = new Map<string, number>();
-  const calls = installConfirmFetch({
+function installTwoActions() {
+  const attempts = new Map<string, number>();
+  // The server asks once for each, then allows it: it's within its confirmed window.
+  return installConfirmFetch({
     protectedAction: (call) => {
       const name = String(call.body?.name);
-      const count = (protectedAttempts.get(name) ?? 0) + 1;
-      protectedAttempts.set(name, count);
-      return count === 1
-        ? Response.json(
-            { error: { code: "confirm_required", message: "ignored" } },
-            { status: 403 },
-          )
-        : Response.json({ saved: name });
+      const count = (attempts.get(name) ?? 0) + 1;
+      attempts.set(name, count);
+      return count === 1 ? confirmRequired() : Response.json({ saved: name });
     },
   });
+}
+
+function sentNames(calls: Call[]) {
+  return calls.filter(({ path }) => path === "/api/protected").map(({ body }) => body?.name);
+}
+
+test("one confirmation approves one action: a second one answered confirm_required is refused", async () => {
+  const user = userEvent.setup();
+  const calls = installTwoActions();
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
   await screen.findByRole("heading", { name: "Where You Stand" });
 
-  const first = api.send("POST", "/api/protected", { name: "first" });
-  const second = api.send("POST", "/api/protected", { name: "second" });
+  const outcomes = Promise.allSettled([
+    api.send("POST", "/api/protected", { name: "first" }),
+    api.send("POST", "/api/protected", { name: "second" }),
+  ]);
   const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
   expect(screen.getAllByRole("dialog")).toHaveLength(1);
   await user.type(dialog.querySelector("input")!, "a-made-up-password");
   await user.click(screen.getByRole("button", { name: "Confirm" }));
 
-  await expect(Promise.all([first, second])).resolves.toEqual([
-    { saved: "first" },
-    { saved: "second" },
+  await expect(outcomes).resolves.toMatchObject([
+    { status: "fulfilled", value: { saved: "first" } },
+    { status: "rejected", reason: { status: 403, code: "confirm_required" } },
   ]);
-  expect(calls.filter(({ path }) => path === "/api/auth/confirm")).toHaveLength(1);
+  expect(sentNames(calls)).toEqual(["first", "second", "first"]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  await expect(api.send("POST", "/api/protected", { name: "second" })).resolves.toEqual({
+    saved: "second",
+  });
+});
+
+test("one confirmation approves one action: a second confirmAction is cancelled", async () => {
+  const user = userEvent.setup();
+  const calls = installConfirmFetch({
+    protectedAction: (call) => Response.json({ saved: call.body?.name }),
+  });
+  window.history.replaceState({}, "", "/h/known");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Where You Stand" });
+  const run = (name: string) =>
+    confirmAction(() => api.send("POST", "/api/protected", { name }));
+
+  const outcomes = Promise.allSettled([run("first"), run("second")]);
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  await user.type(dialog.querySelector("input")!, "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Confirm" }));
+
+  await expect(outcomes).resolves.toMatchObject([
+    { status: "fulfilled", value: { saved: "first" } },
+    { status: "rejected", reason: { message: "Confirmation cancelled" } },
+  ]);
+  expect(sentNames(calls)).toEqual(["first"]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  const again = run("second");
+  again.catch(() => undefined);
+  await user.type(await screen.findByLabelText("Current password"), "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Confirm" }));
+  await expect(again).resolves.toEqual({ saved: "second" });
+  expect(calls.filter(({ path }) => path === "/api/auth/confirm")).toHaveLength(2);
 });
 
 test("a second confirm_required ends after one retry", async () => {
@@ -183,12 +230,12 @@ test("a second confirm_required ends after one retry", async () => {
   await screen.findByRole("heading", { name: "Where You Stand" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
-  const rejected = expect(action).rejects.toMatchObject({ code: "confirm_required" });
+  action.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await user.type(screen.getByLabelText("Current password"), "a-made-up-password");
   await user.click(screen.getByRole("button", { name: "Confirm" }));
 
-  await rejected;
+  await expect(action).rejects.toMatchObject({ code: "confirm_required" });
   expect(calls.filter(({ path }) => path === "/api/protected")).toHaveLength(2);
   expect(screen.queryByRole("dialog")).toBeNull();
 });
@@ -231,11 +278,11 @@ test("cancelling an intercepted confirmation does not replay the protected reque
   await screen.findByRole("heading", { name: "Where You Stand" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
-  const rejected = expect(action).rejects.toMatchObject({ code: "confirm_required" });
+  action.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
-  await rejected;
+  await expect(action).rejects.toMatchObject({ code: "confirm_required" });
   expect(calls.filter(({ path }) => path === "/api/protected")).toHaveLength(1);
 });
 
@@ -247,11 +294,11 @@ test("explicit confirm cancellation does not run its protected action", async ()
   const action = vi.fn(async () => "saved");
 
   const confirmation = confirmAction(action);
-  const rejected = expect(confirmation).rejects.toBeTruthy();
+  confirmation.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
-  await rejected;
+  await expect(confirmation).rejects.toBeTruthy();
   expect(action).not.toHaveBeenCalled();
 });
 
@@ -265,7 +312,7 @@ test("traps confirmation focus and restores the invoking control", async () => {
   trigger.focus();
 
   const action = api.send("POST", "/api/protected", { value: 1 });
-  const rejected = expect(action).rejects.toMatchObject({ code: "confirm_required" });
+  action.catch(() => undefined);
   const input = await screen.findByLabelText("Current password");
   expect(document.activeElement).toBe(input);
 
@@ -275,7 +322,7 @@ test("traps confirmation focus and restores the invoking control", async () => {
   expect(document.activeElement).toBe(input);
   await user.click(screen.getByRole("button", { name: "Cancel" }));
 
-  await rejected;
+  await expect(action).rejects.toMatchObject({ code: "confirm_required" });
   expect(document.activeElement).toBe(trigger);
 });
 
@@ -290,12 +337,12 @@ test("focuses the passkey action when password confirmation is unavailable", asy
   trigger.focus();
 
   const action = api.send("POST", "/api/protected", { value: 1 });
-  const rejected = expect(action).rejects.toMatchObject({ code: "confirm_required" });
+  action.catch(() => undefined);
   const passkey = await screen.findByRole("button", { name: "Use a passkey" });
 
   expect(document.activeElement).toBe(passkey);
   await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
-  await rejected;
+  await expect(action).rejects.toMatchObject({ code: "confirm_required" });
   expect(document.activeElement).toBe(trigger);
 });
 
@@ -359,14 +406,14 @@ test("keeps focus on a passkey-only dialog while its credential is pending", asy
   await screen.findByRole("heading", { name: "Where You Stand" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
-  const rejected = expect(action).rejects.toMatchObject({ code: "confirm_required" });
+  action.catch(() => undefined);
   await user.click(await screen.findByRole("button", { name: "Use a passkey" }));
   const dialog = screen.getByRole("dialog", { name: "Confirm it's you" });
   await user.tab();
 
   expect(document.activeElement).toBe(dialog);
   resolveCredential(credential);
-  await rejected;
+  await expect(action).rejects.toMatchObject({ code: "confirm_required" });
 });
 
 test("an explicit confirmation prompts again after the previous confirmation", async () => {
@@ -378,12 +425,14 @@ test("an explicit confirmation prompts again after the previous confirmation", a
   const action = vi.fn(async () => "saved");
 
   const first = confirmAction(action);
+  first.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await user.type(screen.getByLabelText("Current password"), "a-made-up-password");
   await user.click(screen.getByRole("button", { name: "Confirm" }));
   await expect(first).resolves.toBe("saved");
 
   const second = confirmAction(action);
+  second.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await user.type(screen.getByLabelText("Current password"), "a-made-up-password");
   await user.click(screen.getByRole("button", { name: "Confirm" }));
@@ -429,6 +478,7 @@ test("a passwordless account can confirm with a passkey", async () => {
   await screen.findByRole("heading", { name: "Where You Stand" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
+  action.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await user.click(screen.getByRole("button", { name: "Use a passkey" }));
 
@@ -493,11 +543,11 @@ test("a signed_out response discards a pending confirmation and stale identity",
   await screen.findByRole("heading", { name: "Where You Stand" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
-  const rejected = expect(action).rejects.toMatchObject({ code: "confirm_required" });
+  action.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await expect(api.get("/api/auth/expired")).rejects.toMatchObject({ code: "signed_out" });
 
-  await rejected;
+  await expect(action).rejects.toMatchObject({ code: "confirm_required" });
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(assign).toHaveBeenCalledWith("/sign-in?next=%2Fh%2Fknown");
 });
@@ -510,11 +560,11 @@ test("an explicit sign-out discards the open confirmation", async () => {
   await screen.findByRole("heading", { name: "Where You Stand" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
-  const rejected = expect(action).rejects.toMatchObject({ code: "confirm_required" });
+  action.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
 
-  await rejected;
+  await expect(action).rejects.toMatchObject({ code: "confirm_required" });
   expect(assign).toHaveBeenCalledWith("/sign-in?next=%2Fh%2Fknown");
   expect(screen.queryByRole("dialog")).toBeNull();
 });
@@ -524,12 +574,12 @@ test("leaving the page closes the confirmation and sends nothing", async () => {
   await openWithHistory();
 
   const action = confirmAction(() => api.send("POST", "/api/protected", { value: 1 }));
-  const rejected = expect(action).rejects.toBeTruthy();
+  action.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await goBack();
 
   expect(screen.queryByRole("dialog")).toBeNull();
-  await rejected;
+  await expect(action).rejects.toBeTruthy();
   expect(calls.filter(({ path }) => path === "/api/protected")).toHaveLength(0);
 });
 
@@ -543,14 +593,14 @@ test("a confirmation in flight when the page changes sends nothing", async () =>
   await openWithHistory();
 
   const action = confirmAction(() => api.send("POST", "/api/protected", { value: 1 }));
-  const rejected = expect(action).rejects.toBeTruthy();
+  action.catch(() => undefined);
   await user.type(await screen.findByLabelText("Current password"), "a-made-up-password");
   await user.click(screen.getByRole("button", { name: "Confirm" }));
   await goBack();
   answer.release(new Response(null, { status: 204 }));
   await settle();
 
-  await rejected;
+  await expect(action).rejects.toBeTruthy();
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(calls.filter(({ path }) => path === "/api/protected")).toHaveLength(0);
 });
@@ -561,6 +611,7 @@ test("a search change keeps the confirmation open", async () => {
   await openWithHistory("/h/known?view=earlier#details");
 
   const action = confirmAction(async () => "saved");
+  action.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await goBack();
 
@@ -570,23 +621,94 @@ test("a search change keeps the confirmation open", async () => {
   await expect(action).resolves.toBe("saved");
 });
 
+function confirmRequired() {
+  return Response.json(
+    { error: { code: "confirm_required", message: "ignored" } },
+    { status: 403 },
+  );
+}
+
 test.each([
-  ["succeeds", () => new Response(null, { status: 204 })],
+  [
+    "Back and Forward",
+    async () => {
+      await goBack();
+      await goForward();
+    },
+  ],
+  [
+    "Back and Forward, twice",
+    async () => {
+      for (let visit = 0; visit < 2; visit += 1) {
+        await goBack();
+        await goForward();
+      }
+    },
+  ],
+  [
+    "links through two other pages",
+    async () => {
+      for (const name of ["Accounts & Imports", "Settings", "Where You Stand"]) {
+        await userEvent.click(screen.getByRole("link", { name }));
+      }
+    },
+  ],
+])(
+  "an answer that arrives after leaving and returning by %s opens no dialog",
+  async (_name, leaveAndReturn) => {
+    const answer = held<Response>();
+    const calls = installConfirmFetch({ protectedAction: () => answer.promise });
+    await openWithHistory();
+
+    const action = api.send("POST", "/api/protected", { value: 1 });
+    action.catch(() => undefined);
+    await leaveAndReturn();
+    expect(window.location.pathname).toBe("/h/known");
+    answer.release(confirmRequired());
+    await settle();
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await expect(action).rejects.toMatchObject({ code: "confirm_required" });
+    expect(calls.filter(({ path }) => path === "/api/protected")).toHaveLength(1);
+  },
+);
+
+test("an answer that arrives after only the search and hash changed opens the dialog", async () => {
+  const answer = held<Response>();
+  installConfirmFetch({ protectedAction: () => answer.promise });
+  await openWithHistory("/h/known?view=earlier#details");
+
+  const action = api.send("POST", "/api/protected", { value: 1 });
+  action.catch(() => undefined);
+  await goBack();
+  expect(window.location.search).toBe("?view=earlier");
+  await goForward();
+  answer.release(confirmRequired());
+
+  expect(await screen.findByRole("dialog", { name: "Confirm it's you" })).not.toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await expect(action).rejects.toMatchObject({ code: "confirm_required" });
+});
+
+test.each([
+  ["succeeds", "confirmed", () => new Response(null, { status: 204 })],
   [
     "fails",
+    "confirmed",
     () =>
       Response.json(
         { error: { code: "confirm_failed", message: "ignored" } },
         { status: 401 },
       ),
   ],
+  ["succeeds", "cancelled", () => new Response(null, { status: 204 })],
 ])(
-  "a late answer doesn't confirm the next page's action (the first %s)",
-  async (_name, lateAnswer) => {
+  "a late answer doesn't confirm the next page's action (the first %s, the next is %s)",
+  async (_name, ending, lateAnswer) => {
     const user = userEvent.setup();
     const first = held<Response>();
     let confirmations = 0;
-    installConfirmFetch({
+    const calls = installConfirmFetch({
       confirm: () => {
         confirmations += 1;
         return confirmations === 1 ? first.promise : new Response(null, { status: 204 });
@@ -609,11 +731,19 @@ test.each([
     expect(send).not.toHaveBeenCalled();
     expect(screen.queryByRole("alert")).toBeNull();
     const confirm = screen.getByRole("button", { name: "Confirm" });
+    const cancel = screen.getByRole("button", { name: "Cancel" });
     expect(confirm.hasAttribute("disabled")).toBe(false);
-    expect(screen.getByRole("button", { name: "Cancel" }).hasAttribute("disabled")).toBe(false);
-    await user.type(screen.getByLabelText("Current password"), "a-made-up-password");
-    await user.click(confirm);
-    await expect(next).resolves.toBe("second");
+    expect(cancel.hasAttribute("disabled")).toBe(false);
+    if (ending === "cancelled") {
+      await user.click(cancel);
+      await expect(next).rejects.toThrow("Confirmation cancelled");
+      expect(send).not.toHaveBeenCalled();
+      expect(calls.filter(({ path }) => path === "/api/auth/confirm")).toHaveLength(1);
+    } else {
+      await user.type(screen.getByLabelText("Current password"), "a-made-up-password");
+      await user.click(confirm);
+      await expect(next).resolves.toBe("second");
+    }
   },
 );
 
@@ -663,6 +793,99 @@ test.each(["options", "credential"] as const)(
     expect(calls.filter(({ path }) => path === "/api/auth/confirm")).toHaveLength(0);
   },
 );
+
+// Like a browser: one passkey prompt at a time, until it's answered or its signal aborts.
+function installPasskeyPrompt() {
+  let answerOpen: (() => void) | undefined;
+  const get = vi.fn((options: CredentialRequestOptions) => {
+    if (answerOpen) {
+      return Promise.reject(new DOMException("A request is already pending.", "NotAllowedError"));
+    }
+    return new Promise<Credential>((resolve, reject) => {
+      answerOpen = () => {
+        answerOpen = undefined;
+        resolve({
+          id: "prompted-credential",
+          rawId: Uint8Array.from([1, 2]).buffer,
+          type: "public-key",
+          response: {
+            clientDataJSON: Uint8Array.from([3, 4]).buffer,
+            authenticatorData: Uint8Array.from([5, 6]).buffer,
+            signature: Uint8Array.from([7, 8]).buffer,
+            userHandle: null,
+          },
+          getClientExtensionResults: () => ({}),
+        } as unknown as Credential);
+      };
+      options.signal?.addEventListener("abort", () => {
+        answerOpen = undefined;
+        reject(new DOMException("The request was aborted.", "AbortError"));
+      });
+    });
+  });
+  vi.stubGlobal("PublicKeyCredential", class {});
+  vi.stubGlobal("navigator", { credentials: { get } });
+  return { get, answer: () => answerOpen?.() };
+}
+
+test.each([
+  ["going Back", goBack],
+  [
+    "signing out",
+    () => userEvent.click(screen.getByRole("button", { name: "Sign out" })),
+  ],
+  [
+    "a sign-out in another tab",
+    async () => {
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent("storage", { key: authChangeStorageKey, newValue: "made-up" }),
+        );
+      });
+    },
+  ],
+])("%s ends the browser's passkey prompt", async (_name, leave) => {
+  vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  const prompt = installPasskeyPrompt();
+  const calls = installConfirmFetch({ hasPassword: false });
+  await openWithHistory();
+  const action = confirmAction(async () => "saved");
+  action.catch(() => undefined);
+  await userEvent.click(await screen.findByRole("button", { name: "Use a passkey" }));
+  await waitFor(() => expect(prompt.get).toHaveBeenCalledTimes(1));
+
+  await leave();
+  await settle();
+
+  expect(prompt.get.mock.calls[0]?.[0].signal?.aborted).toBe(true);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await expect(action).rejects.toThrow("Confirmation discarded");
+  expect(calls.filter(({ path }) => path === "/api/auth/confirm")).toHaveLength(0);
+});
+
+test("after leaving a passkey prompt, the next page can open its own", async () => {
+  const prompt = installPasskeyPrompt();
+  const calls = installConfirmFetch({ hasPassword: false });
+  await openWithHistory();
+  const abandoned = confirmAction(async () => "first");
+  abandoned.catch(() => undefined);
+  await userEvent.click(await screen.findByRole("button", { name: "Use a passkey" }));
+  await waitFor(() => expect(prompt.get).toHaveBeenCalledTimes(1));
+  await goBack();
+
+  const next = confirmAction(async () => "second");
+  next.catch(() => undefined);
+  await userEvent.click(await screen.findByRole("button", { name: "Use a passkey" }));
+  await waitFor(() => expect(prompt.get).toHaveBeenCalledTimes(2));
+  await settle();
+  expect(screen.queryByRole("alert")).toBeNull();
+  await act(async () => prompt.answer());
+
+  await expect(next).resolves.toBe("second");
+  expect(calls.filter(({ path }) => path === "/api/auth/confirm")).toHaveLength(1);
+});
 
 test("closing the dialog after a 401 confirmation failure never races a pending action", async () => {
   const user = userEvent.setup();
