@@ -101,8 +101,9 @@ Data steward (below).
   it, without waiting for the owner (the owner's decision, 2026-12-22). Only the owner merges.
   This repo is public, so before approving, the Planner or Lead:
   1. checks the text against the brief, its rulings and the Integrator's corrections;
-  2. runs `python3 scripts/guard/datacheck.py msg <file>` on the exact title and body, with the
-     denylist (only the guard reads it); anything but exit 0 stops it;
+  2. runs `python3 scripts/guard/datacheck.py msg <file>`, with the denylist (only the guard
+     reads it), and `gitleaks dir --redact <file>` on the exact title and body; anything but
+     exit 0 from both stops it;
   3. reads it for names, amounts, paths and any security gap that isn't fixed yet.
 
   The owner sees the text first if the guard flags it, the work departs from the brief, it names
