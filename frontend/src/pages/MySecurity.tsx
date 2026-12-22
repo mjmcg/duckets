@@ -47,6 +47,13 @@ function outcomeMayHaveCommitted(error: unknown): boolean {
   return !(error instanceof ApiError && error.status >= 400 && error.status < 500);
 }
 
+// With no failed change to report, the change was saved and only the refresh after it failed.
+function changeMessage(failure: unknown): string {
+  return failure === null
+    ? "Your change was saved, but Duckets couldn't refresh this page."
+    : authErrorMessage(failure);
+}
+
 export function MySecurity() {
   const { user, refresh } = useAuth();
   const queryClient = useQueryClient();
@@ -160,7 +167,7 @@ export function MySecurity() {
       if (activeRef.current) {
         setSavingPassword(false);
         if ((sent && failure !== null) || reconcileError !== null) {
-          setActionError(authErrorMessage(failure ?? reconcileError));
+          setActionError(changeMessage(failure));
         }
       }
     }
@@ -214,7 +221,7 @@ export function MySecurity() {
       if (activeRef.current) {
         setVerifyingTotp(false);
         if ((sent && failure !== null) || reconcileError !== null) {
-          setActionError(authErrorMessage(failure ?? reconcileError));
+          setActionError(changeMessage(failure));
         }
       }
     }
@@ -249,7 +256,7 @@ export function MySecurity() {
       if (activeRef.current) {
         setTurningOffTotp(false);
         if ((sent && failure !== null) || reconcileError !== null) {
-          setActionError(authErrorMessage(failure ?? reconcileError));
+          setActionError(changeMessage(failure));
         }
       }
     }
@@ -286,7 +293,7 @@ export function MySecurity() {
       if (activeRef.current) {
         setRemovingPassword(false);
         if ((sent && failure !== null) || reconcileError !== null) {
-          setActionError(authErrorMessage(failure ?? reconcileError));
+          setActionError(changeMessage(failure));
         }
       }
     }
@@ -321,7 +328,7 @@ export function MySecurity() {
       if (activeRef.current) {
         setRemovingPasskey(null);
         if ((sent && failure !== null) || reconcileError !== null) {
-          setActionError(authErrorMessage(failure ?? reconcileError));
+          setActionError(changeMessage(failure));
         }
       }
     }

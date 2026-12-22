@@ -10,7 +10,7 @@ import {
 import { useAuth } from "../auth/AuthGate";
 import { confirmAction } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
-import { api, ApiError } from "../api/client";
+import { api, ApiError, pageNavigation, publishAuthChange } from "../api/client";
 import {
   adminDirectoryQueryKey,
   refetchAfterWrite,
@@ -118,7 +118,15 @@ export function AdminUsers() {
         });
       });
       changed = true;
-      if (target.id === currentUserId && target.is_admin) await refresh();
+      if (target.id === currentUserId && target.is_admin) {
+        try {
+          await refresh();
+        } catch {
+          // They've stepped down even so: do what the gate does when it learns that.
+          publishAuthChange();
+          pageNavigation.load(activeRef.current ? "/me/security" : undefined);
+        }
+      }
     } catch (caught) {
       if (activeRef.current) {
         setActionError(adminChangeMessage(caught, target, currentUserId ?? ""));

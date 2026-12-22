@@ -386,6 +386,84 @@ test("changes the password only after the existing confirmation step", async () 
   expect(calls.filter(({ path }) => path === "/api/auth/sessions")).toHaveLength(2);
 });
 
+const savedNotRefreshed = "Your change was saved, but Duckets couldn't refresh this page.";
+
+test.each([
+  ["succeeds", () => new Response(null, { status: 204 }), savedNotRefreshed],
+  [
+    "fails",
+    () =>
+      Response.json(
+        { error: { code: "household_busy", message: "ignored" } },
+        { status: 503 },
+      ),
+    "Duckets is busy. Try again later.",
+  ],
+])(
+  "a saved password isn't reported as failed when only the refresh fails (the change %s)",
+  async (_name, answer, expected) => {
+    const browserUser = userEvent.setup();
+    let sent = false;
+    installFetch((request) => {
+      if (request.path === "/api/auth/password" && request.method === "POST") {
+        sent = true;
+        return answer();
+      }
+      if (request.path === "/api/auth/state" && sent) {
+        throw new TypeError("Failed to fetch");
+      }
+      return undefined;
+    });
+    renderSecurity();
+
+    await browserUser.type(
+      await screen.findByLabelText("New password"),
+      "a-made-up-new-password",
+    );
+    await browserUser.type(
+      screen.getByLabelText("Current password for this change"),
+      "a-made-up-current-password",
+    );
+    await browserUser.click(screen.getByRole("button", { name: "Change password" }));
+    const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+    await browserUser.type(
+      within(dialog).getByLabelText("Current password"),
+      "a-made-up-confirm-password",
+    );
+    await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+    expect((await screen.findByRole("alert")).textContent).toBe(expected);
+  },
+);
+
+test.each([
+  ["Remove password", "/api/auth/password", false],
+  ["Turn off authenticator code", "/api/auth/totp", true],
+])("%s isn't reported as failed when only the refresh fails", async (name, path, totpOn) => {
+  const browserUser = userEvent.setup();
+  let sent = false;
+  installFetch((request) => {
+    if (request.path === "/api/auth/me") return Response.json({ ...user, totp_on: totpOn });
+    if (request.path === path && request.method === "DELETE") {
+      sent = true;
+      return new Response(null, { status: 204 });
+    }
+    if (request.path === "/api/auth/state" && sent) throw new TypeError("Failed to fetch");
+    return undefined;
+  });
+  renderSecurity();
+
+  await browserUser.click(await screen.findByRole("button", { name }));
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(savedNotRefreshed);
+});
+
 test("credential reconciliation starts a session read after the write", async () => {
   const browserUser = userEvent.setup();
   let resolveBackground!: (response: Response) => void;

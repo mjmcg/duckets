@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
-import { pageNavigation } from "../api/client";
+import { authChangeStorageKey, pageNavigation } from "../api/client";
 
 type Call = {
   path: string;
@@ -402,6 +402,60 @@ test("a successful step-down clears Admin UI after a same-account refresh", asyn
   expect(screen.queryByText("target@example.test")).toBeNull();
   expect(calls.filter(({ path }) => path === "/api/auth/me")).toHaveLength(2);
 });
+
+test.each(["online", "offline", "after leaving for another page"] as const)(
+  "stepping down loads My security even when the refresh fails (%s)",
+  async (when) => {
+    const browserUser = userEvent.setup();
+    const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+    const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+    const failures: Array<(error: unknown) => void> = [];
+    let steppedDown = false;
+    installFetch((request) => {
+      if (request.path === "/api/admin/users/user-1" && request.method === "PATCH") {
+        steppedDown = true;
+        if (when === "offline") onlineManager.setOnline(false);
+        return new Response(null, { status: 204 });
+      }
+      if (request.path === "/api/auth/state" && steppedDown) {
+        return new Promise<Response>((_resolve, reject) => failures.push(reject));
+      }
+      return undefined;
+    });
+    window.history.replaceState({}, "", "/households/new");
+    window.history.pushState({}, "", "/admin/users");
+    mountAdmin();
+
+    await browserUser.click(
+      await screen.findByRole("button", { name: "Stop being a Duckets Admin" }),
+    );
+    await confirmCurrent(browserUser);
+    await waitFor(() => expect(failures).toHaveLength(1));
+    if (when === "after leaving for another page") {
+      await act(async () => {
+        const popped = new Promise((resolve) =>
+          window.addEventListener("popstate", resolve, { once: true }),
+        );
+        window.history.back();
+        await popped;
+      });
+      await screen.findByLabelText("Name");
+    }
+    expect(localStorage.getItem(authChangeStorageKey)).toBeNull();
+    failures[0]!(new TypeError("Failed to fetch"));
+
+    if (when === "after leaving for another page") {
+      await waitFor(() => expect(reload).toHaveBeenCalledOnce());
+      expect(assign).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() => expect(assign).toHaveBeenCalledExactlyOnceWith("/me/security"));
+      expect(reload).not.toHaveBeenCalled();
+    }
+    expect(localStorage.getItem(authChangeStorageKey)).not.toBeNull();
+    expect(screen.queryByText("target@example.test")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  },
+);
 
 test("a confirmation for an account that changed sends nothing", async () => {
   const browserUser = userEvent.setup();
