@@ -475,6 +475,38 @@ test("signing out from an invite loads the same invite", async () => {
   expect(window.location.pathname).toBe(invitePath("sign-out-token"));
 });
 
+test.each([
+  [
+    "a page in the app",
+    "/h/known/accounts",
+    () => screen.findByRole("heading", { name: "Accounts & Imports" }),
+    "/sign-in?next=%2Fh%2Fknown%2Faccounts",
+  ],
+  [
+    "a reset link",
+    "/reset/made-up-token",
+    () => screen.findByLabelText("New password"),
+    "/reset/made-up-token",
+  ],
+])(
+  "going Back to %s while signing out from an invite doesn't load that invite",
+  async (_name, wentTo, shown, loaded) => {
+    const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+    const reply = held<Response>();
+    window.history.replaceState({}, "", wentTo);
+    window.history.pushState({}, "", invitePath("left-sign-out-token"));
+    const { user } = await acceptAsSomeoneElse(undefined, () => reply.promise);
+
+    await user.click(screen.getByRole("button", { name: "Sign out to accept this invite" }));
+    await goBack();
+    await shown();
+    reply.release(new Response(null, { status: 204 }));
+
+    await waitFor(() => expect(load).toHaveBeenCalled());
+    expect(load.mock.calls).toEqual([[loaded]]);
+  },
+);
+
 test("cancel sends nothing and goes back", async () => {
   window.history.replaceState({}, "", "/h/known/accounts");
   window.history.pushState({}, "", invitePath("cancel-token"));

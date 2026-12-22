@@ -1,14 +1,14 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useLocation } from "react-router";
-import { api, pageNavigation, publishAuthChange } from "../api/client";
+import { api, pageNavigation, publishAuthChange, watchPage } from "../api/client";
 import { authErrorMessage } from "./messages";
-import { signInPath } from "./navigation";
+import { isPublicAuthPath, signInPath } from "./navigation";
 
 type Props = {
   className?: string;
   label?: string;
-  // Loaded after signing out, in place of the sign-in page.
+  // Loaded after signing out, in place of the sign-in page, if the person hasn't left.
   destination?: string;
   onPendingChange?: (pending: boolean) => void;
 };
@@ -29,13 +29,22 @@ export function SignOutButton({
     setPending(true);
     onPendingChange?.(true);
     setError(null);
+    const stillThere = watchPage();
     try {
       await api.send<void>("POST", "/api/auth/sign-out");
       publishAuthChange();
       window.dispatchEvent(new CustomEvent("duckets:signed-out"));
       queryClient.clear();
-      const currentPath = `${location.pathname}${location.search}${location.hash}`;
-      pageNavigation.load(destination ?? signInPath(currentPath, window.location.origin));
+      if (destination && stillThere()) {
+        pageNavigation.load(destination);
+        return;
+      }
+      // Someone who left the page that named a destination signs out from the one open now.
+      const { pathname, search, hash } = destination ? window.location : location;
+      const currentPath = `${pathname}${search}${hash}`;
+      pageNavigation.load(
+        isPublicAuthPath(pathname) ? currentPath : signInPath(currentPath, window.location.origin),
+      );
     } catch (caught) {
       setError(authErrorMessage(caught));
     } finally {

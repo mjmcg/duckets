@@ -16,6 +16,10 @@ function passkeysAvailable(): boolean {
   );
 }
 
+function destinationFrom(search: URLSearchParams): string {
+  return safeNext(search.get("next"), window.location.origin) ?? "/";
+}
+
 export function SignIn() {
   const [search] = useSearchParams();
   const { finishSignIn, state } = useAuth();
@@ -27,7 +31,6 @@ export function SignIn() {
   const [writeComplete, setWriteComplete] = useState(false);
   const [pending, setPending] = useState(false);
   const inFlight = useRef(false);
-  const destination = safeNext(search.get("next"), window.location.origin) ?? "/";
   const canUsePasskeys = passkeysAvailable();
 
   async function finish(answer: SignInAnswer, stillThere: () => boolean) {
@@ -36,6 +39,8 @@ export function SignIn() {
     setPassword("");
     setWriteComplete(true);
     setError(null);
+    // From the address open now: Back can change `next` while the answer is on its way.
+    const destination = destinationFrom(new URLSearchParams(window.location.search));
     await finishSignIn(answer?.id, destination, stillThere);
   }
 
@@ -124,7 +129,7 @@ export function SignIn() {
   }
 
   // Signed in from elsewhere: this tab did no sign-in and held nobody's data, so no page load.
-  if (state.signed_in) return <Navigate to={destination} replace />;
+  if (state.signed_in) return <Navigate to={destinationFrom(search)} replace />;
 
   if (writeComplete) {
     return (

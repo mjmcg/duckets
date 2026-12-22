@@ -272,6 +272,66 @@ test("a passkey sign-in left part way through is one visit", async () => {
   expect(password).toHaveProperty("value", "half-filled");
 });
 
+test.each([
+  ["password", "/api/auth/sign-in"],
+  ["code", "/api/auth/sign-in/code"],
+  ["passkey", "/api/auth/passkey/sign-in"],
+])(
+  "Back from one destination to another during a slow sign-in loads the one open now (%s)",
+  async (way, slowPath) => {
+    const user = userEvent.setup();
+    const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+    vi.stubGlobal("PublicKeyCredential", class {});
+    vi.stubGlobal("navigator", {
+      credentials: {
+        get: vi.fn(async () => ({
+          id: "credential-json-id",
+          rawId: Uint8Array.from([9, 10]).buffer,
+          type: "public-key",
+          response: {
+            clientDataJSON: Uint8Array.from([11, 12]).buffer,
+            authenticatorData: Uint8Array.from([13, 14]).buffer,
+            signature: Uint8Array.from([15, 16]).buffer,
+            userHandle: null,
+          },
+          getClientExtensionResults: () => ({}),
+        })),
+      },
+    });
+    const reply = held<Response>();
+    const { calls } = installSignInFetch((call) =>
+      call.path === slowPath
+        ? reply.promise
+        : Response.json(
+            { error: { code: "code_needed", message: "ignored" }, ticket: "made-up-ticket" },
+            { status: 401 },
+          ),
+    );
+    window.history.replaceState({}, "", "/sign-in?next=%2Fhouseholds%2Fnew");
+    window.history.pushState({}, "", "/sign-in?next=%2Fh%2Fknown%2Faccounts");
+
+    render(<App />);
+    if (way === "passkey") {
+      await user.click(await screen.findByRole("button", { name: "Use a passkey" }));
+    } else {
+      await user.type(await screen.findByLabelText("Email"), "alex@example.test");
+      await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+      await user.click(screen.getByRole("button", { name: "Sign in" }));
+    }
+    if (way === "code") {
+      await user.type(await screen.findByLabelText("Authenticator code"), "123456");
+      await user.click(screen.getByRole("button", { name: "Submit code" }));
+    }
+    await waitFor(() => expect(calls.some(({ path }) => path === slowPath)).toBe(true));
+    await goBack();
+    expect(window.location.search).toBe("?next=%2Fhouseholds%2Fnew");
+    reply.release(Response.json({ id: "user-1" }));
+
+    await waitFor(() => expect(load).toHaveBeenCalled());
+    expect(load.mock.calls).toEqual([["/households/new"]]);
+  },
+);
+
 test("hides the passkey action when WebAuthn is unavailable", async () => {
   installSignInFetch(() => Response.json({ id: "user-1" }));
   window.history.replaceState({}, "", "/sign-in");

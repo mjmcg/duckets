@@ -311,7 +311,7 @@ export function AuthGate({ children }: Props) {
       {children}
       {value.user ? <ConfirmationProvider key={value.user.id} user={value.user} /> : null}
       {/* Its height is room at the end of the page, so the notice hides nothing. */}
-      <div className={showNotice ? "h-40" : undefined} role="status">
+      <div className={showNotice ? "h-48" : undefined} role="status">
         {showNotice ? (
           <div className="fixed inset-x-0 bottom-0 z-30 flex flex-wrap items-center justify-center gap-3 border-t border-border bg-surface p-4 shadow-xl">
             <p className="text-sm font-medium">
