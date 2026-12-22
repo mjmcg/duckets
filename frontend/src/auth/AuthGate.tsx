@@ -9,6 +9,7 @@ import {
   type ReactNode,
   useContext,
   useEffect,
+  useInsertionEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -142,8 +143,9 @@ export function AuthGate({ children }: Props) {
     [refresh, snapshot],
   );
 
-  // Each path drawn is a new visit: a request left behind can't ask to be confirmed.
-  useLayoutEffect(() => {
+  // Each path drawn is a new visit: a request left behind can't ask to be confirmed. Counted
+  // before any layout effect runs, so what a new page sends as it's drawn belongs to it.
+  useInsertionEffect(() => {
     noteVisit(location.pathname);
   }, [location.pathname]);
 

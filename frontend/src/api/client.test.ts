@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { api, ApiError, noteVisit, pageNavigation, requestConfirmation } from "./client";
+import { api, ApiError, pageNavigation, requestConfirmation } from "./client";
+import * as client from "./client";
 
 function unreadableResponse(status: number) {
   const response = new Response(null, { status });
@@ -403,8 +404,10 @@ test.each([
   [
     "left and come back to",
     () => {
-      noteVisit("/");
-      noteVisit("/households/new");
+      // What AuthGate reports for each page drawn. Optional, so that code keeping no count of
+      // visits still runs here, and shows what it does: it sends.
+      client.noteVisit?.("/");
+      client.noteVisit?.("/households/new");
     },
   ],
 ])(

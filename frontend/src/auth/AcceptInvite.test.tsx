@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
-import { pageNavigation } from "../api/client";
+import { authChangeStorageKey, pageNavigation } from "../api/client";
 import { Placeholder } from "../pages/Placeholder";
 import { AcceptInvite } from "./AcceptInvite";
 import { AuthGate, refreshAuth } from "./AuthGate";
@@ -40,6 +40,7 @@ function installInviteFetch({
   accept = () => Response.json({ id: "user-1" }, { status: signedIn ? 200 : 201 }),
   refreshFailures = 0,
   invitesByPath = {},
+  refreshHeld,
 }: {
   invite: Invite;
   signedIn?: boolean;
@@ -48,6 +49,7 @@ function installInviteFetch({
   accept?: (call: Call) => Promise<Response> | Response;
   refreshFailures?: number;
   invitesByPath?: Record<string, Invite>;
+  refreshHeld?: Promise<void>;
 }) {
   let session = signedIn;
   let accepted = false;
@@ -61,6 +63,7 @@ function installInviteFetch({
     };
     calls.push(call);
     if (path === "/api/auth/state") {
+      if (accepted) await refreshHeld;
       if (accepted && refreshFailures > 0) {
         refreshFailures -= 1;
         return Response.json(
@@ -108,6 +111,29 @@ const memberInvite = {
   email: "invited@example.test",
   role: "member",
 };
+
+function held<T>() {
+  let release!: (value: T) => void;
+  const promise = new Promise<T>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+// Back moves within the app, without loading the page afresh.
+async function goBack() {
+  await act(async () => {
+    const popped = new Promise((resolve) =>
+      window.addEventListener("popstate", resolve, { once: true }),
+    );
+    window.history.back();
+    await popped;
+  });
+}
+
+async function settle() {
+  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+}
 
 // Someone else is signed in, accepts, and is told to sign in first.
 async function acceptAsSomeoneElse(households?: Array<{ id: string; name: string }>) {
@@ -568,4 +594,93 @@ test("a late answer about one invite doesn't change another's page", async () =>
   expect(screen.queryByRole("button", { name: "Sign out to accept this invite" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   expect(screen.getByRole("button", { name: "Accept invite" })).toHaveProperty("disabled", false);
+});
+
+test("accepting doesn't move someone who has gone to another invite", async () => {
+  const user = userEvent.setup();
+  const reply = held<Response>();
+  const calls = installInviteFetch({
+    invite: { ...memberInvite, household_name: "Other household" },
+    invitesByPath: { "/api/auth/invite/own-token": memberInvite },
+    signedIn: true,
+    accept: () => reply.promise,
+  });
+  const accountReads = () => calls.filter(({ path }) => path === "/api/auth/me").length;
+  window.history.replaceState({}, "", invitePath("own-token"));
+  window.history.pushState({}, "", invitePath("other-token"));
+  render(<App />);
+  await user.click(await screen.findByRole("button", { name: "Accept invite" }));
+  await goBack();
+  expect(await screen.findByRole("heading", { name: "Join Known household" })).not.toBeNull();
+  const before = accountReads();
+
+  reply.release(Response.json({ id: "user-1" }));
+  await waitFor(() => expect(accountReads()).toBe(before + 1));
+  await settle();
+
+  expect(window.location.pathname).toBe(invitePath("own-token"));
+  expect(screen.getByRole("heading", { name: "Join Known household" })).not.toBeNull();
+  expect(calls.filter(({ method }) => method === "POST")).toHaveLength(1);
+});
+
+test.each(["reply", "refresh"] as const)(
+  "accepting keeps someone who left during the %s on their page, with what they typed",
+  async (leftDuring) => {
+    const user = userEvent.setup();
+    const reply = held<Response>();
+    const refresh = held<void>();
+    const calls = installInviteFetch({
+      invite: memberInvite,
+      signedIn: true,
+      accept: () => reply.promise,
+      refreshHeld: refresh.promise,
+    });
+    const reads = (of: string) => calls.filter(({ path }) => path === of).length;
+    window.history.replaceState({}, "", "/households/new");
+    window.history.pushState({}, "", invitePath("left-token"));
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Accept invite" }));
+    const before = reads("/api/auth/me");
+
+    if (leftDuring === "refresh") {
+      const stateReads = reads("/api/auth/state");
+      reply.release(Response.json({ id: "user-1" }));
+      await waitFor(() => expect(reads("/api/auth/state")).toBe(stateReads + 1));
+    }
+    await goBack();
+    await user.type(await screen.findByLabelText("Name"), "Made-up name");
+    reply.release(Response.json({ id: "user-1" }));
+    refresh.release();
+    await waitFor(() => expect(reads("/api/auth/me")).toBe(before + 1));
+    await settle();
+
+    expect(window.location.pathname).toBe("/households/new");
+    expect(screen.getByLabelText("Name")).toHaveProperty("value", "Made-up name");
+    expect(calls.filter(({ method }) => method === "POST")).toHaveLength(1);
+  },
+);
+
+test("accepting while signed out loads again the page the person went to", async () => {
+  const user = userEvent.setup();
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const reply = held<Response>();
+  installInviteFetch({ invite: memberInvite, accept: () => reply.promise });
+  window.history.replaceState({}, "", "/sign-in");
+  window.history.pushState({}, "", invitePath("signed-out-token"));
+  render(<App />);
+  await user.type(await screen.findByLabelText("Display name"), "Invited person");
+  await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Accept invite" }));
+  await goBack();
+  expect(await screen.findByRole("heading", { name: "Sign in" })).not.toBeNull();
+  expect(localStorage.getItem(authChangeStorageKey)).toBeNull();
+
+  reply.release(Response.json({ id: "user-1" }, { status: 201 }));
+  await settle();
+
+  // The other tabs are told, and this page loads again, not `/`.
+  expect(localStorage.getItem(authChangeStorageKey)).not.toBeNull();
+  expect(reload).toHaveBeenCalledOnce();
+  expect(assign).not.toHaveBeenCalled();
 });

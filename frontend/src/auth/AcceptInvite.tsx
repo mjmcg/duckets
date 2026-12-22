@@ -38,10 +38,13 @@ export function AcceptInvite() {
   const inFlight = useRef(false);
   const invitePath = `/api/auth/invite/${encodeURIComponent(token)}`;
 
+  // The address moves before React draws, so this also covers a page not drawn yet.
+  const stillHere = () => window.location.pathname === pathname;
+
   async function continueAfterWrite() {
     try {
       await refresh();
-      navigate("/", { replace: true });
+      if (stillHere()) navigate("/", { replace: true });
     } catch {
       setError(refreshFailedMessage);
     }
@@ -104,7 +107,8 @@ export function AcceptInvite() {
         await continueAfterWrite();
       } else {
         publishAuthChange();
-        pageNavigation.load("/");
+        // Without a path, the page they've gone to loads again, signed in.
+        pageNavigation.load(stillHere() ? "/" : undefined);
       }
     } catch (caught) {
       setError(authErrorMessage(caught));

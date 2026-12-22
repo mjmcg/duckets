@@ -1,8 +1,12 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useLayoutEffect } from "react";
+import { BrowserRouter, Link, Route, Routes } from "react-router";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { api, authChangeStorageKey, pageNavigation } from "../api/client";
+import { AuthGate } from "./AuthGate";
 import { confirmAction } from "./ConfirmDialog";
 
 type Call = {
@@ -688,6 +692,41 @@ test("an answer that arrives after only the search and hash changed opens the di
   expect(await screen.findByRole("dialog", { name: "Confirm it's you" })).not.toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
   await expect(action).rejects.toMatchObject({ code: "confirm_required" });
+});
+
+function SendsAsItsDrawn({ done }: { done: (outcome: unknown) => void }) {
+  useLayoutEffect(() => {
+    void api.send("POST", "/api/protected", { name: "drawn" }).then(done, done);
+  }, [done]);
+  return null;
+}
+
+// No page sends this early today. One that does still gets its confirmation.
+test("a request a new page sends as it's drawn belongs to that page", async () => {
+  const user = userEvent.setup();
+  const calls = installTwoActions();
+  const done = vi.fn();
+  window.history.replaceState({}, "", "/h/known");
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <BrowserRouter>
+        <AuthGate>
+          <Routes>
+            <Route path="/h/known" element={<Link to="/h/next">Next page</Link>} />
+            <Route path="/h/next" element={<SendsAsItsDrawn done={done} />} />
+          </Routes>
+        </AuthGate>
+      </BrowserRouter>
+    </QueryClientProvider>,
+  );
+  await user.click(await screen.findByRole("link", { name: "Next page" }));
+
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await user.type(dialog.querySelector("input")!, "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Confirm" }));
+
+  await waitFor(() => expect(done).toHaveBeenCalledWith({ saved: "drawn" }));
+  expect(sentNames(calls)).toEqual(["drawn", "drawn"]);
 });
 
 test.each([
