@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { useAuth } from "../auth/AuthGate";
@@ -6,6 +6,10 @@ import { confirmAction } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
 import { createPasskey } from "../auth/webauthn";
 import { api, ApiError } from "../api/client";
+import {
+  refetchAfterWrite,
+  useAdminDirectory,
+} from "../households/HouseholdContext";
 
 type Passkey = {
   id: string;
@@ -22,11 +26,6 @@ type AuthSession = {
   last_used_at: string;
   confirmed_at: string | null;
   current: boolean;
-};
-
-type AdminUser = {
-  id: string;
-  is_admin: boolean;
 };
 
 type TotpEnrollment = {
@@ -49,6 +48,7 @@ function outcomeMayHaveCommitted(error: unknown): boolean {
 
 export function MySecurity() {
   const { user, refresh } = useAuth();
+  const queryClient = useQueryClient();
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [savingPassword, setSavingPassword] = useState(false);
@@ -78,11 +78,7 @@ export function MySecurity() {
     queryKey: ["security", "sessions"],
     queryFn: () => api.get<{ sessions: AuthSession[] }>("/api/auth/sessions"),
   });
-  const admins = useQuery({
-    queryKey: ["security", "admins"],
-    queryFn: () => api.get<{ users: AdminUser[] }>("/api/admin/users"),
-    enabled: user?.is_admin === true,
-  });
+  const admins = useAdminDirectory();
 
   useEffect(() => {
     activeRef.current = true;
@@ -102,7 +98,7 @@ export function MySecurity() {
   if (!user) return null;
 
   const listedAdmins =
-    admins.isSuccess
+    user.is_admin && admins.isSuccess
       ? admins.data.users.filter(({ is_admin }) => is_admin)
       : [];
   const loneAdmin =
@@ -122,10 +118,10 @@ export function MySecurity() {
       }
     }
     if (activeRef.current) {
-      await sessions.refetch({ cancelRefetch: true });
+      await refetchAfterWrite(queryClient, ["security", "sessions"]);
     }
     if (options.passkeys && activeRef.current) {
-      await passkeys.refetch({ cancelRefetch: true });
+      await refetchAfterWrite(queryClient, ["security", "passkeys"]);
     }
     return accountError;
   }
@@ -358,7 +354,9 @@ export function MySecurity() {
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) await passkeys.refetch({ cancelRefetch: true });
+      if (activeRef.current) {
+        await refetchAfterWrite(queryClient, ["security", "passkeys"]);
+      }
       inFlight.current = false;
       if (activeRef.current) setSavingPasskey(false);
     }
@@ -381,7 +379,9 @@ export function MySecurity() {
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) await passkeys.refetch({ cancelRefetch: true });
+      if (activeRef.current) {
+        await refetchAfterWrite(queryClient, ["security", "passkeys"]);
+      }
       inFlight.current = false;
       if (activeRef.current) setSavingRename(false);
     }
@@ -397,7 +397,9 @@ export function MySecurity() {
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) await sessions.refetch({ cancelRefetch: true });
+      if (activeRef.current) {
+        await refetchAfterWrite(queryClient, ["security", "sessions"]);
+      }
       inFlight.current = false;
       if (activeRef.current) setEndingSession(null);
     }

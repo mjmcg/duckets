@@ -163,6 +163,53 @@ test("a non-Admin never loads the lone-Admin account list", async () => {
   expect(screen.queryByText("You're the only Duckets Admin.")).toBeNull();
 });
 
+test("a refused directory read on My security reloads", async () => {
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  const calls = installFetch((request) => {
+    if (request.path === "/api/admin/users") {
+      return Response.json(
+        { error: { code: "not_allowed", message: "ignored" } },
+        { status: 403 },
+      );
+    }
+    return undefined;
+  });
+  renderSecurity();
+
+  await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+  expect(calls.filter(({ path }) => path === "/api/admin/users")).toHaveLength(1);
+});
+
+test("after demotion the lone-Admin line and shared cache are gone", async () => {
+  let isAdmin = true;
+  installFetch((request) => {
+    if (request.path === "/api/auth/me") {
+      return Response.json({ ...user, is_admin: isAdmin });
+    }
+    return undefined;
+  });
+  const queryClient = renderSecurity();
+  expect(
+    await screen.findByText(
+      "You're the only Duckets Admin. If you lose your way in, no one can reset it.",
+    ),
+  ).not.toBeNull();
+
+  isAdmin = false;
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: ["auth", "snapshot"] });
+  });
+
+  await waitFor(() =>
+    expect(
+      screen.queryByText(
+        "You're the only Duckets Admin. If you lose your way in, no one can reset it.",
+      ),
+    ).toBeNull(),
+  );
+  expect(queryClient.getQueryData(["admin", "users"])).toBeUndefined();
+});
+
 test("signs out another session and refreshes the list once", async () => {
   const browserUser = userEvent.setup();
   const calls = installFetch();
@@ -180,6 +227,61 @@ test("signs out another session and refreshes the list once", async () => {
     ),
   ).toHaveLength(1);
   expect(calls.filter(({ path }) => path === "/api/auth/sessions")).toHaveLength(2);
+});
+
+test("an ended device leaves the list when the list had not loaded yet", async () => {
+  const browserUser = userEvent.setup();
+  let resolveDelete!: (response: Response) => void;
+  const deleteWrite = new Promise<Response>((resolve) => {
+    resolveDelete = resolve;
+  });
+  let resolveBackground!: (response: Response) => void;
+  const backgroundRead = new Promise<Response>((resolve) => {
+    resolveBackground = resolve;
+  });
+  let sessionReads = 0;
+  const phone = {
+    id: "session-phone",
+    kind: "browser",
+    device: "Phone",
+    started_at: "2026-12-20T12:00:00+00:00",
+    last_used_at: "2026-12-21T10:00:00+00:00",
+    confirmed_at: null,
+    current: false,
+  };
+  installFetch((request) => {
+    if (request.path === "/api/auth/sessions") {
+      sessionReads += 1;
+      if (sessionReads === 2) return backgroundRead;
+      return Response.json({ sessions: sessionReads === 1 ? [phone] : [] });
+    }
+    if (
+      request.path === "/api/auth/sessions/session-phone" &&
+      request.method === "DELETE"
+    ) {
+      return deleteWrite;
+    }
+    return undefined;
+  });
+  const queryClient = renderSecurity();
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Sign out Phone" }),
+  );
+
+  const resetRead = queryClient.resetQueries({
+    queryKey: ["security", "sessions"],
+    exact: true,
+  });
+  await waitFor(() => expect(sessionReads).toBe(2));
+  resolveDelete(new Response(null, { status: 204 }));
+
+  try {
+    await waitFor(() => expect(sessionReads).toBe(3));
+    expect(screen.queryByText("Phone")).toBeNull();
+  } finally {
+    resolveBackground(Response.json({ sessions: [phone] }));
+    await resetRead;
+  }
 });
 
 test("changes the password only after the existing confirmation step", async () => {
@@ -902,7 +1004,7 @@ test("a failed Admin-list recheck hides stale lone-Admin guidance", async () => 
 
   failed = true;
   await act(async () => {
-    await queryClient.refetchQueries({ queryKey: ["security", "admins"] });
+    await queryClient.refetchQueries({ queryKey: ["admin", "users"] });
   });
 
   await waitFor(() =>

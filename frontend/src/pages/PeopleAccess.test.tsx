@@ -629,6 +629,54 @@ test("a role refusal stays on the page with fixed text and one write", async () 
   ).toHaveLength(1);
 });
 
+test("a remove confirmed for a person who became an Admin sends nothing", async () => {
+  const browserUser = userEvent.setup();
+  let people = basePeople;
+  const calls = installFetch({
+    handle: (request) => {
+      if (request.path === "/api/households/known/access/users") {
+        return Response.json({ users: people });
+      }
+      if (
+        request.path === "/api/households/known/access/users/member-1" &&
+        request.method === "DELETE"
+      ) {
+        return new Response(null, { status: 204 });
+      }
+      return undefined;
+    },
+  });
+  mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Remove Member One" }),
+  );
+  const confirmation = await screen.findByRole("dialog", {
+    name: "Confirm it's you",
+  });
+  people = basePeople.map((person) =>
+    person.id === "member-1" ? { ...person, role: "admin" } : person,
+  );
+  await browserUser.type(
+    within(confirmation).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(
+    within(confirmation).getByRole("button", { name: "Confirm" }),
+  );
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "This person's access changed. Nothing was sent.",
+  );
+  expect(
+    calls.filter(
+      ({ path, method }) =>
+        path === "/api/households/known/access/users/member-1" &&
+        method === "DELETE",
+    ),
+  ).toHaveLength(0);
+});
+
 test("removes a person only after confirmation and refreshes the list", async () => {
   const browserUser = userEvent.setup();
   const calls = installFetch({
@@ -675,6 +723,67 @@ test("removes a person only after confirmation and refreshes the list", async ()
       ({ path }) => path === "/api/households/known/access/users",
     ),
   ).toHaveLength(3);
+});
+
+test("a removed person leaves the list when the list had not loaded yet", async () => {
+  const browserUser = userEvent.setup();
+  let roster = basePeople;
+  let rosterReads = 0;
+  let resolveDelete!: (response: Response) => void;
+  const deleteWrite = new Promise<Response>((resolve) => {
+    resolveDelete = resolve;
+  });
+  let resolveBackground!: (response: Response) => void;
+  const backgroundRead = new Promise<Response>((resolve) => {
+    resolveBackground = resolve;
+  });
+  const calls = installFetch({
+    handle: (request) => {
+      if (request.path === "/api/households/known/access/users") {
+        rosterReads += 1;
+        return rosterReads === 3
+          ? backgroundRead
+          : Response.json({ users: roster });
+      }
+      if (
+        request.path === "/api/households/known/access/users/member-1" &&
+        request.method === "DELETE"
+      ) {
+        return deleteWrite;
+      }
+      return undefined;
+    },
+  });
+  const { queryClient } = mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Remove Member One" }),
+  );
+  await confirmCurrent(browserUser);
+  await waitFor(() =>
+    expect(
+      calls.filter(
+        ({ path, method }) =>
+          path === "/api/households/known/access/users/member-1" &&
+          method === "DELETE",
+      ),
+    ).toHaveLength(1),
+  );
+  const resetRead = queryClient.resetQueries({
+    queryKey: ["household", "known", "access", "users"],
+    exact: true,
+  });
+  await waitFor(() => expect(rosterReads).toBe(3));
+  roster = basePeople.filter(({ id }) => id !== "member-1");
+  resolveDelete(new Response(null, { status: 204 }));
+
+  try {
+    await waitFor(() => expect(rosterReads).toBe(4));
+    expect(screen.queryByText("Member One")).toBeNull();
+  } finally {
+    resolveBackground(Response.json({ users: basePeople }));
+    await resetRead;
+  }
 });
 
 test("session removal stops after a busy failure and refreshes before another try", async () => {

@@ -527,6 +527,40 @@ test("the delete dialog contains focus, closes on Escape and restores it", async
   expect(document.activeElement).toBe(trigger);
 });
 
+test("with the confirmation over the delete dialog, Tab cycles password, Confirm, Cancel", async () => {
+  const browserUser = userEvent.setup();
+  installFetch();
+  mountAdmin();
+
+  await browserUser.click(
+    await screen.findByRole("button", {
+      name: "Delete account for Target Person",
+    }),
+  );
+  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  await browserUser.type(
+    within(deletion).getByLabelText("Type the account email"),
+    "target@example.test",
+  );
+  await browserUser.click(
+    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+  );
+  const confirmation = await screen.findByRole("dialog", {
+    name: "Confirm it's you",
+  });
+  const password = within(confirmation).getByLabelText("Current password");
+  const confirm = within(confirmation).getByRole("button", { name: "Confirm" });
+  const cancel = within(confirmation).getByRole("button", { name: "Cancel" });
+  expect(document.activeElement).toBe(password);
+
+  await browserUser.tab();
+  expect(document.activeElement).toBe(confirm);
+  await browserUser.tab();
+  expect(document.activeElement).toBe(cancel);
+  await browserUser.tab();
+  expect(document.activeElement).toBe(password);
+});
+
 test("the refresh after a delete is a new read", async () => {
   const browserUser = userEvent.setup();
   let resolveBackground!: (response: Response) => void;

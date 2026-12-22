@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   useEffect,
   useLayoutEffect,
@@ -10,15 +10,15 @@ import {
 import { useAuth } from "../auth/AuthGate";
 import { confirmAction } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
-import { api, ApiError, pageNavigation } from "../api/client";
+import { api, ApiError } from "../api/client";
+import {
+  adminDirectoryQueryKey,
+  refetchAfterWrite,
+  useAdminDirectory,
+  type AdminDirectoryUser,
+} from "../households/HouseholdContext";
 
-type AdminUser = {
-  id: string;
-  email: string;
-  display_name: string;
-  is_admin: boolean;
-  households: string[];
-};
+type AdminUser = AdminDirectoryUser;
 
 type OneTimeLink = {
   link: string;
@@ -38,14 +38,6 @@ const definiteDeleteRefusalCodes = new Set([
   "cannot_delete_self",
   "household_busy",
 ]);
-
-function accessDenied(error: unknown): boolean {
-  return (
-    error instanceof ApiError &&
-    error.status === 403 &&
-    error.code === "not_allowed"
-  );
-}
 
 function deletedMessage(error: unknown, listCurrent: boolean): string {
   if (error instanceof ApiError && definiteDeleteRefusalCodes.has(error.code)) {
@@ -76,6 +68,7 @@ function adminChangeMessage(
 
 export function AdminUsers() {
   const { user, refresh } = useAuth();
+  const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
   const [changingAdmin, setChangingAdmin] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AdminUser | null>(null);
@@ -93,13 +86,7 @@ export function AdminUsers() {
   const activeRef = useRef(true);
   const inviteButtonRef = useRef<HTMLButtonElement | null>(null);
   const oneTimeReturnFocusRef = useRef<HTMLElement | null>(null);
-  const users = useQuery({
-    queryKey: ["admin", "users"],
-    queryFn: () => api.get<{ users: AdminUser[] }>("/api/admin/users"),
-    enabled: user?.is_admin === true,
-    retry: (failureCount, error) =>
-      !accessDenied(error) && failureCount < 1,
-  });
+  const users = useAdminDirectory();
 
   useEffect(() => {
     activeRef.current = true;
@@ -107,10 +94,6 @@ export function AdminUsers() {
       activeRef.current = false;
     };
   }, []);
-
-  useEffect(() => {
-    if (accessDenied(users.error)) pageNavigation.load("/me/security");
-  }, [users.error]);
 
   if (!user) return null;
 
@@ -146,7 +129,7 @@ export function AdminUsers() {
         activeRef.current &&
         !(changed && target.id === currentUserId)
       ) {
-        await users.refetch({ cancelRefetch: true });
+        await refetchAfterWrite(queryClient, adminDirectoryQueryKey);
       }
       inFlight.current = false;
       if (activeRef.current) setChangingAdmin(null);
@@ -179,7 +162,7 @@ export function AdminUsers() {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (!created && activeRef.current) {
-        await users.refetch({ cancelRefetch: true });
+        await refetchAfterWrite(queryClient, adminDirectoryQueryKey);
       }
       inFlight.current = false;
       if (activeRef.current) setInviting(false);
@@ -209,7 +192,7 @@ export function AdminUsers() {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (!created && activeRef.current) {
-        await users.refetch({ cancelRefetch: true });
+        await refetchAfterWrite(queryClient, adminDirectoryQueryKey);
       }
       inFlight.current = false;
       if (activeRef.current) setResetting(null);
@@ -265,8 +248,10 @@ export function AdminUsers() {
       if (sent && activeRef.current) {
         setDeleteTarget(null);
         setDeleteEmail("");
-        const refreshed = await users.refetch({ cancelRefetch: true });
-        listCurrent = refreshed.isSuccess;
+        listCurrent = await refetchAfterWrite(
+          queryClient,
+          adminDirectoryQueryKey,
+        );
       } else if (accessChanged && activeRef.current) {
         setDeleteTarget(null);
         setDeleteEmail("");
@@ -666,6 +651,7 @@ function useDialogFocus({
     if (
       pending &&
       dialog &&
+      isTopmostDialog(dialog) &&
       !dialog.contains(document.activeElement)
     ) {
       dialog.focus();
@@ -684,6 +670,7 @@ function useDialogFocus({
     initial?.focus();
 
     const containFocus = (event: globalThis.KeyboardEvent) => {
+      if (!isTopmostDialog(dialog)) return;
       if (event.key === "Escape" && !pendingRef.current) {
         event.preventDefault();
         onCloseRef.current();
@@ -725,4 +712,11 @@ function focusableControls(dialog: HTMLElement): HTMLElement[] {
       "button:not(:disabled), input:not(:disabled), select:not(:disabled), a[href]",
     ),
   );
+}
+
+function isTopmostDialog(dialog: HTMLElement): boolean {
+  const dialogs = document.querySelectorAll<HTMLElement>(
+    '[role="dialog"][aria-modal="true"]',
+  );
+  return dialogs.item(dialogs.length - 1) === dialog;
 }

@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useEffect,
   useLayoutEffect,
@@ -10,7 +10,11 @@ import { useAuth } from "../auth/AuthGate";
 import { confirmAction } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
 import { api, ApiError, pageNavigation } from "../api/client";
-import { householdPath, useHouseholdId } from "../households/HouseholdContext";
+import {
+  householdPath,
+  refetchAfterWrite,
+  useHouseholdId,
+} from "../households/HouseholdContext";
 
 type Person = {
   id: string;
@@ -77,6 +81,7 @@ function accessDenied(error: unknown): boolean {
 export function PeopleAccess() {
   const householdId = useHouseholdId();
   const { user } = useAuth();
+  const queryClient = useQueryClient();
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<HouseholdRole>("member");
@@ -96,8 +101,14 @@ export function PeopleAccess() {
   const activeRef = useRef(true);
   const inviteButtonRef = useRef<HTMLButtonElement | null>(null);
   const basePath = `/api/households/${encodeURIComponent(householdId)}/access`;
+  const peopleQueryKey = [
+    "household",
+    householdId,
+    "access",
+    "users",
+  ] as const;
   const people = useQuery({
-    queryKey: ["household", householdId, "access", "users"],
+    queryKey: peopleQueryKey,
     queryFn: () => api.get<{ users: Person[] }>(`${basePath}/users`),
     retry: (failureCount, error) =>
       !accessDenied(error) && failureCount < 1,
@@ -200,7 +211,9 @@ export function PeopleAccess() {
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) await people.refetch({ cancelRefetch: true });
+      if (activeRef.current) {
+        await refetchAfterWrite(queryClient, peopleQueryKey);
+      }
       inFlight.current = false;
       if (activeRef.current) setInvitePending(false);
     }
@@ -292,7 +305,7 @@ export function PeopleAccess() {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (sent && activeRef.current) {
-        await people.refetch({ cancelRefetch: true });
+        await refetchAfterWrite(queryClient, peopleQueryKey);
       }
       inFlight.current = false;
       if (activeRef.current) setRolePending(false);
@@ -332,7 +345,7 @@ export function PeopleAccess() {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (sent && activeRef.current) {
-        await people.refetch({ cancelRefetch: true });
+        await refetchAfterWrite(queryClient, peopleQueryKey);
       }
       inFlight.current = false;
       if (activeRef.current) setRemovingPerson(null);
@@ -373,7 +386,9 @@ export function PeopleAccess() {
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) await people.refetch({ cancelRefetch: true });
+      if (activeRef.current) {
+        await refetchAfterWrite(queryClient, peopleQueryKey);
+      }
       inFlight.current = false;
       if (activeRef.current) setSigningOutPerson(null);
     }
