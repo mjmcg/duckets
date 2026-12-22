@@ -23,6 +23,7 @@ const messages: Record<string, string> = {
   last_sign_in: "Keep a password or a usable passkey so you can sign in.",
   last_admin: "Keep at least one Duckets Admin.",
   cannot_delete_self: "You can't delete the account you're signed in with.",
+  cannot_demote_self: "Only another Duckets Admin can stop you being one.",
   unknown_user: "That person no longer exists.",
   password_needed: "Add a password before turning on authenticator codes.",
   code_failed: "That authenticator code isn't correct.",

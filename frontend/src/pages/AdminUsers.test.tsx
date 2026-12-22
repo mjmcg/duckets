@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
-import { authChangeStorageKey, pageNavigation } from "../api/client";
+import { pageNavigation } from "../api/client";
 
 type Call = {
   path: string;
@@ -131,6 +131,15 @@ test("lists emails and households but never offers account deletion for self", a
       name: "Delete account for Alex",
     }),
   ).toBeNull();
+});
+
+test("your own row has no way to stop being a Duckets Admin", async () => {
+  installFetch();
+  mountAdmin();
+
+  await screen.findByRole("button", { name: "Stop Admin Two being a Duckets Admin" });
+  const self = screen.getByText("alex@example.test", { selector: "li *" }).closest("li");
+  expect(within(self!).queryAllByRole("button")).toEqual([]);
 });
 
 test.each([
@@ -299,10 +308,6 @@ test.each([
     "Stop Admin Two being a Duckets Admin",
     "Unlock every household before removing a Duckets Admin.",
   ],
-  [
-    "Stop being a Duckets Admin",
-    "Unlock every household before you stop being a Duckets Admin.",
-  ],
 ])(
   "%s is refused while households are locked",
   async (actionName, expected) => {
@@ -332,128 +337,6 @@ test.each([
         path.startsWith("/api/admin/users/") && method === "PATCH",
     );
     expect(write?.body).toEqual({ admin: false });
-  },
-);
-
-test("the signed-in Admin can step down after the last-Admin check", async () => {
-  const browserUser = userEvent.setup();
-  const calls = installFetch((request) => {
-    if (
-      request.path === "/api/admin/users/user-1" &&
-      request.method === "PATCH"
-    ) {
-      return Response.json(
-        { error: { code: "last_admin", message: "ignored" } },
-        { status: 409 },
-      );
-    }
-    return undefined;
-  });
-  mountAdmin();
-
-  await browserUser.click(
-    await screen.findByRole("button", { name: "Stop being a Duckets Admin" }),
-  );
-  await confirmCurrent(browserUser);
-
-  expect((await screen.findByRole("alert")).textContent).toBe(
-    "Keep at least one Duckets Admin.",
-  );
-  expect(
-    calls.filter(
-      ({ path, method }) =>
-        path === "/api/admin/users/user-1" && method === "PATCH",
-    ),
-  ).toHaveLength(1);
-});
-
-test("a successful step-down clears Admin UI after a same-account refresh", async () => {
-  const browserUser = userEvent.setup();
-  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
-  let isAdmin = true;
-  const calls = installFetch((request) => {
-    if (request.path === "/api/auth/me") {
-      return Response.json({
-        id: "user-1",
-        email: "alex@example.test",
-        display_name: "Alex",
-        is_admin: isAdmin,
-        has_password: true,
-        totp_on: false,
-      });
-    }
-    if (
-      request.path === "/api/admin/users/user-1" &&
-      request.method === "PATCH"
-    ) {
-      isAdmin = false;
-      return new Response(null, { status: 204 });
-    }
-    return undefined;
-  });
-  mountAdmin();
-
-  await browserUser.click(
-    await screen.findByRole("button", { name: "Stop being a Duckets Admin" }),
-  );
-  await confirmCurrent(browserUser);
-
-  await waitFor(() => expect(assign).toHaveBeenCalledWith("/me/security"));
-  expect(screen.queryByText("target@example.test")).toBeNull();
-  expect(calls.filter(({ path }) => path === "/api/auth/me")).toHaveLength(2);
-});
-
-test.each(["online", "offline", "after leaving for another page"] as const)(
-  "stepping down loads My security even when the refresh fails (%s)",
-  async (when) => {
-    const browserUser = userEvent.setup();
-    const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
-    const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
-    const failures: Array<(error: unknown) => void> = [];
-    let steppedDown = false;
-    installFetch((request) => {
-      if (request.path === "/api/admin/users/user-1" && request.method === "PATCH") {
-        steppedDown = true;
-        if (when === "offline") onlineManager.setOnline(false);
-        return new Response(null, { status: 204 });
-      }
-      if (request.path === "/api/auth/state" && steppedDown) {
-        return new Promise<Response>((_resolve, reject) => failures.push(reject));
-      }
-      return undefined;
-    });
-    window.history.replaceState({}, "", "/households/new");
-    window.history.pushState({}, "", "/admin/users");
-    mountAdmin();
-
-    await browserUser.click(
-      await screen.findByRole("button", { name: "Stop being a Duckets Admin" }),
-    );
-    await confirmCurrent(browserUser);
-    await waitFor(() => expect(failures).toHaveLength(1));
-    if (when === "after leaving for another page") {
-      await act(async () => {
-        const popped = new Promise((resolve) =>
-          window.addEventListener("popstate", resolve, { once: true }),
-        );
-        window.history.back();
-        await popped;
-      });
-      await screen.findByLabelText("Name");
-    }
-    expect(localStorage.getItem(authChangeStorageKey)).toBeNull();
-    failures[0]!(new TypeError("Failed to fetch"));
-
-    if (when === "after leaving for another page") {
-      await waitFor(() => expect(reload).toHaveBeenCalledOnce());
-      expect(assign).not.toHaveBeenCalled();
-    } else {
-      await waitFor(() => expect(assign).toHaveBeenCalledExactlyOnceWith("/me/security"));
-      expect(reload).not.toHaveBeenCalled();
-    }
-    expect(localStorage.getItem(authChangeStorageKey)).not.toBeNull();
-    expect(screen.queryByText("target@example.test")).toBeNull();
-    expect(screen.queryByRole("alert")).toBeNull();
   },
 );
 

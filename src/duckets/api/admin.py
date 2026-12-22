@@ -104,6 +104,12 @@ def revoke_invite(request: Request, invite_id: str) -> Response:
     dependencies=[needs(Need.ADMIN), requires_confirm()],
 )
 def change_admin(request: Request, user_id: str, body: _AdminUpdate) -> JSONResponse:
+    if not body.admin and user_id == request.state.principal.user_id:
+        return error_response(
+            409,
+            "cannot_demote_self",
+            "Only another Duckets Admin can stop you being one.",
+        )
     try:
         set_admin(
             request.app.state.households,
