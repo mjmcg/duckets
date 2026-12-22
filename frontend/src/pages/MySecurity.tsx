@@ -113,25 +113,32 @@ export function MySecurity() {
     listedAdmins.length === 1 && listedAdmins[0].id === user.id;
   const hasPassword = user.has_password;
 
+  // Says whether the page now shows what the server has.
   async function reconcileCredentialState(options: {
     account?: boolean;
     passkeys?: boolean;
-  } = {}): Promise<unknown | null> {
-    let accountError: unknown = null;
+  } = {}): Promise<boolean> {
+    let current = true;
     if (options.account !== false) {
       try {
         await refresh();
-      } catch (caught) {
-        accountError = caught;
+      } catch {
+        current = false;
       }
     }
     if (activeRef.current) {
-      await refetchAfterWrite(queryClient, ["security", "sessions"]);
+      current = (await refetchAfterWrite(queryClient, ["security", "sessions"])) && current;
     }
     if (options.passkeys && activeRef.current) {
-      await refetchAfterWrite(queryClient, ["security", "passkeys"]);
+      current = (await refetchAfterWrite(queryClient, ["security", "passkeys"])) && current;
     }
-    return accountError;
+    return current;
+  }
+
+  async function refreshList(list: "passkeys" | "sessions", saved: boolean) {
+    if (!activeRef.current) return;
+    const current = await refetchAfterWrite(queryClient, ["security", list]);
+    if (saved && !current && activeRef.current) setActionError(changeMessage(null));
   }
 
   async function changePassword(event: FormEvent) {
@@ -155,18 +162,18 @@ export function MySecurity() {
     } catch (caught) {
       failure = caught;
     } finally {
-      let reconcileError: unknown = null;
+      let current = true;
       if (sent && activeRef.current) {
         if (completed || outcomeMayHaveCommitted(failure)) {
           setCurrentPassword("");
           setNewPassword("");
         }
-        reconcileError = await reconcileCredentialState();
+        current = await reconcileCredentialState();
       }
       inFlight.current = false;
       if (activeRef.current) {
         setSavingPassword(false);
-        if ((sent && failure !== null) || reconcileError !== null) {
+        if ((sent && failure !== null) || !current) {
           setActionError(changeMessage(failure));
         }
       }
@@ -209,18 +216,18 @@ export function MySecurity() {
     } catch (caught) {
       failure = caught;
     } finally {
-      let reconcileError: unknown = null;
+      let current = true;
       if (sent && activeRef.current) {
         if (completed || outcomeMayHaveCommitted(failure)) {
           setEnrollment(null);
           setTotpCode("");
         }
-        reconcileError = await reconcileCredentialState();
+        current = await reconcileCredentialState();
       }
       inFlight.current = false;
       if (activeRef.current) {
         setVerifyingTotp(false);
-        if ((sent && failure !== null) || reconcileError !== null) {
+        if ((sent && failure !== null) || !current) {
           setActionError(changeMessage(failure));
         }
       }
@@ -244,18 +251,18 @@ export function MySecurity() {
     } catch (caught) {
       failure = caught;
     } finally {
-      let reconcileError: unknown = null;
+      let current = true;
       if (sent && activeRef.current) {
         if (completed || outcomeMayHaveCommitted(failure)) {
           setEnrollment(null);
           setTotpCode("");
         }
-        reconcileError = await reconcileCredentialState();
+        current = await reconcileCredentialState();
       }
       inFlight.current = false;
       if (activeRef.current) {
         setTurningOffTotp(false);
-        if ((sent && failure !== null) || reconcileError !== null) {
+        if ((sent && failure !== null) || !current) {
           setActionError(changeMessage(failure));
         }
       }
@@ -279,7 +286,7 @@ export function MySecurity() {
     } catch (caught) {
       failure = caught;
     } finally {
-      let reconcileError: unknown = null;
+      let current = true;
       if (sent && activeRef.current) {
         if (completed || outcomeMayHaveCommitted(failure)) {
           setEnrollment(null);
@@ -287,12 +294,12 @@ export function MySecurity() {
           setCurrentPassword("");
           setNewPassword("");
         }
-        reconcileError = await reconcileCredentialState({ passkeys: true });
+        current = await reconcileCredentialState({ passkeys: true });
       }
       inFlight.current = false;
       if (activeRef.current) {
         setRemovingPassword(false);
-        if ((sent && failure !== null) || reconcileError !== null) {
+        if ((sent && failure !== null) || !current) {
           setActionError(changeMessage(failure));
         }
       }
@@ -317,9 +324,9 @@ export function MySecurity() {
     } catch (caught) {
       failure = caught;
     } finally {
-      let reconcileError: unknown = null;
+      let current = true;
       if (sent && activeRef.current) {
-        reconcileError = await reconcileCredentialState({
+        current = await reconcileCredentialState({
           account: false,
           passkeys: true,
         });
@@ -327,7 +334,7 @@ export function MySecurity() {
       inFlight.current = false;
       if (activeRef.current) {
         setRemovingPasskey(null);
-        if ((sent && failure !== null) || reconcileError !== null) {
+        if ((sent && failure !== null) || !current) {
           setActionError(changeMessage(failure));
         }
       }
@@ -340,6 +347,7 @@ export function MySecurity() {
     inFlight.current = true;
     setSavingPasskey(true);
     setActionError(null);
+    let saved = false;
     try {
       await confirmAction(async () => {
         const options = await api.send<PasskeyOptions>(
@@ -354,6 +362,7 @@ export function MySecurity() {
           name: passkeyName,
           passkey,
         });
+        saved = true;
       });
       if (activeRef.current) {
         setAddingPasskey(false);
@@ -362,9 +371,7 @@ export function MySecurity() {
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) {
-        await refetchAfterWrite(queryClient, ["security", "passkeys"]);
-      }
+      await refreshList("passkeys", saved);
       inFlight.current = false;
       if (activeRef.current) setSavingPasskey(false);
     }
@@ -377,19 +384,19 @@ export function MySecurity() {
     inFlight.current = true;
     setSavingRename(true);
     setActionError(null);
+    let saved = false;
     try {
       await api.send(
         "PATCH",
         `/api/auth/passkeys/${encodeURIComponent(passkey.id)}`,
         { name: renameName },
       );
+      saved = true;
       if (activeRef.current) setRenamingPasskey(null);
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) {
-        await refetchAfterWrite(queryClient, ["security", "passkeys"]);
-      }
+      await refreshList("passkeys", saved);
       inFlight.current = false;
       if (activeRef.current) setSavingRename(false);
     }
@@ -400,14 +407,14 @@ export function MySecurity() {
     inFlight.current = true;
     setEndingSession(session.id);
     setActionError(null);
+    let saved = false;
     try {
       await api.send("DELETE", `/api/auth/sessions/${encodeURIComponent(session.id)}`);
+      saved = true;
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (activeRef.current) {
-        await refetchAfterWrite(queryClient, ["security", "sessions"]);
-      }
+      await refreshList("sessions", saved);
       inFlight.current = false;
       if (activeRef.current) setEndingSession(null);
     }

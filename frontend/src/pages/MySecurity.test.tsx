@@ -1,4 +1,4 @@
-import { QueryClient } from "@tanstack/react-query";
+import { onlineManager, QueryClient } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -121,6 +121,7 @@ function renderSecurity() {
 beforeEach(() => localStorage.clear());
 
 afterEach(() => {
+  onlineManager.setOnline(true);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -462,6 +463,162 @@ test.each([
   await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
 
   expect((await screen.findByRole("alert")).textContent).toBe(savedNotRefreshed);
+});
+
+type BrowserUser = ReturnType<typeof userEvent.setup>;
+
+async function confirmCurrent(browserUser: BrowserUser) {
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+}
+
+function stubPasskeyCreation() {
+  vi.stubGlobal("PublicKeyCredential", class {});
+  vi.stubGlobal("navigator", {
+    credentials: {
+      create: vi.fn(async () => ({
+        id: "created-passkey",
+        rawId: Uint8Array.from([1]).buffer,
+        type: "public-key",
+        response: {
+          clientDataJSON: Uint8Array.from([2]).buffer,
+          attestationObject: Uint8Array.from([3]).buffer,
+        },
+        getClientExtensionResults: () => ({}),
+      })),
+    },
+  });
+}
+
+// Each change on the page, the write it sends and a list it reads again.
+const securityChanges = [
+  {
+    change: "changing the password",
+    write: "POST /api/auth/password",
+    list: "/api/auth/sessions",
+    act: async (browserUser: BrowserUser) => {
+      await browserUser.type(
+        await screen.findByLabelText("New password"),
+        "a-made-up-new-password",
+      );
+      await browserUser.type(
+        screen.getByLabelText("Current password for this change"),
+        "a-made-up-current-password",
+      );
+      await browserUser.click(screen.getByRole("button", { name: "Change password" }));
+      await confirmCurrent(browserUser);
+    },
+  },
+  {
+    change: "adding a passkey",
+    write: "POST /api/auth/passkeys",
+    list: "/api/auth/passkeys",
+    act: async (browserUser: BrowserUser) => {
+      await browserUser.click(await screen.findByRole("button", { name: "Add passkey" }));
+      await browserUser.type(screen.getByLabelText("Passkey name"), "Laptop key");
+      await browserUser.click(screen.getByRole("button", { name: "Save passkey" }));
+      await confirmCurrent(browserUser);
+    },
+  },
+  {
+    change: "renaming a passkey",
+    write: "PATCH /api/auth/passkeys/key-1",
+    list: "/api/auth/passkeys",
+    act: async (browserUser: BrowserUser) => {
+      await browserUser.click(await screen.findByRole("button", { name: "Rename Desk key" }));
+      await browserUser.type(screen.getByLabelText("New name for Desk key"), " two");
+      await browserUser.click(screen.getByRole("button", { name: "Save name" }));
+    },
+  },
+  {
+    change: "removing a passkey (its own list)",
+    write: "DELETE /api/auth/passkeys/key-1",
+    list: "/api/auth/passkeys",
+    act: async (browserUser: BrowserUser) => {
+      await browserUser.click(await screen.findByRole("button", { name: "Remove Desk key" }));
+      await confirmCurrent(browserUser);
+    },
+  },
+  {
+    change: "removing a passkey (the sessions)",
+    write: "DELETE /api/auth/passkeys/key-1",
+    list: "/api/auth/sessions",
+    act: async (browserUser: BrowserUser) => {
+      await browserUser.click(await screen.findByRole("button", { name: "Remove Desk key" }));
+      await confirmCurrent(browserUser);
+    },
+  },
+  {
+    change: "ending a session",
+    write: "DELETE /api/auth/sessions/session-phone",
+    list: "/api/auth/sessions",
+    act: async (browserUser: BrowserUser) => {
+      await browserUser.click(
+        await screen.findByRole("button", { name: /^Sign out Phone, started / }),
+      );
+    },
+  },
+];
+
+test.each(
+  securityChanges.flatMap((change) =>
+    // The last one's list answers 503 too: the change's own message still wins.
+    (["the list answers 503", "offline", "the change fails"] as const).map((when) => ({
+      ...change,
+      when,
+    })),
+  ),
+)("$change says it was saved only when it was ($when)", async ({ write, list, act: change, when }) => {
+  const browserUser = userEvent.setup();
+  stubPasskeyCreation();
+  let sent = false;
+  installFetch((request) => {
+    if (request.path === "/api/auth/passkeys/options") {
+      return Response.json({
+        challenge_id: "add-challenge",
+        challenge: "AQID",
+        rp: { id: "duckets.test", name: "Duckets" },
+        user: { id: "BAUG", name: user.email, displayName: user.display_name },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+      });
+    }
+    if (`${request.method} ${request.path}` === write) {
+      sent = true;
+      if (when === "the change fails") {
+        return Response.json(
+          { error: { code: "household_busy", message: "ignored" } },
+          { status: 503 },
+        );
+      }
+      if (when === "offline") onlineManager.setOnline(false);
+      return new Response(null, { status: 204 });
+    }
+    if (sent && when !== "offline" && request.path === list) {
+      return Response.json(
+        { error: { code: "household_unavailable", message: "ignored" } },
+        { status: 503 },
+      );
+    }
+    return undefined;
+  });
+  renderSecurity();
+  await screen.findByText("Desk key");
+  await screen.findByText("Phone");
+
+  await change(browserUser);
+
+  if (when === "the change fails") {
+    await screen.findByText("This household can't be opened. Try again later.");
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+    expect(screen.getByText("Duckets is busy. Try again later.")).not.toBeNull();
+    expect(screen.queryByText(savedNotRefreshed)).toBeNull();
+  } else {
+    expect(await screen.findByText(savedNotRefreshed)).not.toBeNull();
+  }
 });
 
 test("credential reconciliation starts a session read after the write", async () => {
