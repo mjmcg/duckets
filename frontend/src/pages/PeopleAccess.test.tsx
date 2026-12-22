@@ -835,32 +835,27 @@ test("a removed person leaves the list when the list had not loaded yet", async 
   }
 });
 
-test("session removal stops after a busy failure and refreshes before another try", async () => {
+const signOutEverywhereRequest: Call = {
+  path: "/api/households/known/access/users/member-1/sessions",
+  method: "DELETE",
+  body: undefined,
+};
+
+function sessionCalls(calls: Call[]) {
+  return calls.filter(({ path }) => path.includes("/sessions"));
+}
+
+function peopleReads(calls: Call[]) {
+  return calls.filter(({ path }) => path === "/api/households/known/access/users");
+}
+
+test("signing out everywhere sends one request", async () => {
   const browserUser = userEvent.setup();
-  const deleted: string[] = [];
   const calls = installFetch({
-    handle: (request) => {
-      if (request.path === "/api/households/known/access/users/member-1/sessions") {
-        return Response.json({
-          sessions: [
-            { id: "member-session-1" },
-            { id: "member-session-2" },
-            { id: "member-session-3" },
-          ],
-        });
-      }
-      if (request.path.startsWith("/api/households/known/access/sessions/")) {
-        const id = request.path.split("/").at(-1)!;
-        deleted.push(id);
-        return id === "member-session-2"
-          ? Response.json(
-              { error: { code: "household_busy", message: "ignored" } },
-              { status: 503 },
-            )
-          : new Response(null, { status: 204 });
-      }
-      return undefined;
-    },
+    handle: (request) =>
+      request.path === signOutEverywhereRequest.path
+        ? new Response(null, { status: 204 })
+        : undefined,
   });
   mountPeople();
 
@@ -871,118 +866,72 @@ test("session removal stops after a busy failure and refreshes before another tr
     screen.getByRole("button", { name: "Sign out Member One everywhere" }),
   );
 
+  await waitFor(() => expect(peopleReads(calls)).toHaveLength(2));
+  expect(
+    await screen.findByRole("button", { name: "Sign out Member One everywhere" }),
+  ).not.toBeNull();
+  expect(sessionCalls(calls)).toEqual([signOutEverywhereRequest]);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("leaving the page after signing out everywhere sends nothing more", async () => {
+  const browserUser = userEvent.setup();
+  let resolveWrite!: (response: Response) => void;
+  const write = new Promise<Response>((resolve) => {
+    resolveWrite = resolve;
+  });
+  const calls = installFetch({
+    handle: (request) =>
+      request.path === signOutEverywhereRequest.path ? write : undefined,
+  });
+  const { view } = mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", {
+      name: "Sign out Member One everywhere",
+    }),
+  );
+  await waitFor(() =>
+    expect(sessionCalls(calls)).toEqual([signOutEverywhereRequest]),
+  );
+  const sent = calls.length;
+
+  view.unmount();
+  await act(async () => {
+    resolveWrite(new Response(null, { status: 204 }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  expect(calls).toHaveLength(sent);
+});
+
+test("a busy household is reported and signing out everywhere isn't retried", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch({
+    handle: (request) =>
+      request.path === signOutEverywhereRequest.path
+        ? Response.json(
+            { error: { code: "household_busy", message: "ignored" } },
+            { status: 503 },
+          )
+        : undefined,
+  });
+  mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", {
+      name: "Sign out Member One everywhere",
+    }),
+  );
+
   expect((await screen.findByRole("alert")).textContent).toBe(
     "Duckets is busy. Try again later.",
   );
-  expect(deleted).toEqual(["member-session-1", "member-session-2"]);
+  await waitFor(() => expect(peopleReads(calls)).toHaveLength(2));
   expect(
-    calls.filter(
-      ({ path }) => path === "/api/households/known/access/users",
-    ),
-  ).toHaveLength(2);
-});
-
-test("a session that ended concurrently is confirmed gone before the rest continue", async () => {
-  const browserUser = userEvent.setup();
-  const deleted: string[] = [];
-  let sessionReads = 0;
-  const calls = installFetch({
-    handle: (request) => {
-      if (
-        request.path ===
-        "/api/households/known/access/users/member-1/sessions"
-      ) {
-        sessionReads += 1;
-        return Response.json({
-          sessions: [
-            { id: "member-session-1" },
-            ...(sessionReads === 1 ? [{ id: "member-session-2" }] : []),
-            { id: "member-session-3" },
-          ],
-        });
-      }
-      if (request.path.startsWith("/api/households/known/access/sessions/")) {
-        const id = request.path.split("/").at(-1)!;
-        deleted.push(id);
-        return id === "member-session-2"
-          ? Response.json(
-              { error: { code: "unknown_session", message: "ignored" } },
-              { status: 404 },
-            )
-          : new Response(null, { status: 204 });
-      }
-      return undefined;
-    },
-  });
-  mountPeople();
-
-  await browserUser.click(
-    await screen.findByRole("button", {
-      name: "Sign out Member One everywhere",
-    }),
-  );
-
-  await waitFor(() =>
-    expect(deleted).toEqual([
-      "member-session-1",
-      "member-session-2",
-      "member-session-3",
-    ]),
-  );
-  expect(sessionReads).toBe(2);
-  expect(screen.queryByRole("alert")).toBeNull();
-  expect(
-    calls.filter(
-      ({ path }) => path === "/api/households/known/access/users",
-    ),
-  ).toHaveLength(2);
-});
-
-test("an unreadable session 404 is not treated as a successful sign-out", async () => {
-  const browserUser = userEvent.setup();
-  const deleted: string[] = [];
-  let sessionReads = 0;
-  installFetch({
-    handle: (request) => {
-      if (
-        request.path ===
-        "/api/households/known/access/users/member-1/sessions"
-      ) {
-        sessionReads += 1;
-        return Response.json({
-          sessions: [
-            { id: "member-session-1" },
-            { id: "member-session-2" },
-            { id: "member-session-3" },
-          ],
-        });
-      }
-      if (request.path.startsWith("/api/households/known/access/sessions/")) {
-        const id = request.path.split("/").at(-1)!;
-        deleted.push(id);
-        return id === "member-session-2"
-          ? Response.json(
-              { error: { code: "unknown_session", message: "ignored" } },
-              { status: 404 },
-            )
-          : new Response(null, { status: 204 });
-      }
-      return undefined;
-    },
-  });
-  mountPeople();
-
-  await browserUser.click(
-    await screen.findByRole("button", {
-      name: "Sign out Member One everywhere",
-    }),
-  );
-
-  expect((await screen.findByRole("alert")).textContent).toBe(
-    "Something went wrong. Try again.",
-  );
-  expect(sessionReads).toBe(2);
-  expect(deleted).toEqual(["member-session-1", "member-session-2"]);
+    await screen.findByRole("button", { name: "Sign out Member One everywhere" }),
+  ).not.toBeNull();
+  expect(sessionCalls(calls)).toEqual([signOutEverywhereRequest]);
 });
 
 test("a late invite response after unmount never mounts or refetches from the old page", async () => {

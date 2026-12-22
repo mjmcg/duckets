@@ -23,10 +23,6 @@ type Person = {
   viewer_until: string | null;
 };
 
-type PersonSession = {
-  id: string;
-};
-
 type Invite = {
   id: string;
   link: string;
@@ -360,31 +356,10 @@ export function PeopleAccess() {
     setSigningOutPerson(person.id);
     setActionError(null);
     try {
-      const sessionsPath =
-        `${basePath}/users/${encodeURIComponent(person.id)}/sessions`;
-      const result = await api.get<{ sessions: PersonSession[] }>(sessionsPath);
-      for (const session of result.sessions) {
-        if (!activeRef.current) return;
-        try {
-          await api.send(
-            "DELETE",
-            `${basePath}/sessions/${encodeURIComponent(session.id)}`,
-          );
-        } catch (caught) {
-          const remaining = await api.get<{ sessions: PersonSession[] }>(
-            sessionsPath,
-          );
-          if (
-            caught instanceof ApiError &&
-            caught.status === 404 &&
-            caught.code === "unknown_session" &&
-            !remaining.sessions.some(({ id }) => id === session.id)
-          ) {
-            continue;
-          }
-          throw caught;
-        }
-      }
+      await api.send(
+        "DELETE",
+        `${basePath}/users/${encodeURIComponent(person.id)}/sessions`,
+      );
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {

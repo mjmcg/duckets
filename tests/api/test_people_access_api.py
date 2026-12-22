@@ -1,13 +1,16 @@
 import asyncio
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from duckets.api import auth as auth_api
+from duckets.api import deps
 from duckets.api.access import household_read_authority
 from duckets.auth.directory import DatabaseBusy, UnknownUser
 from duckets.households.errors import HouseholdBusy, UnknownHousehold
@@ -78,9 +81,10 @@ def test_owner_cannot_manage_a_trusted_admin_with_a_member_row(
         owner.delete(f"{hh}/access/users/{admin_user_id}"),
         owner.get(f"{hh}/access/users/{admin_user_id}/sessions"),
         owner.delete(f"{hh}/access/sessions/{admin_session_id}"),
+        owner.delete(f"{hh}/access/users/{admin_user_id}/sessions"),
     )
 
-    assert [response.status_code for response in responses] == [404, 404, 404, 404]
+    assert [response.status_code for response in responses] == [404, 404, 404, 404, 404]
     assert (
         api_app.state.sessions.lookup(
             api_client.cookies["duckets_session"],
@@ -1813,6 +1817,184 @@ def test_owner_cannot_touch_owner_or_admin_sessions(
     assert acting_owner.get("/api/auth/me").status_code == 200
     assert other_owner.get("/api/auth/me").status_code == 200
     assert api_client.get("/api/auth/me").status_code == 200
+
+
+def _still_signed_in(*clients):
+    return [client.get("/api/auth/me").status_code for client in clients] == [200] * len(clients)
+
+
+@pytest.mark.parametrize("role", ["member", "view_only"])
+def test_owner_signs_a_member_out_everywhere_in_one_request(api_app, client_as, hh, role):
+    owner = client_as("owner")
+    other_member = client_as("member")
+    laptop = client_as(role)
+    with (
+        closing(_signed_client(api_app, laptop.user_id)) as phone,
+        closing(_signed_client(api_app, laptop.user_id)) as tablet,
+    ):
+        assert _still_signed_in(laptop, phone, tablet)
+
+        response = owner.delete(f"{hh}/access/users/{laptop.user_id}/sessions")
+
+        assert response.status_code == 204
+        assert response.content == b""
+        assert "set-cookie" not in response.headers
+        for client in (laptop, phone, tablet):
+            assert client.get("/api/auth/me").status_code == 401
+    assert _still_signed_in(owner, other_member)
+
+
+def test_signing_out_everywhere_refuses_owners_admins_and_self(
+    api_app,
+    api_client,
+    client_as,
+    hh,
+    admin_user_id,
+):
+    acting_owner = client_as("owner")
+    other_owner = client_as("owner")
+    second_id = api_app.state.households.create(
+        "Second sign-out household",
+        creator=admin_user_id,
+        admins=[admin_user_id],
+    )
+    stranger = client_as("member", second_id)
+
+    for user_id in (
+        acting_owner.user_id,
+        other_owner.user_id,
+        admin_user_id,
+        "deadbeefdeadbeef",
+        stranger.user_id,
+    ):
+        response = acting_owner.delete(f"{hh}/access/users/{user_id}/sessions")
+        assert response.status_code == 404
+        assert response.json() == {"error": {"code": "unknown_user", "message": "No such person."}}
+
+    assert _still_signed_in(acting_owner, other_owner, api_client, stranger)
+
+
+@pytest.mark.parametrize("role", ["member", "view_only"])
+def test_members_and_viewers_cannot_sign_anyone_out_everywhere(client_as, hh, role):
+    caller = client_as(role)
+    target = client_as("member")
+
+    for user_id in (target.user_id, caller.user_id):
+        response = caller.delete(f"{hh}/access/users/{user_id}/sessions")
+        assert response.status_code == 403
+        assert response.json()["error"]["code"] == "not_allowed"
+
+    assert _still_signed_in(caller, target)
+
+
+def test_signing_out_everywhere_needs_sign_in_and_the_request_header(anon_client, client_as, hh):
+    owner = client_as("owner")
+    member = client_as("member")
+    path = f"{hh}/access/users/{member.user_id}/sessions"
+
+    signed_out = anon_client.delete(path)
+    no_header = owner.delete(path, headers={"X-Duckets-Request": ""})
+
+    assert signed_out.status_code == 401
+    assert no_header.status_code == 403
+    assert no_header.json()["error"]["code"] == "missing_request_header"
+    assert _still_signed_in(member)
+
+
+def test_an_admin_signing_themselves_out_everywhere_clears_the_cookie(
+    api_app,
+    api_client,
+    client_as,
+    hh,
+    admin_user_id,
+):
+    other_browser = client_as("admin")
+    member = client_as("member")
+
+    response = api_client.delete(f"{hh}/access/users/{admin_user_id}/sessions")
+
+    assert response.status_code == 204
+    cookie = response.headers["set-cookie"].casefold()
+    assert cookie.startswith('duckets_session="";')
+    for attribute in ("httponly", "max-age=0", "path=/", "samesite=strict", "secure"):
+        assert attribute in cookie.split("; ")
+    assert other_browser.get("/api/auth/me").status_code == 401
+    assert api_app.state.sessions.list(admin_user_id) == []
+    assert _still_signed_in(member)
+
+
+def test_signing_out_everywhere_twice_is_204(client_as, hh):
+    owner = client_as("owner")
+    member = client_as("member")
+    path = f"{hh}/access/users/{member.user_id}/sessions"
+
+    assert [owner.delete(path).status_code for _ in range(2)] == [204, 204]
+    assert member.get("/api/auth/me").status_code == 401
+
+
+def test_signing_out_everywhere_answers_503_when_it_cannot_finish(
+    api_app,
+    client_as,
+    household_id,
+    hh,
+    settings,
+    monkeypatch,
+):
+    owner = client_as("owner")
+    laptop = client_as("member")
+    household = api_app.state.households.open(household_id)
+    directory = api_app.state.directory
+    original_get = directory.get
+
+    def refused_with():
+        response = owner.delete(f"{hh}/access/users/{laptop.user_id}/sessions")
+        assert response.status_code == 503
+        return response.json()["error"]["code"]
+
+    with closing(_signed_client(api_app, laptop.user_id)) as phone:
+        with closing(sqlite3.connect(settings.install_db_path, isolation_level=None)) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            assert refused_with() == "busy_try_again"
+        assert _still_signed_in(laptop, phone)
+
+        for error in (OSError("synthetic"), SQLAlchemyError("synthetic")):
+
+            def fail_target(user_id, error=error):
+                if user_id == laptop.user_id:
+                    raise error
+                return original_get(user_id)
+
+            def fail_end_all(_user_id, error=error):
+                raise error
+
+            with monkeypatch.context() as failing:
+                failing.setattr(directory, "get", fail_target)
+                assert refused_with() == "busy_try_again"
+            assert _still_signed_in(laptop, phone)
+
+            with monkeypatch.context() as failing:
+                failing.setattr(api_app.state.sessions, "end_all", fail_end_all)
+                assert refused_with() == "busy_try_again"
+            assert _still_signed_in(laptop, phone)
+
+        with monkeypatch.context() as failing:
+            failing.setattr(deps, "WRITE_WAIT_SECONDS", 0.05)
+            with household.writing():
+                assert refused_with() == "household_busy"
+        assert _still_signed_in(laptop, phone)
+
+        # The database refuses one of the two sessions, so the other must survive too.
+        kept_id = api_app.state.sessions.list(laptop.user_id)[-1].id
+        with directory.transaction() as connection:
+            connection.exec_driver_sql(
+                f"""
+                CREATE TRIGGER refuse_one_session BEFORE DELETE ON session
+                WHEN OLD.id = '{kept_id}'
+                BEGIN SELECT RAISE(ABORT, 'synthetic'); END
+                """
+            )
+        assert refused_with() == "busy_try_again"
+        assert _still_signed_in(laptop, phone)
 
 
 def test_role_change_to_view_only_takes_effect_next_request(client_as, hh):

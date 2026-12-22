@@ -256,6 +256,36 @@ def list_user_sessions(
     )
 
 
+@router.delete("/users/{user_id}/sessions", dependencies=[needs(Need.OWNER)])
+def end_household_user_sessions(
+    request: Request,
+    user_id: str,
+    session: DbSession,
+) -> Response:
+    try:
+        ensure_household_user(
+            session,
+            request.app.state.directory,
+            request.state.principal,
+            user_id,
+        )
+        request.app.state.sessions.end_all(user_id)
+    except UnknownPerson:
+        return error_response(404, "unknown_user", "No such person.")
+    except (OSError, SQLAlchemyError) as error:
+        raise DirectoryUnavailable() from error
+    response = Response(status_code=204)
+    if user_id == request.state.principal.user_id:
+        response.delete_cookie(
+            "duckets_session",
+            httponly=True,
+            secure=True,
+            samesite="strict",
+            path="/",
+        )
+    return response
+
+
 @router.delete("/sessions/{session_id}", dependencies=[needs(Need.OWNER)])
 def end_household_user_session(
     request: Request,
