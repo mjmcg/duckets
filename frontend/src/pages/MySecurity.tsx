@@ -10,6 +10,7 @@ import {
   refetchAfterWrite,
   useAdminDirectory,
 } from "../households/HouseholdContext";
+import { formatDateTime } from "../lib/format";
 
 type Passkey = {
   id: string;
@@ -724,9 +725,18 @@ export function MySecurity() {
                 ) : (
                   <p className="text-sm text-muted">{session.kind}</p>
                 )}
+                <p className="text-sm text-muted">
+                  Started {formatDateTime(session.started_at)} · Last used{" "}
+                  {formatDateTime(session.last_used_at)}
+                </p>
               </div>
               {!session.current ? (
                 <button
+                  aria-label={
+                    endingSession === session.id
+                      ? undefined
+                      : `Sign out ${session.device}, started ${formatDateTime(session.started_at)}`
+                  }
                   className="text-sm font-medium underline disabled:opacity-60"
                   disabled={endingSession !== null}
                   type="button"

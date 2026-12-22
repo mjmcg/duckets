@@ -352,6 +352,48 @@ test("cancelling confirmation rejects the original error without retrying", asyn
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
+test.each([
+  ["a confirmation asked for after the page changed opens no dialog", "/", 0],
+  ["a confirmation asked for after only the search changed still opens", "/households/new?x=1", 1],
+])("%s", async (_name, movedTo, dialogs) => {
+  window.history.replaceState({}, "", "/households/new");
+  let answer!: (response: Response) => void;
+  const fetch = vi.fn(
+    () => new Promise<Response>((resolve) => {
+      answer = resolve;
+    }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  const opened = vi.fn(
+    (event: CustomEvent<{ handled: boolean; reject: (error: unknown) => void }>) => {
+      event.detail.handled = true;
+      event.detail.reject(new Error("cancelled"));
+    },
+  );
+  window.addEventListener("duckets:confirm-required", opened as unknown as EventListener);
+
+  try {
+    const action = api.send("POST", "/api/households", { name: "Made-up household" });
+    const rejected = expect(action).rejects.toMatchObject({
+      status: 403,
+      code: "confirm_required",
+    });
+    window.history.pushState({}, "", movedTo);
+    answer(
+      Response.json(
+        { error: { code: "confirm_required", message: "confirm" } },
+        { status: 403 },
+      ),
+    );
+
+    await rejected;
+    expect(opened).toHaveBeenCalledTimes(dialogs);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    window.removeEventListener("duckets:confirm-required", opened as unknown as EventListener);
+  }
+});
+
 test("a 503 household_unavailable is returned without confirmation or replay", async () => {
   const fetch = vi.fn().mockResolvedValue(
     Response.json(

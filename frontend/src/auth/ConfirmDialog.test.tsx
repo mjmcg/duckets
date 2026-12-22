@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
@@ -19,10 +19,18 @@ function installConfirmFetch({
       { status: 403 },
     ),
   hasPassword = true,
+  confirmOptions = () =>
+    Response.json({
+      challenge_id: "confirm-challenge",
+      challenge: "AQID",
+      rpId: "duckets.test",
+      allowCredentials: [{ id: "BAUG", type: "public-key" }],
+    }),
 }: {
   confirm?: (call: Call) => Promise<Response> | Response;
   protectedAction?: (call: Call) => Promise<Response> | Response;
   hasPassword?: boolean;
+  confirmOptions?: () => Promise<Response> | Response;
 } = {}) {
   const calls: Call[] = [];
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -50,14 +58,7 @@ function installConfirmFetch({
       return Response.json({ households: [{ id: "known", name: "Known household" }] });
     }
     if (path === "/api/auth/confirm") return confirm(call);
-    if (path === "/api/auth/confirm/options") {
-      return Response.json({
-        challenge_id: "confirm-challenge",
-        challenge: "AQID",
-        rpId: "duckets.test",
-        allowCredentials: [{ id: "BAUG", type: "public-key" }],
-      });
-    }
+    if (path === "/api/auth/confirm/options") return confirmOptions();
     if (path === "/api/auth/expired") {
       return Response.json(
         { error: { code: "signed_out", message: "ignored" } },
@@ -78,6 +79,35 @@ afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
 });
+
+async function openWithHistory(previous = "/h/known/accounts") {
+  window.history.replaceState({}, "", previous);
+  window.history.pushState({}, "", "/h/known");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Where You Stand" });
+}
+
+async function goBack() {
+  await act(async () => {
+    const popped = new Promise((resolve) =>
+      window.addEventListener("popstate", resolve, { once: true }),
+    );
+    window.history.back();
+    await popped;
+  });
+}
+
+async function settle() {
+  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+}
+
+function held<T>() {
+  let release!: (value: T) => void;
+  const promise = new Promise<T>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
 
 test("confirms once and retries the protected request with the same body", async () => {
   const user = userEvent.setup();
@@ -488,6 +518,151 @@ test("an explicit sign-out discards the open confirmation", async () => {
   expect(assign).toHaveBeenCalledWith("/sign-in?next=%2Fh%2Fknown");
   expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+test("leaving the page closes the confirmation and sends nothing", async () => {
+  const calls = installConfirmFetch({ protectedAction: () => Response.json({ saved: true }) });
+  await openWithHistory();
+
+  const action = confirmAction(() => api.send("POST", "/api/protected", { value: 1 }));
+  const rejected = expect(action).rejects.toBeTruthy();
+  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await goBack();
+
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await rejected;
+  expect(calls.filter(({ path }) => path === "/api/protected")).toHaveLength(0);
+});
+
+test("a confirmation in flight when the page changes sends nothing", async () => {
+  const user = userEvent.setup();
+  const answer = held<Response>();
+  const calls = installConfirmFetch({
+    confirm: () => answer.promise,
+    protectedAction: () => Response.json({ saved: true }),
+  });
+  await openWithHistory();
+
+  const action = confirmAction(() => api.send("POST", "/api/protected", { value: 1 }));
+  const rejected = expect(action).rejects.toBeTruthy();
+  await user.type(await screen.findByLabelText("Current password"), "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Confirm" }));
+  await goBack();
+  answer.release(new Response(null, { status: 204 }));
+  await settle();
+
+  await rejected;
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(calls.filter(({ path }) => path === "/api/protected")).toHaveLength(0);
+});
+
+test("a search change keeps the confirmation open", async () => {
+  const user = userEvent.setup();
+  installConfirmFetch();
+  await openWithHistory("/h/known?view=earlier#details");
+
+  const action = confirmAction(async () => "saved");
+  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await goBack();
+
+  expect(window.location.search).toBe("?view=earlier");
+  await user.type(screen.getByLabelText("Current password"), "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Confirm" }));
+  await expect(action).resolves.toBe("saved");
+});
+
+test.each([
+  ["succeeds", () => new Response(null, { status: 204 })],
+  [
+    "fails",
+    () =>
+      Response.json(
+        { error: { code: "confirm_failed", message: "ignored" } },
+        { status: 401 },
+      ),
+  ],
+])(
+  "a late answer doesn't confirm the next page's action (the first %s)",
+  async (_name, lateAnswer) => {
+    const user = userEvent.setup();
+    const first = held<Response>();
+    let confirmations = 0;
+    installConfirmFetch({
+      confirm: () => {
+        confirmations += 1;
+        return confirmations === 1 ? first.promise : new Response(null, { status: 204 });
+      },
+    });
+    await openWithHistory();
+    const abandoned = confirmAction(async () => "first");
+    abandoned.catch(() => undefined);
+    await user.type(await screen.findByLabelText("Current password"), "a-made-up-password");
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    await goBack();
+
+    const send = vi.fn(async () => "second");
+    const next = confirmAction(send);
+    next.catch(() => undefined);
+    await screen.findByRole("dialog", { name: "Confirm it's you" });
+    first.release(lateAnswer());
+    await settle();
+
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).toBeNull();
+    const confirm = screen.getByRole("button", { name: "Confirm" });
+    expect(confirm.hasAttribute("disabled")).toBe(false);
+    expect(screen.getByRole("button", { name: "Cancel" }).hasAttribute("disabled")).toBe(false);
+    await user.type(screen.getByLabelText("Current password"), "a-made-up-password");
+    await user.click(confirm);
+    await expect(next).resolves.toBe("second");
+  },
+);
+
+test.each(["options", "credential"] as const)(
+  "leaving while waiting for the passkey %s confirms nothing",
+  async (awaited) => {
+    const user = userEvent.setup();
+    const hold = held<void>();
+    const get = vi.fn(async () => {
+      if (awaited === "credential") await hold.promise;
+      return {
+        id: "left-confirm-credential",
+        rawId: Uint8Array.from([1, 2]).buffer,
+        type: "public-key",
+        response: {
+          clientDataJSON: Uint8Array.from([3, 4]).buffer,
+          authenticatorData: Uint8Array.from([5, 6]).buffer,
+          signature: Uint8Array.from([7, 8]).buffer,
+          userHandle: null,
+        },
+        getClientExtensionResults: () => ({}),
+      } as unknown as Credential;
+    });
+    vi.stubGlobal("PublicKeyCredential", class {});
+    vi.stubGlobal("navigator", { credentials: { get } });
+    const options = vi.fn(async () => {
+      if (awaited === "options") await hold.promise;
+      return Response.json({
+        challenge_id: "confirm-challenge",
+        challenge: "AQID",
+        rpId: "duckets.test",
+        allowCredentials: [{ id: "BAUG", type: "public-key" }],
+      });
+    });
+    const calls = installConfirmFetch({ hasPassword: false, confirmOptions: options });
+    await openWithHistory();
+    const action = confirmAction(async () => "saved");
+    action.catch(() => undefined);
+    await user.click(await screen.findByRole("button", { name: "Use a passkey" }));
+    await waitFor(() => expect(awaited === "options" ? options : get).toHaveBeenCalled());
+
+    await goBack();
+    hold.release();
+    await settle();
+
+    expect(get).toHaveBeenCalledTimes(awaited === "options" ? 0 : 1);
+    expect(calls.filter(({ path }) => path === "/api/auth/confirm")).toHaveLength(0);
+  },
+);
 
 test("closing the dialog after a 401 confirmation failure never races a pending action", async () => {
   const user = userEvent.setup();

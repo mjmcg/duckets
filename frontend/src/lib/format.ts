@@ -35,3 +35,10 @@ export function formatDate(iso: string): string {
   date.setUTCFullYear(year, month - 1, day);
   return calendarDate.format(date);
 }
+
+export function formatDateTime(iso: string): string {
+  // Made per call, so it follows the browser's own time zone.
+  const instant = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" });
+  // Some locale data puts a narrow no-break space before AM and PM.
+  return instant.format(new Date(iso)).replace(/\s/g, " ");
+}

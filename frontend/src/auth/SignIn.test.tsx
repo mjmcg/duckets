@@ -1,4 +1,5 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { focusManager } from "@tanstack/react-query";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
@@ -30,8 +31,9 @@ function installSignInFetch(
   signIn: (call: FetchCall) => Promise<Response> | Response,
   passkeyOptions?: (call: FetchCall) => Promise<Response> | Response,
   setupNeeded = false,
+  signedInAlready = false,
 ) {
-  let signedIn = false;
+  let signedIn = signedInAlready;
   const calls: FetchCall[] = [];
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
@@ -81,7 +83,13 @@ function installSignInFetch(
     throw new Error(`Unexpected fetch: ${call.method} ${path}`);
   });
   vi.stubGlobal("fetch", fetch);
-  return { calls, fetch };
+  return {
+    calls,
+    fetch,
+    signInElsewhere: () => {
+      signedIn = true;
+    },
+  };
 }
 
 function bytes(buffer: BufferSource): number[] {
@@ -95,6 +103,52 @@ function bytes(buffer: BufferSource): number[] {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  focusManager.setFocused(undefined);
+});
+
+test.each([
+  ["?next=%2Fh%2Fknown%2Faccounts", "/h/known/accounts"],
+  // Without a safe `next` it's `/`, which opens the only household.
+  ["", "/h/known"],
+  [`?next=${encodeURIComponent("//evil.test/household")}`, "/h/known"],
+])("a signed-in person is sent on from the sign-in page (%s)", async (search, destination) => {
+  const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+  installSignInFetch(() => Response.json({ id: "user-1" }), undefined, false, true);
+  window.history.replaceState({}, "", `/sign-in${search}`);
+  const entries = window.history.length;
+
+  render(<App />);
+
+  await waitFor(() => expect(window.location.pathname).toBe(destination));
+  expect(screen.queryByLabelText("Email")).toBeNull();
+  expect(window.history.length).toBe(entries);
+  expect(load).not.toHaveBeenCalled();
+});
+
+test("a sign-in that finishes after the page was sent on still loads once", async () => {
+  const user = userEvent.setup();
+  const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+  let resolveSignIn!: (response: Response) => void;
+  const answer = new Promise<Response>((resolve) => {
+    resolveSignIn = resolve;
+  });
+  const { calls, signInElsewhere } = installSignInFetch(() => answer);
+  window.history.replaceState({}, "", "/sign-in?next=%2Fh%2Fknown%2Faccounts");
+
+  render(<App />);
+  await user.type(await screen.findByLabelText("Email"), "alex@example.test");
+  await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Sign in" }));
+  await waitFor(() => expect(calls.some(({ path }) => path === "/api/auth/sign-in")).toBe(true));
+
+  signInElsewhere();
+  focusManager.setFocused(false);
+  act(() => focusManager.setFocused(true));
+  await waitFor(() => expect(window.location.pathname).toBe("/h/known/accounts"));
+  await act(async () => resolveSignIn(Response.json({ id: "user-1" })));
+
+  await waitFor(() => expect(load).toHaveBeenCalled());
+  expect(load.mock.calls).toEqual([["/h/known/accounts"]]);
 });
 
 test("hides the passkey action when WebAuthn is unavailable", async () => {

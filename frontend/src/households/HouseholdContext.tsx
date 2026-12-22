@@ -1,8 +1,4 @@
-import {
-  type QueryClient,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { type QueryClient, useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router";
 import { useAuth } from "../auth/AuthGate";
@@ -58,12 +54,13 @@ export async function refetchAfterWrite(
     exact: true,
     type: "active",
   });
-  return queryClient.getQueryState(queryKey)?.status === "success";
+  const state = queryClient.getQueryState(queryKey);
+  // Offline, the read is paused while the status still says the old data succeeded.
+  return state?.status === "success" && state.fetchStatus === "idle";
 }
 
 export function useAdminDirectory() {
   const { user } = useAuth();
-  const queryClient = useQueryClient();
   const directory = useQuery({
     queryKey: adminDirectoryQueryKey,
     queryFn: () => api.get<AdminDirectory>("/api/admin/users"),
@@ -75,15 +72,6 @@ export function useAdminDirectory() {
         error.code === "not_allowed"
       ) && failureCount < 1,
   });
-
-  useEffect(() => {
-    if (user && !user.is_admin) {
-      queryClient.removeQueries({
-        queryKey: adminDirectoryQueryKey,
-        exact: true,
-      });
-    }
-  }, [queryClient, user]);
 
   useEffect(() => {
     if (

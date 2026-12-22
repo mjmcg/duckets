@@ -1,5 +1,5 @@
 import { useRef, useState, type FormEvent } from "react";
-import { Link, useSearchParams } from "react-router";
+import { Link, Navigate, useSearchParams } from "react-router";
 import { api, ApiError, pageNavigation, publishAuthChange } from "../api/client";
 import { useAuth } from "./AuthGate";
 import { authErrorMessage } from "./messages";
@@ -116,6 +116,9 @@ export function SignIn() {
       </main>
     );
   }
+
+  // Signed in from elsewhere: this tab did no sign-in and held nobody's data, so no page load.
+  if (state.signed_in) return <Navigate to={destination} replace />;
 
   if (writeComplete) {
     return (

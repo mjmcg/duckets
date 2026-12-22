@@ -35,11 +35,15 @@ function appUser() {
 function installInviteFetch({
   invite,
   signedIn = false,
+  signedInAs = appUser().email,
+  households = invite.household_name ? [{ id: "known", name: invite.household_name }] : [],
   accept = () => Response.json({ id: "user-1" }, { status: signedIn ? 200 : 201 }),
   refreshFailures = 0,
 }: {
   invite: Invite;
   signedIn?: boolean;
+  signedInAs?: string;
+  households?: Array<{ id: string; name: string }>;
   accept?: (call: Call) => Promise<Response> | Response;
   refreshFailures?: number;
 }) {
@@ -65,14 +69,16 @@ function installInviteFetch({
       return Response.json({ setup_needed: false, signed_in: session });
     }
     if (path === "/api/auth/me") {
-      return Response.json({ ...appUser(), is_admin: invite.role === "admin" });
-    }
-    if (path === "/api/households") {
       return Response.json({
-        households: invite.household_name
-          ? [{ id: "known", name: invite.household_name }]
-          : [],
+        ...appUser(),
+        email: signedInAs,
+        is_admin: invite.role === "admin",
       });
+    }
+    if (path === "/api/households") return Response.json({ households });
+    if (path === "/api/auth/sign-out") {
+      session = false;
+      return new Response(null, { status: 204 });
     }
     if (path.startsWith("/api/auth/invite/") && call.method === "GET") {
       return Response.json(invite);
@@ -93,6 +99,32 @@ function installInviteFetch({
 
 function invitePath(token: string): string {
   return `/invite/${token}`;
+}
+
+const memberInvite = {
+  household_name: "Known household",
+  email: "invited@example.test",
+  role: "member",
+};
+
+// Someone else is signed in, accepts, and is told to sign in first.
+async function acceptAsSomeoneElse(households?: Array<{ id: string; name: string }>) {
+  const user = userEvent.setup();
+  const calls = installInviteFetch({
+    households,
+    invite: memberInvite,
+    signedIn: true,
+    signedInAs: "other@example.test",
+    accept: () =>
+      Response.json(
+        { error: { code: "sign_in_first", message: "server text" } },
+        { status: 409 },
+      ),
+  });
+  render(<App />);
+  await user.click(await screen.findByRole("button", { name: "Accept invite" }));
+  await screen.findByRole("alert");
+  return { calls, user, posts: () => calls.filter(({ method }) => method === "POST") };
 }
 
 afterEach(() => {
@@ -364,6 +396,64 @@ test("sign_in_first asks for the bound email without putting the token in next",
   expect(window.location.pathname).toBe("/sign-in");
   expect(window.location.search).toBe("");
   expect(window.location.href).not.toContain(token);
+});
+
+test("an invite for someone else offers sign-out or cancel", async () => {
+  window.history.replaceState({}, "", invitePath("someone-else-token"));
+
+  await acceptAsSomeoneElse();
+
+  expect(screen.getByRole("alert").textContent).toBe(
+    "This invite is for invited@example.test. You're signed in as other@example.test.",
+  );
+  expect(screen.getByRole("button", { name: "Sign out to accept this invite" })).not.toBeNull();
+  expect(screen.getByRole("button", { name: "Cancel" })).not.toBeNull();
+  expect(screen.queryByRole("button", { name: "Accept invite" })).toBeNull();
+  expect(screen.queryByRole("link", { name: /Sign in as/ })).toBeNull();
+});
+
+test("signing out from an invite loads the same invite", async () => {
+  const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+  window.history.replaceState({}, "", invitePath("sign-out-token"));
+  const { user, posts } = await acceptAsSomeoneElse();
+
+  await user.click(screen.getByRole("button", { name: "Sign out to accept this invite" }));
+
+  // With `load` mocked, the page remounts signed out instead of leaving.
+  expect(await screen.findByLabelText("Display name")).not.toBeNull();
+  expect(load.mock.calls).toEqual([[invitePath("sign-out-token")]]);
+  expect(posts().map(({ path }) => path)).toEqual([
+    "/api/auth/invite/sign-out-token",
+    "/api/auth/sign-out",
+  ]);
+  expect(window.location.pathname).toBe(invitePath("sign-out-token"));
+});
+
+test("cancel sends nothing and goes back", async () => {
+  window.history.replaceState({}, "", "/h/known/accounts");
+  window.history.pushState({}, "", invitePath("cancel-token"));
+  const { user, posts } = await acceptAsSomeoneElse();
+
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+  expect(await screen.findByRole("heading", { name: "Accounts & Imports" })).not.toBeNull();
+  expect(window.location.pathname).toBe("/h/known/accounts");
+  expect(posts().map(({ path }) => path)).toEqual(["/api/auth/invite/cancel-token"]);
+});
+
+test("to / when there's nothing to go back to", async () => {
+  vi.spyOn(window.history, "length", "get").mockReturnValue(1);
+  window.history.replaceState({}, "", invitePath("first-page-token"));
+  const { user, posts } = await acceptAsSomeoneElse([]);
+  const pushState = vi.spyOn(window.history, "pushState");
+
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+  expect(await screen.findByText(/You're not in a household yet/)).not.toBeNull();
+  expect(window.location.pathname).toBe("/");
+  // Replaced, so Back can't return to the invite.
+  expect(pushState).not.toHaveBeenCalled();
+  expect(posts().map(({ path }) => path)).toEqual(["/api/auth/invite/first-page-token"]);
 });
 
 test("keeps invite acceptance visibly pending and reports household_busy locally", async () => {

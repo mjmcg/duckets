@@ -123,6 +123,7 @@ beforeEach(() => localStorage.clear());
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   localStorage.clear();
   sessionStorage.clear();
 });
@@ -182,6 +183,7 @@ test("a refused directory read on My security reloads", async () => {
 
 test("after demotion the lone-Admin line and shared cache are gone", async () => {
   let isAdmin = true;
+  const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
   installFetch((request) => {
     if (request.path === "/api/auth/me") {
       return Response.json({ ...user, is_admin: isAdmin });
@@ -208,6 +210,7 @@ test("after demotion the lone-Admin line and shared cache are gone", async () =>
     ).toBeNull(),
   );
   expect(queryClient.getQueryData(["admin", "users"])).toBeUndefined();
+  expect(load).toHaveBeenCalledExactlyOnceWith("/me/security");
 });
 
 test("signs out another session and refreshes the list once", async () => {
@@ -216,7 +219,7 @@ test("signs out another session and refreshes the list once", async () => {
   renderSecurity();
 
   await browserUser.click(
-    await screen.findByRole("button", { name: "Sign out Phone" }),
+    await screen.findByRole("button", { name: /^Sign out Phone, started / }),
   );
 
   await waitFor(() => expect(screen.queryByText("Phone")).toBeNull());
@@ -227,6 +230,55 @@ test("signs out another session and refreshes the list once", async () => {
     ),
   ).toHaveLength(1);
   expect(calls.filter(({ path }) => path === "/api/auth/sessions")).toHaveLength(2);
+});
+
+test("two sessions on the same device can be told apart", async () => {
+  vi.stubEnv("TZ", "America/New_York");
+  const browserUser = userEvent.setup();
+  const session = (id: string, device: string, startedAt: string) => ({
+    id,
+    kind: "browser",
+    device,
+    started_at: startedAt,
+    last_used_at: "2026-12-22T14:02:00+00:00",
+    confirmed_at: null,
+    current: device === "This Mac",
+  });
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/sessions") {
+      return Response.json({
+        sessions: [
+          session("session-current", "This Mac", "2026-12-21T12:00:00+00:00"),
+          session("session-first", "Phone", "2026-12-20T12:00:00+00:00"),
+          session("session-second", "Phone", "2026-12-22T12:38:00+00:00"),
+        ],
+      });
+    }
+    if (request.path === "/api/auth/sessions/session-second" && request.method === "DELETE") {
+      return new Response(null, { status: 204 });
+    }
+    return undefined;
+  });
+  renderSecurity();
+
+  const second = await screen.findByRole("button", {
+    name: "Sign out Phone, started Dec 22, 2026, 7:38 AM",
+  });
+  expect(
+    screen.getByRole("button", { name: "Sign out Phone, started Dec 20, 2026, 7:00 AM" }),
+  ).not.toBe(second);
+  // Every row shows its times, the current one included.
+  expect(
+    screen.getByText("Started Dec 21, 2026, 7:00 AM · Last used Dec 22, 2026, 9:02 AM"),
+  ).not.toBeNull();
+
+  await browserUser.click(second);
+
+  await waitFor(() =>
+    expect(calls.filter(({ method }) => method === "DELETE").map(({ path }) => path)).toEqual([
+      "/api/auth/sessions/session-second",
+    ]),
+  );
 });
 
 test("an ended device leaves the list when the list had not loaded yet", async () => {
@@ -265,7 +317,7 @@ test("an ended device leaves the list when the list had not loaded yet", async (
   });
   const queryClient = renderSecurity();
   await browserUser.click(
-    await screen.findByRole("button", { name: "Sign out Phone" }),
+    await screen.findByRole("button", { name: /^Sign out Phone, started / }),
   );
 
   const resetRead = queryClient.resetQueries({

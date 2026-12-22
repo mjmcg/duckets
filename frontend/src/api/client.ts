@@ -215,6 +215,7 @@ async function request<T>(
   allowConfirmation = true,
 ): Promise<T> {
   requireOpenPage();
+  const startedOn = window.location.pathname;
   const pending: PendingRequest = { cancelled: false };
   pendingRequests.add(pending);
   try {
@@ -230,7 +231,9 @@ async function request<T>(
       if (
         allowConfirmation &&
         error.status === 403 &&
-        error.code === "confirm_required"
+        error.code === "confirm_required" &&
+        // No dialog for a page the person has already left.
+        window.location.pathname === startedOn
       ) {
         try {
           await requestConfirmation();

@@ -235,6 +235,7 @@ export function AdminUsers() {
           accessChanged = true;
           return;
         }
+        if (!activeRef.current) return;
         sent = true;
         await api.send(
           "DELETE",
@@ -648,18 +649,6 @@ function useDialogFocus({
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
-    if (
-      pending &&
-      dialog &&
-      isTopmostDialog(dialog) &&
-      !dialog.contains(document.activeElement)
-    ) {
-      dialog.focus();
-    }
-  });
-
-  useLayoutEffect(() => {
-    const dialog = dialogRef.current;
     if (!dialog) return;
     const restoreFocus =
       returnFocusRef?.current ??
@@ -702,6 +691,17 @@ function useDialogFocus({
       if (restoreFocus?.isConnected) restoreFocus.focus();
     };
   }, [returnFocusRef]);
+
+  // Takes the focus back when none of the topmost dialog's controls has it. It must stay after
+  // the effect above, which would otherwise record a control inside the dialog to return to.
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog || !isTopmostDialog(dialog)) return;
+    if (focusableControls(dialog).includes(document.activeElement as HTMLElement)) return;
+    const initial = dialog.querySelector<HTMLElement>("[data-dialog-initial-focus]");
+    if (initial && !initial.matches(":disabled")) initial.focus();
+    else dialog.focus();
+  });
 
   return dialogRef;
 }
