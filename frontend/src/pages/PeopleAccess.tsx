@@ -281,6 +281,7 @@ export function PeopleAccess() {
           accessChanged = true;
           return;
         }
+        if (!activeRef.current) return;
         sent = true;
         await api.send(
           "PATCH",
@@ -332,6 +333,7 @@ export function PeopleAccess() {
           accessChanged = true;
           return;
         }
+        if (!activeRef.current) return;
         sent = true;
         await api.send(
           "DELETE",

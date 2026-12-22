@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { BrowserRouter, Navigate, Route, Routes } from "react-router";
+import { BrowserRouter, Navigate, Route, Routes, useParams } from "react-router";
 import { AcceptInvite } from "./auth/AcceptInvite";
 import { AuthGate, useAuth } from "./auth/AuthGate";
 import { isDecodablePath } from "./auth/navigation";
@@ -49,7 +49,7 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
           <Routes>
             <Route path="/setup" element={<Setup />} />
             <Route path="/sign-in" element={<SignIn />} />
-            <Route path="/invite/:token" element={<AcceptInvite />} />
+            <Route path="/invite/:token" element={<InviteRoute />} />
             <Route path="/reset/:token" element={<ResetSignIn />} />
             <Route path="/" element={<ChooseHousehold />} />
             <Route path="/households/new" element={<CreateHousehold />} />
@@ -69,6 +69,12 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
       </BrowserRouter>
     </QueryClientProvider>
   );
+}
+
+// One page per invite: a late answer about one can't change another's.
+function InviteRoute() {
+  const { token } = useParams();
+  return <AcceptInvite key={token} />;
 }
 
 function AdminRoute() {

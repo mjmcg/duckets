@@ -1,5 +1,10 @@
-import { expect, test } from "vitest";
-import { formatDate, formatMoney, formatPercent, formatUnits } from "./format";
+import { afterEach, expect, test, vi } from "vitest";
+import { formatDate, formatDateTime, formatMoney, formatPercent, formatUnits } from "./format";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
 
 test.each([
   ["1234.5", "$1,234.50"],
@@ -28,4 +33,18 @@ test.each([
 
 test("formats an ISO calendar date without changing its day", () => {
   expect(formatDate("2026-06-15")).toBe("Jun 15, 2026");
+});
+
+test("formats an instant in the browser's time zone, with plain spaces", () => {
+  vi.stubEnv("TZ", "America/New_York");
+
+  expect(formatDateTime("2026-12-22T12:38:00+00:00")).toBe("Dec 22, 2026, 7:38 AM");
+});
+
+test("returns plain spaces where the browser's locale data has narrow ones", () => {
+  vi.spyOn(Intl, "DateTimeFormat").mockImplementation(function () {
+    return { format: () => "Dec 22, 2026, 7:38\u202fAM" } as unknown as Intl.DateTimeFormat;
+  });
+
+  expect(formatDateTime("2026-12-22T12:38:00+00:00")).toBe("Dec 22, 2026, 7:38 AM");
 });

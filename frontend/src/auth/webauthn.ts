@@ -159,9 +159,13 @@ export async function createPasskey(options: JsonOptions): Promise<RegistrationJ
   return credentialJson(credential as PublicKeyCredential);
 }
 
-export async function getPasskey(options: JsonOptions): Promise<AuthenticationJSON> {
+export async function getPasskey(
+  options: JsonOptions,
+  signal?: AbortSignal,
+): Promise<AuthenticationJSON> {
   const credential = await navigator.credentials.get({
     publicKey: publicKeyOptions(options) as unknown as PublicKeyCredentialRequestOptions,
+    signal,
   });
   if (credential === null) throw new Error("Passkey sign-in was cancelled");
   return credentialJson(credential as PublicKeyCredential);

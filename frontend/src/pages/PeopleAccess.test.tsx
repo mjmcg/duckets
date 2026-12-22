@@ -677,6 +677,55 @@ test("a remove confirmed for a person who became an Admin sends nothing", async 
   ).toHaveLength(0);
 });
 
+test.each([
+  [
+    "a role change",
+    ["Change role for Member One", "Save role for Member One"],
+  ],
+  ["a removal", ["Remove Member One"]],
+])(
+  "leaving during the check before %s sends nothing",
+  async (_action, buttons) => {
+    const browserUser = userEvent.setup();
+    let resolveCheck!: (response: Response) => void;
+    const check = new Promise<Response>((resolve) => {
+      resolveCheck = resolve;
+    });
+    let reads = 0;
+    const calls = installFetch({
+      handle: (request) => {
+        if (request.path === "/api/households/known/access/users") {
+          reads += 1;
+          return reads === 2 ? check : undefined;
+        }
+        if (request.path === "/api/households/known/access/users/member-1") {
+          return new Response(null, { status: 204 });
+        }
+        return undefined;
+      },
+    });
+    const { view } = mountPeople();
+
+    for (const name of buttons) {
+      await browserUser.click(await screen.findByRole("button", { name }));
+    }
+    await confirmCurrent(browserUser);
+    await waitFor(() => expect(reads).toBe(2));
+
+    view.unmount();
+    await act(async () => {
+      resolveCheck(Response.json({ users: basePeople }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(
+      calls.filter(
+        ({ path }) => path === "/api/households/known/access/users/member-1",
+      ),
+    ).toHaveLength(0);
+  },
+);
+
 test("removes a person only after confirmation and refreshes the list", async () => {
   const browserUser = userEvent.setup();
   const calls = installFetch({

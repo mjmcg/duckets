@@ -9,6 +9,7 @@ import {
   type ReactNode,
   useContext,
   useEffect,
+  useInsertionEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -20,6 +21,7 @@ import {
   authChangeStorageKey,
   discardPendingConfirmation,
   isPageLeaving,
+  noteVisit,
   pageNavigation,
   publishAuthChange,
   subscribeToPageLeaving,
@@ -97,6 +99,7 @@ export function AuthGate({ children }: Props) {
   const currentLocation = useRef(location);
   currentLocation.current = location;
   const activeUserId = useRef<string | null>(null);
+  const activeUserIsAdmin = useRef(false);
   const pageLeaving = useSyncExternalStore(
     subscribeToPageLeaving,
     isPageLeaving,
@@ -116,6 +119,11 @@ export function AuthGate({ children }: Props) {
     snapshot !== null &&
     activeUserId.current !== null &&
     activeUserId.current !== nextUserId;
+  // The same person lost Duckets Admin: load afresh, as for another person.
+  const adminLost =
+    !identityChanged &&
+    activeUserIsAdmin.current &&
+    snapshot?.user?.is_admin === false;
   const refresh = useCallback(
     async () => {
       const result = await auth.refetch();
@@ -135,27 +143,35 @@ export function AuthGate({ children }: Props) {
     [refresh, snapshot],
   );
 
+  // Each path drawn is a new visit: a request left behind can't ask to be confirmed. Counted
+  // before any layout effect runs, so what a new page sends as it's drawn belongs to it.
+  useInsertionEffect(() => {
+    noteVisit(location.pathname);
+  }, [location.pathname]);
+
   useLayoutEffect(() => {
     if (!snapshot) return;
-    if (activeUserId.current === null) {
+    if (!identityChanged && !adminLost) {
       activeUserId.current = nextUserId;
+      activeUserIsAdmin.current = snapshot.user?.is_admin === true;
       return;
     }
-    if (!identityChanged) return;
 
     discardPendingConfirmation();
     removeProtectedQueries(queryClient);
     publishAuthChange();
-    const currentPath =
-      `${currentLocation.current.pathname}` +
-      `${currentLocation.current.search}` +
-      `${currentLocation.current.hash}`;
+    const { pathname, search, hash } = currentLocation.current;
+    const currentPath = `${pathname}${search}${hash}`;
+    const underAdmin = pathname === "/admin" || pathname.startsWith("/admin/");
     pageNavigation.load(
-      nextUserId || isPublicAuthPath(currentLocation.current.pathname)
-        ? currentPath
-        : signInPath(currentPath, window.location.origin),
+      adminLost && underAdmin
+        ? "/me/security"
+        : nextUserId || isPublicAuthPath(pathname)
+          ? currentPath
+          : signInPath(currentPath, window.location.origin),
     );
   }, [
+    adminLost,
     identityChanged,
     nextUserId,
     queryClient,
@@ -175,6 +191,7 @@ export function AuthGate({ children }: Props) {
         user: undefined,
       };
       activeUserId.current = null;
+      activeUserIsAdmin.current = false;
       queryClient.setQueryData(["auth", "snapshot"], signedOut);
       queryClient.setQueryData<AuthState>(["auth", "state"], {
         setup_needed: false,
@@ -230,7 +247,7 @@ export function AuthGate({ children }: Props) {
     );
   }
 
-  if (!snapshot || identityChanged) return <p>Checking sign-in…</p>;
+  if (!snapshot || identityChanged || adminLost) return <p>Checking sign-in…</p>;
 
   if (snapshot.state.signed_in && !snapshot.user) {
     return (

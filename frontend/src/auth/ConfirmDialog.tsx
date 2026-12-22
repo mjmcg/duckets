@@ -6,6 +6,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import { useLocation } from "react-router";
 import { api, ApiError, requestConfirmation, type ConfirmationRequest } from "../api/client";
 import type { AuthUser } from "./AuthGate";
 import { authErrorMessage } from "./messages";
@@ -31,6 +32,8 @@ export async function confirmAction<T>(action: () => Promise<T>): Promise<T> {
 }
 
 export function ConfirmationProvider({ user, children }: Props) {
+  const { pathname } = useLocation();
+  const shownPath = useRef(pathname);
   const [request, setRequest] = useState<ConfirmationRequest | null>(null);
   const requestRef = useRef<ConfirmationRequest | null>(null);
   const dialogRef = useRef<HTMLElement | null>(null);
@@ -38,10 +41,23 @@ export function ConfirmationProvider({ user, children }: Props) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const inFlight = useRef(false);
+  const inFlight = useRef<ConfirmationRequest | null>(null);
+  // Ends the browser's passkey prompt, which would otherwise outlive the dialog.
+  const passkeyPrompt = useRef<AbortController | null>(null);
   const pendingRef = useRef(false);
   pendingRef.current = pending;
   const canUsePasskey = passkeysAvailable();
+
+  function discard() {
+    requestRef.current?.reject(new Error("Confirmation discarded"));
+    requestRef.current = null;
+    passkeyPrompt.current?.abort();
+    inFlight.current = null;
+    setRequest(null);
+    setPassword("");
+    setError(null);
+    setPending(false);
+  }
 
   useEffect(() => {
     const open = (event: Event) => {
@@ -54,11 +70,6 @@ export function ConfirmationProvider({ user, children }: Props) {
       setError(null);
       setRequest(detail);
     };
-    const discard = () => {
-      requestRef.current?.reject(new Error("Confirmation discarded"));
-      requestRef.current = null;
-      setRequest(null);
-    };
     window.addEventListener("duckets:confirm-required", open);
     window.addEventListener("duckets:signed-out", discard);
     return () => {
@@ -66,8 +77,15 @@ export function ConfirmationProvider({ user, children }: Props) {
       window.removeEventListener("duckets:signed-out", discard);
       requestRef.current?.reject(new Error("Confirmation discarded"));
       requestRef.current = null;
+      passkeyPrompt.current?.abort();
     };
   }, []);
+
+  useLayoutEffect(() => {
+    if (shownPath.current === pathname) return;
+    shownPath.current = pathname;
+    discard();
+  }, [pathname]);
 
   useLayoutEffect(() => {
     if (!request) return;
@@ -126,15 +144,19 @@ export function ConfirmationProvider({ user, children }: Props) {
     setError(null);
   }
 
-  async function confirm(action: () => Promise<void>) {
-    if (!requestRef.current || inFlight.current) return;
-    inFlight.current = true;
+  async function confirm(action: (stillOpen: () => boolean) => Promise<void>) {
+    const started = requestRef.current;
+    if (!started || inFlight.current) return;
+    // Leaving the page discards the request; its late answer must not settle a newer one.
+    const stillOpen = () => requestRef.current === started;
+    inFlight.current = started;
     setPending(true);
     setError(null);
     try {
-      await action();
-      closeResolved();
+      await action(stillOpen);
+      if (stillOpen()) closeResolved();
     } catch (caught) {
+      if (!stillOpen()) return;
       if (caught instanceof ApiError && caught.status === 401 && caught.code === "signed_out") {
         requestRef.current?.reject(caught);
         requestRef.current = null;
@@ -143,8 +165,10 @@ export function ConfirmationProvider({ user, children }: Props) {
         setError(authErrorMessage(caught));
       }
     } finally {
-      inFlight.current = false;
-      setPending(false);
+      if (inFlight.current === started) {
+        inFlight.current = null;
+        setPending(false);
+      }
     }
   }
 
@@ -154,9 +178,12 @@ export function ConfirmationProvider({ user, children }: Props) {
   }
 
   async function confirmWithPasskey() {
-    await confirm(async () => {
+    await confirm(async (stillOpen) => {
       const options = await api.send<PasskeyOptions>("POST", "/api/auth/confirm/options");
-      const passkey = await getPasskey(options);
+      if (!stillOpen()) return;
+      passkeyPrompt.current = new AbortController();
+      const passkey = await getPasskey(options, passkeyPrompt.current.signal);
+      if (!stillOpen()) return;
       await api.send("POST", "/api/auth/confirm", {
         challenge_id: options.challenge_id,
         passkey,

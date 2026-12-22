@@ -8,6 +8,7 @@ import {
   HouseholdLayout,
   householdKey,
   householdPath,
+  refetchAfterWrite,
 } from "./HouseholdContext";
 
 type Household = { id: string; name: string };
@@ -335,6 +336,27 @@ test("a listed household stays visible when its list refresh pauses offline", as
   expect(queryClient.getQueryState(["households"])?.fetchStatus).toBe("paused");
   expect(screen.queryByText("Duckets can't read the household list.")).toBeNull();
   expect(screen.getByRole("heading", { name: "Household page" })).not.toBeNull();
+});
+
+test("a paused refresh isn't a successful one", async () => {
+  const fetch = vi.fn(async () => householdResponse([{ id: "known", name: "Known" }]));
+  vi.stubGlobal("fetch", fetch);
+  const queryClient = renderLayout("/h/known");
+  expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
+  await waitFor(() =>
+    expect(queryClient.getQueryState(["households"])?.fetchStatus).toBe("idle"),
+  );
+  const reads = fetch.mock.calls.length;
+
+  let refreshed: boolean | undefined;
+  act(() => onlineManager.setOnline(false));
+  await act(async () => {
+    refreshed = await refetchAfterWrite(queryClient, ["households"]);
+  });
+
+  expect(queryClient.getQueryState(["households"])?.fetchStatus).toBe("paused");
+  expect(fetch).toHaveBeenCalledTimes(reads);
+  expect(refreshed).toBe(false);
 });
 
 test("opening a household stores only its id", async () => {

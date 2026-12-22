@@ -1,5 +1,5 @@
-import { QueryClient } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { onlineManager, QueryClient } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
@@ -103,6 +103,7 @@ async function confirmCurrent(browserUser: ReturnType<typeof userEvent.setup>) {
 }
 
 afterEach(() => {
+  onlineManager.setOnline(true);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   localStorage.clear();
@@ -453,6 +454,50 @@ test("a confirmation for an account that changed sends nothing", async () => {
   ).toHaveLength(0);
 });
 
+test("leaving during the check before a delete sends nothing", async () => {
+  const browserUser = userEvent.setup();
+  let resolveCheck!: (response: Response) => void;
+  const check = new Promise<Response>((resolve) => {
+    resolveCheck = resolve;
+  });
+  let directoryReads = 0;
+  const calls = installFetch((request) => {
+    if (request.path === "/api/admin/users") {
+      directoryReads += 1;
+      return directoryReads === 2 ? check : undefined;
+    }
+    if (request.method === "DELETE") {
+      return new Response(null, { status: 204 });
+    }
+    return undefined;
+  });
+  const { view } = mountAdmin();
+
+  await browserUser.click(
+    await screen.findByRole("button", {
+      name: "Delete account for Target Person",
+    }),
+  );
+  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  await browserUser.type(
+    within(deletion).getByLabelText("Type the account email"),
+    "target@example.test",
+  );
+  await browserUser.click(
+    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+  );
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(directoryReads).toBe(2));
+
+  view.unmount();
+  await act(async () => {
+    resolveCheck(Response.json({ users }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  expect(calls.filter(({ method }) => method === "DELETE")).toHaveLength(0);
+});
+
 test("a direct non-Admin visit loads My security without the Admin directory", async () => {
   const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   const calls = installFetch((request) => {
@@ -527,6 +572,45 @@ test("the delete dialog contains focus, closes on Escape and restores it", async
   expect(document.activeElement).toBe(trigger);
 });
 
+test.each([
+  ["Cancel", "a click"],
+  ["Escape", "a click"],
+  ["Cancel", "Enter"],
+  ["Escape", "Enter"],
+  // Safari doesn't focus a clicked button: the focus stays on the dialog itself.
+  ["Cancel", "a click with the focus on the dialog itself"],
+  ["Escape", "a click with the focus on the dialog itself"],
+])(
+  "cancelling the confirmation returns the cursor to the delete dialog (%s, after %s)",
+  async (way, submit) => {
+    const browserUser = userEvent.setup();
+    const calls = installFetch();
+    mountAdmin();
+    await browserUser.click(
+      await screen.findByRole("button", { name: "Delete account for Target Person" }),
+    );
+    const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+    const input = within(deletion).getByLabelText("Type the account email");
+    await browserUser.type(input, "target@example.test");
+    const confirmDeletion = within(deletion).getByRole("button", { name: "Confirm deletion" });
+    if (submit === "Enter") {
+      await browserUser.keyboard("{Enter}");
+    } else if (submit === "a click") {
+      await browserUser.click(confirmDeletion);
+    } else {
+      act(() => deletion.focus());
+      fireEvent.click(confirmDeletion);
+    }
+    const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
+
+    if (way === "Escape") await browserUser.keyboard("{Escape}");
+    else await browserUser.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    expect(calls.some(({ method }) => method === "DELETE")).toBe(false);
+  },
+);
+
 test("with the confirmation over the delete dialog, Tab cycles password, Confirm, Cancel", async () => {
   const browserUser = userEvent.setup();
   installFetch();
@@ -559,6 +643,67 @@ test("with the confirmation over the delete dialog, Tab cycles password, Confirm
   expect(document.activeElement).toBe(cancel);
   await browserUser.tab();
   expect(document.activeElement).toBe(password);
+});
+
+// Answers the first directory read only, so a later one stays under way while the page renders it.
+function installFetchHoldingRefresh() {
+  let reads = 0;
+  return installFetch((request) => {
+    if (request.path !== "/api/admin/users") return undefined;
+    reads += 1;
+    return reads === 1 ? undefined : new Promise<Response>(() => undefined);
+  });
+}
+
+async function renderDirectoryRefresh(queryClient: QueryClient) {
+  expect(screen.getByRole("button", { name: "Invite Duckets Admin" })).not.toBeNull();
+  act(() => {
+    void queryClient.refetchQueries({ queryKey: ["admin", "users"] });
+  });
+  // The page has rendered the read once the invite button is gone.
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Invite Duckets Admin" })).toBeNull(),
+  );
+}
+
+test("a directory refresh leaves the cursor in the confirmation", async () => {
+  const browserUser = userEvent.setup();
+  installFetchHoldingRefresh();
+  const { queryClient } = mountAdmin();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Delete account for Target Person" }),
+  );
+  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  await browserUser.type(
+    within(deletion).getByLabelText("Type the account email"),
+    "target@example.test",
+  );
+  await browserUser.click(within(deletion).getByRole("button", { name: "Confirm deletion" }));
+  const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  const password = within(confirmation).getByLabelText("Current password");
+
+  await renderDirectoryRefresh(queryClient);
+
+  expect(document.activeElement).toBe(password);
+});
+
+test("a directory refresh leaves the cursor where it was put in the delete dialog", async () => {
+  const browserUser = userEvent.setup();
+  installFetchHoldingRefresh();
+  const { queryClient } = mountAdmin();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Delete account for Target Person" }),
+  );
+  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  await browserUser.tab({ shift: true });
+  const cancel = within(deletion).getByRole("button", { name: "Cancel" });
+  expect(document.activeElement).toBe(cancel);
+
+  await renderDirectoryRefresh(queryClient);
+
+  expect(document.activeElement).toBe(cancel);
 });
 
 test("the refresh after a delete is a new read", async () => {
@@ -666,6 +811,42 @@ test("an uncertain delete reports a refresh failure instead of calling it curren
       { timeout: 3_000 },
     ),
   ).not.toBeNull();
+});
+
+test("offline after a lost delete response, the page doesn't call the list current", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) => {
+    if (
+      request.path === "/api/admin/users/target-1" &&
+      request.method === "DELETE"
+    ) {
+      onlineManager.setOnline(false);
+      throw new TypeError("connection lost");
+    }
+    return undefined;
+  });
+  mountAdmin();
+
+  await browserUser.click(
+    await screen.findByRole("button", {
+      name: "Delete account for Target Person",
+    }),
+  );
+  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  await browserUser.type(
+    within(deletion).getByLabelText("Type the account email"),
+    "target@example.test",
+  );
+  await browserUser.click(
+    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+  );
+  await confirmCurrent(browserUser);
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Duckets couldn't finish deleting this account. It may have been removed from some households. The list couldn't be refreshed.",
+  );
+  // The first read and the check before the delete; nothing after it.
+  expect(calls.filter(({ path }) => path === "/api/admin/users")).toHaveLength(2);
 });
 
 test("a pending delete keeps focus in its dialog", async () => {

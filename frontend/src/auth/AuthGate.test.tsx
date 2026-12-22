@@ -724,3 +724,122 @@ test("a restored page renders nothing protected before the reload", async () => 
   expect(screen.queryByRole("heading", { name: "user-1" })).toBeNull();
   expect(screen.queryByText("Checking sign-in…")).toBeNull();
 });
+
+function RoleAccount() {
+  const { refresh, user } = useAuth();
+  return (
+    <>
+      <h1>{user?.is_admin ? "Duckets Admin" : "Account"}</h1>
+      <button type="button" onClick={() => void refresh().catch(() => undefined)}>
+        Check again
+      </button>
+    </>
+  );
+}
+
+function renderRoleGate(path: string, account: { isAdmin: boolean }) {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "user-1@example.test",
+        display_name: "user-1",
+        is_admin: account.isAdmin,
+        has_password: true,
+        totp_on: false,
+      });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={[path]}>
+        <AuthGate>
+          <RoleAccount />
+        </AuthGate>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  return { load, queryClient };
+}
+
+async function checkAgain() {
+  await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+}
+
+test("losing Duckets Admin on another page loads it again without the directory", async () => {
+  const account = { isAdmin: true };
+  const { load, queryClient } = renderRoleGate("/h/known", account);
+  await screen.findByRole("heading", { name: "Duckets Admin" });
+  queryClient.setQueryData(["admin", "users"], {
+    users: [{ email: "target@example.test" }],
+  });
+  account.isAdmin = false;
+
+  await checkAgain();
+
+  await waitFor(() => expect(load).toHaveBeenCalledExactlyOnceWith("/h/known"));
+  expect(queryClient.getQueryData(["admin", "users"])).toBeUndefined();
+  expect(screen.queryByRole("heading")).toBeNull();
+});
+
+test("losing Duckets Admin under /admin loads My security", async () => {
+  const account = { isAdmin: true };
+  const { load } = renderRoleGate("/admin/users", account);
+  await screen.findByRole("heading", { name: "Duckets Admin" });
+  account.isAdmin = false;
+
+  await checkAgain();
+
+  await waitFor(() => expect(load).toHaveBeenCalledExactlyOnceWith("/me/security"));
+});
+
+test("becoming a Duckets Admin doesn't load", async () => {
+  const account = { isAdmin: false };
+  const { load } = renderRoleGate("/h/known", account);
+  await screen.findByRole("heading", { name: "Account" });
+  account.isAdmin = true;
+
+  await checkAgain();
+
+  await screen.findByRole("heading", { name: "Duckets Admin" });
+  expect(load).not.toHaveBeenCalled();
+});
+
+test("someone promoted and then demoted loads once", async () => {
+  const account = { isAdmin: false };
+  const { load } = renderRoleGate("/h/known", account);
+  await screen.findByRole("heading", { name: "Account" });
+  account.isAdmin = true;
+  await checkAgain();
+  await screen.findByRole("heading", { name: "Duckets Admin" });
+  account.isAdmin = false;
+
+  await checkAgain();
+
+  await waitFor(() => expect(load).toHaveBeenCalledExactlyOnceWith("/h/known"));
+});
+
+test("losing Duckets Admin after signing in again in the same tab loads once", async () => {
+  const account = { isAdmin: true };
+  const { load } = renderRoleGate("/h/known", account);
+  await screen.findByRole("heading", { name: "Duckets Admin" });
+  act(() => {
+    window.dispatchEvent(new CustomEvent("duckets:signed-out"));
+  });
+  await screen.findByRole("heading", { name: "Account" });
+  await checkAgain();
+  await screen.findByRole("heading", { name: "Duckets Admin" });
+  account.isAdmin = false;
+
+  await checkAgain();
+
+  await waitFor(() => expect(load).toHaveBeenCalledOnce());
+});

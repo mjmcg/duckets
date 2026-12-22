@@ -4,11 +4,29 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { pageNavigation } from "../api/client";
+import { AuthGate } from "../auth/AuthGate";
 import { ChooseHousehold } from "./ChooseHousehold";
 
 function LocationPage() {
   const location = useLocation();
   return <h1>{location.pathname}</h1>;
+}
+
+function answerAuth(input: RequestInfo | URL, isAdmin: boolean): Response | undefined {
+  if (input === "/api/auth/state") {
+    return Response.json({ setup_needed: false, signed_in: true });
+  }
+  if (input === "/api/auth/me") {
+    return Response.json({
+      id: "user-1",
+      email: "alex@example.test",
+      display_name: "Alex",
+      is_admin: isAdmin,
+      has_password: true,
+      totp_on: false,
+    });
+  }
+  return undefined;
 }
 
 function renderChooser() {
@@ -19,12 +37,14 @@ function renderChooser() {
   render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={["/"]}>
-        <Routes>
-          <Route path="/" element={<ChooseHousehold />} />
-          <Route path="/h/:householdId" element={<LocationPage />} />
-          <Route path="/households/new" element={<LocationPage />} />
-          <Route path="/sign-in" element={<LocationPage />} />
-        </Routes>
+        <AuthGate>
+          <Routes>
+            <Route path="/" element={<ChooseHousehold />} />
+            <Route path="/h/:householdId" element={<LocationPage />} />
+            <Route path="/households/new" element={<LocationPage />} />
+            <Route path="/sign-in" element={<LocationPage />} />
+          </Routes>
+        </AuthGate>
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -41,15 +61,15 @@ afterEach(() => {
 
 test("chooses the stored listed household", async () => {
   localStorage.setItem("duckets.lastHousehold", "last");
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-    if (input === "/api/auth/me") return Response.json({ is_admin: true });
-    return Response.json({
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+    answerAuth(input, true) ??
+    Response.json({
       households: [
         { id: "first", name: "First" },
         { id: "last", name: "Last" },
       ],
-    });
-  }));
+    }),
+  ));
 
   renderChooser();
 
@@ -58,10 +78,10 @@ test("chooses the stored listed household", async () => {
 
 test("chooses the first listed household when the stored one is missing", async () => {
   localStorage.setItem("duckets.lastHousehold", "removed");
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-    if (input === "/api/auth/me") return Response.json({ is_admin: true });
-    return Response.json({ households: [{ id: "first", name: "First" }] });
-  }));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+    answerAuth(input, true) ??
+    Response.json({ households: [{ id: "first", name: "First" }] }),
+  ));
 
   renderChooser();
 
@@ -72,10 +92,10 @@ test("chooses the first household when browser storage is unavailable", async ()
   vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
     throw new DOMException("Blocked", "SecurityError");
   });
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-    if (input === "/api/auth/me") return Response.json({ is_admin: true });
-    return Response.json({ households: [{ id: "first", name: "First" }] });
-  }));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+    answerAuth(input, true) ??
+    Response.json({ households: [{ id: "first", name: "First" }] }),
+  ));
 
   renderChooser();
 
@@ -83,10 +103,9 @@ test("chooses the first household when browser storage is unavailable", async ()
 });
 
 test("goes to create when the list is empty", async () => {
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-    if (input === "/api/auth/me") return Response.json({ is_admin: true });
-    return Response.json({ households: [] });
-  }));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+    answerAuth(input, true) ?? Response.json({ households: [] }),
+  ));
 
   renderChooser();
 
@@ -98,13 +117,13 @@ test("goes to create when the list is empty", async () => {
 test("a non-Admin with no households sees an invite message", async () => {
   const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   localStorage.setItem("duckets.lastHousehold", "remembered");
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (input === "/api/auth/me") return Response.json({ is_admin: false });
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (input === "/api/auth/sign-out" && init?.method === "POST") {
       return new Response(null, { status: 204 });
     }
-    return Response.json({ households: [] });
-  }));
+    return answerAuth(input, false) ?? Response.json({ households: [] });
+  });
+  vi.stubGlobal("fetch", fetch);
 
   renderChooser();
 
@@ -112,6 +131,8 @@ test("a non-Admin with no households sees an invite message", async () => {
     "You're not in a household yet. Ask a Duckets Admin to invite you.",
   )).not.toBeNull();
   expect(window.location.pathname).not.toBe("/households/new");
+  // The gate is the only reader of /me.
+  expect(fetch.mock.calls.filter(([input]) => input === "/api/auth/me")).toHaveLength(1);
 
   await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
 

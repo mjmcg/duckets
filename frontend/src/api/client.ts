@@ -141,6 +141,22 @@ async function responseError(response: Response): Promise<ApiError> {
   );
 }
 
+let visit = 0;
+let visitPath: string | undefined;
+
+export function noteVisit(pathname: string): void {
+  if (pathname === visitPath) return;
+  visitPath = pathname;
+  visit += 1;
+}
+
+// Says whether the visit open now is still open. The address also covers a move not yet drawn.
+function watchPage(): () => boolean {
+  const startedOn = window.location.pathname;
+  const startedVisit = visit;
+  return () => visit === startedVisit && window.location.pathname === startedOn;
+}
+
 export function discardPendingConfirmation(): void {
   const pending = pendingConfirmation;
   pendingConfirmation = undefined;
@@ -170,7 +186,9 @@ function requireActiveRequest(request: PendingRequest): void {
 
 export function requestConfirmation(): Promise<void> {
   if (leaving) return Promise.reject(new Error("Page is leaving"));
-  if (pendingConfirmation) return pendingConfirmation.promise;
+  // One confirmation, one action: another while it's open is answered as if cancelled.
+  if (pendingConfirmation) return Promise.reject(new Error("Confirmation cancelled"));
+  const stillThere = watchPage();
 
   let settleResolve!: () => void;
   let settleReject!: (error: unknown) => void;
@@ -179,9 +197,14 @@ export function requestConfirmation(): Promise<void> {
     settleReject = reject;
   });
   let promise!: Promise<void>;
-  promise = base.finally(() => {
-    if (pendingConfirmation?.promise === promise) pendingConfirmation = undefined;
-  });
+  promise = base
+    .then(() => {
+      // An approval can arrive before the new page is drawn and closes the dialog.
+      if (!stillThere()) throw new Error("Confirmation discarded");
+    })
+    .finally(() => {
+      if (pendingConfirmation?.promise === promise) pendingConfirmation = undefined;
+    });
   pendingConfirmation = { promise, reject: settleReject };
 
   const detail: ConfirmationRequest = {
@@ -215,6 +238,7 @@ async function request<T>(
   allowConfirmation = true,
 ): Promise<T> {
   requireOpenPage();
+  const stillThere = watchPage();
   const pending: PendingRequest = { cancelled: false };
   pendingRequests.add(pending);
   try {
@@ -230,7 +254,9 @@ async function request<T>(
       if (
         allowConfirmation &&
         error.status === 403 &&
-        error.code === "confirm_required"
+        error.code === "confirm_required" &&
+        // No dialog for a page the person has already left.
+        stillThere()
       ) {
         try {
           await requestConfirmation();
@@ -257,6 +283,8 @@ export function resetPageNavigationForTests(): void {
     throw new Error("Page navigation can only reset in tests");
   }
   leaving = false;
+  visit = 0;
+  visitPath = undefined;
   pendingRequests.clear();
   discardPendingConfirmation();
   for (const listener of [...pageLeavingListeners]) listener();

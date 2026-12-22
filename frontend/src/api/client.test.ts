@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { api, ApiError, pageNavigation, requestConfirmation } from "./client";
+import * as client from "./client";
 
 function unreadableResponse(status: number) {
   const response = new Response(null, { status });
@@ -293,7 +294,7 @@ test("a second confirm_required is returned without a second confirmation or ret
   }
 });
 
-test("concurrent confirm_required answers open one shared confirmation", async () => {
+test("a second confirm_required while one is being confirmed is refused, not shared", async () => {
   const requests = new Map<string, number>();
   const scriptedFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const key = String(init?.body);
@@ -319,13 +320,16 @@ test("concurrent confirm_required answers open one shared confirmation", async (
   );
 
   await expect(
-    Promise.all([
+    Promise.allSettled([
       api.send("POST", "/api/x", { attempt: 1 }),
       api.send("POST", "/api/x", { attempt: 2 }),
     ]),
-  ).resolves.toHaveLength(2);
+  ).resolves.toMatchObject([
+    { status: "fulfilled", value: { saved: '{"attempt":1}' } },
+    { status: "rejected", reason: { status: 403, code: "confirm_required" } },
+  ]);
   expect(prompts).toBe(1);
-  expect(scriptedFetch).toHaveBeenCalledTimes(4);
+  expect(scriptedFetch).toHaveBeenCalledTimes(3);
 });
 
 test("cancelling confirmation rejects the original error without retrying", async () => {
@@ -351,6 +355,96 @@ test("cancelling confirmation rejects the original error without retrying", asyn
   });
   expect(fetch).toHaveBeenCalledTimes(1);
 });
+
+test.each([
+  ["a confirmation asked for after the page changed opens no dialog", "/", 0],
+  ["a confirmation asked for after only the search changed still opens", "/households/new?x=1", 1],
+])("%s", async (_name, movedTo, dialogs) => {
+  window.history.replaceState({}, "", "/households/new");
+  let answer!: (response: Response) => void;
+  const fetch = vi.fn(
+    () => new Promise<Response>((resolve) => {
+      answer = resolve;
+    }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  const opened = vi.fn(
+    (event: CustomEvent<{ handled: boolean; reject: (error: unknown) => void }>) => {
+      event.detail.handled = true;
+      event.detail.reject(new Error("cancelled"));
+    },
+  );
+  window.addEventListener("duckets:confirm-required", opened as unknown as EventListener);
+
+  try {
+    const action = api.send("POST", "/api/households", { name: "Made-up household" });
+    const rejected = expect(action).rejects.toMatchObject({
+      status: 403,
+      code: "confirm_required",
+    });
+    window.history.pushState({}, "", movedTo);
+    answer(
+      Response.json(
+        { error: { code: "confirm_required", message: "confirm" } },
+        { status: 403 },
+      ),
+    );
+
+    await rejected;
+    expect(opened).toHaveBeenCalledTimes(dialogs);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    window.removeEventListener("duckets:confirm-required", opened as unknown as EventListener);
+  }
+});
+
+// An approval can arrive before the new page is drawn and closes the dialog.
+test.each([
+  ["left", () => window.history.pushState({}, "", "/")],
+  [
+    "left and come back to",
+    () => {
+      // What AuthGate reports for each page drawn. Optional, so that code keeping no count of
+      // visits still runs here, and shows what it does: it sends.
+      client.noteVisit?.("/");
+      client.noteVisit?.("/households/new");
+    },
+  ],
+])(
+  "nothing is sent when the person has %s the page by the time it's approved",
+  async (_name, leave) => {
+    window.history.replaceState({}, "", "/households/new");
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          { error: { code: "confirm_required", message: "confirm" } },
+          { status: 403 },
+        ),
+      )
+      .mockResolvedValue(Response.json({ saved: true }));
+    vi.stubGlobal("fetch", fetch);
+    const approveAfterLeaving = ((event: CustomEvent<{ handled: boolean; resolve: () => void }>) => {
+      event.detail.handled = true;
+      leave();
+      event.detail.resolve();
+    }) as EventListener;
+    window.addEventListener("duckets:confirm-required", approveAfterLeaving);
+
+    try {
+      await expect(api.send("POST", "/api/households", {})).rejects.toMatchObject({
+        status: 403,
+        code: "confirm_required",
+      });
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      // `confirmAction` runs its action only when this resolves.
+      window.history.replaceState({}, "", "/households/new");
+      await expect(requestConfirmation()).rejects.toThrow("Confirmation discarded");
+    } finally {
+      window.removeEventListener("duckets:confirm-required", approveAfterLeaving);
+    }
+  },
+);
 
 test("a 503 household_unavailable is returned without confirmation or replay", async () => {
   const fetch = vi.fn().mockResolvedValue(

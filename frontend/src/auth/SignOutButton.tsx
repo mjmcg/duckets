@@ -7,10 +7,15 @@ import { signInPath } from "./navigation";
 
 type Props = {
   className?: string;
+  label?: string;
+  // Loaded after signing out, in place of the sign-in page.
+  destination?: string;
 };
 
 export function SignOutButton({
   className = "mt-2 text-sm font-medium text-muted underline disabled:opacity-60",
+  label = "Sign out",
+  destination,
 }: Props) {
   const queryClient = useQueryClient();
   const location = useLocation();
@@ -27,7 +32,7 @@ export function SignOutButton({
       window.dispatchEvent(new CustomEvent("duckets:signed-out"));
       queryClient.clear();
       const currentPath = `${location.pathname}${location.search}${location.hash}`;
-      pageNavigation.load(signInPath(currentPath, window.location.origin));
+      pageNavigation.load(destination ?? signInPath(currentPath, window.location.origin));
     } catch (caught) {
       setError(authErrorMessage(caught));
     } finally {
@@ -43,7 +48,7 @@ export function SignOutButton({
         type="button"
         onClick={() => void signOut()}
       >
-        {pending ? "Signing out…" : "Sign out"}
+        {pending ? "Signing out…" : label}
       </button>
       {error ? (
         <p className="mt-2 text-xs font-medium" role="alert">
