@@ -151,7 +151,7 @@ export function noteVisit(pathname: string): void {
 }
 
 // Says whether the visit open now is still open. The address also covers a move not yet drawn.
-function watchPage(): () => boolean {
+export function watchPage(): () => boolean {
   const startedOn = window.location.pathname;
   const startedVisit = visit;
   return () => visit === startedVisit && window.location.pathname === startedOn;

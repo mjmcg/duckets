@@ -1,8 +1,10 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, expect, test, vi } from "vitest";
-import { pageNavigation } from "../api/client";
+import { authChangeStorageKey, pageNavigation } from "../api/client";
+import { AuthGate } from "./AuthGate";
 import { ResetSignIn } from "./ResetSignIn";
 
 type Call = {
@@ -21,13 +23,36 @@ function call(input: RequestInfo | URL, init?: RequestInit): Call {
   };
 }
 
-function renderReset() {
+// The gate starts from this sign-in state, so it asks the server only when it's told to.
+function renderReset(shownUserId?: string) {
   window.history.replaceState({}, "", "/reset/reset-token");
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { staleTime: Infinity } },
+  });
+  queryClient.setQueryData(["auth", "snapshot"], {
+    state: { setup_needed: false, signed_in: shownUserId !== undefined },
+    user: shownUserId === undefined ? undefined : account(shownUserId),
+  });
   return render(
-    <MemoryRouter initialEntries={["/reset/reset-token"]}>
-      <ResetHarness />
-    </MemoryRouter>,
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/reset/reset-token"]}>
+        <AuthGate>
+          <ResetHarness />
+        </AuthGate>
+      </MemoryRouter>
+    </QueryClientProvider>,
   );
+}
+
+function account(id: string) {
+  return {
+    id,
+    email: `${id}@example.test`,
+    display_name: id,
+    is_admin: false,
+    has_password: true,
+    totp_on: false,
+  };
 }
 
 function ResetHarness() {
@@ -204,6 +229,66 @@ test("a late reset response after unmount navigates once for its committed ident
   expect(writes).toBe(1);
   expect(assign).toHaveBeenCalledTimes(1);
   expect(assign).toHaveBeenCalledWith("/");
+});
+
+// Sends a reset, opens the next link, types there, and only then lets the answer arrive.
+async function answerAfterNextLink(answer: Response, shownUserId?: string) {
+  const user = userEvent.setup();
+  const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+  let resolveWrite!: (response: Response) => void;
+  const write = new Promise<Response>((resolve) => {
+    resolveWrite = resolve;
+  });
+  const calls: Call[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = call(input, init);
+    calls.push(request);
+    if (request.path === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (request.path === "/api/auth/me") return Response.json(account("user-1"));
+    return request.method === "POST" ? write : validReset();
+  }));
+  renderReset(shownUserId);
+
+  await user.type(await screen.findByLabelText("New password"), "a-made-up-reset-password");
+  await user.click(screen.getByRole("button", { name: "Reset with password" }));
+  await user.click(screen.getByRole("button", { name: "Open another reset" }));
+  await waitFor(() =>
+    expect(calls.some(({ path }) => path === "/api/auth/reset/next-reset-token")).toBe(true),
+  );
+  const password = await screen.findByLabelText("New password");
+  await user.type(password, "half-filled");
+  await act(async () => {
+    resolveWrite(answer);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+
+  expect(localStorage.getItem(authChangeStorageKey)).not.toBeNull();
+  expect(screen.getByLabelText("New password")).toBe(password);
+  expect(password).toHaveProperty("value", "half-filled");
+  return {
+    checks: calls.filter(({ path }) => path === "/api/auth/state").length,
+    loads: load.mock.calls,
+  };
+}
+
+test("a late reset answer doesn't clear the next link's password", async () => {
+  const { checks, loads } = await answerAfterNextLink(Response.json({ id: "user-1" }));
+
+  expect(checks).toBe(1);
+  expect(loads).toEqual([]);
+});
+
+test.each([
+  ["the same person is left alone", { id: "user-1" }, []],
+  ["someone else loads the current page", { id: "user-2" }, [[]]],
+  ["an answer with no id loads the current page", {}, [[]]],
+])("a late reset answer while signed in: %s", async (_name, answer, expected) => {
+  const { checks, loads } = await answerAfterNextLink(Response.json(answer), "user-1");
+
+  expect(checks).toBe(0);
+  expect(loads).toEqual(expected);
 });
 
 test("changing reset links clears the password draft and allows the new grant", async () => {

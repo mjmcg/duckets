@@ -47,7 +47,16 @@ type AuthContextValue = {
   state: AuthState;
   user: AuthUser | undefined;
   refresh: () => Promise<void>;
+  // Called when an answer has signed someone in. Never rejects.
+  finishSignIn: (
+    id: string | undefined,
+    destination: string,
+    stillThere: () => boolean,
+  ) => Promise<void>;
 };
+
+// What the server answers when it signs someone in.
+export type SignInAnswer = { id?: string } | undefined;
 
 type Props = {
   children: ReactNode;
@@ -137,6 +146,21 @@ export function AuthGate({ children }: Props) {
     },
     [auth.refetch],
   );
+  const finishSignIn = useCallback<AuthContextValue["finishSignIn"]>(
+    async (id, destination, stillThere) => {
+      publishAuthChange();
+      if (stillThere()) {
+        pageNavigation.load(destination);
+      } else if (activeUserId.current === null) {
+        // They've gone to another page, signed out: it learns who they are and keeps its fields.
+        await refresh().catch(() => undefined);
+      } else if (activeUserId.current !== id) {
+        // The page they've gone to is someone else's, or may be.
+        pageNavigation.load();
+      }
+    },
+    [refresh],
+  );
   const value = useMemo<AuthContextValue | null>(
     () =>
       snapshot
@@ -144,9 +168,10 @@ export function AuthGate({ children }: Props) {
             state: snapshot.state,
             user: snapshot.user,
             refresh,
+            finishSignIn,
           }
         : null,
-    [refresh, snapshot],
+    [finishSignIn, refresh, snapshot],
   );
 
   // Each path drawn is a new visit: a request left behind can't ask to be confirmed. Counted

@@ -10,12 +10,14 @@ type Props = {
   label?: string;
   // Loaded after signing out, in place of the sign-in page.
   destination?: string;
+  onPendingChange?: (pending: boolean) => void;
 };
 
 export function SignOutButton({
   className = "mt-2 text-sm font-medium text-muted underline disabled:opacity-60",
   label = "Sign out",
   destination,
+  onPendingChange,
 }: Props) {
   const queryClient = useQueryClient();
   const location = useLocation();
@@ -25,6 +27,7 @@ export function SignOutButton({
   async function signOut() {
     if (pending) return;
     setPending(true);
+    onPendingChange?.(true);
     setError(null);
     try {
       await api.send<void>("POST", "/api/auth/sign-out");
@@ -37,6 +40,7 @@ export function SignOutButton({
       setError(authErrorMessage(caught));
     } finally {
       setPending(false);
+      onPendingChange?.(false);
     }
   }
 

@@ -1,7 +1,7 @@
 import { useRef, useState, type FormEvent } from "react";
 import { Link, Navigate, useSearchParams } from "react-router";
-import { api, ApiError, pageNavigation, publishAuthChange } from "../api/client";
-import { useAuth } from "./AuthGate";
+import { api, ApiError, watchPage } from "../api/client";
+import { type SignInAnswer, useAuth } from "./AuthGate";
 import { authErrorMessage } from "./messages";
 import { safeNext } from "./navigation";
 import { getPasskey, passkeysNeedAName } from "./webauthn";
@@ -18,7 +18,7 @@ function passkeysAvailable(): boolean {
 
 export function SignIn() {
   const [search] = useSearchParams();
-  const { state } = useAuth();
+  const { finishSignIn, state } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
@@ -30,23 +30,25 @@ export function SignIn() {
   const destination = safeNext(search.get("next"), window.location.origin) ?? "/";
   const canUsePasskeys = passkeysAvailable();
 
-  function finish() {
+  async function finish(answer: SignInAnswer, stillThere: () => boolean) {
     setTicket(null);
     setCode("");
     setPassword("");
     setWriteComplete(true);
     setError(null);
-    publishAuthChange();
-    pageNavigation.load(destination);
+    await finishSignIn(answer?.id, destination, stillThere);
   }
 
-  async function run(action: () => Promise<void>, credential: CredentialKind) {
+  async function run(
+    action: (stillThere: () => boolean) => Promise<void>,
+    credential: CredentialKind,
+  ) {
     if (inFlight.current) return;
     inFlight.current = true;
     setPending(true);
     setError(null);
     try {
-      await action();
+      await action(watchPage());
     } catch (caught) {
       if (caught instanceof ApiError && caught.code === "sign_in_failed") {
         if (credential === "code") setError("That code isn't right.");
@@ -64,9 +66,10 @@ export function SignIn() {
 
   async function submitPassword(event: FormEvent) {
     event.preventDefault();
-    await run(async () => {
+    await run(async (stillThere) => {
+      let answer: SignInAnswer;
       try {
-        await api.send("POST", "/api/auth/sign-in", { email, password });
+        answer = await api.send<SignInAnswer>("POST", "/api/auth/sign-in", { email, password });
       } catch (caught) {
         if (caught instanceof ApiError && caught.code === "code_needed" && caught.ticket) {
           setTicket(caught.ticket);
@@ -75,31 +78,34 @@ export function SignIn() {
         }
         throw caught;
       }
-      finish();
+      await finish(answer, stillThere);
     }, "password");
   }
 
   async function submitCode(event: FormEvent) {
     event.preventDefault();
     if (!ticket) return;
-    await run(async () => {
-      await api.send("POST", "/api/auth/sign-in/code", { ticket, code });
-      finish();
+    await run(async (stillThere) => {
+      const answer = await api.send<SignInAnswer>("POST", "/api/auth/sign-in/code", {
+        ticket,
+        code,
+      });
+      await finish(answer, stillThere);
     }, "code");
   }
 
   async function signInWithPasskey() {
-    await run(async () => {
+    await run(async (stillThere) => {
       const options = await api.send<PasskeyOptions>(
         "POST",
         "/api/auth/passkey/sign-in/options",
       );
       const passkey = await getPasskey(options);
-      await api.send("POST", "/api/auth/passkey/sign-in", {
+      const answer = await api.send<SignInAnswer>("POST", "/api/auth/passkey/sign-in", {
         challenge_id: options.challenge_id,
         passkey,
       });
-      finish();
+      await finish(answer, stillThere);
     }, "passkey");
   }
 

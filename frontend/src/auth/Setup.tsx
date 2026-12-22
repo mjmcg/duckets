@@ -1,7 +1,7 @@
 import { useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router";
-import { api, pageNavigation, publishAuthChange } from "../api/client";
-import { useAuth } from "./AuthGate";
+import { api, watchPage } from "../api/client";
+import { type SignInAnswer, useAuth } from "./AuthGate";
 import { authErrorMessage } from "./messages";
 import { createPasskey, passkeysNeedAName } from "./webauthn";
 
@@ -20,7 +20,7 @@ function passkeysAvailable(): boolean {
 }
 
 export function Setup() {
-  const { state } = useAuth();
+  const { finishSignIn, state } = useAuth();
   const available = passkeysAvailable();
   const [method, setMethod] = useState<Method>(available ? "passkey" : "password");
   const [code, setCode] = useState("");
@@ -38,7 +38,9 @@ export function Setup() {
     inFlight.current = true;
     setPending(true);
     setError(null);
+    const stillThere = watchPage();
     try {
+      let answer: SignInAnswer;
       const normalizedCode = normalizeSetupCode(code);
       const common = {
         code: normalizedCode,
@@ -46,7 +48,7 @@ export function Setup() {
         display_name: displayName,
       };
       if (method === "password") {
-        await api.send("POST", "/api/auth/setup", { ...common, password });
+        answer = await api.send<SignInAnswer>("POST", "/api/auth/setup", { ...common, password });
       } else {
         const options = await api.send<PasskeyOptions>(
           "POST",
@@ -54,7 +56,7 @@ export function Setup() {
           { code: normalizedCode },
         );
         const passkey = await createPasskey(options);
-        await api.send("POST", "/api/auth/setup", {
+        answer = await api.send<SignInAnswer>("POST", "/api/auth/setup", {
           ...common,
           challenge_id: options.challenge_id,
           passkey,
@@ -63,8 +65,7 @@ export function Setup() {
       setCode("");
       setPassword("");
       setWriteComplete(true);
-      publishAuthChange();
-      pageNavigation.load("/");
+      await finishSignIn(answer?.id, "/", stillThere);
     } catch (caught) {
       setError(authErrorMessage(caught));
     } finally {
