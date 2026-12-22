@@ -2060,6 +2060,31 @@ def test_a_signed_in_snapshot_ends_at_ten_times_the_ordinary_limit(
     asyncio.run(request())
 
 
+def test_a_sender_that_goes_quiet_is_waited_for_only_until_the_deadline(monkeypatch):
+    clock = _middleware_clock(monkeypatch)
+    waits = []
+
+    async def recorded_wait_for(awaitable, timeout):
+        waits.append(timeout)
+        return await asyncio.wait_for(awaitable, timeout)
+
+    async def one_late_piece():
+        if clock.now:
+            await asyncio.Future()
+        clock.now = 29.875
+        return {"type": "http.request", "body": b"x", "more_body": True}
+
+    async def request():
+        middleware = BodyLimitMiddleware(_never_called, default=BODY_LIMIT, uploads={})
+        assert await _answer(middleware, one_late_piece) == 408
+
+    monkeypatch.setattr("duckets.api.limits.asyncio.wait_for", recorded_wait_for)
+    monkeypatch.setattr("duckets.api.limits.BODY_READ_TIMEOUT", 30)
+    asyncio.run(request())
+
+    assert waits == [30, 0.125]
+
+
 def test_a_declared_snapshot_without_a_session_is_refused_unread():
     async def request():
         status = await _answer(
