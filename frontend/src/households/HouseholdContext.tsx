@@ -1,14 +1,28 @@
-import { useQuery } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router";
-import { api, containedPath } from "../api/client";
+import { useAuth } from "../auth/AuthGate";
+import { api, ApiError, containedPath, pageNavigation } from "../api/client";
 import { AppShell } from "../components/shell/AppShell";
 
 export type Household = { id: string; name: string };
+export type AdminDirectoryUser = {
+  id: string;
+  email: string;
+  display_name: string;
+  is_admin: boolean;
+  households: string[];
+};
 
 type HouseholdList = { households: Household[] };
+type AdminDirectory = { users: AdminDirectoryUser[] };
 
 const lastHouseholdKey = "duckets.lastHousehold";
+export const adminDirectoryQueryKey = ["admin", "users"] as const;
 
 function checkHouseholdId(id: string): void {
   if (!id || id === "." || id === "..") {
@@ -34,10 +48,64 @@ export function householdKey(id: string, ...parts: unknown[]): unknown[] {
   return ["household", id, ...parts];
 }
 
+export async function refetchAfterWrite(
+  queryClient: QueryClient,
+  queryKey: readonly unknown[],
+): Promise<boolean> {
+  await queryClient.cancelQueries({ queryKey, exact: true });
+  await queryClient.refetchQueries({
+    queryKey,
+    exact: true,
+    type: "active",
+  });
+  return queryClient.getQueryState(queryKey)?.status === "success";
+}
+
+export function useAdminDirectory() {
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+  const directory = useQuery({
+    queryKey: adminDirectoryQueryKey,
+    queryFn: () => api.get<AdminDirectory>("/api/admin/users"),
+    enabled: user?.is_admin === true,
+    retry: (failureCount, error) =>
+      !(
+        error instanceof ApiError &&
+        error.status === 403 &&
+        error.code === "not_allowed"
+      ) && failureCount < 1,
+  });
+
+  useEffect(() => {
+    if (user && !user.is_admin) {
+      queryClient.removeQueries({
+        queryKey: adminDirectoryQueryKey,
+        exact: true,
+      });
+    }
+  }, [queryClient, user]);
+
+  useEffect(() => {
+    if (
+      directory.error instanceof ApiError &&
+      directory.error.status === 403 &&
+      directory.error.code === "not_allowed"
+    ) {
+      pageNavigation.load("/me/security");
+    }
+  }, [directory.error]);
+
+  return directory;
+}
+
 export function useHouseholdId(): string {
   const id = useParams().householdId;
   if (id === undefined) throw new Error("useHouseholdId requires a household route");
   return id;
+}
+
+export function useOptionalHouseholdId(): string | undefined {
+  return useParams().householdId;
 }
 
 export function useHouseholds() {

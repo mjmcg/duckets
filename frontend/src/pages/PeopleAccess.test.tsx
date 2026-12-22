@@ -1,0 +1,1011 @@
+import { QueryClient } from "@tanstack/react-query";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, expect, test, vi } from "vitest";
+import { App } from "../App";
+import { pageNavigation } from "../api/client";
+
+type Call = {
+  path: string;
+  method: string;
+  body: Record<string, unknown> | undefined;
+};
+
+type Person = {
+  id: string;
+  display_name: string;
+  role: "admin" | "owner" | "member" | "view_only";
+  viewer_until: string | null;
+};
+
+const basePeople: Person[] = [
+  {
+    id: "user-1",
+    display_name: "Alex",
+    role: "owner",
+    viewer_until: null,
+  },
+  {
+    id: "owner-2",
+    display_name: "Owner Two",
+    role: "owner",
+    viewer_until: null,
+  },
+  {
+    id: "admin-1",
+    display_name: "Admin One",
+    role: "admin",
+    viewer_until: null,
+  },
+  {
+    id: "member-1",
+    display_name: "Member One",
+    role: "member",
+    viewer_until: null,
+  },
+  {
+    id: "viewer-1",
+    display_name: "Viewer One",
+    role: "view_only",
+    viewer_until: "2030-01-01",
+  },
+];
+
+function readCall(input: RequestInfo | URL, init?: RequestInit): Call {
+  return {
+    path: String(input),
+    method: init?.method ?? "GET",
+    body: init?.body
+      ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+      : undefined,
+  };
+}
+
+function installFetch({
+  me = {
+    id: "user-1",
+    email: "alex@example.test",
+    display_name: "Alex",
+    is_admin: false,
+    has_password: true,
+    totp_on: false,
+  },
+  people = basePeople,
+  handle,
+}: {
+  me?: {
+    id: string;
+    email: string;
+    display_name: string;
+    is_admin: boolean;
+    has_password: boolean;
+    totp_on: boolean;
+  };
+  people?: Person[];
+  handle?: (call: Call) => Response | Promise<Response> | undefined;
+} = {}) {
+  const calls: Call[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = readCall(input, init);
+    calls.push(request);
+    const handled = handle?.(request);
+    if (handled !== undefined) return await handled;
+    if (request.path === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (request.path === "/api/auth/me") return Response.json(me);
+    if (request.path === "/api/households") {
+      return Response.json({ households: [{ id: "known", name: "Known" }] });
+    }
+    if (request.path === "/api/households/known/access/users") {
+      return Response.json({ users: people });
+    }
+    if (request.path === "/api/auth/confirm") {
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`Unexpected fetch: ${request.method} ${request.path}`);
+  }));
+  return calls;
+}
+
+function mountPeople(
+  queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  }),
+) {
+  window.history.replaceState({}, "", "/h/known/settings/people");
+  const view = render(<App queryClient={queryClient} />);
+  return { queryClient, view };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  localStorage.clear();
+  sessionStorage.clear();
+});
+
+test("an Owner gets actions only for Members and View Only people", async () => {
+  installFetch();
+  mountPeople();
+
+  expect(await screen.findByRole("heading", { name: "People & roles" })).not.toBeNull();
+  expect(
+    await screen.findByRole("button", { name: "Invite person" }),
+  ).not.toBeNull();
+  const peopleList = screen.getByRole("list");
+
+  for (const name of ["Alex", "Owner Two", "Admin One"]) {
+    const row = (await within(peopleList).findByText(name)).closest("li");
+    expect(row).not.toBeNull();
+    expect(within(row!).queryByRole("button")).toBeNull();
+  }
+  for (const name of ["Member One", "Viewer One"]) {
+    const row = (await within(peopleList).findByText(name)).closest("li");
+    expect(row).not.toBeNull();
+    expect(
+      within(row!).getByRole("button", { name: `Change role for ${name}` }),
+    ).not.toBeNull();
+    expect(
+      within(row!).getByRole("button", { name: `Remove ${name}` }),
+    ).not.toBeNull();
+    expect(
+      within(row!).getByRole("button", { name: `Sign out ${name} everywhere` }),
+    ).not.toBeNull();
+  }
+});
+
+test.each([
+  {
+    name: "a View Only person",
+    me: {
+      id: "viewer-1",
+      email: "viewer@example.test",
+      display_name: "Viewer One",
+      is_admin: false,
+      has_password: true,
+      totp_on: false,
+    },
+  },
+  {
+    name: "an install Admin with no matching local row",
+    me: {
+      id: "elsewhere-admin",
+      email: "admin@example.test",
+      display_name: "Other Admin",
+      is_admin: true,
+      has_password: true,
+      totp_on: false,
+    },
+  },
+])("$name sees no actions", async ({ me }) => {
+  installFetch({ me });
+  mountPeople();
+
+  expect(await screen.findByRole("heading", { name: "People & roles" })).not.toBeNull();
+  expect(screen.queryByRole("button", { name: "Invite person" })).toBeNull();
+  expect(screen.queryAllByRole("button").filter(({ textContent }) =>
+    /Change role|Remove |Sign out .* everywhere/.test(textContent ?? "")
+  )).toHaveLength(0);
+});
+
+test("a trusted Admin's row points management to the Admin page", async () => {
+  const people: Person[] = [
+    {
+      id: "admin-viewer",
+      display_name: "Admin Viewer",
+      role: "admin",
+      viewer_until: null,
+    },
+    {
+      id: "admin-target",
+      display_name: "Admin Target",
+      role: "admin",
+      viewer_until: null,
+    },
+    {
+      id: "member-1",
+      display_name: "Member One",
+      role: "member",
+      viewer_until: null,
+    },
+  ];
+  installFetch({
+    me: {
+      id: "admin-viewer",
+      email: "admin@example.test",
+      display_name: "Admin Viewer",
+      is_admin: true,
+      has_password: true,
+      totp_on: false,
+    },
+    people,
+  });
+  mountPeople();
+
+  const target = (await screen.findByText("Admin Target")).closest("li");
+  expect(target).not.toBeNull();
+  expect(within(target!).getByText("Duckets Admin")).not.toBeNull();
+  expect(
+    within(target!).getByText(
+      "Duckets Admins have full access. Change this on the Admin page.",
+    ),
+  ).not.toBeNull();
+  expect(within(target!).queryByRole("button")).toBeNull();
+});
+
+test("a household that disappears loads the chooser without retrying", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: 3,
+        retryDelay: 0,
+      },
+    },
+  });
+  const calls = installFetch({
+    handle: (request) => {
+      if (request.path === "/api/households/known/access/users") {
+        return Response.json(
+          { error: { code: "unknown_household", message: "ignored" } },
+          { status: 404 },
+        );
+      }
+      return undefined;
+    },
+  });
+  mountPeople(queryClient);
+
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/"));
+  expect(
+    calls.filter(
+      ({ path }) => path === "/api/households/known/access/users",
+    ),
+  ).toHaveLength(1);
+});
+
+test("a role change on the People page loads the household home", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  let denied = false;
+  const calls = installFetch({
+    handle: (request) => {
+      if (
+        request.path === "/api/households/known/access/users" &&
+        denied
+      ) {
+        return Response.json(
+          { error: { code: "not_allowed", message: "ignored" } },
+          { status: 403 },
+        );
+      }
+      return undefined;
+    },
+  });
+  const { queryClient } = mountPeople();
+  await screen.findByText("Member One");
+
+  denied = true;
+  await act(async () => {
+    await queryClient.refetchQueries({
+      queryKey: ["household", "known", "access", "users"],
+    });
+  });
+
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/h/known"));
+  expect(
+    calls.filter(
+      ({ path }) => path === "/api/households/known/access/users",
+    ),
+  ).toHaveLength(2);
+});
+
+test("a role recheck closes invite and role drafts that are no longer allowed", async () => {
+  const browserUser = userEvent.setup();
+  let people = basePeople;
+  installFetch({
+    handle: (request) => {
+      if (request.path === "/api/households/known/access/users") {
+        return Response.json({ users: people });
+      }
+      return undefined;
+    },
+  });
+  const { queryClient } = mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Invite person" }),
+  );
+  await browserUser.click(
+    screen.getByRole("button", { name: "Change role for Member One" }),
+  );
+  expect(
+    screen.getByRole("heading", { name: "Invite someone to this household" }),
+  ).not.toBeNull();
+  expect(screen.getByLabelText("Role for Member One")).not.toBeNull();
+
+  people = basePeople.map((person) =>
+    person.id === "user-1" ? { ...person, role: "member" } : person,
+  );
+  await act(async () => {
+    await queryClient.refetchQueries({
+      queryKey: ["household", "known", "access", "users"],
+    });
+  });
+
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Invite person" })).toBeNull(),
+  );
+  expect(
+    screen.queryByRole("heading", { name: "Invite someone to this household" }),
+  ).toBeNull();
+  expect(screen.queryByLabelText("Role for Member One")).toBeNull();
+  expect(screen.getByText("Member One")).not.toBeNull();
+});
+
+test("a role recheck closes a target that becomes a Duckets Admin", async () => {
+  const browserUser = userEvent.setup();
+  let people = basePeople;
+  installFetch({
+    handle: (request) => {
+      if (request.path === "/api/households/known/access/users") {
+        return Response.json({ users: people });
+      }
+      return undefined;
+    },
+  });
+  const { queryClient } = mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Change role for Member One" }),
+  );
+  people = basePeople.map((person) =>
+    person.id === "member-1" ? { ...person, role: "admin" } : person,
+  );
+  await act(async () => {
+    await queryClient.refetchQueries({
+      queryKey: ["household", "known", "access", "users"],
+    });
+  });
+
+  await waitFor(() =>
+    expect(screen.queryByLabelText("Role for Member One")).toBeNull(),
+  );
+  const memberRow = screen.getByText("Member One").closest("li");
+  expect(within(memberRow!).queryByRole("button")).toBeNull();
+  expect(
+    within(memberRow!).getByText(
+      "Duckets Admins have full access. Change this on the Admin page.",
+    ),
+  ).not.toBeNull();
+});
+
+test("a 503 on the people list keeps an issued invite link", async () => {
+  const browserUser = userEvent.setup();
+  const token = "people-invite-token";
+  const writeText = vi.fn(async () => undefined);
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  let rosterUnavailable = false;
+  const calls = installFetch({
+    handle: (request) => {
+      if (
+        request.path === "/api/households/known/access/users" &&
+        rosterUnavailable
+      ) {
+        return Response.json(
+          { error: { code: "household_busy", message: "ignored" } },
+          { status: 503 },
+        );
+      }
+      if (
+        request.path === "/api/households/known/access/invites" &&
+        request.method === "POST"
+      ) {
+        return Response.json(
+          {
+            id: "invite-1",
+            link: `/invite/${token}`,
+            expires_at: "2026-12-22T17:00:00+00:00",
+          },
+          { status: 201 },
+        );
+      }
+      return undefined;
+    },
+  });
+  const { queryClient } = mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Invite person" }),
+  );
+  await browserUser.type(screen.getByLabelText("Email"), "new-person@example.test");
+  await browserUser.selectOptions(screen.getByLabelText("Role"), "member");
+  await browserUser.click(screen.getByRole("button", { name: "Create invite" }));
+  const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(confirmation).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(
+    within(confirmation).getByRole("button", { name: "Confirm" }),
+  );
+
+  const dialog = await screen.findByRole("dialog", { name: "Invite ready" });
+  const link = within(dialog).getByLabelText("Invite link") as HTMLInputElement;
+  expect(document.activeElement).toBe(link);
+  expect(link.value).toBe(`${window.location.origin}/invite/${token}`);
+  expect(writeText).not.toHaveBeenCalled();
+  const cache = JSON.stringify(
+    queryClient.getQueryCache().getAll().map(({ queryKey, state }) => ({
+      queryKey,
+      data: state.data,
+    })),
+  );
+  expect(cache).not.toContain(token);
+  expect(JSON.stringify(localStorage)).not.toContain(token);
+  expect(JSON.stringify(sessionStorage)).not.toContain(token);
+  expect(JSON.stringify(window.history.state)).not.toContain(token);
+
+  await browserUser.click(within(dialog).getByRole("button", { name: "Copy" }));
+  expect(writeText).toHaveBeenCalledWith(link.value);
+
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: ["auth", "snapshot"] });
+  });
+  expect(screen.getByRole("dialog", { name: "Invite ready" })).not.toBeNull();
+  expect((screen.getByLabelText("Invite link") as HTMLInputElement).value).toContain(token);
+
+  rosterUnavailable = true;
+  await act(async () => {
+    await queryClient.refetchQueries({
+      queryKey: ["household", "known", "access", "users"],
+    });
+  });
+  expect(assign).not.toHaveBeenCalled();
+  expect(screen.getByRole("dialog", { name: "Invite ready" })).not.toBeNull();
+  expect((screen.getByLabelText("Invite link") as HTMLInputElement).value).toContain(
+    token,
+  );
+
+  link.focus();
+  await browserUser.tab({ shift: true });
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Close invite" }),
+  );
+  await browserUser.tab();
+  expect(document.activeElement).toBe(link);
+  await browserUser.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog", { name: "Invite ready" })).toBeNull();
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Invite person" }),
+  );
+  expect(
+    calls.filter(
+      ({ path, method }) =>
+        path === "/api/households/known/access/invites" && method === "POST",
+    ),
+  ).toHaveLength(1);
+});
+
+test("a confirmation for a person who became an Admin sends nothing", async () => {
+  const browserUser = userEvent.setup();
+  let people = basePeople;
+  const calls = installFetch({
+    handle: (request) => {
+      if (request.path === "/api/households/known/access/users") {
+        return Response.json({ users: people });
+      }
+      if (
+        request.path === "/api/households/known/access/users/member-1" &&
+        request.method === "PATCH"
+      ) {
+        return new Response(null, { status: 204 });
+      }
+      return undefined;
+    },
+  });
+  mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Change role for Member One" }),
+  );
+  await browserUser.click(
+    screen.getByRole("button", { name: "Save role for Member One" }),
+  );
+  const confirmation = await screen.findByRole("dialog", {
+    name: "Confirm it's you",
+  });
+  people = basePeople.map((person) =>
+    person.id === "member-1" ? { ...person, role: "admin" } : person,
+  );
+  await browserUser.type(
+    within(confirmation).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(confirmation).getByRole("button", { name: "Confirm" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "This person's access changed. Nothing was sent.",
+  );
+  expect(
+    calls.filter(
+      ({ path, method }) =>
+        path === "/api/households/known/access/users/member-1" &&
+        method === "PATCH",
+    ),
+  ).toHaveLength(0);
+});
+
+test("changing a member to View Only includes the end date", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch({
+    handle: (request) => {
+      if (
+        request.path === "/api/households/known/access/users/member-1" &&
+        request.method === "PATCH"
+      ) {
+        return Response.json({ id: "member-1" });
+      }
+      return undefined;
+    },
+  });
+  mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Change role for Member One" }),
+  );
+  await browserUser.selectOptions(
+    screen.getByLabelText("Role for Member One"),
+    "view_only",
+  );
+  await browserUser.type(screen.getByLabelText("View only until"), "2030-01-01");
+  await browserUser.click(
+    screen.getByRole("button", { name: "Save role for Member One" }),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+  await waitFor(() =>
+    expect(
+      calls.find(
+        ({ path, method }) =>
+          path === "/api/households/known/access/users/member-1" &&
+          method === "PATCH",
+      )?.body,
+    ).toEqual({ role: "view_only", viewer_until: "2030-01-01" }),
+  );
+});
+
+test("a role refusal stays on the page with fixed text and one write", async () => {
+  const browserUser = userEvent.setup();
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const calls = installFetch({
+    handle: (request) => {
+      if (
+        request.path === "/api/households/known/access/users/member-1" &&
+        request.method === "PATCH"
+      ) {
+        return Response.json(
+          { error: { code: "not_allowed", message: "ignored server detail" } },
+          { status: 403 },
+        );
+      }
+      return undefined;
+    },
+  });
+  mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Change role for Member One" }),
+  );
+  await browserUser.selectOptions(
+    screen.getByLabelText("Role for Member One"),
+    "member",
+  );
+  await browserUser.click(
+    screen.getByRole("button", { name: "Save role for Member One" }),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe("You can't do that here.");
+  expect(window.location.pathname).toBe("/h/known/settings/people");
+  expect(assign).not.toHaveBeenCalled();
+  expect(
+    calls.filter(
+      ({ path, method }) =>
+        path === "/api/households/known/access/users/member-1" &&
+        method === "PATCH",
+    ),
+  ).toHaveLength(1);
+});
+
+test("a remove confirmed for a person who became an Admin sends nothing", async () => {
+  const browserUser = userEvent.setup();
+  let people = basePeople;
+  const calls = installFetch({
+    handle: (request) => {
+      if (request.path === "/api/households/known/access/users") {
+        return Response.json({ users: people });
+      }
+      if (
+        request.path === "/api/households/known/access/users/member-1" &&
+        request.method === "DELETE"
+      ) {
+        return new Response(null, { status: 204 });
+      }
+      return undefined;
+    },
+  });
+  mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Remove Member One" }),
+  );
+  const confirmation = await screen.findByRole("dialog", {
+    name: "Confirm it's you",
+  });
+  people = basePeople.map((person) =>
+    person.id === "member-1" ? { ...person, role: "admin" } : person,
+  );
+  await browserUser.type(
+    within(confirmation).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(
+    within(confirmation).getByRole("button", { name: "Confirm" }),
+  );
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "This person's access changed. Nothing was sent.",
+  );
+  expect(
+    calls.filter(
+      ({ path, method }) =>
+        path === "/api/households/known/access/users/member-1" &&
+        method === "DELETE",
+    ),
+  ).toHaveLength(0);
+});
+
+test("removes a person only after confirmation and refreshes the list", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch({
+    handle: (request) => {
+      if (
+        request.path === "/api/households/known/access/users/member-1" &&
+        request.method === "DELETE"
+      ) {
+        return new Response(null, { status: 204 });
+      }
+      return undefined;
+    },
+  });
+  mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Remove Member One" }),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  expect(
+    calls.filter(
+      ({ path, method }) =>
+        path === "/api/households/known/access/users/member-1" &&
+        method === "DELETE",
+    ),
+  ).toHaveLength(0);
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
+
+  await waitFor(() =>
+    expect(
+      calls.filter(
+        ({ path, method }) =>
+          path === "/api/households/known/access/users/member-1" &&
+          method === "DELETE",
+      ),
+    ).toHaveLength(1),
+  );
+  expect(
+    calls.filter(
+      ({ path }) => path === "/api/households/known/access/users",
+    ),
+  ).toHaveLength(3);
+});
+
+test("a removed person leaves the list when the list had not loaded yet", async () => {
+  const browserUser = userEvent.setup();
+  let roster = basePeople;
+  let rosterReads = 0;
+  let resolveDelete!: (response: Response) => void;
+  const deleteWrite = new Promise<Response>((resolve) => {
+    resolveDelete = resolve;
+  });
+  let resolveBackground!: (response: Response) => void;
+  const backgroundRead = new Promise<Response>((resolve) => {
+    resolveBackground = resolve;
+  });
+  const calls = installFetch({
+    handle: (request) => {
+      if (request.path === "/api/households/known/access/users") {
+        rosterReads += 1;
+        return rosterReads === 3
+          ? backgroundRead
+          : Response.json({ users: roster });
+      }
+      if (
+        request.path === "/api/households/known/access/users/member-1" &&
+        request.method === "DELETE"
+      ) {
+        return deleteWrite;
+      }
+      return undefined;
+    },
+  });
+  const { queryClient } = mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Remove Member One" }),
+  );
+  await confirmCurrent(browserUser);
+  await waitFor(() =>
+    expect(
+      calls.filter(
+        ({ path, method }) =>
+          path === "/api/households/known/access/users/member-1" &&
+          method === "DELETE",
+      ),
+    ).toHaveLength(1),
+  );
+  const resetRead = queryClient.resetQueries({
+    queryKey: ["household", "known", "access", "users"],
+    exact: true,
+  });
+  await waitFor(() => expect(rosterReads).toBe(3));
+  roster = basePeople.filter(({ id }) => id !== "member-1");
+  resolveDelete(new Response(null, { status: 204 }));
+
+  try {
+    await waitFor(() => expect(rosterReads).toBe(4));
+    expect(screen.queryByText("Member One")).toBeNull();
+  } finally {
+    resolveBackground(Response.json({ users: basePeople }));
+    await resetRead;
+  }
+});
+
+test("session removal stops after a busy failure and refreshes before another try", async () => {
+  const browserUser = userEvent.setup();
+  const deleted: string[] = [];
+  const calls = installFetch({
+    handle: (request) => {
+      if (request.path === "/api/households/known/access/users/member-1/sessions") {
+        return Response.json({
+          sessions: [
+            { id: "member-session-1" },
+            { id: "member-session-2" },
+            { id: "member-session-3" },
+          ],
+        });
+      }
+      if (request.path.startsWith("/api/households/known/access/sessions/")) {
+        const id = request.path.split("/").at(-1)!;
+        deleted.push(id);
+        return id === "member-session-2"
+          ? Response.json(
+              { error: { code: "household_busy", message: "ignored" } },
+              { status: 503 },
+            )
+          : new Response(null, { status: 204 });
+      }
+      return undefined;
+    },
+  });
+  mountPeople();
+
+  expect(
+    await screen.findByText("This signs them out of every household."),
+  ).not.toBeNull();
+  await browserUser.click(
+    screen.getByRole("button", { name: "Sign out Member One everywhere" }),
+  );
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Duckets is busy. Try again later.",
+  );
+  expect(deleted).toEqual(["member-session-1", "member-session-2"]);
+  expect(
+    calls.filter(
+      ({ path }) => path === "/api/households/known/access/users",
+    ),
+  ).toHaveLength(2);
+});
+
+test("a session that ended concurrently is confirmed gone before the rest continue", async () => {
+  const browserUser = userEvent.setup();
+  const deleted: string[] = [];
+  let sessionReads = 0;
+  const calls = installFetch({
+    handle: (request) => {
+      if (
+        request.path ===
+        "/api/households/known/access/users/member-1/sessions"
+      ) {
+        sessionReads += 1;
+        return Response.json({
+          sessions: [
+            { id: "member-session-1" },
+            ...(sessionReads === 1 ? [{ id: "member-session-2" }] : []),
+            { id: "member-session-3" },
+          ],
+        });
+      }
+      if (request.path.startsWith("/api/households/known/access/sessions/")) {
+        const id = request.path.split("/").at(-1)!;
+        deleted.push(id);
+        return id === "member-session-2"
+          ? Response.json(
+              { error: { code: "unknown_session", message: "ignored" } },
+              { status: 404 },
+            )
+          : new Response(null, { status: 204 });
+      }
+      return undefined;
+    },
+  });
+  mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", {
+      name: "Sign out Member One everywhere",
+    }),
+  );
+
+  await waitFor(() =>
+    expect(deleted).toEqual([
+      "member-session-1",
+      "member-session-2",
+      "member-session-3",
+    ]),
+  );
+  expect(sessionReads).toBe(2);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(
+    calls.filter(
+      ({ path }) => path === "/api/households/known/access/users",
+    ),
+  ).toHaveLength(2);
+});
+
+test("an unreadable session 404 is not treated as a successful sign-out", async () => {
+  const browserUser = userEvent.setup();
+  const deleted: string[] = [];
+  let sessionReads = 0;
+  installFetch({
+    handle: (request) => {
+      if (
+        request.path ===
+        "/api/households/known/access/users/member-1/sessions"
+      ) {
+        sessionReads += 1;
+        return Response.json({
+          sessions: [
+            { id: "member-session-1" },
+            { id: "member-session-2" },
+            { id: "member-session-3" },
+          ],
+        });
+      }
+      if (request.path.startsWith("/api/households/known/access/sessions/")) {
+        const id = request.path.split("/").at(-1)!;
+        deleted.push(id);
+        return id === "member-session-2"
+          ? Response.json(
+              { error: { code: "unknown_session", message: "ignored" } },
+              { status: 404 },
+            )
+          : new Response(null, { status: 204 });
+      }
+      return undefined;
+    },
+  });
+  mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", {
+      name: "Sign out Member One everywhere",
+    }),
+  );
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Something went wrong. Try again.",
+  );
+  expect(sessionReads).toBe(2);
+  expect(deleted).toEqual(["member-session-1", "member-session-2"]);
+});
+
+test("a late invite response after unmount never mounts or refetches from the old page", async () => {
+  const browserUser = userEvent.setup();
+  let resolveWrite!: (response: Response) => void;
+  const write = new Promise<Response>((resolve) => {
+    resolveWrite = resolve;
+  });
+  const calls = installFetch({
+    handle: (request) => {
+      if (
+        request.path === "/api/households/known/access/invites" &&
+        request.method === "POST"
+      ) {
+        return write;
+      }
+      return undefined;
+    },
+  });
+  const { view } = mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Invite person" }),
+  );
+  await browserUser.type(screen.getByLabelText("Email"), "late@example.test");
+  await browserUser.click(screen.getByRole("button", { name: "Create invite" }));
+  await confirmCurrent(browserUser);
+  await waitFor(() =>
+    expect(
+      calls.filter(
+        ({ path, method }) =>
+          path === "/api/households/known/access/invites" &&
+          method === "POST",
+      ),
+    ).toHaveLength(1),
+  );
+  const listReads = calls.filter(
+    ({ path, method }) =>
+      path === "/api/households/known/access/users" && method === "GET",
+  ).length;
+
+  view.unmount();
+  await act(async () => {
+    resolveWrite(
+      Response.json(
+        {
+          id: "late-invite",
+          link: "/invite/late-invite-token",
+          expires_at: "2026-12-22T17:00:00+00:00",
+        },
+        { status: 201 },
+      ),
+    );
+    await Promise.resolve();
+  });
+
+  expect(
+    calls.filter(
+      ({ path, method }) =>
+        path === "/api/households/known/access/users" && method === "GET",
+    ).length,
+  ).toBe(listReads);
+  expect(screen.queryByRole("dialog", { name: "Invite ready" })).toBeNull();
+});
+
+async function confirmCurrent(browserUser: ReturnType<typeof userEvent.setup>) {
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password",
+  );
+  await browserUser.click(
+    within(dialog).getByRole("button", { name: "Confirm" }),
+  );
+}

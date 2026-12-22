@@ -1,6 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Outlet } from "react-router";
 import { SignOutButton } from "../../auth/SignOutButton";
+import { useOptionalHouseholdId } from "../../households/HouseholdContext";
 import { HouseholdSwitcher } from "../../households/HouseholdSwitcher";
 import { Nav } from "./Nav";
 import { PanelProvider, usePanelSections } from "./PanelContext";
@@ -12,6 +13,7 @@ function PagePanel() {
 
 export function AppShell() {
   const queryClient = useQueryClient();
+  const householdId = useOptionalHouseholdId();
   const user = queryClient.getQueryData<{ email: string; display_name: string }>([
     "auth",
     "me",
@@ -28,7 +30,7 @@ export function AppShell() {
             ) : null}
             <SignOutButton />
           </header>
-          <HouseholdSwitcher />
+          {householdId ? <HouseholdSwitcher /> : null}
           <Nav />
         </div>
         <main className="min-w-0 p-6 lg:p-8">

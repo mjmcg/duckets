@@ -40,13 +40,15 @@ export function safeNext(value: string | null, origin: string): string | null {
     return null;
   }
 
-  if (decodedPathname(url.pathname) === null) return null;
+  const decoded = decodedPathname(url.pathname);
+  if (decoded === null) return null;
+  const normalized = decoded.toLowerCase();
 
   if (
     url.origin !== origin ||
-    url.pathname.startsWith("//") ||
-    url.pathname === "/api" ||
-    url.pathname.startsWith("/api/") ||
+    decoded.startsWith("//") ||
+    normalized === "/api" ||
+    normalized.startsWith("/api/") ||
     isPublicAuthPath(url.pathname)
   ) {
     return null;

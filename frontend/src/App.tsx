@@ -1,15 +1,20 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router";
 import { AcceptInvite } from "./auth/AcceptInvite";
-import { AuthGate } from "./auth/AuthGate";
+import { AuthGate, useAuth } from "./auth/AuthGate";
 import { isDecodablePath } from "./auth/navigation";
+import { ResetSignIn } from "./auth/ResetSignIn";
 import { SignIn } from "./auth/SignIn";
 import { Setup } from "./auth/Setup";
-import { ApiError } from "./api/client";
+import { ApiError, pageNavigation } from "./api/client";
+import { AppShell } from "./components/shell/AppShell";
 import { HouseholdLayout } from "./households/HouseholdContext";
+import { AdminUsers } from "./pages/AdminUsers";
 import { ChooseHousehold } from "./pages/ChooseHousehold";
 import { CreateHousehold } from "./pages/CreateHousehold";
+import { MySecurity } from "./pages/MySecurity";
+import { PeopleAccess } from "./pages/PeopleAccess";
 import { Placeholder } from "./pages/Placeholder";
 
 type Props = {
@@ -45,13 +50,18 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
             <Route path="/setup" element={<Setup />} />
             <Route path="/sign-in" element={<SignIn />} />
             <Route path="/invite/:token" element={<AcceptInvite />} />
-            <Route path="/reset/:token" element={<Placeholder title="Reset sign-in" />} />
+            <Route path="/reset/:token" element={<ResetSignIn />} />
             <Route path="/" element={<ChooseHousehold />} />
             <Route path="/households/new" element={<CreateHousehold />} />
+            <Route element={<AppShell />}>
+              <Route path="/me/security" element={<MySecurity />} />
+              <Route path="/admin/users" element={<AdminRoute />} />
+            </Route>
             <Route path="/h/:householdId" element={<HouseholdLayout />}>
               <Route index element={<Placeholder title="Where You Stand" />} />
               <Route path="accounts" element={<Placeholder title="Accounts & Imports" />} />
               <Route path="settings" element={<Placeholder title="Settings" />} />
+              <Route path="settings/people" element={<PeopleAccess />} />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
@@ -59,4 +69,15 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
       </BrowserRouter>
     </QueryClientProvider>
   );
+}
+
+function AdminRoute() {
+  const { user } = useAuth();
+
+  useEffect(() => {
+    if (user && !user.is_admin) pageNavigation.load("/me/security");
+  }, [user]);
+
+  if (!user?.is_admin) return null;
+  return <AdminUsers />;
 }
