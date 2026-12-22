@@ -97,6 +97,19 @@ Data steward (below).
 
 - Never commit or push to this repo's `main`, never force-push, and never merge a pull request.
   The owner merges.
+- **Pull requests:** the Planner or Lead approves each pull request's title and body and submits
+  it, without waiting for the owner (the owner's decision, 2026-12-22). Only the owner merges.
+  This repo is public, so before approving, the Planner or Lead:
+  1. checks the text against the brief, its rulings and the Integrator's corrections;
+  2. runs `python3 scripts/guard/datacheck.py msg <file>` on the exact title and body, with the
+     denylist (only the guard reads it); anything but exit 0 stops it;
+  3. reads it for names, amounts, paths and any security gap that isn't fixed yet.
+
+  The owner sees the text first if the guard flags it, the work departs from the brief, it names
+  a consequence or a security risk the owner hasn't seen, or there's any doubt. The approved text
+  goes under `## Approved` in the Notebook's `Duckets/tasks/pr/<task>.md`, and the pull request
+  opens with exactly that text: through the Integrator, or by the Planner or Lead where there
+  isn't one.
 - Commit messages follow the existing style (`fix(engine): ...`, `test(engine): ...`,
   `docs(engine): ...`): a short subject, then a body saying why. End each message with a trailer
   naming the agent and model, for example `Agent: Hermes (GPT-6.2 Sol)`. A commit you haven't
@@ -124,11 +137,10 @@ Data steward (below).
 ## Roles
 
 ### Planner
-- **May:** write specs, plans, task briefs, rulings and handoffs in the Notebook; and, in an
-  orchestrated sprint, approve each PR's title and body in the Notebook's
-  `Duckets/tasks/pr/<task>.md` (stop 7), as `WORKFLOW.md`, "When it stops for Matt", sets out
-  (the owner's decision, 2026-12-18); and clear stop 4 in the two cases the Orchestrator's
-  section below names (the owner's decision, 2026-12-20).
+- **May:** write specs, plans, task briefs, rulings and handoffs in the Notebook; approve each
+  pull request's title and body and submit it, as "Git" above sets out (stop 7 in an
+  orchestrated sprint); and clear stop 4 in the two cases the Orchestrator's section below names
+  (the owner's decision, 2026-12-20).
 - **May not:** change code in this repo, or change any rules file (`AGENTS.md`, `CLAUDE.md`, the
   owner's standards) unless the owner asks for that change in the session itself.
 - **Must name the complexity a design adds before it's settled.** When a spec, plan or ruling
@@ -220,12 +232,11 @@ Data steward (below).
 ### Integrator
 - **May:** merge a base branch into a feature branch (for example `main` into
   `feat/getting-data-in`) and push the feature branch, once the suite, ruff, format and the
-  data guard pass on the result; open a pull request for an approved branch after the owner has
-  seen its title and body, or, in an orchestrated sprint, with exactly the title and body
-  approved under `## Approved` in `Duckets/tasks/pr/<task>.md` (by the Planner, or in a sprint
-  run by a Lead, by the owner as the Lead records it); set task statuses to merged.
+  data guard pass on the result; open a pull request for an approved branch with exactly the title
+  and body the Planner or Lead approved under `## Approved` in `Duckets/tasks/pr/<task>.md`; set
+  task statuses to merged.
 - **May not:** merge a pull request, push to `main`, or open a pull request whose title and body
-  neither the owner has seen nor, in an orchestrated sprint, has been approved in the PR file.
+  haven't been approved in the PR file.
 
 ### Orchestrator
 - **Held only by a session the owner started and assigned,** for one sprint he names.
@@ -273,17 +284,18 @@ Data steward (below).
   with the Planner's duties ("Must name the complexity", "Complexity and consequences"); and
   what the Orchestrator may (start Builder, Reviewer and Integrator sessions on the models
   `WORKFLOW.md` names, one fix round per branch, the run log and statuses). It writes the
-  Notebook itself; it starts no clerk. It records the owner's approval of each PR's text under
-  `## Approved` in `Duckets/tasks/pr/<task>.md`.
+  Notebook itself; it starts no clerk. It approves each pull request's text and submits
+  it, as "Git" above sets out.
 - **May not:** write code; build, review or integrate a branch, itself or through its
-  subagents; change or drop a review's finding; merge, open a PR, push to a repo branch, or use
+  subagents; change or drop a review's finding; merge, push to a repo branch, or use
   real data; change any rules file unless the owner asks for that change in the session itself.
   Specs, plans and foundation specs beyond its sprint are a Planner's.
 - **Stops and asks the owner** for every stop in `WORKFLOW.md`, "A sprint run by an
-  Orchestrator", and whenever it's unsure. Only the owner's message in its session clears a
-  stop: the Planner's exceptions above don't apply, because the session that raises a stop
-  would also clear it. It writes its disposition in the Notebook first and acts only on the
-  owner's answer.
+  Orchestrator", and whenever it's unsure. Stop 7 (the PRs are ready) is the exception: it
+  approves the text itself, as "Git" above sets out. Only the owner's message in its session
+  clears any other stop: the Planner's exceptions above don't apply, because the session that
+  raises a stop would also clear it. It writes its disposition in the Notebook first and acts
+  only on the owner's answer.
 
 ### Data steward
 - **Held only by a session the owner is driving and present in, on an agent the owner names
