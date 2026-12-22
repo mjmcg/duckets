@@ -59,6 +59,16 @@ function mayActOn(
   );
 }
 
+// An Admin may also sign out another Admin, whose role is changed only on the Admin page.
+function maySignOut(
+  viewer: Person | undefined,
+  viewerId: string,
+  target: Person,
+): boolean {
+  if (viewer?.role === "admin") return target.id !== viewerId;
+  return mayActOn(viewer, viewerId, target);
+}
+
 function absoluteInviteLink(path: string): string {
   if (!path.startsWith("/invite/") || path.includes("\\")) {
     throw new Error("The invite link was not usable");
@@ -136,6 +146,9 @@ export function PeopleAccess() {
     people.fetchStatus === "idle";
   const canActOn = (person: Person) => {
     return managementCurrent && mayActOn(current, user?.id ?? "", person);
+  };
+  const canSignOut = (person: Person) => {
+    return managementCurrent && maySignOut(current, user?.id ?? "", person);
   };
   const roleOptions = roleOptionsFor(current?.role);
 
@@ -351,7 +364,7 @@ export function PeopleAccess() {
   }
 
   async function signOutEverywhere(person: Person) {
-    if (inFlight.current || !canActOn(person)) return;
+    if (inFlight.current || !canSignOut(person)) return;
     inFlight.current = true;
     setSigningOutPerson(person.id);
     setActionError(null);
@@ -424,26 +437,30 @@ export function PeopleAccess() {
                   </p>
                 ) : null}
               </div>
-              {canActOn(person) ? (
+              {canSignOut(person) ? (
                 <div className="flex flex-wrap gap-3">
-                  <button
-                    className="text-sm font-medium underline disabled:opacity-60"
-                    disabled={rolePending || removingPerson !== null || signingOutPerson !== null}
-                    type="button"
-                    onClick={() => startRoleChange(person)}
-                  >
-                    Change role for {person.display_name}
-                  </button>
-                  <button
-                    className="text-sm font-medium underline disabled:opacity-60"
-                    disabled={rolePending || removingPerson !== null || signingOutPerson !== null}
-                    type="button"
-                    onClick={() => void removePerson(person)}
-                  >
-                    {removingPerson === person.id
-                      ? "Removing…"
-                      : `Remove ${person.display_name}`}
-                  </button>
+                  {canActOn(person) ? (
+                    <>
+                      <button
+                        className="text-sm font-medium underline disabled:opacity-60"
+                        disabled={rolePending || removingPerson !== null || signingOutPerson !== null}
+                        type="button"
+                        onClick={() => startRoleChange(person)}
+                      >
+                        Change role for {person.display_name}
+                      </button>
+                      <button
+                        className="text-sm font-medium underline disabled:opacity-60"
+                        disabled={rolePending || removingPerson !== null || signingOutPerson !== null}
+                        type="button"
+                        onClick={() => void removePerson(person)}
+                      >
+                        {removingPerson === person.id
+                          ? "Removing…"
+                          : `Remove ${person.display_name}`}
+                      </button>
+                    </>
+                  ) : null}
                   <button
                     className="text-sm font-medium underline disabled:opacity-60"
                     disabled={rolePending || removingPerson !== null || signingOutPerson !== null}

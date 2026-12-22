@@ -189,38 +189,48 @@ test.each([
   )).toHaveLength(0);
 });
 
+const adminViewer = {
+  id: "admin-viewer",
+  email: "admin@example.test",
+  display_name: "Admin Viewer",
+  is_admin: true,
+  has_password: true,
+  totp_on: false,
+};
+
+const peopleWithTwoAdmins: Person[] = [
+  {
+    id: "admin-viewer",
+    display_name: "Admin Viewer",
+    role: "admin",
+    viewer_until: null,
+  },
+  {
+    id: "admin-target",
+    display_name: "Admin Target",
+    role: "admin",
+    viewer_until: null,
+  },
+  {
+    id: "member-1",
+    display_name: "Member One",
+    role: "member",
+    viewer_until: null,
+  },
+];
+
+function withRole(people: Person[], id: string, role: Person["role"]): Person[] {
+  return people.map((person) => (person.id === id ? { ...person, role } : person));
+}
+
+function rowButtons(name: string) {
+  const row = within(screen.getByRole("list")).getByText(name).closest("li");
+  expect(row).not.toBeNull();
+  return within(row!).queryAllByRole("button").map(({ textContent }) => textContent);
+}
+
 test("a trusted Admin's row points management to the Admin page", async () => {
-  const people: Person[] = [
-    {
-      id: "admin-viewer",
-      display_name: "Admin Viewer",
-      role: "admin",
-      viewer_until: null,
-    },
-    {
-      id: "admin-target",
-      display_name: "Admin Target",
-      role: "admin",
-      viewer_until: null,
-    },
-    {
-      id: "member-1",
-      display_name: "Member One",
-      role: "member",
-      viewer_until: null,
-    },
-  ];
-  installFetch({
-    me: {
-      id: "admin-viewer",
-      email: "admin@example.test",
-      display_name: "Admin Viewer",
-      is_admin: true,
-      has_password: true,
-      totp_on: false,
-    },
-    people,
-  });
+  installFetch({ me: adminViewer, people: peopleWithTwoAdmins });
   mountPeople();
 
   const target = (await screen.findByText("Admin Target")).closest("li");
@@ -231,7 +241,83 @@ test("a trusted Admin's row points management to the Admin page", async () => {
       "Duckets Admins have full access. Change this on the Admin page.",
     ),
   ).not.toBeNull();
-  expect(within(target!).queryByRole("button")).toBeNull();
+  expect(rowButtons("Admin Target")).toEqual(["Sign out Admin Target everywhere"]);
+});
+
+test("an Admin gets no button on their own row", async () => {
+  installFetch({ me: adminViewer, people: peopleWithTwoAdmins });
+  mountPeople();
+
+  await screen.findByRole("button", { name: "Sign out Member One everywhere" });
+  expect(rowButtons("Admin Viewer")).toEqual([]);
+});
+
+test("an Admin signs another Admin out everywhere with one request", async () => {
+  const browserUser = userEvent.setup();
+  const path = "/api/households/known/access/users/admin-target/sessions";
+  const calls = installFetch({
+    me: adminViewer,
+    people: peopleWithTwoAdmins,
+    handle: (request) =>
+      request.path === path ? new Response(null, { status: 204 }) : undefined,
+  });
+  mountPeople();
+
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Sign out Admin Target everywhere" }),
+  );
+
+  await waitFor(() => expect(peopleReads(calls)).toHaveLength(2));
+  expect(
+    await screen.findByRole("button", { name: "Sign out Admin Target everywhere" }),
+  ).not.toBeNull();
+  expect(sessionCalls(calls)).toEqual([{ path, method: "DELETE", body: undefined }]);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("the sign-out button follows a role change in a refresh", async () => {
+  let people = peopleWithTwoAdmins;
+  installFetch({
+    me: adminViewer,
+    handle: (request) =>
+      request.path === "/api/households/known/access/users"
+        ? Response.json({ users: people })
+        : undefined,
+  });
+  const { queryClient } = mountPeople();
+  const refreshWith = async (next: Person[]) => {
+    people = next;
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: ["household", "known", "access", "users"],
+      });
+    });
+  };
+  const memberActions = (name: string) => [
+    `Change role for ${name}`,
+    `Remove ${name}`,
+    `Sign out ${name} everywhere`,
+  ];
+  await screen.findByRole("button", { name: "Sign out Member One everywhere" });
+  expect(rowButtons("Member One")).toEqual(memberActions("Member One"));
+
+  // The Member becomes an Admin.
+  await refreshWith(withRole(people, "member-1", "admin"));
+  await waitFor(() =>
+    expect(rowButtons("Member One")).toEqual(["Sign out Member One everywhere"]),
+  );
+
+  // The viewer becomes an Owner.
+  await refreshWith(withRole(people, "admin-viewer", "owner"));
+  await waitFor(() => expect(rowButtons("Member One")).toEqual([]));
+  expect(rowButtons("Admin Target")).toEqual([]);
+  expect(rowButtons("Admin Viewer")).toEqual([]);
+
+  // The other Admin becomes a Member.
+  await refreshWith(withRole(people, "admin-target", "member"));
+  await waitFor(() =>
+    expect(rowButtons("Admin Target")).toEqual(memberActions("Admin Target")),
+  );
 });
 
 test("a household that disappears loads the chooser without retrying", async () => {
