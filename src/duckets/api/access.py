@@ -28,10 +28,6 @@ class ConfirmRequired(Exception):
     code = "confirm_required"
 
 
-class HouseholdLocked(Exception):
-    code = "household_locked"
-
-
 class DirectoryUnavailable(Exception):
     code = "busy_try_again"
 
@@ -156,8 +152,6 @@ def household_read_authority(
     guarded_directory = _DirectoryRead(directory)
     if not user.is_admin and household_id not in guarded_directory.household_ids(user.id):
         raise UnknownHousehold("Unknown household.")
-    if not registry.is_unlocked(household_id):
-        raise HouseholdLocked()
 
     household = registry.open(household_id)
     with household.factory() as session:

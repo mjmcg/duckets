@@ -8,6 +8,7 @@ import stat
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -29,9 +30,9 @@ from duckets.households.registry import (
     ReadOnlyRegistry,
     UnknownHousehold,
 )
-from duckets.households.store import HouseholdEntry, HouseholdList
+from duckets.households.store import HouseholdEntry, HouseholdList, valid_id
 from duckets.keys import load_server_key
-from duckets.models import Household
+from duckets.models import Household, Person
 
 
 def _row(opened):
@@ -204,6 +205,135 @@ def test_create_disposal_failure_still_removes_file(settings, monkeypatch):
 
         assert registry.ids() == []
         assert list(settings.households_dir.glob("*.sqlite3")) == []
+    finally:
+        registry.close()
+
+
+def _filled_person():
+    return Person(household_id=1, name="Filled Person", birth_date=date(1970, 1, 1))
+
+
+def test_create_fills_before_listing(settings):
+    registry = HouseholdRegistry(settings)
+    seen = []
+
+    def fill(session):
+        # Asking the registry here would wait forever: create holds its lock.
+        seen.append(HouseholdList(settings).entries())
+        household = session.get(Household, 1)
+        seen.append((household.name, valid_id(household.uid)))
+        session.add(_filled_person())
+
+    try:
+        household_id = registry.create("Example household", fill)
+
+        assert seen == [[], ("Example household", True)]
+        assert registry.ids() == [household_id]
+        with registry.open(household_id).factory() as session:
+            assert session.scalars(select(Person.name)).all() == ["Filled Person"]
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize(
+    ("failure", "raised"),
+    [(RuntimeError, HouseholdUnavailable), (KeyboardInterrupt, KeyboardInterrupt)],
+)
+def test_create_fill_failure_leaves_nothing(settings, failure, raised):
+    registry = HouseholdRegistry(settings)
+    filled = []
+
+    def fill(session):
+        session.add(_filled_person())
+        session.flush()
+        filled.append(session.scalars(select(Person.name)).one())
+        raise failure("synthetic fill failure")
+
+    try:
+        with pytest.raises(raised):
+            registry.create("Example household", fill)
+
+        assert filled == ["Filled Person"]
+        assert registry.ids() == []
+        assert list(settings.households_dir.iterdir()) == []
+        assert registry.create("Example household") in registry.ids()
+    finally:
+        registry.close()
+
+
+def _after_the_list_is_written(monkeypatch, failure):
+    """Let the list's real write finish, then raise."""
+    real_write = HouseholdList._write
+
+    def write_then_fail(household_list, entries):
+        real_write(household_list, entries)
+        raise failure
+
+    monkeypatch.setattr(HouseholdList, "_write", write_then_fail)
+
+
+def test_create_interrupted_after_listing_keeps_the_file(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    try:
+        with monkeypatch.context() as patch:
+            _after_the_list_is_written(patch, KeyboardInterrupt())
+            with pytest.raises(KeyboardInterrupt):
+                registry.create("Example household")
+
+        [household_id] = registry.ids()
+        assert (settings.households_dir / f"{household_id}.sqlite3").is_file()
+        assert _row(registry.open(household_id)).name == "Example household"
+    finally:
+        registry.close()
+
+
+def test_create_returns_the_id_when_an_error_follows_the_listing(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    try:
+        with monkeypatch.context() as patch:
+            _after_the_list_is_written(patch, OSError("synthetic failure after listing"))
+            household_id = registry.create("Example household")
+
+        assert registry.ids() == [household_id]
+        assert _row(registry.open(household_id)).name == "Example household"
+    finally:
+        registry.close()
+
+
+def test_create_keeps_the_file_when_the_list_goes_missing_after_the_save(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    real_write = HouseholdList._write
+
+    def write_then_lose_the_list(household_list, entries):
+        real_write(household_list, entries)
+        settings.list_path.unlink()
+
+    monkeypatch.setattr(HouseholdList, "_write", write_then_lose_the_list)
+    try:
+        household_id = registry.create("Example household")
+
+        assert (settings.households_dir / f"{household_id}.sqlite3").is_file()
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize(
+    ("failure", "raised"),
+    [(OSError, HouseholdUnavailable), (KeyboardInterrupt, KeyboardInterrupt)],
+)
+def test_create_keeps_the_file_when_the_list_cannot_be_read(settings, monkeypatch, failure, raised):
+    registry = HouseholdRegistry(settings)
+
+    def damage_the_list(_household_list, _entries):
+        settings.list_path.write_text("{", encoding="utf-8")
+        raise failure("synthetic list failure")
+
+    monkeypatch.setattr(HouseholdList, "_write", damage_the_list)
+    try:
+        with pytest.raises(raised):
+            registry.create("Example household")
+
+        assert len(list(settings.households_dir.glob("*.sqlite3"))) == 1
     finally:
         registry.close()
 
@@ -2020,16 +2150,6 @@ def test_file_modes(settings):
         registry.close()
 
 
-def test_is_unlocked_always_true(settings):
-    registry = HouseholdRegistry(settings)
-    try:
-        household_id = registry.create("Example household")
-        assert registry.is_unlocked(household_id) is True
-        assert registry.is_unlocked("0000000000000000") is True
-    finally:
-        registry.close()
-
-
 def test_open_logs_only_exception_class(settings, monkeypatch, caplog):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Example household")
@@ -2068,8 +2188,6 @@ def test_closed_registry_refuses_every_call(settings):
         registry.remove(household_id)
     with pytest.raises(HouseholdUnavailable):
         registry.ids()
-    with pytest.raises(HouseholdUnavailable):
-        registry.is_unlocked(household_id)
 
     fresh = HouseholdRegistry(settings)
     try:

@@ -60,8 +60,6 @@ class Passkey:
     user_handle: bytes
     public_key: bytes
     sign_count: int
-    prf: bool
-    prf_salt: bytes
     name: str
     created_at: datetime
     last_used_at: datetime | None = None
@@ -360,7 +358,6 @@ def registration_options(
         ],
     )
     payload = options_to_json_dict(options)
-    payload["extensions"] = {"prf": {}}
     payload["challenge_id"] = ceremonies.create_challenge(
         purpose=purpose,
         challenge=challenge,
@@ -424,12 +421,6 @@ def verify_registration(
             COSEAlgorithmIdentifier.RSASSA_PKCS1_v1_5_SHA_256,
         ],
     )
-    extensions = credential.get("clientExtensionResults")
-    prf = (
-        isinstance(extensions, dict)
-        and isinstance(extensions.get("prf"), dict)
-        and extensions["prf"].get("enabled") is True
-    )
     return Passkey(
         id=verified.credential_id,
         user_id=user_id,
@@ -437,8 +428,6 @@ def verify_registration(
         user_handle=challenge.user_handle,
         public_key=verified.credential_public_key,
         sign_count=verified.sign_count,
-        prf=prf,
-        prf_salt=secrets.token_bytes(32),
         name=name,
         created_at=now(),
     )

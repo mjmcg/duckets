@@ -205,7 +205,7 @@ test.each([
   expect(screen.getByRole("navigation")).not.toBeNull();
 });
 
-test.each([401, 403, 423])(
+test.each([401, 403])(
   "does not retry household queries that return %s",
   async (status) => {
     let householdCalls = 0;

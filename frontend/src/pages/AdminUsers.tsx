@@ -49,16 +49,6 @@ function deletedMessage(error: unknown, listCurrent: boolean): string {
   return "Duckets couldn't finish deleting this account. It may have been removed from some households. The list below is current.";
 }
 
-function adminChangeMessage(error: unknown, target: AdminUser): string {
-  if (error instanceof ApiError && error.code === "households_locked") {
-    if (target.is_admin) {
-      return "Unlock every household before removing a Duckets Admin.";
-    }
-    return "Unlock every household before making a Duckets Admin.";
-  }
-  return authErrorMessage(error);
-}
-
 export function AdminUsers() {
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -112,7 +102,7 @@ export function AdminUsers() {
         });
       });
     } catch (caught) {
-      if (sent && activeRef.current) setActionError(adminChangeMessage(caught, target));
+      if (sent && activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (sent && activeRef.current) {
         await refetchAfterWrite(queryClient, adminDirectoryQueryKey);

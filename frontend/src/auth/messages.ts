@@ -32,7 +32,6 @@ const messages: Record<string, string> = {
     "Passkeys need a supported name and port. You can still use a password.",
   passkey_needed: "Add a passkey before using one.",
   sign_in_first: "Sign in as the invited email, then reopen this invite link.",
-  households_locked: "Unlock every household before accepting this invite.",
   already_in_household: "This person already belongs to that household.",
   too_short: "Use at least 12 characters.",
   too_long: "Use no more than 1024 characters.",

@@ -3,7 +3,6 @@ type JsonCredential = {
   rawId: string;
   type: string;
   authenticatorAttachment?: string;
-  clientExtensionResults?: Record<string, unknown>;
   response: Record<string, unknown>;
 };
 
@@ -11,17 +10,6 @@ export type RegistrationJSON = JsonCredential;
 export type AuthenticationJSON = JsonCredential;
 
 type JsonOptions = Record<string, unknown> & { challenge_id: string };
-
-const extensionBuffers = new Set([
-  "blob",
-  "credBlob",
-  "first",
-  "second",
-  "salt",
-  "salt1",
-  "salt2",
-  "write",
-]);
 
 export function passkeysNeedAName(hostname: string): boolean {
   return /^\d{1,3}(?:\.\d{1,3}){3}$/u.test(hostname) || hostname.includes(":");
@@ -53,20 +41,6 @@ function encodeBase64Url(value: BinaryValue): string {
     .replace(/=+$/u, "");
 }
 
-function decodeExtensions(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(decodeExtensions);
-  if (typeof value !== "object" || value === null) return value;
-
-  return Object.fromEntries(
-    Object.entries(value).map(([key, child]) => [
-      key,
-      typeof child === "string" && extensionBuffers.has(key)
-        ? decodeBase64Url(child)
-        : decodeExtensions(child),
-    ]),
-  );
-}
-
 function publicKeyOptions(options: JsonOptions): Record<string, unknown> {
   const { challenge_id: _challengeId, ...copy } = options;
   const publicKey = { ...copy };
@@ -92,21 +66,7 @@ function publicKeyOptions(options: JsonOptions): Record<string, unknown> {
     });
   }
 
-  if ("extensions" in publicKey) {
-    publicKey.extensions = decodeExtensions(publicKey.extensions);
-  }
   return publicKey;
-}
-
-function jsonValue(value: unknown): unknown {
-  if (binaryValue(value)) return encodeBase64Url(value);
-  if (Array.isArray(value)) return value.map(jsonValue);
-  if (typeof value === "object" && value !== null) {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, child]) => [key, jsonValue(child)]),
-    );
-  }
-  return value;
 }
 
 function credentialJson(credential: PublicKeyCredential): JsonCredential {
@@ -142,11 +102,6 @@ function credentialJson(credential: PublicKeyCredential): JsonCredential {
   };
   if (credential.authenticatorAttachment !== null) {
     result.authenticatorAttachment = credential.authenticatorAttachment;
-  }
-  if (typeof credential.getClientExtensionResults === "function") {
-    result.clientExtensionResults = jsonValue(
-      credential.getClientExtensionResults(),
-    ) as Record<string, unknown>;
   }
   return result;
 }

@@ -800,7 +800,8 @@ export function MySecurity() {
       {loneAdmin ? (
         <section className="rounded-xl border border-border bg-surface p-5">
           <p className="text-sm">
-            You're the only Duckets Admin. If you lose your way in, no one can reset it.{" "}
+            You're the only Duckets Admin. If you lose your way in, you can only reset it on the
+            computer that runs Duckets, with the command duckets reset-admin.{" "}
             <Link className="font-medium underline" to="/admin/users">
               Add a second Admin.
             </Link>

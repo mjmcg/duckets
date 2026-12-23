@@ -19,7 +19,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from duckets import __version__, web
 from duckets.api import build_router, errors
-from duckets.api.access import ConfirmRequired, HouseholdLocked, needs
+from duckets.api.access import ConfirmRequired, needs
 from duckets.api.encode import respond
 from duckets.api.limits import (
     MAX_BODY_BYTES,
@@ -138,11 +138,8 @@ def _quicken_configured(household) -> bool:
         return read_settings(session).quicken_path is not None
 
 
-async def _open_unlocked(state: _BackgroundState, households: HouseholdRegistry, household_id):
+async def _open_household(state: _BackgroundState, households: HouseholdRegistry, household_id):
     if state.stop.is_set():
-        return None
-    unlocked = await _step(state, households.is_unlocked, household_id)
-    if not unlocked or state.stop.is_set():
         return None
     return await _step(state, households.open, household_id)
 
@@ -154,7 +151,7 @@ async def _read_households(
     household_ids: list[str],
 ) -> None:
     for household_id in household_ids:
-        household = await _open_unlocked(state, households, household_id)
+        household = await _open_household(state, households, household_id)
         if household is None or state.stop.is_set():
             if state.stop.is_set():
                 return
@@ -183,7 +180,7 @@ async def _refresh_households(
     household_ids: list[str],
 ) -> None:
     for household_id in household_ids:
-        household = await _open_unlocked(state, households, household_id)
+        household = await _open_household(state, households, household_id)
         if state.stop.is_set():
             return
         if household is None:
@@ -414,17 +411,6 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
                 403,
                 "confirm_required",
                 "Confirm it's you to continue.",
-            )
-
-        @app.exception_handler(HouseholdLocked)
-        async def household_locked(
-            _request: Request,
-            _error: HouseholdLocked,
-        ) -> JSONResponse:
-            return errors.error_response(
-                423,
-                "household_locked",
-                "Unlock the household to continue.",
             )
 
         app.include_router(build_router())

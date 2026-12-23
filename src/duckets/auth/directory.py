@@ -676,10 +676,10 @@ class UserDirectory:
             """
             INSERT INTO passkey
                 (
-                    id, user_id, rp_id, user_handle, public_key, sign_count, prf,
-                    prf_salt, name, created_at, last_used_at
+                    id, user_id, rp_id, user_handle, public_key, sign_count,
+                    name, created_at, last_used_at
                 )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 passkey.id,
@@ -688,8 +688,6 @@ class UserDirectory:
                 passkey.user_handle,
                 passkey.public_key,
                 passkey.sign_count,
-                int(passkey.prf),
-                passkey.prf_salt,
                 name,
                 passkey.created_at.astimezone(UTC).isoformat(timespec="microseconds"),
                 (
@@ -708,12 +706,20 @@ class UserDirectory:
     def _set_admin(cls, connection: Connection, user_id: str, value: bool) -> None:
         if not value:
             cls._require_another_admin(connection, user_id)
+        changed_at = _timestamp()
         updated = connection.exec_driver_sql(
             "UPDATE user SET is_admin = ?, updated_at = ? WHERE id = ?",
-            (int(value), _timestamp(), user_id),
+            (int(value), changed_at, user_id),
         )
         if updated.rowcount != 1:
             raise UnknownUser()
+        if not value:
+            # Links check that their maker is an Admin, so being one again would revive them.
+            for table in ("reset_token", "admin_invite"):
+                connection.exec_driver_sql(
+                    f"UPDATE {table} SET used_at = ? WHERE created_by = ? AND used_at IS NULL",
+                    (changed_at, user_id),
+                )
 
     @staticmethod
     def _require_another_admin(connection: Connection, user_id: str) -> None:
@@ -929,8 +935,6 @@ def _passkey(row) -> Passkey:
         user_handle=bytes(row["user_handle"]),
         public_key=bytes(row["public_key"]),
         sign_count=int(row["sign_count"]),
-        prf=bool(row["prf"]),
-        prf_salt=bytes(row["prf_salt"]),
         name=row["name"],
         created_at=_utc_time(row["created_at"]),
         last_used_at=_utc_time(row["last_used_at"]) if row["last_used_at"] is not None else None,
