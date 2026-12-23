@@ -866,6 +866,28 @@ test.each(
   },
 );
 
+test.each([
+  "Make Target Person a Duckets Admin",
+  "Reset sign-in for Target Person",
+  "Create Admin invite",
+])("cancelling the confirmation shows no error (%s)", async (asked) => {
+  const browserUser = userEvent.setup();
+  installFetch();
+  mountAdmin();
+  await screen.findByText("Target Person");
+  if (asked === "Create Admin invite") {
+    await browserUser.click(button("Invite Duckets Admin"));
+    await browserUser.type(screen.getByLabelText("Admin email"), "new@example.test");
+  }
+  await browserUser.click(button(asked));
+  const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
+
+  await browserUser.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+  await settle();
+
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
 
 test("an uncertain delete reports a refresh failure instead of calling it current", async () => {
   const browserUser = userEvent.setup();

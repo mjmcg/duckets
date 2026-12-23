@@ -208,16 +208,18 @@ export function PeopleAccess() {
     setInvitePending(true);
     setActionError(null);
     setSignedOut(null);
+    let confirmed = false;
     try {
-      const response = await confirmAction(() =>
-        api.send<Invite>("POST", `${basePath}/invites`, {
+      const response = await confirmAction(() => {
+        confirmed = true;
+        return api.send<Invite>("POST", `${basePath}/invites`, {
           email: inviteEmail,
           role: inviteRole,
           ...(inviteRole === "view_only" && inviteUntil
             ? { viewer_until: inviteUntil }
             : {}),
-        }),
-      );
+        });
+      });
       if (activeRef.current) {
         setInviteLink(absoluteInviteLink(response.link));
         setInviteOpen(false);
@@ -226,7 +228,7 @@ export function PeopleAccess() {
         setInviteUntil("");
       }
     } catch (caught) {
-      if (activeRef.current) setActionError(authErrorMessage(caught));
+      if (confirmed && activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (activeRef.current) {
         await refetchAfterWrite(queryClient, peopleQueryKey);
@@ -281,10 +283,12 @@ export function PeopleAccess() {
     setRolePending(true);
     setActionError(null);
     setSignedOut(null);
+    let confirmed = false;
     let sent = false;
     let accessChanged = false;
     try {
       await confirmAction(async () => {
+        confirmed = true;
         const refreshed = await people.refetch({ cancelRefetch: true });
         const freshUsers = refreshed.data?.users;
         const freshViewer = freshUsers?.find(({ id }) => id === currentUserId);
@@ -322,7 +326,7 @@ export function PeopleAccess() {
         }
       }
     } catch (caught) {
-      if (activeRef.current) setActionError(authErrorMessage(caught));
+      if (confirmed && activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (sent && activeRef.current) {
         await refetchAfterWrite(queryClient, peopleQueryKey);
@@ -338,10 +342,12 @@ export function PeopleAccess() {
     setRemovingPerson(person.id);
     setActionError(null);
     setSignedOut(null);
+    let confirmed = false;
     let sent = false;
     let accessChanged = false;
     try {
       await confirmAction(async () => {
+        confirmed = true;
         const refreshed = await people.refetch({ cancelRefetch: true });
         const freshUsers = refreshed.data?.users;
         const freshViewer = freshUsers?.find(({ id }) => id === currentUserId);
@@ -364,7 +370,7 @@ export function PeopleAccess() {
         setActionError("This person's access changed. Nothing was sent.");
       }
     } catch (caught) {
-      if (activeRef.current) setActionError(authErrorMessage(caught));
+      if (confirmed && activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (sent && activeRef.current) {
         await refetchAfterWrite(queryClient, peopleQueryKey);

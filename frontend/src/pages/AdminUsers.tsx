@@ -112,7 +112,7 @@ export function AdminUsers() {
         });
       });
     } catch (caught) {
-      if (activeRef.current) setActionError(adminChangeMessage(caught, target));
+      if (sent && activeRef.current) setActionError(adminChangeMessage(caught, target));
     } finally {
       if (sent && activeRef.current) {
         await refetchAfterWrite(queryClient, adminDirectoryQueryKey);
@@ -128,14 +128,16 @@ export function AdminUsers() {
     inFlight.current = true;
     setInviting(true);
     setActionError(null);
+    let confirmed = false;
     let created = false;
     try {
-      const response = await confirmAction(() =>
-        api.send<OneTimeLink>("POST", "/api/admin/invites", {
+      const response = await confirmAction(() => {
+        confirmed = true;
+        return api.send<OneTimeLink>("POST", "/api/admin/invites", {
           email: inviteEmail,
           admin: true,
-        }),
-      );
+        });
+      });
       created = true;
       if (activeRef.current) {
         oneTimeReturnFocusRef.current = inviteButtonRef.current;
@@ -145,7 +147,7 @@ export function AdminUsers() {
         setInviteEmail("");
       }
     } catch (caught) {
-      if (activeRef.current) setActionError(authErrorMessage(caught));
+      if (confirmed && activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (!created && activeRef.current) {
         await refetchAfterWrite(queryClient, adminDirectoryQueryKey);
@@ -161,21 +163,23 @@ export function AdminUsers() {
     oneTimeReturnFocusRef.current = returnFocus;
     setResetting(target.id);
     setActionError(null);
+    let confirmed = false;
     let created = false;
     try {
-      const response = await confirmAction(() =>
-        api.send<OneTimeLink>(
+      const response = await confirmAction(() => {
+        confirmed = true;
+        return api.send<OneTimeLink>(
           "POST",
           `/api/admin/users/${encodeURIComponent(target.id)}/reset`,
-        ),
-      );
+        );
+      });
       created = true;
       if (activeRef.current) {
         setCopyMessage(null);
         setResetLink(absoluteOneTimeLink(response.link, "/reset/"));
       }
     } catch (caught) {
-      if (activeRef.current) setActionError(authErrorMessage(caught));
+      if (confirmed && activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (!created && activeRef.current) {
         await refetchAfterWrite(queryClient, adminDirectoryQueryKey);

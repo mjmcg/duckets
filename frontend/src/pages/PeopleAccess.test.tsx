@@ -1401,6 +1401,65 @@ test.each(
   },
 );
 
+test.each(["Create invite", "Save role for Viewer One", "Remove Member One"])(
+  "cancelling the confirmation shows no error (%s)",
+  async (asked) => {
+    const browserUser = userEvent.setup();
+    installFetch();
+    mountPeople();
+    await screen.findByRole("button", { name: "Invite person" });
+    if (asked === "Create invite") {
+      await browserUser.click(button("Invite person"));
+      await browserUser.type(screen.getByLabelText("Email"), "new@example.test");
+    } else if (asked === "Save role for Viewer One") {
+      await browserUser.click(button("Change role for Viewer One"));
+    }
+    await browserUser.click(button(asked));
+    const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
+
+    await browserUser.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    await settle();
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  },
+);
+
+test.each(["Save role for Viewer One", "Remove Member One"])(
+  "a list that can't be read after confirming still shows an error (%s)",
+  async (asked) => {
+    const browserUser = userEvent.setup();
+    let confirmed = false;
+    const calls = installFetch({
+      handle: (request) => {
+        if (request.path === "/api/auth/confirm") confirmed = true;
+        return confirmed && request.path === peoplePath
+          ? Response.json(
+              { error: { code: "household_busy", message: "ignored" } },
+              { status: 503 },
+            )
+          : undefined;
+      },
+    });
+    mountPeople(
+      new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } }),
+    );
+    await screen.findByRole("button", { name: "Invite person" });
+    if (asked === "Save role for Viewer One") {
+      await browserUser.click(button("Change role for Viewer One"));
+    }
+    await browserUser.click(button(asked));
+    await confirmCurrent(browserUser);
+
+    // The action's message is by the heading. The list shows one of its own lower down.
+    const heading = screen.getByRole("heading", { name: "People & roles" });
+    expect((await within(heading.parentElement!).findByRole("alert")).textContent).toBe(
+      "Duckets is busy. Try again later.",
+    );
+    expect(writes(calls)).toEqual([]);
+  },
+);
+
 // Leaves every change in this household unanswered.
 function unansweredChanges() {
   return installFetch({
