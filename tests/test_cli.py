@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from duckets.auth.directory import UserDirectory
 from duckets.auth.passkeys import Passkey
@@ -2071,3 +2071,159 @@ def test_snapshot_preview_and_commit_show_removed(cli_env, tmp_path, capsys):
     assert capsys.readouterr().out.splitlines() == [
         "Saved: 0 holdings added, 0 changed, 1 lots removed."
     ]
+
+
+def _household_log(settings, household_id):
+    """Every column of the household's log but the id and time."""
+    with _db_session(settings, household_id) as session:
+        rows = session.execute(text("SELECT * FROM security_event ORDER BY id")).mappings()
+        return [{key: row[key] for key in row if key not in {"id", "at"}} for row in rows]
+
+
+def _accounts_log(settings):
+    with closing(connect_accounts(settings)) as connection:
+        cursor = connection.execute("SELECT * FROM security_event ORDER BY id")
+        names = [column[0] for column in cursor.description]
+        rows = [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+    return [{key: row[key] for key in row if key not in {"id", "at"}} for row in rows]
+
+
+def _on_the_server(action, detail=None):
+    """The household's row for something done by a command, where nobody signs in."""
+    return {
+        "actor_kind": "maintenance",
+        "actor_id": None,
+        "actor_name": None,
+        "session_id": None,
+        "device": None,
+        "action": action,
+        "subject_id": None,
+        "subject_name": None,
+        "detail": detail,
+    }
+
+
+@pytest.mark.parametrize(
+    ("argv", "code"),
+    [
+        (["read-quicken"], 2),
+        (["import-snapshot", str(FIXTURES / "snapshot-basic.csv")], 0),
+        (["import-snapshot", str(FIXTURES / "snapshot-basic.csv"), "--commit"], 0),
+        (["refresh-prices"], 0),
+        (["accounts"], 0),
+    ],
+    ids=["read-quicken", "preview", "commit", "refresh-prices", "accounts"],
+)
+def test_a_command_that_reads_a_household_leaves_one_row(cli_env, argv, code):
+    household_id = _one_household_id(cli_env)
+
+    assert main(argv) == code
+
+    assert _household_log(cli_env, household_id) == [_on_the_server("command_run", argv[0])]
+    assert not cli_env.install_db_path.exists()
+
+
+def test_a_command_is_logged_before_it_starts(cli_env, monkeypatch):
+    logged_at_the_start = []
+
+    def crash(_args, factory):
+        with factory() as session:
+            logged = session.execute(text("SELECT action, detail FROM security_event"))
+            logged_at_the_start.extend(tuple(row) for row in logged)
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr("duckets.cli._accounts", crash)
+
+    assert main(["accounts"]) == 1
+    assert logged_at_the_start == [("command_run", "accounts")]
+
+
+def test_household_commands_are_logged(cli_env_empty, tmp_path, capsys, monkeypatch):
+    assert main(["households", "create", "Example household"]) == 0
+    household_id = capsys.readouterr().out.strip()
+    created = _on_the_server("household_created")
+    assert _household_log(cli_env_empty, household_id) == [created]
+
+    settings = ["households", "set", household_id]
+    file = str(tmp_path / "Example.quicken")
+    due = [created]
+    for _same_again in range(2):
+        monkeypatch.setattr(sys, "stdin", io.StringIO("synthetic-key\n"))
+        assert main([*settings, "--quicken-file", file, "--price-key-stdin"]) == 0
+        due.append(_on_the_server("setting_changed", "quicken_file_set"))
+        due.append(_on_the_server("setting_changed", "price_key_set"))
+    assert main([*settings, "--no-quicken-file"]) == 0
+    due.append(_on_the_server("setting_changed", "quicken_file_cleared"))
+    assert main([*settings, "--no-price-key"]) == 0
+    due.append(_on_the_server("setting_changed", "price_key_cleared"))
+    assert _household_log(cli_env_empty, household_id) == due
+
+    assert main(["households"]) == 0
+    assert main([*settings, "--time-zone", "UTC"]) == 0
+    monkeypatch.setattr(sys, "stdin", io.StringIO("synthetic-key\n"))
+    assert main([*settings, "--quicken-file", "~nosuchuser/a.quicken"]) == 2
+    assert main([*settings, "--quicken-file", file, "--time-zone", "Mars/Base"]) == 2
+    assert _household_log(cli_env_empty, household_id) == due
+
+
+def test_reset_admin_is_logged(cli_env_empty, capsys):
+    [user_id] = _create_admin(cli_env_empty)
+
+    assert main(["reset-admin", "nobody@example.test"]) == 1
+    assert _accounts_log(cli_env_empty) == []
+    assert main(["reset-admin", ADMIN_EMAIL]) == 0
+
+    token = _reset_link(capsys.readouterr().out).rpartition("/")[2]
+    [row] = _accounts_log(cli_env_empty)
+    assert row == {
+        **_on_the_accounts_file("reset_link_created"),
+        "subject_id": user_id,
+        "subject_email": ADMIN_EMAIL,
+    }
+    assert token not in str(row)
+
+
+def _on_the_accounts_file(action, detail=None):
+    return {
+        "actor_kind": "maintenance",
+        "actor_id": None,
+        "actor_email": None,
+        "session_id": None,
+        "device": None,
+        "address": None,
+        "action": action,
+        "outcome": "ok",
+        "subject_id": None,
+        "subject_email": None,
+        "detail": detail,
+    }
+
+
+def test_removing_a_household_is_logged(cli_env, monkeypatch):
+    _create_admin(cli_env)
+    household_id = _one_household_id(cli_env)
+    remove = ["households", "remove", household_id]
+
+    assert main(remove) == 2  # Without --yes.
+    with monkeypatch.context() as failing:
+
+        def fail(_self, _household_id):
+            raise OSError("synthetic")
+
+        failing.setattr(HouseholdRegistry, "remove", fail)
+        assert main([*remove, "--yes"]) == 1
+    assert _accounts_log(cli_env) == []
+    assert _household_ids(cli_env) == [household_id]
+
+    assert main([*remove, "--yes"]) == 0
+    assert _household_ids(cli_env) == []
+    assert _accounts_log(cli_env) == [_on_the_accounts_file("household_removed", household_id)]
+
+
+def test_removing_a_household_without_an_accounts_file_creates_none(cli_env):
+    household_id = _one_household_id(cli_env)
+
+    assert main(["households", "remove", household_id, "--yes"]) == 0
+
+    assert _household_ids(cli_env) == []
+    assert not cli_env.install_db_path.exists()
