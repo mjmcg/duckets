@@ -362,7 +362,7 @@ def test_a_reset_link_needs_its_maker_to_still_be_an_admin(api_app, admin_user_i
     maker_id = directory.create_user("former-admin@example.test", "Former Admin")
 
     with pytest.raises(NotAllowed):
-        create_reset(directory, maker_id, admin_user_id)
+        create_reset(directory, approver=maker_id, approver_session=None, user_id=admin_user_id)
 
     with directory.read() as connection:
         assert connection.exec_driver_sql("SELECT COUNT(*) FROM reset_token").scalar_one() == 0

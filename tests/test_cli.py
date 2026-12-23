@@ -785,6 +785,18 @@ def test_reset_admin_refuses_anyone_else(email, cli_env_empty, capsys, caplog):
     assert _stored_resets(cli_env_empty) == 0
 
 
+def test_reset_admin_needs_no_session(cli_env_empty, capsys):
+    _create_admin(cli_env_empty)
+    with closing(connect_accounts(cli_env_empty)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM session").fetchone() == (0,)
+    capsys.readouterr()
+
+    assert main(["reset-admin", ADMIN_EMAIL]) == 0
+
+    _reset_link(capsys.readouterr().out)
+    assert _stored_resets(cli_env_empty) == 1
+
+
 @pytest.mark.parametrize("folder", ["missing", "without-accounts"])
 def test_reset_admin_without_an_accounts_file_creates_nothing(folder, cli_env_empty, capsys):
     if folder == "without-accounts":

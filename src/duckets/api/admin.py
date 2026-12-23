@@ -67,8 +67,9 @@ def invite_admin(request: Request, body: _AdminInvite) -> JSONResponse:
     try:
         grant = create_admin_invite(
             request.app.state.directory,
-            request.state.principal.user_id,
-            body.email,
+            approver=request.state.principal.user_id,
+            approver_session=request.state.principal.session_id,
+            email=body.email,
         )
     except AlreadyInHousehold:
         return error_response(
@@ -93,7 +94,12 @@ def invite_admin(request: Request, body: _AdminInvite) -> JSONResponse:
     dependencies=[needs(Need.ADMIN), requires_confirm()],
 )
 def revoke_invite(request: Request, invite_id: str) -> Response:
-    if not revoke_admin_invite(request.app.state.directory, invite_id):
+    if not revoke_admin_invite(
+        request.app.state.directory,
+        approver=request.state.principal.user_id,
+        approver_session=request.state.principal.session_id,
+        invite_id=invite_id,
+    ):
         return error_response(404, "unknown_invite", "No such invite.")
     return Response(status_code=204)
 
@@ -168,8 +174,9 @@ def reset_user(request: Request, user_id: str) -> JSONResponse:
     try:
         grant = create_reset(
             request.app.state.directory,
-            request.state.principal.user_id,
-            user_id,
+            approver=request.state.principal.user_id,
+            approver_session=request.state.principal.session_id,
+            user_id=user_id,
         )
     except UnknownUser:
         return error_response(404, "unknown_user", "No such person.")

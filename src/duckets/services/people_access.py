@@ -228,7 +228,9 @@ def effective_household_authority(
 
 def create_admin_invite(
     directory: UserDirectory,
+    *,
     approver: str,
+    approver_session: str,
     email: str,
 ) -> AdminInviteGrant:
     try:
@@ -243,6 +245,7 @@ def create_admin_invite(
     code = secrets.token_urlsafe(32)
     expires_at = now + _TOKEN_LIFETIME
     with directory.transaction() as connection:
+        _require_admin(connection, approver, approver_session)
         connection.exec_driver_sql(
             """
             INSERT INTO admin_invite
@@ -260,8 +263,15 @@ def create_admin_invite(
     return AdminInviteGrant(invite_id, f"admin.{code}", expires_at)
 
 
-def revoke_admin_invite(directory: UserDirectory, invite_id: str) -> bool:
+def revoke_admin_invite(
+    directory: UserDirectory,
+    *,
+    approver: str,
+    approver_session: str,
+    invite_id: str,
+) -> bool:
     with directory.transaction() as connection:
+        _require_admin(connection, approver, approver_session)
         now = _stamp(datetime.now(UTC))
         result = connection.exec_driver_sql(
             """
@@ -907,10 +917,14 @@ def token_hash(value: str) -> str:
 
 def create_reset(
     directory: UserDirectory,
+    *,
     approver: str,
+    approver_session: str | None,
     user_id: str,
 ) -> ResetGrant:
+    """Make a reset link. `approver_session` is None only for the command on the server."""
     with directory.transaction() as connection:
+        _require_admin(connection, approver, approver_session)
         user = (
             connection.exec_driver_sql(
                 "SELECT id, email FROM user WHERE id = ?",
@@ -921,8 +935,6 @@ def create_reset(
         )
         if user is None:
             raise UnknownUser()
-        if not _is_admin(connection, approver):
-            raise NotAllowed()
         now = datetime.now(UTC)
         token = secrets.token_urlsafe(32)
         expires_at = now + _TOKEN_LIFETIME
@@ -1068,6 +1080,13 @@ def _is_admin(connection: Connection, user_id: str) -> bool:
             (user_id,),
         ).scalar_one_or_none()
     )
+
+
+def _require_admin(connection: Connection, approver: str, approver_session: str | None) -> None:
+    if not _is_admin(connection, approver):
+        raise NotAllowed()
+    if approver_session is not None:
+        _require_session(connection, approver, approver_session)
 
 
 def _target_household_ids(

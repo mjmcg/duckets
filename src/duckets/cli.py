@@ -355,7 +355,9 @@ def _reset_admin(args, settings: Settings) -> int:
         if user is None or not user.is_admin:
             print(NO_SUCH_ADMIN, file=sys.stderr)
             return 1
-        token = create_reset(directory, user.id, user.id).token
+        token = create_reset(
+            directory, approver=user.id, approver_session=None, user_id=user.id
+        ).token
     address = _page_address(settings) or _local_address(settings, "localhost")
     print(
         "Start Duckets, then open this link within 24 hours to choose a new password or passkey:\n"
