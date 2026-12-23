@@ -19,7 +19,7 @@ names, employers, address, account numbers, distinctive amounts). It never goes 
 
 ## The server key
 
-Duckets encrypts your data with one key, which you make and keep: every household, and the file with everyone's sign-ins. Only the list of household names stays readable. Without the key, nobody can open your data, you included, so save a copy in a password manager.
+Duckets encrypts your data with one key, which you make and keep: every household, and the file with everyone's sign-ins. Only the list of household names stays readable. Reading a Quicken file also makes a short-lived, unencrypted copy in the computer's temporary folder; a crash can leave it behind. Without the key, nobody can open your data, you included, so save a copy in a password manager.
 
 Make it once, in a file outside the data folder and outside any git repository:
 
@@ -34,6 +34,18 @@ export DUCKETS_KEY_FILE=~/duckets-server.key
 ```
 
 Never change or replace the file once Duckets has data. If you back up the whole computer, leave the key out or encrypt that backup.
+
+## If an Admin is locked out
+
+If a Duckets Admin can't sign in and no other Admin can help, stop Duckets. Then, on the computer that runs it and with the same settings, run:
+
+```bash
+duckets reset-admin you@example.com
+```
+
+It prints a link that works once, for 24 hours. Anyone with the link can take over the account, so don't share it. Start Duckets again, open the link and choose a new password or passkey. That signs you out everywhere and removes your old password, passkeys and authenticator.
+
+If Duckets then says it only listens on this computer, start it without `DUCKETS_HOST` and `DUCKETS_TRUSTED_PROXIES`, open the link at localhost and choose a password. After that, start it as usual.
 
 ## License
 
