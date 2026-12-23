@@ -13,6 +13,7 @@ from duckets.auth.directory import DatabaseBusy, LastAdmin
 from duckets.households.errors import HouseholdUnavailable
 from duckets.services import people_access as people_access_service
 from duckets.services.people_access import (
+    InvalidInvite,
     delete_account,
     read_admin_invite,
     set_admin,
@@ -220,7 +221,8 @@ def test_an_admin_invite_dies_when_its_maker_is_demoted_while_it_waits(
     assert refused.status_code == 403
     assert refused.json()["error"]["code"] == "not_allowed"
     assert api_app.state.directory.find("late-invite@example.test") is None
-    assert read_admin_invite(api_app.state.directory, token).email == "late-invite@example.test"
+    with pytest.raises(InvalidInvite):
+        read_admin_invite(api_app.state.directory, token)
 
 
 def test_two_people_using_one_admin_invite_leave_one_account(
@@ -323,6 +325,72 @@ def test_the_last_admin_cannot_be_demoted(api_app, admin_user_id):
         )
 
     assert api_app.state.directory.get(admin_user_id).is_admin is True
+
+
+def _admin_links(client, target_id):
+    """Have this Admin make a reset link and an Admin invite; return each path and what uses it."""
+    reset = client.post(f"/api/admin/users/{target_id}/reset")
+    invited = client.post(
+        "/api/admin/invites",
+        json={"email": "invited@example.test", "admin": True},
+    )
+    assert (reset.status_code, invited.status_code) == (201, 201)
+    password = "Link-uncommon-secret-8472!"
+    return {
+        "reset": (f"/api/auth{reset.json()['link']}", {"password": password}),
+        "invite": (
+            f"/api/auth{invited.json()['link']}",
+            {"display_name": "Invited", "password": password},
+        ),
+    }
+
+
+@pytest.mark.parametrize("kind", ["reset", "invite"])
+def test_a_demoted_admins_links_stay_dead_when_promoted_again(
+    api_app, api_client, anon_client, kind
+):
+    directory = api_app.state.directory
+    maker_id = directory.create_user("maker@example.test", "Maker")
+    target_id = directory.create_user("target@example.test", "Target")
+    directory.set_admin(maker_id, True)
+    maker = _signed_client(api_app, maker_id)
+    path, body = _admin_links(maker, target_id)[kind]
+    maker.close()
+    assert anon_client.get(path).status_code == 200
+
+    for admin in (False, True):
+        changed = api_client.patch(f"/api/admin/users/{maker_id}", json={"admin": admin})
+        assert changed.status_code == 200
+
+    assert anon_client.get(path).status_code == 404
+    assert anon_client.post(path, json=body).status_code == 404
+    assert directory.find("invited@example.test") is None
+
+
+@pytest.mark.parametrize("kind", ["reset", "invite"])
+def test_a_demotion_leaves_another_admins_links(api_app, api_client, anon_client, kind):
+    directory = api_app.state.directory
+    demoted_id = directory.create_user("demoted@example.test", "Demoted")
+    target_id = directory.create_user("target@example.test", "Target")
+    directory.set_admin(demoted_id, True)
+    path, body = _admin_links(api_client, target_id)[kind]
+
+    demoted = api_client.patch(f"/api/admin/users/{demoted_id}", json={"admin": False})
+
+    assert demoted.status_code == 200
+    used = anon_client.post(path, json=body)
+    assert used.status_code == (200 if kind == "reset" else 201)
+
+
+def test_a_refused_demotion_cancels_no_link(api_app, api_client, anon_client, admin_user_id):
+    directory = api_app.state.directory
+    target_id = directory.create_user("target@example.test", "Target")
+    links = _admin_links(api_client, target_id)
+
+    with pytest.raises(LastAdmin):
+        directory.set_admin(admin_user_id, False)
+
+    assert [anon_client.get(path).status_code for path, _body in links.values()] == [200, 200]
 
 
 def test_a_broken_household_does_not_stop_deleting_an_admin_who_is_not_in_it(

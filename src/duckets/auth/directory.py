@@ -706,12 +706,20 @@ class UserDirectory:
     def _set_admin(cls, connection: Connection, user_id: str, value: bool) -> None:
         if not value:
             cls._require_another_admin(connection, user_id)
+        changed_at = _timestamp()
         updated = connection.exec_driver_sql(
             "UPDATE user SET is_admin = ?, updated_at = ? WHERE id = ?",
-            (int(value), _timestamp(), user_id),
+            (int(value), changed_at, user_id),
         )
         if updated.rowcount != 1:
             raise UnknownUser()
+        if not value:
+            # Links check that their maker is an Admin, so being one again would revive them.
+            for table in ("reset_token", "admin_invite"):
+                connection.exec_driver_sql(
+                    f"UPDATE {table} SET used_at = ? WHERE created_by = ? AND used_at IS NULL",
+                    (changed_at, user_id),
+                )
 
     @staticmethod
     def _require_another_admin(connection: Connection, user_id: str) -> None:
