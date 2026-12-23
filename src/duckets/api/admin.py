@@ -114,6 +114,7 @@ def change_admin(request: Request, user_id: str, body: _AdminUpdate) -> JSONResp
             request.app.state.households,
             request.app.state.directory,
             approver=request.state.principal.user_id,
+            approver_session=request.state.principal.session_id,
             user_id=user_id,
             value=body.admin,
         )
@@ -140,6 +141,7 @@ def remove_user(request: Request, user_id: str) -> Response:
             request.app.state.households,
             request.app.state.directory,
             approver=request.state.principal.user_id,
+            approver_session=request.state.principal.session_id,
             user_id=user_id,
             admit=partial(acquire_write_admission, request),
         )

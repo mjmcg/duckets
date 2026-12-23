@@ -59,11 +59,16 @@ class _AccessRequirement:
     duckets_need: Need
     touch: bool = True
 
+    # FastAPI would make any other parameter here a public one on every route.
     def __call__(self, request: Request) -> Principal | None:
+        request.state.access_requirement = self
+        return self.check(request, touch=self.touch)
+
+    def check(self, request: Request, *, touch: bool) -> Principal | None:
         if self.duckets_need is Need.PUBLIC:
             return None
 
-        current = signed_in(request, touch=self.touch)
+        current = signed_in(request, touch=touch)
         if current is None:
             raise SignedOut()
         _token, record, user = current
@@ -109,6 +114,14 @@ class _AccessRequirement:
 
 def needs(level: Need, *, touch: bool = True) -> DependsParam:
     return Depends(_AccessRequirement(level, touch))
+
+
+def check_again(request: Request) -> None:
+    """Rerun this request's access check after its wait: the person may have lost access since."""
+    requirement = getattr(request.state, "access_requirement", None)
+    if requirement is None:
+        raise NotAllowed()
+    requirement.check(request, touch=False)
 
 
 def requires_confirm() -> DependsParam:

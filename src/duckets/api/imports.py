@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from duckets.api import deps
-from duckets.api.access import needs
+from duckets.api.access import check_again, needs
 from duckets.api.deps import get_household, get_session, get_settings, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
@@ -41,7 +41,10 @@ OpenedHousehold = Annotated[OpenHousehold, Depends(get_household)]
 
 
 class _AdmittedHousehold:
-    def __init__(self, household: OpenHousehold, admission: deps.WriteAdmission) -> None:
+    def __init__(
+        self, request: Request, household: OpenHousehold, admission: deps.WriteAdmission
+    ) -> None:
+        self._request = request
         self._household = household
         self._admission = admission
         self.factory = household.factory
@@ -50,6 +53,7 @@ class _AdmittedHousehold:
     def writing(self, timeout: float | None = None) -> Iterator[None]:
         with self._household.writing(timeout=timeout):
             self._admission.release()
+            check_again(self._request)
             yield
 
 
@@ -81,7 +85,7 @@ def refresh_prices(
     else:
         admission = deps.acquire_write_admission(request, household)
         try:
-            admitted = _AdmittedHousehold(household, admission)
+            admitted = _AdmittedHousehold(request, household, admission)
             result = refresh_prices_now(admitted, settings, wait=deps.WRITE_WAIT_SECONDS)
         finally:
             admission.release()

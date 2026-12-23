@@ -52,6 +52,16 @@ def _break_household(app, household_id):
     path.write_bytes(b"not a database")
 
 
+def _session_id(app, user_id):
+    return app.state.sessions.start(user_id, kind="browser", device="Approver")[1].id
+
+
+def _dump(engine):
+    """Everything a database holds, to show that nothing in it changed."""
+    with engine.connect() as connection:
+        return list(connection.connection.driver_connection.iterdump())
+
+
 def _add_role(app, user_id, household_id, role):
     app.state.directory.add_household(user_id, household_id)
     with app.state.households.open(household_id).factory() as session:
@@ -253,6 +263,7 @@ def test_deleting_the_last_admin_changes_no_household(api_app, admin_user_id, ho
             api_app.state.households,
             api_app.state.directory,
             approver=admin_user_id,
+            approver_session=_session_id(api_app, admin_user_id),
             user_id=admin_user_id,
         )
 
@@ -302,6 +313,7 @@ def test_the_last_admin_cannot_be_demoted(api_app, admin_user_id):
             api_app.state.households,
             api_app.state.directory,
             approver=admin_user_id,
+            approver_session=_session_id(api_app, admin_user_id),
             user_id=admin_user_id,
             value=False,
         )
@@ -359,6 +371,7 @@ def test_another_admin_can_demote_an_admin(api_app, api_client, admin_user_id, h
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=target_id,
         value=True,
     )
@@ -439,6 +452,7 @@ def test_any_admin_can_revoke_an_admin_invite(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=other_id,
         value=True,
     )
@@ -664,6 +678,7 @@ def test_delete_refuses_revoked_authority_after_wait(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=backup_id,
         value=True,
     )
@@ -815,6 +830,7 @@ def test_delete_refuses_changed_scope_after_wait(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=backup_id,
         value=True,
     )
@@ -1103,6 +1119,7 @@ def test_delete_accepts_changed_registry_order_after_wait(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=target.user_id,
         value=True,
     )
@@ -1735,6 +1752,7 @@ def test_delete_holds_all_writers_through_successful_deletes(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=target_id,
         value=True,
     )
@@ -1822,6 +1840,7 @@ def test_delete_holds_all_writers_through_successful_deletes(
             api_app.state.households,
             api_app.state.directory,
             approver=admin_user_id,
+            approver_session=_session_id(api_app, admin_user_id),
             user_id=target_id,
         )
 
@@ -1983,6 +2002,7 @@ def test_create_household_waits_for_admin_deletion(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=target_id,
         value=True,
     )
@@ -2091,6 +2111,7 @@ def test_admin_deletion_waits_for_household_creation(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=target_id,
         value=True,
     )
@@ -2286,6 +2307,7 @@ def test_admin_change_lock_timeout_is_busy(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=target_id,
         value=True,
     )
@@ -2340,6 +2362,7 @@ def test_admin_changes_lock_taken_before_writers(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=deletion_target,
         value=True,
     )
@@ -2483,6 +2506,7 @@ def test_create_household_refuses_admin_revoked_while_waiting(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=target_id,
         value=True,
     )
@@ -2606,3 +2630,61 @@ def test_demotion_rechecks_approver_after_lock_wait(
     assert response.json()["error"]["code"] == "not_allowed"
     target = api_app.state.directory.get(target_id)
     assert target is not None and target.is_admin
+
+
+@pytest.mark.parametrize(
+    ("action", "waits_for"),
+    [
+        ("create", "admin-changes"),
+        ("promote", "admin-changes"),
+        ("demote", "admin-changes"),
+        ("delete", "admin-changes"),
+        ("delete", "household"),
+    ],
+)
+def test_a_signed_out_admins_waiting_action_is_refused(
+    api_app,
+    api_client,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+    action,
+    waits_for,
+):
+    target_id = api_app.state.directory.create_user("waiting-target@example.test", "Target")
+    api_app.state.directory.set_admin(target_id, action == "demote")
+    _add_role(api_app, target_id, household_id, "member")
+    path = f"/api/admin/users/{target_id}"
+    send = {
+        "create": lambda: api_client.post("/api/households", json={"name": "Signed out"}),
+        "promote": lambda: api_client.patch(path, json={"admin": True}),
+        "demote": lambda: api_client.patch(path, json={"admin": False}),
+        "delete": lambda: api_client.delete(path),
+    }[action]
+    household = api_app.state.households.open(household_id)
+
+    def stored():
+        return (
+            _dump(api_app.state.directory._engine),
+            _dump(household.engine),
+            api_app.state.households.ids(),
+        )
+
+    lock = _HeldLock()
+    if waits_for == "household":
+        monkeypatch.setattr(household, "write_lock", lock)
+    else:
+        monkeypatch.setattr(api_app.state.households, "_admin_changes_lock", lock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            waiting = pool.submit(send)
+            assert lock.arrived.acquire(timeout=5)
+            api_app.state.sessions.end_all(admin_user_id)
+            before = stored()
+        finally:
+            lock.release()
+        refused = waiting.result(timeout=5)
+
+    assert refused.status_code == 401
+    assert refused.json()["error"]["code"] == "signed_out"
+    assert stored() == before

@@ -8,7 +8,7 @@ from decimal import Decimal
 
 import pytest
 from httpx2 import ASGITransport, AsyncClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from duckets.api import deps
 from duckets.app import create_app
@@ -22,8 +22,11 @@ from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, ImportRun
 from duckets.models.results import EngineRun
 from duckets.portfolio import runner
+from duckets.prices.provider import Quote
+from duckets.prices.registry import ProviderRegistry
 from duckets.prices.service import PriceRefresh
 from tests.api.conftest import sign_in_admin
+from tests.api.test_admin_api import _HeldLock
 
 REQUEST_HEADER = {"X-Duckets-Request": "1"}
 SNAPSHOT = "/imports/snapshot"
@@ -120,6 +123,55 @@ def test_refresh_prices_counts(api_client, hh, monkeypatch):
     response = api_client.post(f"{hh}/prices/refresh")
     assert response.status_code == 200
     assert response.json() == {"fetched": 3, "failed": 2, "skipped_disabled": False}
+
+
+def test_a_price_refresh_is_checked_again_after_its_wait(
+    api_app, client_as, demo_ids, household_id, hh, monkeypatch
+):
+    fetched = []
+
+    class RecordingProvider:
+        id = "synthetic"
+        priority = 1
+
+        def supports(self, _symbol):
+            return True
+
+        def latest(self, symbol):
+            fetched.append(symbol)
+            return Quote(symbol, DEMO_TODAY, Decimal(1), self.id)
+
+        def history(self, symbol, _start, _end):
+            fetched.append(symbol)
+            return []
+
+    monkeypatch.setattr(
+        pipeline, "build_registry", lambda _key: ProviderRegistry([RecordingProvider()])
+    )
+    monkeypatch.setattr(api_app.state.settings, "prices_enabled", True)
+    member = client_as("member")
+    household = api_app.state.households.open(household_id)
+    lock = _HeldLock()
+    monkeypatch.setattr(household, "write_lock", lock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            waiting = pool.submit(member.post, f"{hh}/prices/refresh")
+            assert lock.arrived.acquire(timeout=5)
+            with household.factory() as session:
+                session.execute(
+                    text("UPDATE membership SET role = 'view_only' WHERE user_id = :user_id"),
+                    {"user_id": member.user_id},
+                )
+                session.commit()
+        finally:
+            lock.release()
+        refused = waiting.result(timeout=5)
+
+    assert fetched == []
+    assert refused.status_code == 403
+    assert refused.json()["error"]["code"] == "not_allowed"
+    with household.writing(timeout=0):
+        pass
 
 
 def test_snapshot_preview_saves_nothing(api_client, api_db, demo_ids, hh):

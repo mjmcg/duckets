@@ -17,7 +17,9 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from duckets.api import deps
+from duckets.api.access import needs
 from duckets.api.limits import MAX_UPLOAD_BYTES, SNAPSHOT_PATH, BodyLimitMiddleware
+from duckets.models.access import Need
 from duckets.services import people_access as people_access_service
 
 BODY_LIMIT = 1_048_576
@@ -662,6 +664,7 @@ def test_body_over_limit_refused_without_reading(
         "/api/households/{household_id}/test/body-limit",
         write,
         methods=["POST"],
+        dependencies=[needs(Need.WRITE)],
     )
 
     with household.writing():
@@ -1099,6 +1102,7 @@ def test_ninth_waiting_write_is_busy(
         "/api/households/{household_id}/test/waiting-write",
         write,
         methods=["POST"],
+        dependencies=[needs(Need.WRITE)],
     )
 
     with ThreadPoolExecutor(max_workers=9) as executor:
@@ -1157,6 +1161,7 @@ def test_admin_promotion_does_not_wait_for_a_busy_household(
         "/api/households/{household_id}/test/promotion-waiting-write",
         write,
         methods=["POST"],
+        dependencies=[needs(Need.WRITE)],
     )
 
     with ThreadPoolExecutor(max_workers=9) as executor:
@@ -1219,6 +1224,7 @@ def test_invite_acceptance_is_busy_before_creating_a_user(
         "/api/households/{household_id}/test/invite-waiting-write",
         write,
         methods=["POST"],
+        dependencies=[needs(Need.WRITE)],
     )
 
     with ThreadPoolExecutor(max_workers=9) as executor:
@@ -1291,6 +1297,7 @@ def test_account_delete_is_atomic_before_a_full_second_household(
         "/api/households/{household_id}/test/deletion-waiting-write",
         write,
         methods=["POST"],
+        dependencies=[needs(Need.WRITE)],
     )
 
     with ThreadPoolExecutor(max_workers=9) as executor:
@@ -1491,6 +1498,7 @@ def test_running_price_refresh_releases_waiting_slot(
         "/api/households/{household_id}/test/mixed-waiting-write",
         write,
         methods=["POST"],
+        dependencies=[needs(Need.WRITE)],
     )
 
     with ThreadPoolExecutor(max_workers=10) as executor:
@@ -1530,6 +1538,7 @@ def test_disabled_price_refresh_does_not_take_waiting_slot(
         "/api/households/{household_id}/test/disabled-refresh-waiting-write",
         write,
         methods=["POST"],
+        dependencies=[needs(Need.WRITE)],
     )
 
     with ThreadPoolExecutor(max_workers=9) as executor:
@@ -1555,6 +1564,7 @@ def test_waiting_write_slots_release_after_gate_entry(
         "/api/households/{household_id}/test/released-write",
         write,
         methods=["POST"],
+        dependencies=[needs(Need.WRITE)],
     )
 
     assert [api_client.post(path).status_code for _ in range(9)] == [200] * 9
@@ -1577,6 +1587,7 @@ def test_waiting_write_slots_release_after_timeout(
         "/api/households/{household_id}/test/timed-write",
         write,
         methods=["POST"],
+        dependencies=[needs(Need.WRITE)],
     )
 
     with ThreadPoolExecutor(max_workers=8) as executor, household.writing():

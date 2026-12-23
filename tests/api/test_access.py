@@ -1,10 +1,19 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, timedelta
+from typing import Annotated
 
+import pytest
+from fastapi import Depends
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from sqlalchemy import inspect, text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
+from duckets.api import deps
 from tests.api.conftest import _signed_client
+from tests.api.test_admin_api import _dump, _HeldLock, _role
 
 
 def _client_for(app, user_id: str) -> TestClient:
@@ -85,6 +94,241 @@ def test_every_route_declares_access(api_app):
         for method in {"POST", "PUT", "PATCH", "DELETE"} & route.methods:
             assert level != "read", f"{method} {route.path} is only READ"
             assert level != "public" or (method, route.path) in public_writes
+
+
+def test_every_household_write_is_checked_again(api_app):
+    # These two take the writer themselves: one checks again there, the other never waits.
+    takes_its_own_writer = {
+        ("POST", "/api/households/{household_id}/prices/refresh"),
+        ("POST", "/api/households/{household_id}/imports/quicken"),
+    }
+    writes = [
+        (method, route)
+        for route in _effective_api_routes(api_app)
+        if route.path.startswith("/api/households/{household_id}")
+        for method in sorted({"POST", "PUT", "PATCH", "DELETE"} & route.methods)
+    ]
+
+    assert len(writes) >= 37
+    assert {
+        (method, route.path)
+        for method, route in writes
+        if deps.get_session not in [item.call for item in route.dependant.dependencies]
+    } == takes_its_own_writer
+
+
+@contextmanager
+def _waiting(app, household_id, monkeypatch, send):
+    """Hold a write in the queue for the household's writer until the block ends."""
+    lock = _HeldLock()
+    monkeypatch.setattr(app.state.households.open(household_id), "write_lock", lock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            answer = pool.submit(send)
+            assert lock.arrived.acquire(timeout=5)
+            yield answer
+        finally:
+            lock.release()
+
+
+def _stored(app, household_id):
+    return (
+        _dump(app.state.directory._engine),
+        _dump(app.state.households.open(household_id).engine),
+    )
+
+
+def _assert_nothing_is_held(app, household_id):
+    with app.state.households.open(household_id).writing(timeout=0):
+        pass
+    slots = app.state.write_admissions[household_id]
+    taken = [slots.acquire(blocking=False) for _ in range(deps.MAX_WAITING_WRITES)]
+    for _ in range(taken.count(True)):
+        slots.release()
+    assert all(taken)
+
+
+def _set_role(app, household_id, user_id, role):
+    with app.state.households.open(household_id).factory() as session:
+        session.execute(
+            text("UPDATE membership SET role = :role WHERE user_id = :user_id"),
+            {"user_id": user_id, "role": role},
+        )
+        session.commit()
+
+
+def _remove_person(app, household_id, user_id):
+    with app.state.households.open(household_id).factory() as session:
+        session.execute(
+            text("DELETE FROM membership WHERE user_id = :user_id"), {"user_id": user_id}
+        )
+        session.commit()
+    app.state.directory.remove_household(user_id, household_id)
+
+
+def _demote(app, _household_id, user_id):
+    app.state.directory.set_admin(user_id, False)
+
+
+def _owner_write(client, hh):
+    return client.put(f"{hh}/settings/household", json={"time_zone": "Europe/London"})
+
+
+def _member_write(client, hh):
+    return client.post(f"{hh}/employers", json={"name": "Example employer", "symbol": None})
+
+
+@pytest.mark.parametrize(
+    ("admin", "role", "write", "change", "status", "code"),
+    [
+        pytest.param(
+            False,
+            "owner",
+            _owner_write,
+            lambda *who: _set_role(*who, "member"),
+            403,
+            "not_allowed",
+            id="owner-made-a-member",
+        ),
+        pytest.param(
+            False,
+            "member",
+            _member_write,
+            lambda *who: _set_role(*who, "view_only"),
+            403,
+            "not_allowed",
+            id="member-made-view-only",
+        ),
+        pytest.param(
+            False, "member", _member_write, _remove_person, 404, "unknown_household", id="removed"
+        ),
+        pytest.param(
+            True, None, _member_write, _demote, 404, "unknown_household", id="admin-demoted"
+        ),
+        pytest.param(
+            False,
+            "member",
+            _member_write,
+            lambda app, _household_id, user_id: app.state.directory.delete_user(user_id),
+            401,
+            "signed_out",
+            id="account-deleted",
+        ),
+        pytest.param(
+            False,
+            "member",
+            _member_write,
+            lambda app, _household_id, user_id: app.state.sessions.end_all(user_id),
+            401,
+            "signed_out",
+            id="signed-out-everywhere",
+        ),
+        pytest.param(
+            True, "member", _owner_write, _demote, 403, "not_allowed", id="admin-and-member-demoted"
+        ),
+    ],
+)
+def test_a_write_is_checked_again_after_its_wait(
+    api_app, household_id, hh, monkeypatch, admin, role, write, change, status, code
+):
+    user_id = api_app.state.directory.create_user("waiting@example.test", "Waiting")
+    api_app.state.directory.set_admin(user_id, admin)
+    if role is not None:
+        _add_member(api_app, user_id, household_id, role)
+    with closing(_signed_client(api_app, user_id)) as client:
+        with _waiting(api_app, household_id, monkeypatch, lambda: write(client, hh)) as answer:
+            change(api_app, household_id, user_id)
+            before = _stored(api_app, household_id)
+        refused = answer.result(timeout=5)
+
+    assert refused.status_code == status
+    assert refused.json()["error"]["code"] == code
+    assert _stored(api_app, household_id) == before
+    _assert_nothing_is_held(api_app, household_id)
+
+
+def test_an_unchanged_person_waits_and_writes_once(
+    api_app, client_as, household_id, hh, monkeypatch
+):
+    member = client_as("member")
+    with _waiting(api_app, household_id, monkeypatch, lambda: _member_write(member, hh)) as answer:
+        assert member.get(f"{hh}/employers").json() == {"employers": []}
+    assert answer.result(timeout=5).status_code == 201
+
+    employers = member.get(f"{hh}/employers").json()["employers"]
+    assert [employer["name"] for employer in employers] == ["Example employer"]
+    _assert_nothing_is_held(api_app, household_id)
+
+
+def test_a_route_sees_the_role_after_the_wait(api_app, client_as, household_id, hh, monkeypatch):
+    other_owner = client_as("owner").user_id
+    user_id = api_app.state.directory.create_user("admin-and-owner@example.test", "Admin and Owner")
+    api_app.state.directory.set_admin(user_id, True)
+    _add_member(api_app, user_id, household_id, "owner")
+    with closing(_signed_client(api_app, user_id)) as client:
+        with _waiting(
+            api_app,
+            household_id,
+            monkeypatch,
+            lambda: client.delete(f"{hh}/access/users/{other_owner}"),
+        ) as answer:
+            _demote(api_app, household_id, user_id)
+        refused = answer.result(timeout=5)
+
+    assert refused.status_code == 404
+    assert refused.json()["error"]["code"] == "unknown_user"
+    assert _role(api_app, other_owner, household_id) == "owner"
+
+
+@pytest.mark.parametrize("read", ["get", "household_ids"])
+def test_a_failed_second_check_is_503_and_writes_nothing(
+    api_app, client_as, household_id, hh, monkeypatch, read
+):
+    member = client_as("member")
+
+    def fail(_user_id):
+        raise SQLAlchemyError("synthetic directory failure")
+
+    with _waiting(api_app, household_id, monkeypatch, lambda: _member_write(member, hh)) as answer:
+        before = _stored(api_app, household_id)
+        monkeypatch.setattr(api_app.state.directory, read, fail)
+    refused = answer.result(timeout=5)
+
+    assert refused.status_code == 503
+    assert refused.json()["error"]["code"] == "busy_try_again"
+    assert _stored(api_app, household_id) == before
+    _assert_nothing_is_held(api_app, household_id)
+
+
+def test_a_write_with_no_declared_need_is_refused(api_app, api_client, hh):
+    calls = []
+
+    def write(session: Annotated[Session, Depends(deps.get_session)]):
+        calls.append("handled")
+
+    api_app.add_api_route("/api/households/{household_id}/test/undeclared", write, methods=["POST"])
+    refused = api_client.post(f"{hh}/test/undeclared")
+
+    assert refused.status_code == 403
+    assert refused.json()["error"]["code"] == "not_allowed"
+    assert calls == []
+
+
+def test_the_second_check_does_not_count_as_use(api_app, client_as, household_id, hh, monkeypatch):
+    member = client_as("member")
+    old = (datetime.now(UTC) - timedelta(minutes=2)).isoformat(timespec="microseconds")
+    with _waiting(api_app, household_id, monkeypatch, lambda: _member_write(member, hh)) as answer:
+        with api_app.state.directory.transaction() as connection:
+            connection.exec_driver_sql(
+                "UPDATE session SET last_used_at = ? WHERE user_id = ?", (old, member.user_id)
+            )
+    assert answer.result(timeout=5).status_code == 201
+
+    with api_app.state.directory.read() as connection:
+        last_used = connection.exec_driver_sql(
+            "SELECT last_used_at FROM session WHERE user_id = ?", (member.user_id,)
+        ).scalar_one()
+    assert last_used == old
 
 
 def test_access_migrations_create_role_and_token_tables(api_app, household_id):

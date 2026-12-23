@@ -21,6 +21,7 @@ from duckets.auth.directory import (
     UnknownUser,
     User,
     UserDirectory,
+    _require_session,
     validated_email_key,
 )
 from duckets.auth.passkeys import Passkey
@@ -387,6 +388,7 @@ def set_admin(
     directory: UserDirectory,
     *,
     approver: str,
+    approver_session: str,
     user_id: str,
     value: bool,
 ) -> None:
@@ -396,6 +398,7 @@ def set_admin(
     ):
         if not _is_admin(connection, approver):
             raise NotAllowed()
+        _require_session(connection, approver, approver_session)
         directory._set_admin(connection, user_id, value)
 
 
@@ -404,6 +407,7 @@ def delete_account(
     directory: UserDirectory,
     *,
     approver: str,
+    approver_session: str,
     user_id: str,
     admit: Callable[[OpenHousehold], WriteAdmission] = _no_write_admission,
 ) -> None:
@@ -423,6 +427,7 @@ def delete_account(
                 # Every refusal comes before the first household changes.
                 if not _is_admin(connection, approver):
                     raise NotAllowed()
+                _require_session(connection, approver, approver_session)
                 directory._require_another_admin(connection, user_id)
                 if set(_target_household_ids(registry, connection, user_id)) != {
                     household.id for household in households
