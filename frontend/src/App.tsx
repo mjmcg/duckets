@@ -34,7 +34,7 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
             retry: (failureCount, error) =>
               !(
                 error instanceof ApiError &&
-                (error.status === 401 || error.status === 403 || error.status === 423)
+                (error.status === 401 || error.status === 403)
               ) && failureCount < 1,
           },
         },

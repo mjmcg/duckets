@@ -90,40 +90,36 @@ def test_household_list_omits_expired_view_only_access(
     assert opened.status_code == 404
 
 
-def test_household_list_keeps_locked_and_omits_unreadable(
+def test_household_list_omits_unreadable(
     api_app,
     api_client,
     monkeypatch,
 ):
-    locked_id = api_client.post("/api/households", json={"name": "Locked"}).json()["id"]
+    readable_id = api_client.post("/api/households", json={"name": "Readable"}).json()["id"]
     unreadable_id = api_client.post(
         "/api/households",
         json={"name": "Unreadable"},
     ).json()["id"]
-    original_unlocked = api_app.state.households.is_unlocked
     original_open = api_app.state.households.open
-
-    def unlocked(household_id):
-        if household_id == locked_id:
-            return False
-        return original_unlocked(household_id)
 
     def open_household(household_id):
         if household_id == unreadable_id:
             raise HouseholdUnavailable("synthetic list failure")
         return original_open(household_id)
 
-    monkeypatch.setattr(api_app.state.households, "is_unlocked", unlocked)
     monkeypatch.setattr(api_app.state.households, "open", open_household)
 
     listed = api_client.get("/api/households")
+    opened = api_client.get(f"/api/households/{unreadable_id}/accounts")
 
     assert listed.status_code == 200
     assert listed.json() == {
         "households": [
-            {"id": locked_id, "name": "Locked"},
+            {"id": readable_id, "name": "Readable"},
         ]
     }
+    assert opened.status_code == 503
+    assert opened.json()["error"]["code"] == "household_unavailable"
 
 
 def test_household_list_answers_503_when_directory_fails(

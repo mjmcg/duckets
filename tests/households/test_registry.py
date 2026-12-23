@@ -2133,16 +2133,6 @@ def test_file_modes(settings):
         registry.close()
 
 
-def test_is_unlocked_always_true(settings):
-    registry = HouseholdRegistry(settings)
-    try:
-        household_id = registry.create("Example household")
-        assert registry.is_unlocked(household_id) is True
-        assert registry.is_unlocked("0000000000000000") is True
-    finally:
-        registry.close()
-
-
 def test_open_logs_only_exception_class(settings, monkeypatch, caplog):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Example household")
@@ -2181,8 +2171,6 @@ def test_closed_registry_refuses_every_call(settings):
         registry.remove(household_id)
     with pytest.raises(HouseholdUnavailable):
         registry.ids()
-    with pytest.raises(HouseholdUnavailable):
-        registry.is_unlocked(household_id)
 
     fresh = HouseholdRegistry(settings)
     try:

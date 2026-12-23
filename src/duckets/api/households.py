@@ -9,7 +9,6 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from duckets.api.access import (
     DirectoryUnavailable,
-    HouseholdLocked,
     household_read_authority,
     needs,
     requires_confirm,
@@ -44,8 +43,6 @@ def list_households(request: Request) -> JSONResponse:
                 household.id,
                 request.state.auth_user,
             )
-        except HouseholdLocked:
-            households.append(household)
         except UnknownHousehold:
             continue
         except DirectoryUnavailable:

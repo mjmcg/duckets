@@ -260,11 +260,6 @@ test.each([
 );
 
 test.each([
-  [
-    "households_locked",
-    409,
-    "Unlock every household before making a Duckets Admin.",
-  ],
   ["household_busy", 503, "Duckets is busy. Try again later."],
   ["last_admin", 409, "Keep at least one Duckets Admin."],
 ])(
@@ -303,42 +298,36 @@ test.each([
   },
 );
 
-test.each([
-  [
-    "Stop Admin Two being a Duckets Admin",
-    "Unlock every household before removing a Duckets Admin.",
-  ],
-])(
-  "%s is refused while households are locked",
-  async (actionName, expected) => {
-    const browserUser = userEvent.setup();
-    const calls = installFetch((request) => {
-      if (
-        request.path.startsWith("/api/admin/users/") &&
-        request.method === "PATCH"
-      ) {
-        return Response.json(
-          { error: { code: "households_locked", message: "ignored" } },
-          { status: 409 },
-        );
-      }
-      return undefined;
-    });
-    mountAdmin();
+test("a refused demotion says why", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) => {
+    if (
+      request.path.startsWith("/api/admin/users/") &&
+      request.method === "PATCH"
+    ) {
+      return Response.json(
+        { error: { code: "last_admin", message: "ignored" } },
+        { status: 409 },
+      );
+    }
+    return undefined;
+  });
+  mountAdmin();
 
-    await browserUser.click(
-      await screen.findByRole("button", { name: actionName }),
-    );
-    await confirmCurrent(browserUser);
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Stop Admin Two being a Duckets Admin" }),
+  );
+  await confirmCurrent(browserUser);
 
-    expect((await screen.findByRole("alert")).textContent).toBe(expected);
-    const write = calls.find(
-      ({ path, method }) =>
-        path.startsWith("/api/admin/users/") && method === "PATCH",
-    );
-    expect(write?.body).toEqual({ admin: false });
-  },
-);
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Keep at least one Duckets Admin.",
+  );
+  const write = calls.find(
+    ({ path, method }) =>
+      path.startsWith("/api/admin/users/") && method === "PATCH",
+  );
+  expect(write?.body).toEqual({ admin: false });
+});
 
 test("a confirmation for an account that changed sends nothing", async () => {
   const browserUser = userEvent.setup();

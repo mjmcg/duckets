@@ -374,11 +374,6 @@ class HouseholdRegistry:
             self._wait_for_close()
             return self._households.entries()
 
-    def is_unlocked(self, household_id: str) -> bool:
-        with self._state_changed:
-            self._wait_for_close()
-        return True
-
     def close(self) -> None:
         """Drain handles, then finish the registry; never call this from writing()."""
         with self._state_changed:
