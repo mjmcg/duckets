@@ -18,6 +18,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from duckets.auth.directory import DatabaseBusy, record_install
+from duckets.services.security_log import MAINTENANCE, record_household
 from tests.api.conftest import _signed_client
 from tests.auth.software_authenticator import SoftwareAuthenticator
 
@@ -1129,3 +1130,85 @@ def test_household_log_holds_no_email(api_app):
         "user_removed",
     ]
     assert "@" not in str(rows)
+
+
+INSTALL_LOG = "/api/admin/security-log"
+
+
+def _household_log(household_id):
+    return f"/api/households/{household_id}/security-log"
+
+
+def test_view_only_cannot_read_log(api_app):
+    household_id, access, admin, owner, member = _household(api_app)
+    viewer = _join(api_app, household_id, _person(api_app, "viewer@example.test"), "view_only")
+    outsider = _person(api_app, "outsider@example.test")
+    _invited(owner, access, "new@example.test")
+    log = _household_log(household_id)
+
+    for reader in (admin, owner, member):
+        answer = reader.get(log)
+        assert answer.status_code == 200
+        assert answer.json() == {"events": _household_rows(api_app, household_id), "next": None}
+    for reader, status in ((viewer, 403), (outsider, 404), (_browser(api_app), 401)):
+        for query in ("", "?before=1", "?before=x"):
+            answer = reader.get(f"{log}{query}")
+            assert (answer.status_code, set(answer.json())) == (status, {"error"})
+
+
+def test_only_admins_read_the_install_log(api_app):
+    _household_id, _access, admin, owner, member = _household(api_app)
+    assert admin.post(f"/api/admin/users/{member.user_id}/reset").status_code == 201
+
+    answer = admin.get(INSTALL_LOG)
+    assert answer.status_code == 200
+    assert answer.json() == {"events": _install_rows(api_app)[::-1], "next": None}
+    for reader, status in ((owner, 403), (member, 403), (_browser(api_app), 401)):
+        answer = reader.get(INSTALL_LOG)
+        assert (answer.status_code, set(answer.json())) == (status, {"error"})
+
+
+@pytest.mark.parametrize("log", ["household", "install"])
+def test_log_pages(api_app, log):
+    household_id, _access, admin, _owner, _member = _household(api_app)
+    if log == "household":
+        path = _household_log(household_id)
+        with api_app.state.households.open(household_id).factory() as session:
+            for _row in range(250):
+                record_household(session, MAINTENANCE, "command_run", detail="accounts")
+            session.commit()
+        due = _household_rows(api_app, household_id)[::-1]
+    else:
+        path = INSTALL_LOG
+        with api_app.state.directory.transaction() as connection:
+            for _row in range(250):
+                record_install(connection, "household_removed", maintenance=True)
+        due = _install_rows(api_app)[::-1]
+    assert len(due) >= 250
+
+    seen, query, sizes = [], "", []
+    while True:
+        page = admin.get(f"{path}{query}").json()
+        seen += page["events"]
+        sizes.append(len(page["events"]))
+        if page["next"] is None:
+            break
+        query = f"?before={page['next']}"
+    assert seen == due
+    assert sizes == [100, 100, len(due) - 200]
+
+    # Exactly one page left: nothing follows it.
+    last = admin.get(f"{path}?before={due[-1]['id'] + 100}").json()
+    assert (len(last["events"]), last["next"]) == (100, None)
+    assert admin.get(f"{path}?before=1").json() == {"events": [], "next": None}
+    assert admin.get(f"{path}?before={2**63 - 1}").json()["events"] == due[:100]
+    for bad in ("0", "-1", "text", "", "1.5", str(2**63), "9" * 5000):
+        assert admin.get(path, params={"before": bad}).status_code == 422
+
+
+def test_log_is_never_cached(api_app):
+    household_id, _access, admin, _owner, _member = _household(api_app)
+
+    for path in (_household_log(household_id), INSTALL_LOG):
+        answer = admin.get(path)
+        assert (answer.status_code, answer.headers["cache-control"]) == (200, "no-store")
