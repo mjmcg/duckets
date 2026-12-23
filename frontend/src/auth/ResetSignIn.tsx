@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useParams } from "react-router";
-import { api, pageNavigation, publishAuthChange } from "../api/client";
+import { api, watchPage } from "../api/client";
+import { type SignInAnswer, useAuth } from "./AuthGate";
 import { authErrorMessage } from "./messages";
 import { createPasskey } from "./webauthn";
 
@@ -16,6 +17,7 @@ function passkeysAvailable(): boolean {
 
 export function ResetSignIn() {
   const { token = "" } = useParams();
+  const { finishSignIn } = useAuth();
   const [loading, setLoading] = useState(true);
   const [reset, setReset] = useState<Reset | null>(null);
   const [password, setPassword] = useState("");
@@ -64,7 +66,7 @@ export function ResetSignIn() {
     };
   }, [resetPath]);
 
-  async function run(action: (grant: number) => Promise<void>) {
+  async function run(action: (grant: number, stillThere: () => boolean) => Promise<void>) {
     if (inFlight.current) return;
     const operation = Symbol("reset");
     const grant = grantRef.current;
@@ -72,7 +74,7 @@ export function ResetSignIn() {
     setPending(true);
     setError(null);
     try {
-      await action(grant);
+      await action(grant, watchPage());
     } catch (caught) {
       if (activeRef.current && grantRef.current === grant) {
         setError(authErrorMessage(caught));
@@ -85,24 +87,24 @@ export function ResetSignIn() {
     }
   }
 
-  function finish() {
-    if (activeRef.current) setPassword("");
-    publishAuthChange();
-    pageNavigation.load("/");
+  async function finish(answer: SignInAnswer, stillThere: () => boolean) {
+    // This page stays mounted from one link to the next: the field may be the next link's.
+    if (stillThere()) setPassword("");
+    await finishSignIn(answer?.id, "/", stillThere);
   }
 
   async function resetPassword(event: FormEvent) {
     event.preventDefault();
     if (reset?.path !== resetPath) return;
-    await run(async () => {
-      await api.send("POST", resetPath, { password });
-      finish();
+    await run(async (_grant, stillThere) => {
+      const answer = await api.send<SignInAnswer>("POST", resetPath, { password });
+      await finish(answer, stillThere);
     });
   }
 
   async function resetWithPasskey() {
     if (reset?.path !== resetPath) return;
-    await run(async (grant) => {
+    await run(async (grant, stillThere) => {
       const options = await api.send<PasskeyOptions>(
         "POST",
         `${resetPath}/passkey-options`,
@@ -110,11 +112,11 @@ export function ResetSignIn() {
       if (!activeRef.current || grantRef.current !== grant) return;
       const passkey = await createPasskey(options);
       if (!activeRef.current || grantRef.current !== grant) return;
-      await api.send("POST", resetPath, {
+      const answer = await api.send<SignInAnswer>("POST", resetPath, {
         challenge_id: options.challenge_id,
         passkey,
       });
-      finish();
+      await finish(answer, stillThere);
     });
   }
 

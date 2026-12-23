@@ -126,6 +126,30 @@ test("a signed_out response redirects to a safe sign-in next path", async () => 
   );
 });
 
+test.each([
+  ["/h/known/accounts", "/sign-in?next=%2Fh%2Fknown%2Faccounts"],
+  ["/invite/private-token", "/invite/private-token"],
+])("a 401 sign_in_required ends the page like signed_out (%s)", async (path, loaded) => {
+  const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+  const signedOut = vi.fn();
+  window.addEventListener("duckets:signed-out", signedOut);
+  localStorage.clear();
+  window.history.replaceState({}, "", path);
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+    Response.json(
+      { error: { code: "sign_in_required", message: "server text" } },
+      { status: 401 },
+    ),
+  ));
+
+  await expect(api.get("/api/x")).rejects.toMatchObject({ code: "sign_in_required" });
+
+  window.removeEventListener("duckets:signed-out", signedOut);
+  expect(load).toHaveBeenCalledExactlyOnceWith(loaded);
+  expect(signedOut).toHaveBeenCalledOnce();
+  expect(localStorage.getItem(client.authChangeStorageKey)).not.toBeNull();
+});
+
 test("a signed_out response does not leave a public invite screen", async () => {
   const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
   window.history.replaceState({}, "", "/invite/private-token");

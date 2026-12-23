@@ -47,6 +47,13 @@ function outcomeMayHaveCommitted(error: unknown): boolean {
   return !(error instanceof ApiError && error.status >= 400 && error.status < 500);
 }
 
+// A list that was read before and couldn't be read again still shows what it held.
+function listMessage({ data, error }: { data: unknown; error: unknown }): string {
+  return data
+    ? "Duckets couldn't refresh this list. It may be out of date."
+    : authErrorMessage(error);
+}
+
 export function MySecurity() {
   const { user, refresh } = useAuth();
   const queryClient = useQueryClient();
@@ -68,18 +75,39 @@ export function MySecurity() {
   const [savingRename, setSavingRename] = useState(false);
   const [endingSession, setEndingSession] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const savedMessage = useRef<HTMLParagraphElement>(null);
+  // One change at a time: true from the press until the page has been read again.
+  const [changing, setChanging] = useState(false);
   const inFlight = useRef(false);
   const activeRef = useRef(true);
   const supportsPasskeys = canCreatePasskeys();
   const passkeys = useQuery({
     queryKey: ["security", "passkeys"],
     queryFn: () => api.get<{ passkeys: Passkey[] }>("/api/auth/passkeys"),
+    // Offline or out of view, a read fails at once, so the list can say it may be out of date.
+    retry: false,
+    networkMode: "always",
+    refetchOnReconnect: true,
   });
   const sessions = useQuery({
     queryKey: ["security", "sessions"],
     queryFn: () => api.get<{ sessions: AuthSession[] }>("/api/auth/sessions"),
+    retry: false,
+    networkMode: "always",
+    refetchOnReconnect: true,
   });
   const admins = useAdminDirectory();
+
+  useEffect(() => {
+    if (!saved) return;
+    // Not pointerdown: a touch that turns into a scroll sends that, but never pointerup.
+    const onPointerUp = (event: PointerEvent) => {
+      if (!savedMessage.current?.contains(event.target as Node)) setSaved(false);
+    };
+    document.addEventListener("pointerup", onPointerUp);
+    return () => document.removeEventListener("pointerup", onPointerUp);
+  }, [saved]);
 
   useEffect(() => {
     activeRef.current = true;
@@ -106,33 +134,37 @@ export function MySecurity() {
     listedAdmins.length === 1 && listedAdmins[0].id === user.id;
   const hasPassword = user.has_password;
 
+  function startChange() {
+    inFlight.current = true;
+    setChanging(true);
+    setActionError(null);
+    setSaved(false);
+  }
+
+  function endChange() {
+    inFlight.current = false;
+    setChanging(false);
+  }
+
+  // What can't be read again says so itself: each list, and the gate's notice for the account.
   async function reconcileCredentialState(options: {
     account?: boolean;
     passkeys?: boolean;
-  } = {}): Promise<unknown | null> {
-    let accountError: unknown = null;
-    if (options.account !== false) {
-      try {
-        await refresh();
-      } catch (caught) {
-        accountError = caught;
-      }
-    }
+  } = {}): Promise<void> {
+    if (options.account !== false) await refresh().catch(() => undefined);
     if (activeRef.current) {
       await refetchAfterWrite(queryClient, ["security", "sessions"]);
     }
     if (options.passkeys && activeRef.current) {
       await refetchAfterWrite(queryClient, ["security", "passkeys"]);
     }
-    return accountError;
   }
 
   async function changePassword(event: FormEvent) {
     event.preventDefault();
     if (inFlight.current) return;
-    inFlight.current = true;
+    startChange();
     setSavingPassword(true);
-    setActionError(null);
     let sent = false;
     let completed = false;
     let failure: unknown = null;
@@ -145,32 +177,29 @@ export function MySecurity() {
         });
       });
       completed = true;
+      setSaved(true);
     } catch (caught) {
       failure = caught;
     } finally {
-      let reconcileError: unknown = null;
+      if (activeRef.current) {
+        setSavingPassword(false);
+        if (sent && failure !== null) setActionError(authErrorMessage(failure));
+      }
       if (sent && activeRef.current) {
         if (completed || outcomeMayHaveCommitted(failure)) {
           setCurrentPassword("");
           setNewPassword("");
         }
-        reconcileError = await reconcileCredentialState();
+        await reconcileCredentialState();
       }
-      inFlight.current = false;
-      if (activeRef.current) {
-        setSavingPassword(false);
-        if ((sent && failure !== null) || reconcileError !== null) {
-          setActionError(authErrorMessage(failure ?? reconcileError));
-        }
-      }
+      endChange();
     }
   }
 
   async function startTotp() {
     if (inFlight.current) return;
-    inFlight.current = true;
+    startChange();
     setStartingTotp(true);
-    setActionError(null);
     try {
       const next = await confirmAction(() =>
         api.send<TotpEnrollment>("POST", "/api/auth/totp/start"),
@@ -179,17 +208,16 @@ export function MySecurity() {
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      inFlight.current = false;
       if (activeRef.current) setStartingTotp(false);
+      endChange();
     }
   }
 
   async function verifyTotp(event: FormEvent) {
     event.preventDefault();
     if (!enrollment || inFlight.current) return;
-    inFlight.current = true;
+    startChange();
     setVerifyingTotp(true);
-    setActionError(null);
     let sent = false;
     let completed = false;
     let failure: unknown = null;
@@ -199,32 +227,29 @@ export function MySecurity() {
         await api.send("POST", "/api/auth/totp/finish", { code: totpCode });
       });
       completed = true;
+      setSaved(true);
     } catch (caught) {
       failure = caught;
     } finally {
-      let reconcileError: unknown = null;
+      if (activeRef.current) {
+        setVerifyingTotp(false);
+        if (sent && failure !== null) setActionError(authErrorMessage(failure));
+      }
       if (sent && activeRef.current) {
         if (completed || outcomeMayHaveCommitted(failure)) {
           setEnrollment(null);
           setTotpCode("");
         }
-        reconcileError = await reconcileCredentialState();
+        await reconcileCredentialState();
       }
-      inFlight.current = false;
-      if (activeRef.current) {
-        setVerifyingTotp(false);
-        if ((sent && failure !== null) || reconcileError !== null) {
-          setActionError(authErrorMessage(failure ?? reconcileError));
-        }
-      }
+      endChange();
     }
   }
 
   async function turnOffTotp() {
     if (inFlight.current) return;
-    inFlight.current = true;
+    startChange();
     setTurningOffTotp(true);
-    setActionError(null);
     let sent = false;
     let completed = false;
     let failure: unknown = null;
@@ -234,32 +259,29 @@ export function MySecurity() {
         await api.send("DELETE", "/api/auth/totp");
       });
       completed = true;
+      setSaved(true);
     } catch (caught) {
       failure = caught;
     } finally {
-      let reconcileError: unknown = null;
+      if (activeRef.current) {
+        setTurningOffTotp(false);
+        if (sent && failure !== null) setActionError(authErrorMessage(failure));
+      }
       if (sent && activeRef.current) {
         if (completed || outcomeMayHaveCommitted(failure)) {
           setEnrollment(null);
           setTotpCode("");
         }
-        reconcileError = await reconcileCredentialState();
+        await reconcileCredentialState();
       }
-      inFlight.current = false;
-      if (activeRef.current) {
-        setTurningOffTotp(false);
-        if ((sent && failure !== null) || reconcileError !== null) {
-          setActionError(authErrorMessage(failure ?? reconcileError));
-        }
-      }
+      endChange();
     }
   }
 
   async function removePassword() {
     if (inFlight.current) return;
-    inFlight.current = true;
+    startChange();
     setRemovingPassword(true);
-    setActionError(null);
     let sent = false;
     let completed = false;
     let failure: unknown = null;
@@ -269,34 +291,30 @@ export function MySecurity() {
         await api.send("DELETE", "/api/auth/password");
       });
       completed = true;
+      setSaved(true);
     } catch (caught) {
       failure = caught;
     } finally {
-      let reconcileError: unknown = null;
+      if (activeRef.current) {
+        setRemovingPassword(false);
+        if (sent && failure !== null) setActionError(authErrorMessage(failure));
+      }
       if (sent && activeRef.current) {
         if (completed || outcomeMayHaveCommitted(failure)) {
           setEnrollment(null);
           setTotpCode("");
           setCurrentPassword("");
-          setNewPassword("");
         }
-        reconcileError = await reconcileCredentialState({ passkeys: true });
+        await reconcileCredentialState({ passkeys: true });
       }
-      inFlight.current = false;
-      if (activeRef.current) {
-        setRemovingPassword(false);
-        if ((sent && failure !== null) || reconcileError !== null) {
-          setActionError(authErrorMessage(failure ?? reconcileError));
-        }
-      }
+      endChange();
     }
   }
 
   async function removePasskey(passkey: Passkey) {
     if (inFlight.current) return;
-    inFlight.current = true;
+    startChange();
     setRemovingPasskey(passkey.id);
-    setActionError(null);
     let sent = false;
     let failure: unknown = null;
     try {
@@ -307,32 +325,30 @@ export function MySecurity() {
           `/api/auth/passkeys/${encodeURIComponent(passkey.id)}`,
         );
       });
+      setSaved(true);
     } catch (caught) {
       failure = caught;
     } finally {
-      let reconcileError: unknown = null;
+      if (activeRef.current) {
+        setRemovingPasskey(null);
+        if (sent && failure !== null) setActionError(authErrorMessage(failure));
+      }
       if (sent && activeRef.current) {
-        reconcileError = await reconcileCredentialState({
+        await reconcileCredentialState({
           account: false,
           passkeys: true,
         });
       }
-      inFlight.current = false;
-      if (activeRef.current) {
-        setRemovingPasskey(null);
-        if ((sent && failure !== null) || reconcileError !== null) {
-          setActionError(authErrorMessage(failure ?? reconcileError));
-        }
-      }
+      endChange();
     }
   }
 
   async function addPasskey(event: FormEvent) {
     event.preventDefault();
     if (inFlight.current) return;
-    inFlight.current = true;
+    startChange();
     setSavingPasskey(true);
-    setActionError(null);
+    let sent = false;
     try {
       await confirmAction(async () => {
         const options = await api.send<PasskeyOptions>(
@@ -342,6 +358,7 @@ export function MySecurity() {
         if (!activeRef.current) return;
         const passkey = await createPasskey(options);
         if (!activeRef.current) return;
+        sent = true;
         await api.send("POST", "/api/auth/passkeys", {
           challenge_id: options.challenge_id,
           name: passkeyName,
@@ -349,6 +366,7 @@ export function MySecurity() {
         });
       });
       if (activeRef.current) {
+        setSaved(true);
         setAddingPasskey(false);
         setPasskeyName("");
       }
@@ -356,10 +374,10 @@ export function MySecurity() {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (activeRef.current) {
-        await refetchAfterWrite(queryClient, ["security", "passkeys"]);
+        setSavingPasskey(false);
+        if (sent) await refetchAfterWrite(queryClient, ["security", "passkeys"]);
       }
-      inFlight.current = false;
-      if (activeRef.current) setSavingPasskey(false);
+      endChange();
     }
   }
 
@@ -367,47 +385,61 @@ export function MySecurity() {
     event.preventDefault();
     if (!renamingPasskey || inFlight.current) return;
     const passkey = renamingPasskey;
-    inFlight.current = true;
+    startChange();
     setSavingRename(true);
-    setActionError(null);
     try {
       await api.send(
         "PATCH",
         `/api/auth/passkeys/${encodeURIComponent(passkey.id)}`,
         { name: renameName },
       );
+      setSaved(true);
       if (activeRef.current) setRenamingPasskey(null);
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (activeRef.current) {
+        setSavingRename(false);
         await refetchAfterWrite(queryClient, ["security", "passkeys"]);
       }
-      inFlight.current = false;
-      if (activeRef.current) setSavingRename(false);
+      endChange();
     }
   }
 
   async function endSession(session: AuthSession) {
     if (inFlight.current) return;
-    inFlight.current = true;
+    startChange();
     setEndingSession(session.id);
-    setActionError(null);
     try {
       await api.send("DELETE", `/api/auth/sessions/${encodeURIComponent(session.id)}`);
+      setSaved(true);
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (activeRef.current) {
+        setEndingSession(null);
         await refetchAfterWrite(queryClient, ["security", "sessions"]);
       }
-      inFlight.current = false;
-      if (activeRef.current) setEndingSession(null);
+      endChange();
     }
   }
 
   return (
     <div className="mx-auto w-full max-w-3xl space-y-8">
+      {/* Always here, so what it says is read out. Only the box itself takes clicks. */}
+      <div
+        className="pointer-events-none fixed inset-x-0 top-4 z-30 flex justify-center"
+        role="status"
+      >
+        {saved ? (
+          <p
+            ref={savedMessage}
+            className="pointer-events-auto rounded-lg border border-border bg-surface px-4 py-2 text-sm font-medium shadow-xl"
+          >
+            Save successful
+          </p>
+        ) : null}
+      </div>
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">My security</h1>
         <p className="mt-2 text-sm text-muted">
@@ -472,7 +504,7 @@ export function MySecurity() {
           </div>
           <button
             className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
-            disabled={savingPassword}
+            disabled={changing}
             type="submit"
           >
             {savingPassword
@@ -491,7 +523,7 @@ export function MySecurity() {
             ) : null}
             <button
                 className="text-sm font-medium underline disabled:opacity-60"
-                disabled={removingPassword}
+                disabled={changing}
                 type="button"
                 onClick={() => void removePassword()}
             >
@@ -504,7 +536,7 @@ export function MySecurity() {
             <p className="text-sm text-muted">Authenticator codes are on.</p>
             <button
               className="text-sm font-medium underline disabled:opacity-60"
-              disabled={turningOffTotp}
+              disabled={changing}
               type="button"
               onClick={() => void turnOffTotp()}
             >
@@ -543,7 +575,7 @@ export function MySecurity() {
               </div>
               <button
                 className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
-                disabled={verifyingTotp}
+                disabled={changing}
                 type="submit"
               >
                 {verifyingTotp ? "Verifying…" : "Verify code"}
@@ -564,7 +596,7 @@ export function MySecurity() {
         ) : (
           <button
             className="rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
-            disabled={startingTotp}
+            disabled={changing}
             type="button"
             onClick={() => void startTotp()}
           >
@@ -577,7 +609,7 @@ export function MySecurity() {
         <h2 className="text-lg font-semibold">Passkeys</h2>
         {passkeys.isPending ? <p className="text-sm text-muted">Loading passkeys…</p> : null}
         {passkeys.isError ? (
-          <p role="alert">{authErrorMessage(passkeys.error)}</p>
+          <p role="alert">{listMessage(passkeys)}</p>
         ) : null}
         {passkeys.data?.passkeys.length === 0 ? (
           <p className="text-sm text-muted">No passkeys are registered.</p>
@@ -608,7 +640,7 @@ export function MySecurity() {
                   </div>
                   <button
                     className="rounded-lg bg-ink px-3 py-2 text-sm font-medium text-surface disabled:opacity-60"
-                    disabled={savingRename}
+                    disabled={changing}
                     type="submit"
                   >
                     {savingRename ? "Saving…" : "Save name"}
@@ -628,7 +660,7 @@ export function MySecurity() {
                   <div className="flex gap-3">
                     <button
                       className="text-sm font-medium underline disabled:opacity-60"
-                      disabled={removingPasskey !== null || savingRename}
+                      disabled={changing}
                       type="button"
                       onClick={() => {
                         setRenamingPasskey(passkey);
@@ -639,7 +671,7 @@ export function MySecurity() {
                     </button>
                     <button
                       className="text-sm font-medium underline disabled:opacity-60"
-                      disabled={removingPasskey !== null || savingRename}
+                      disabled={changing}
                       type="button"
                       onClick={() => void removePasskey(passkey)}
                     >
@@ -671,7 +703,7 @@ export function MySecurity() {
             <div className="flex gap-3">
               <button
                 className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
-                disabled={savingPasskey}
+                disabled={changing}
                 type="submit"
               >
                 {savingPasskey ? "Adding…" : "Save passkey"}
@@ -691,7 +723,8 @@ export function MySecurity() {
           </form>
         ) : supportsPasskeys ? (
           <button
-            className="rounded-lg border border-border bg-surface px-4 py-2 font-medium"
+            className="rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
+            disabled={changing}
             type="button"
             onClick={() => setAddingPasskey(true)}
           >
@@ -713,7 +746,7 @@ export function MySecurity() {
         </div>
         {sessions.isPending ? <p className="text-sm text-muted">Loading sessions…</p> : null}
         {sessions.isError ? (
-          <p role="alert">{authErrorMessage(sessions.error)}</p>
+          <p role="alert">{listMessage(sessions)}</p>
         ) : null}
         <ul className="divide-y divide-border">
           {sessions.data?.sessions.map((session) => (
@@ -738,7 +771,7 @@ export function MySecurity() {
                       : `Sign out ${session.device}, started ${formatDateTime(session.started_at)}`
                   }
                   className="text-sm font-medium underline disabled:opacity-60"
-                  disabled={endingSession !== null}
+                  disabled={changing}
                   type="button"
                   onClick={() => void endSession(session)}
                 >

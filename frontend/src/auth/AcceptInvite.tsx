@@ -1,7 +1,8 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
-import { api, ApiError, pageNavigation, publishAuthChange } from "../api/client";
-import { useAuth } from "./AuthGate";
+import { api, ApiError, watchPage } from "../api/client";
+import { type SignInAnswer, useAuth } from "./AuthGate";
 import { authErrorMessage } from "./messages";
 import { SignOutButton } from "./SignOutButton";
 
@@ -26,7 +27,8 @@ export function AcceptInvite() {
   const { token = "" } = useParams();
   const navigate = useNavigate();
   const { pathname } = useLocation();
-  const { refresh, state, user } = useAuth();
+  const { finishSignIn, refresh, state, user } = useAuth();
+  const queryClient = useQueryClient();
   const [invite, setInvite] = useState<Invite | null>(null);
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
@@ -35,16 +37,14 @@ export function AcceptInvite() {
   const [signInFirst, setSignInFirst] = useState(false);
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const inFlight = useRef(false);
   const invitePath = `/api/auth/invite/${encodeURIComponent(token)}`;
 
-  // The address moves before React draws, so this also covers a page not drawn yet.
-  const stillHere = () => window.location.pathname === pathname;
-
-  async function continueAfterWrite() {
+  async function continueAfterWrite(stillThere: () => boolean) {
     try {
       await refresh();
-      if (stillHere()) navigate("/", { replace: true });
+      if (stillThere()) navigate("/", { replace: true });
     } catch {
       setError(refreshFailedMessage);
     }
@@ -56,7 +56,7 @@ export function AcceptInvite() {
     setPending(true);
     setError(null);
     try {
-      await continueAfterWrite();
+      await continueAfterWrite(watchPage());
     } finally {
       inFlight.current = false;
       setPending(false);
@@ -92,6 +92,7 @@ export function AcceptInvite() {
     setPending(true);
     setError(null);
     setSignInFirst(false);
+    const stillThere = watchPage();
     try {
       const body = state.signed_in
         ? {}
@@ -99,17 +100,15 @@ export function AcceptInvite() {
             display_name: displayName,
             password,
           };
-      await api.send("POST", invitePath, body);
+      const answer = await api.send<SignInAnswer>("POST", invitePath, body);
       setDisplayName("");
       setPassword("");
       setWriteComplete(true);
-      if (state.signed_in) {
-        await continueAfterWrite();
-      } else {
-        publishAuthChange();
-        // Without a path, the page they've gone to loads again, signed in.
-        pageNavigation.load(stillHere() ? "/" : undefined);
-      }
+      // A list asked for before the answer may not have this household yet.
+      await queryClient.cancelQueries({ queryKey: ["households"] });
+      void queryClient.invalidateQueries({ queryKey: ["households"] });
+      if (state.signed_in) await continueAfterWrite(stillThere);
+      else await finishSignIn(answer?.id, "/", stillThere);
     } catch (caught) {
       setError(authErrorMessage(caught));
       setSignInFirst(caught instanceof ApiError && caught.code === "sign_in_first");
@@ -121,7 +120,10 @@ export function AcceptInvite() {
 
   // Sends nothing: the invite stays usable and the person stays signed in.
   function cancel() {
-    if (window.history.length > 1) navigate(-1);
+    // `history.length` counts later pages too; not every browser has `navigation`.
+    const canGoBack =
+      (window.navigation as Navigation | undefined)?.canGoBack ?? window.history.length > 1;
+    if (canGoBack) navigate(-1);
     else navigate("/", { replace: true });
   }
 
@@ -189,9 +191,11 @@ export function AcceptInvite() {
                   className="w-full rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
                   destination={pathname}
                   label="Sign out to accept this invite"
+                  onPendingChange={setSigningOut}
                 />
                 <button
-                  className="w-full rounded-lg border border-border bg-surface px-4 py-2 font-medium"
+                  className="w-full rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
+                  disabled={signingOut}
                   type="button"
                   onClick={cancel}
                 >

@@ -74,13 +74,39 @@ def test_admin_cannot_delete_self(api_client, admin_user_id):
     assert response.json()["error"]["code"] == "cannot_delete_self"
 
 
-def test_last_admin_kept(api_client, admin_user_id):
+@pytest.mark.parametrize("admins", [1, 2])
+def test_admin_cannot_demote_self(api_app, api_client, admin_user_id, admins):
+    if admins == 2:
+        second_id = api_app.state.directory.create_user("second-admin@example.test", "Second")
+        api_app.state.directory.set_admin(second_id, True)
+
     response = api_client.patch(
         f"/api/admin/users/{admin_user_id}",
         json={"admin": False},
     )
+
     assert response.status_code == 409
-    assert response.json()["error"]["code"] == "last_admin"
+    assert response.json()["error"] == {
+        "code": "cannot_demote_self",
+        "message": "Only another Duckets Admin can stop you being one.",
+    }
+    assert api_app.state.directory.get(admin_user_id).is_admin is True
+
+
+def test_another_admin_can_demote_an_admin(api_app, api_client, admin_user_id, household_id):
+    target_id = api_app.state.directory.create_user("demoted@example.test", "Demoted")
+    set_admin(
+        api_app.state.households,
+        api_app.state.directory,
+        approver=admin_user_id,
+        user_id=target_id,
+        value=True,
+    )
+
+    response = api_client.patch(f"/api/admin/users/{target_id}", json={"admin": False})
+
+    assert response.status_code == 200
+    assert api_app.state.directory.get(target_id).is_admin is False
 
 
 def test_admin_user_list_carries_email_and_households(api_app, api_client, household_id):
@@ -654,166 +680,6 @@ def test_admin_demotion_requires_trust_in_every_target_household(
                 ).first()
                 is not None
             )
-
-
-def test_scoped_admin_can_demote_themselves(
-    api_app,
-    admin_user_id,
-    household_id,
-):
-    second_id = api_app.state.households.create(
-        "Self-demotion scope",
-        creator=admin_user_id,
-        admins=[admin_user_id],
-    )
-    target_id = api_app.state.directory.create_user(
-        "self-demote@example.test",
-        "Self Demote",
-    )
-    set_admin(
-        api_app.state.households,
-        api_app.state.directory,
-        approver=admin_user_id,
-        user_id=target_id,
-        value=True,
-    )
-    second_household = api_app.state.households.open(second_id)
-    with second_household.factory() as session:
-        session.execute(
-            text("DELETE FROM install_admin WHERE user_id = :user_id"),
-            {"user_id": target_id},
-        )
-        session.commit()
-    target = _signed_client(api_app, target_id)
-    try:
-        demoted = target.patch(
-            f"/api/admin/users/{target_id}",
-            json={"admin": False},
-        )
-    finally:
-        target.close()
-
-    assert demoted.status_code == 200
-    assert api_app.state.directory.get(target_id).is_admin is False
-    household = api_app.state.households.open(household_id)
-    with household.factory() as session:
-        assert (
-            session.execute(
-                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
-                {"user_id": target_id},
-            ).first()
-            is None
-        )
-
-
-def test_scoped_admin_cannot_self_demote_if_last_install_admin(
-    api_app,
-    admin_user_id,
-    household_id,
-):
-    second_id = api_app.state.households.create(
-        "Install-last self-demotion",
-        creator=admin_user_id,
-        admins=[admin_user_id],
-    )
-    target_id = api_app.state.directory.create_user(
-        "install-last@example.test",
-        "Install Last",
-    )
-    set_admin(
-        api_app.state.households,
-        api_app.state.directory,
-        approver=admin_user_id,
-        user_id=target_id,
-        value=True,
-    )
-    for current_id in (household_id, second_id):
-        current = api_app.state.households.open(current_id)
-        with current.factory() as session:
-            session.execute(
-                text("DELETE FROM install_admin WHERE user_id = :user_id"),
-                {"user_id": target_id},
-            )
-            session.commit()
-    api_app.state.directory.set_admin(admin_user_id, False)
-    target = _signed_client(api_app, target_id)
-    try:
-        demoted = target.patch(
-            f"/api/admin/users/{target_id}",
-            json={"admin": False},
-        )
-    finally:
-        target.close()
-
-    assert demoted.status_code == 409
-    assert demoted.json()["error"]["code"] == "last_admin"
-    assert api_app.state.directory.get(target_id).is_admin is True
-    household = api_app.state.households.open(household_id)
-    with household.factory() as session:
-        assert (
-            session.execute(
-                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
-                {"user_id": target_id},
-            ).first()
-            is None
-        )
-
-
-def test_scoped_admin_cannot_self_demote_if_last_live_household_admin(
-    api_app,
-    admin_user_id,
-    household_id,
-):
-    second_id = api_app.state.households.create(
-        "Household-last self-demotion",
-        creator=admin_user_id,
-        admins=[admin_user_id],
-    )
-    target_id = api_app.state.directory.create_user(
-        "household-last@example.test",
-        "Household Last",
-    )
-    set_admin(
-        api_app.state.households,
-        api_app.state.directory,
-        approver=admin_user_id,
-        user_id=target_id,
-        value=True,
-    )
-    second_household = api_app.state.households.open(second_id)
-    with second_household.factory() as session:
-        session.execute(
-            text("DELETE FROM install_admin WHERE user_id = :user_id"),
-            {"user_id": target_id},
-        )
-        session.commit()
-    household = api_app.state.households.open(household_id)
-    with household.factory() as session:
-        session.execute(
-            text("DELETE FROM install_admin WHERE user_id = :user_id"),
-            {"user_id": admin_user_id},
-        )
-        session.commit()
-    target = _signed_client(api_app, target_id)
-    try:
-        demoted = target.patch(
-            f"/api/admin/users/{target_id}",
-            json={"admin": False},
-        )
-    finally:
-        target.close()
-
-    assert demoted.status_code == 409
-    assert demoted.json()["error"]["code"] == "last_admin"
-    assert api_app.state.directory.get(target_id).is_admin is True
-    with household.factory() as session:
-        assert (
-            session.execute(
-                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
-                {"user_id": target_id},
-            ).first()
-            is not None
-        )
 
 
 def test_locked_household_precedes_demotion_scope_check(
@@ -3166,50 +3032,6 @@ def test_untrusted_admin_cannot_demote_the_households_last_trusted_admin(
     )
     assert refused.status_code == 403
     assert refused.json()["error"]["code"] == "not_allowed"
-    assert api_app.state.directory.get(target_id).is_admin is True
-
-
-def test_self_demotion_counts_only_live_admin_rows(
-    api_app,
-    admin_user_id,
-    household_id,
-):
-    target_id = api_app.state.directory.create_user("live-sole@example.test", "Live Sole")
-    stale_id = api_app.state.directory.create_user("stale-admin-row@example.test", "Stale Row")
-    set_admin(
-        api_app.state.households,
-        api_app.state.directory,
-        approver=admin_user_id,
-        user_id=target_id,
-        value=True,
-    )
-    household = api_app.state.households.open(household_id)
-    with household.factory() as session:
-        session.execute(
-            text(
-                """
-                INSERT INTO install_admin (user_id, added_at)
-                VALUES (:user_id, '2026-12-20T00:00:00+00:00')
-                """
-            ),
-            {"user_id": stale_id},
-        )
-        session.execute(
-            text("DELETE FROM install_admin WHERE user_id = :user_id"),
-            {"user_id": admin_user_id},
-        )
-        session.commit()
-    target = _signed_client(api_app, target_id)
-    try:
-        demoted = target.patch(
-            f"/api/admin/users/{target_id}",
-            json={"admin": False},
-        )
-    finally:
-        target.close()
-
-    assert demoted.status_code == 409
-    assert demoted.json()["error"]["code"] == "last_admin"
     assert api_app.state.directory.get(target_id).is_admin is True
 
 

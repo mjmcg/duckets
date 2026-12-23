@@ -133,6 +133,15 @@ test("lists emails and households but never offers account deletion for self", a
   ).toBeNull();
 });
 
+test("your own row has no way to stop being a Duckets Admin", async () => {
+  installFetch();
+  mountAdmin();
+
+  await screen.findByRole("button", { name: "Stop Admin Two being a Duckets Admin" });
+  const self = screen.getByText("alex@example.test", { selector: "li *" }).closest("li");
+  expect(within(self!).queryAllByRole("button")).toEqual([]);
+});
+
 test.each([
   [403, "not_allowed", "You can't do that here. Nothing was deleted."],
   [404, "unknown_user", "That person no longer exists. Nothing was deleted."],
@@ -299,10 +308,6 @@ test.each([
     "Stop Admin Two being a Duckets Admin",
     "Unlock every household before removing a Duckets Admin.",
   ],
-  [
-    "Stop being a Duckets Admin",
-    "Unlock every household before you stop being a Duckets Admin.",
-  ],
 ])(
   "%s is refused while households are locked",
   async (actionName, expected) => {
@@ -334,74 +339,6 @@ test.each([
     expect(write?.body).toEqual({ admin: false });
   },
 );
-
-test("the signed-in Admin can step down after the last-Admin check", async () => {
-  const browserUser = userEvent.setup();
-  const calls = installFetch((request) => {
-    if (
-      request.path === "/api/admin/users/user-1" &&
-      request.method === "PATCH"
-    ) {
-      return Response.json(
-        { error: { code: "last_admin", message: "ignored" } },
-        { status: 409 },
-      );
-    }
-    return undefined;
-  });
-  mountAdmin();
-
-  await browserUser.click(
-    await screen.findByRole("button", { name: "Stop being a Duckets Admin" }),
-  );
-  await confirmCurrent(browserUser);
-
-  expect((await screen.findByRole("alert")).textContent).toBe(
-    "Keep at least one Duckets Admin.",
-  );
-  expect(
-    calls.filter(
-      ({ path, method }) =>
-        path === "/api/admin/users/user-1" && method === "PATCH",
-    ),
-  ).toHaveLength(1);
-});
-
-test("a successful step-down clears Admin UI after a same-account refresh", async () => {
-  const browserUser = userEvent.setup();
-  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
-  let isAdmin = true;
-  const calls = installFetch((request) => {
-    if (request.path === "/api/auth/me") {
-      return Response.json({
-        id: "user-1",
-        email: "alex@example.test",
-        display_name: "Alex",
-        is_admin: isAdmin,
-        has_password: true,
-        totp_on: false,
-      });
-    }
-    if (
-      request.path === "/api/admin/users/user-1" &&
-      request.method === "PATCH"
-    ) {
-      isAdmin = false;
-      return new Response(null, { status: 204 });
-    }
-    return undefined;
-  });
-  mountAdmin();
-
-  await browserUser.click(
-    await screen.findByRole("button", { name: "Stop being a Duckets Admin" }),
-  );
-  await confirmCurrent(browserUser);
-
-  await waitFor(() => expect(assign).toHaveBeenCalledWith("/me/security"));
-  expect(screen.queryByText("target@example.test")).toBeNull();
-  expect(calls.filter(({ path }) => path === "/api/auth/me")).toHaveLength(2);
-});
 
 test("a confirmation for an account that changed sends nothing", async () => {
   const browserUser = userEvent.setup();

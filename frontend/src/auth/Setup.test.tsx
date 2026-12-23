@@ -1,8 +1,8 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
-import { pageNavigation } from "../api/client";
+import { authChangeStorageKey, pageNavigation } from "../api/client";
 import * as webauthn from "./webauthn";
 
 type Call = {
@@ -46,6 +46,9 @@ function installSetupFetch({
     }
     if (path === "/api/auth/me") return Response.json(appUser());
     if (path === "/api/households") return Response.json({ households: [] });
+    if (path.startsWith("/api/auth/reset/")) {
+      return Response.json({ expires_at: "2026-12-22T17:00:00+00:00" });
+    }
     if (path === "/api/auth/setup/passkey-options") {
       return options?.() ?? Response.json({
         challenge_id: "setup-challenge",
@@ -160,6 +163,80 @@ test("a completed setup loads the app as a new sign-in", async () => {
   expect(screen.queryByLabelText("Setup code")).toBeNull();
   expect(calls.filter(({ path }) => path === "/api/auth/setup")).toHaveLength(1);
 });
+
+test.each(["password", "passkey"] as const)(
+  "a setup that finishes after the person has gone to a reset form keeps the form (%s)",
+  async (method) => {
+    const user = userEvent.setup();
+    const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (method === "passkey") {
+      vi.stubGlobal("PublicKeyCredential", class {});
+      vi.stubGlobal("navigator", {
+        credentials: {
+          create: vi.fn(async () => ({
+            id: "setup-credential",
+            rawId: Uint8Array.from([9, 10]).buffer,
+            type: "public-key",
+            response: {
+              clientDataJSON: Uint8Array.from([11, 12]).buffer,
+              attestationObject: Uint8Array.from([13, 14]).buffer,
+            },
+            getClientExtensionResults: () => ({}),
+          })),
+        },
+      });
+    }
+    // The first request is held: every step after it belongs to the visit that sent it.
+    const calls = installSetupFetch({
+      setup: async () => {
+        if (method === "password") await hold;
+        return Response.json({ id: "user-1" }, { status: 201 });
+      },
+      options: async () => {
+        await hold;
+        return Response.json({
+          challenge_id: "setup-challenge",
+          challenge: "AQID",
+          rp: { id: "duckets.test", name: "Duckets" },
+          user: { id: "BAUG", name: "Duckets setup", displayName: "Duckets first user" },
+          pubKeyCredParams: [{ alg: -7, type: "public-key" }],
+        });
+      },
+    });
+    window.history.replaceState({}, "", "/reset/made-up-token");
+    window.history.pushState({}, "", "/setup");
+
+    render(<App />);
+    await user.type(await screen.findByLabelText("Setup code"), "ABCDEFGH1234");
+    await user.type(screen.getByLabelText("Email"), "alex@example.test");
+    await user.type(screen.getByLabelText("Display name"), "Alex");
+    if (method === "password") {
+      await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+    }
+    await user.click(screen.getByRole("button", { name: /^Set up/ }));
+    await act(async () => {
+      const popped = new Promise((resolve) =>
+        window.addEventListener("popstate", resolve, { once: true }),
+      );
+      window.history.back();
+      await popped;
+    });
+    const password = await screen.findByLabelText("New password");
+    await user.type(password, "half-filled");
+    release();
+
+    await waitFor(() => expect(calls.some(({ path }) => path === "/api/auth/me")).toBe(true));
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+    expect(load).not.toHaveBeenCalled();
+    expect(localStorage.getItem(authChangeStorageKey)).not.toBeNull();
+    expect(screen.getByLabelText("New password")).toBe(password);
+    expect(password).toHaveProperty("value", "half-filled");
+  },
+);
 
 test("uses a passkey by default and converts all registration input and output", async () => {
   const user = userEvent.setup();

@@ -49,15 +49,8 @@ function deletedMessage(error: unknown, listCurrent: boolean): string {
   return "Duckets couldn't finish deleting this account. It may have been removed from some households. The list below is current.";
 }
 
-function adminChangeMessage(
-  error: unknown,
-  target: AdminUser,
-  currentUserId: string,
-): string {
+function adminChangeMessage(error: unknown, target: AdminUser): string {
   if (error instanceof ApiError && error.code === "households_locked") {
-    if (target.id === currentUserId) {
-      return "Unlock every household before you stop being a Duckets Admin.";
-    }
     if (target.is_admin) {
       return "Unlock every household before removing a Duckets Admin.";
     }
@@ -67,7 +60,7 @@ function adminChangeMessage(
 }
 
 export function AdminUsers() {
-  const { user, refresh } = useAuth();
+  const { user } = useAuth();
   const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
   const [changingAdmin, setChangingAdmin] = useState<string | null>(null);
@@ -109,7 +102,6 @@ export function AdminUsers() {
     setChangingAdmin(target.id);
     setActionError(null);
     let sent = false;
-    let changed = false;
     try {
       await confirmAction(() => {
         sent = true;
@@ -117,18 +109,10 @@ export function AdminUsers() {
           admin: !target.is_admin,
         });
       });
-      changed = true;
-      if (target.id === currentUserId && target.is_admin) await refresh();
     } catch (caught) {
-      if (activeRef.current) {
-        setActionError(adminChangeMessage(caught, target, currentUserId ?? ""));
-      }
+      if (activeRef.current) setActionError(adminChangeMessage(caught, target));
     } finally {
-      if (
-        sent &&
-        activeRef.current &&
-        !(changed && target.id === currentUserId)
-      ) {
+      if (sent && activeRef.current) {
         await refetchAfterWrite(queryClient, adminDirectoryQueryKey);
       }
       inFlight.current = false;
@@ -337,18 +321,7 @@ export function AdminUsers() {
                 </p>
               </div>
 
-              {directoryCurrent && account.id === user.id && account.is_admin ? (
-                <button
-                  className="text-sm font-medium underline disabled:opacity-60"
-                  disabled={changingAdmin !== null || resetting !== null}
-                  type="button"
-                  onClick={() => void changeAdmin(account)}
-                >
-                  {changingAdmin === account.id
-                    ? "Saving…"
-                    : "Stop being a Duckets Admin"}
-                </button>
-              ) : directoryCurrent && account.id !== user.id ? (
+              {directoryCurrent && account.id !== user.id ? (
                 <div className="flex flex-wrap justify-end gap-3">
                   <button
                     className="text-sm font-medium underline disabled:opacity-60"

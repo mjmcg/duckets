@@ -3,7 +3,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
-import { pageNavigation } from "../api/client";
+import { authChangeStorageKey, pageNavigation } from "../api/client";
 import * as webauthn from "./webauthn";
 
 type FetchCall = {
@@ -34,6 +34,7 @@ function installSignInFetch(
   signedInAlready = false,
 ) {
   let signedIn = signedInAlready;
+  let checksFail = false;
   const calls: FetchCall[] = [];
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
@@ -41,7 +42,11 @@ function installSignInFetch(
     calls.push(call);
 
     if (path === "/api/auth/state") {
+      if (checksFail) throw new TypeError("Failed to fetch");
       return Response.json({ setup_needed: setupNeeded, signed_in: signedIn });
+    }
+    if (path.startsWith("/api/auth/reset/")) {
+      return Response.json({ expires_at: "2026-12-22T17:00:00+00:00" });
     }
     if (path === "/api/auth/me") return Response.json(appUser());
     if (path === "/api/households") {
@@ -89,6 +94,9 @@ function installSignInFetch(
     signInElsewhere: () => {
       signedIn = true;
     },
+    failChecks: () => {
+      checksFail = true;
+    },
   };
 }
 
@@ -103,6 +111,7 @@ function bytes(buffer: BufferSource): number[] {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  localStorage.clear();
   focusManager.setFocused(undefined);
 });
 
@@ -125,31 +134,203 @@ test.each([
   expect(load).not.toHaveBeenCalled();
 });
 
-test("a sign-in that finishes after the page was sent on still loads once", async () => {
+function held<T>() {
+  let release!: (value: T) => void;
+  const promise = new Promise<T>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+async function settle() {
+  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+}
+
+// Back moves within the app, without loading the page afresh.
+async function goBack() {
+  await act(async () => {
+    const popped = new Promise((resolve) =>
+      window.addEventListener("popstate", resolve, { once: true }),
+    );
+    window.history.back();
+    await popped;
+  });
+}
+
+const checks = (calls: FetchCall[]) =>
+  calls.filter(({ path }) => path === "/api/auth/state").length;
+
+test.each([
+  ["the same person is left alone", () => Response.json({ id: "user-1" }), []],
+  ["someone else's answer loads the current page", () => Response.json({ id: "user-2" }), [[]]],
+  ["an answer with no id loads the current page", () => new Response(null, { status: 204 }), [[]]],
+])(
+  "a sign-in that finishes after the page was sent on: %s",
+  async (_name, answer, loads) => {
+    const user = userEvent.setup();
+    const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+    const reply = held<Response>();
+    const { calls, signInElsewhere } = installSignInFetch(() => reply.promise);
+    window.history.replaceState({}, "", "/sign-in?next=%2Fhouseholds%2Fnew");
+
+    render(<App />);
+    await user.type(await screen.findByLabelText("Email"), "alex@example.test");
+    await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(calls.some(({ path }) => path === "/api/auth/sign-in")).toBe(true));
+
+    signInElsewhere();
+    focusManager.setFocused(false);
+    act(() => focusManager.setFocused(true));
+    const name = await screen.findByLabelText("Name");
+    await user.type(name, "Made-up name");
+    const checksBefore = checks(calls);
+    expect(localStorage.getItem(authChangeStorageKey)).toBeNull();
+    reply.release(answer());
+    await settle();
+
+    expect(load.mock.calls).toEqual(loads);
+    expect(localStorage.getItem(authChangeStorageKey)).not.toBeNull();
+    expect(checks(calls)).toBe(checksBefore);
+    expect(screen.getByLabelText("Name")).toBe(name);
+    expect(name).toHaveProperty("value", "Made-up name");
+  },
+);
+
+test.each([
+  ["with an id", () => Response.json({ id: "user-1" }), false],
+  ["with no id", () => new Response(null, { status: 204 }), false],
+  ["and the check after it fails", () => Response.json({ id: "user-1" }), true],
+])(
+  "a sign-in finishing while a half-filled reset form is open keeps the form (%s)",
+  async (_name, answer, checkFails) => {
+    const user = userEvent.setup();
+    const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+    const reply = held<Response>();
+    const { calls, failChecks } = installSignInFetch(() => reply.promise);
+    window.history.replaceState({}, "", "/reset/made-up-token");
+    window.history.pushState({}, "", "/sign-in");
+
+    render(<App />);
+    await user.type(await screen.findByLabelText("Email"), "alex@example.test");
+    await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+    await goBack();
+    const password = await screen.findByLabelText("New password");
+    await user.type(password, "half-filled");
+    const checksBefore = checks(calls);
+    if (checkFails) failChecks();
+    reply.release(answer());
+
+    await waitFor(() => expect(checks(calls)).toBe(checksBefore + 1));
+    await settle();
+    expect(calls.some(({ path }) => path === "/api/auth/me")).toBe(!checkFails);
+    expect(load).not.toHaveBeenCalled();
+    expect(localStorage.getItem(authChangeStorageKey)).not.toBeNull();
+    expect(window.location.pathname).toBe("/reset/made-up-token");
+    expect(screen.getByLabelText("New password")).toBe(password);
+    expect(password).toHaveProperty("value", "half-filled");
+  },
+);
+
+test("a passkey sign-in left part way through is one visit", async () => {
   const user = userEvent.setup();
   const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
-  let resolveSignIn!: (response: Response) => void;
-  const answer = new Promise<Response>((resolve) => {
-    resolveSignIn = resolve;
-  });
-  const { calls, signInElsewhere } = installSignInFetch(() => answer);
-  window.history.replaceState({}, "", "/sign-in?next=%2Fh%2Fknown%2Faccounts");
+  const get = vi.fn(async () => ({
+    id: "credential-json-id",
+    rawId: Uint8Array.from([9, 10]).buffer,
+    type: "public-key",
+    response: {
+      clientDataJSON: Uint8Array.from([11, 12]).buffer,
+      authenticatorData: Uint8Array.from([13, 14]).buffer,
+      signature: Uint8Array.from([15, 16]).buffer,
+      userHandle: null,
+    },
+    getClientExtensionResults: () => ({}),
+  }));
+  vi.stubGlobal("PublicKeyCredential", class {});
+  vi.stubGlobal("navigator", { credentials: { get } });
+  const options = held<Response>();
+  const { calls } = installSignInFetch(
+    () => Response.json({ id: "user-1" }),
+    () => options.promise,
+  );
+  window.history.replaceState({}, "", "/reset/made-up-token");
+  window.history.pushState({}, "", "/sign-in");
 
   render(<App />);
-  await user.type(await screen.findByLabelText("Email"), "alex@example.test");
-  await user.type(screen.getByLabelText("Password"), "a-made-up-password");
-  await user.click(screen.getByRole("button", { name: "Sign in" }));
-  await waitFor(() => expect(calls.some(({ path }) => path === "/api/auth/sign-in")).toBe(true));
+  await user.click(await screen.findByRole("button", { name: "Use a passkey" }));
+  await goBack();
+  const password = await screen.findByLabelText("New password");
+  await user.type(password, "half-filled");
+  options.release(Response.json({ challenge_id: "challenge-1", challenge: "AQID" }));
 
-  signInElsewhere();
-  focusManager.setFocused(false);
-  act(() => focusManager.setFocused(true));
-  await waitFor(() => expect(window.location.pathname).toBe("/h/known/accounts"));
-  await act(async () => resolveSignIn(Response.json({ id: "user-1" })));
-
-  await waitFor(() => expect(load).toHaveBeenCalled());
-  expect(load.mock.calls).toEqual([["/h/known/accounts"]]);
+  await waitFor(() => expect(calls.some(({ path }) => path === "/api/auth/me")).toBe(true));
+  await settle();
+  expect(load).not.toHaveBeenCalled();
+  expect(password.isConnected).toBe(true);
+  expect(password).toHaveProperty("value", "half-filled");
 });
+
+test.each([
+  ["password", "/api/auth/sign-in"],
+  ["code", "/api/auth/sign-in/code"],
+  ["passkey", "/api/auth/passkey/sign-in"],
+])(
+  "Back from one destination to another during a slow sign-in loads the one open now (%s)",
+  async (way, slowPath) => {
+    const user = userEvent.setup();
+    const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+    vi.stubGlobal("PublicKeyCredential", class {});
+    vi.stubGlobal("navigator", {
+      credentials: {
+        get: vi.fn(async () => ({
+          id: "credential-json-id",
+          rawId: Uint8Array.from([9, 10]).buffer,
+          type: "public-key",
+          response: {
+            clientDataJSON: Uint8Array.from([11, 12]).buffer,
+            authenticatorData: Uint8Array.from([13, 14]).buffer,
+            signature: Uint8Array.from([15, 16]).buffer,
+            userHandle: null,
+          },
+          getClientExtensionResults: () => ({}),
+        })),
+      },
+    });
+    const reply = held<Response>();
+    const { calls } = installSignInFetch((call) =>
+      call.path === slowPath
+        ? reply.promise
+        : Response.json(
+            { error: { code: "code_needed", message: "ignored" }, ticket: "made-up-ticket" },
+            { status: 401 },
+          ),
+    );
+    window.history.replaceState({}, "", "/sign-in?next=%2Fhouseholds%2Fnew");
+    window.history.pushState({}, "", "/sign-in?next=%2Fh%2Fknown%2Faccounts");
+
+    render(<App />);
+    if (way === "passkey") {
+      await user.click(await screen.findByRole("button", { name: "Use a passkey" }));
+    } else {
+      await user.type(await screen.findByLabelText("Email"), "alex@example.test");
+      await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+      await user.click(screen.getByRole("button", { name: "Sign in" }));
+    }
+    if (way === "code") {
+      await user.type(await screen.findByLabelText("Authenticator code"), "123456");
+      await user.click(screen.getByRole("button", { name: "Submit code" }));
+    }
+    await waitFor(() => expect(calls.some(({ path }) => path === slowPath)).toBe(true));
+    await goBack();
+    expect(window.location.search).toBe("?next=%2Fhouseholds%2Fnew");
+    reply.release(Response.json({ id: "user-1" }));
+
+    await waitFor(() => expect(load).toHaveBeenCalled());
+    expect(load.mock.calls).toEqual([["/households/new"]]);
+  },
+);
 
 test("hides the passkey action when WebAuthn is unavailable", async () => {
   installSignInFetch(() => Response.json({ id: "user-1" }));
