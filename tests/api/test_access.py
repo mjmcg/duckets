@@ -300,6 +300,31 @@ def test_a_failed_second_check_is_503_and_writes_nothing(
     _assert_nothing_is_held(api_app, household_id)
 
 
+def test_a_second_check_that_finds_no_account_never_writes_to_the_directory(
+    api_app, client_as, household_id, hh, monkeypatch
+):
+    member = client_as("member")
+    directory = api_app.state.directory
+    transaction = directory.transaction
+    opened = []
+
+    def recorded():
+        opened.append("transaction")
+        return transaction()
+
+    with _waiting(api_app, household_id, monkeypatch, lambda: _member_write(member, hh)) as answer:
+        before = _stored(api_app, household_id)
+        monkeypatch.setattr(directory, "get", lambda _user_id: None)
+        monkeypatch.setattr(directory, "transaction", recorded)
+    refused = answer.result(timeout=5)
+
+    assert refused.status_code == 401
+    assert refused.json()["error"]["code"] == "signed_out"
+    assert opened == []
+    assert _stored(api_app, household_id) == before
+    _assert_nothing_is_held(api_app, household_id)
+
+
 def test_a_write_with_no_declared_need_is_refused(api_app, api_client, hh):
     calls = []
 

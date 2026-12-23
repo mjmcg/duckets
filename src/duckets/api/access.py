@@ -143,7 +143,6 @@ def signed_in(request: Request, *, touch: bool = True) -> tuple[str, SessionReco
     except Exception as error:
         raise DirectoryUnavailable() from error
     if user is None:
-        request.app.state.sessions.end(record.id)
         return None
     return token, record, user
 
