@@ -46,20 +46,6 @@ class Membership(Base):
     )
 
 
-class InstallAdmin(Base):
-    __tablename__ = "install_admin"
-
-    user_id: Mapped[str] = mapped_column(String(16), primary_key=True)
-    added_at: Mapped[str] = mapped_column(String(32))
-
-    __table_args__ = (
-        CheckConstraint(
-            "length(user_id) = 16 AND user_id NOT GLOB '*[^0-9a-f]*'",
-            name="user_id",
-        ),
-    )
-
-
 class Invite(Base):
     __tablename__ = "invite"
 

@@ -5,18 +5,20 @@ from sqlalchemy import text
 
 from duckets.auth.directory import UserDirectory
 from duckets.models.access import Principal, Role
-from duckets.services.people_access import (
-    InvalidAccessInput,
-    UnknownPerson,
-    change_user,
-    ensure_household_user,
-)
+from duckets.services.people_access import InvalidAccessInput, change_user
 
 OWNER_ID = "aaaaaaaaaaaaaaaa"
 MEMBER_ID = "bbbbbbbbbbbbbbbb"
 
 
-def test_role_change_to_member_clears_viewer_date(session):
+@pytest.fixture
+def directory(settings):
+    directory = UserDirectory(settings)
+    yield directory
+    directory.close()
+
+
+def test_role_change_to_member_clears_viewer_date(session, directory):
     session.execute(
         text(
             """
@@ -29,6 +31,7 @@ def test_role_change_to_member_clears_viewer_date(session):
     )
     change_user(
         session,
+        directory,
         Principal(OWNER_ID, "cccccccccccccccc", False, Role.OWNER),
         MEMBER_ID,
         role_value="member",
@@ -48,7 +51,7 @@ def test_role_change_to_member_clears_viewer_date(session):
     ).one() == ("member", None)
 
 
-def test_role_edit_on_dated_viewer_keeps_the_date(session):
+def test_role_edit_on_dated_viewer_keeps_the_date(session, directory):
     session.execute(
         text(
             """
@@ -60,6 +63,7 @@ def test_role_edit_on_dated_viewer_keeps_the_date(session):
     )
     change_user(
         session,
+        directory,
         Principal(OWNER_ID, "cccccccccccccccc", False, Role.OWNER),
         MEMBER_ID,
         role_value=None,
@@ -76,7 +80,7 @@ def test_role_edit_on_dated_viewer_keeps_the_date(session):
     )
 
 
-def test_explicit_null_clears_date_when_a_viewer_becomes_member(session):
+def test_explicit_null_clears_date_when_a_viewer_becomes_member(session, directory):
     session.execute(
         text(
             """
@@ -88,6 +92,7 @@ def test_explicit_null_clears_date_when_a_viewer_becomes_member(session):
     )
     change_user(
         session,
+        directory,
         Principal(OWNER_ID, "cccccccccccccccc", False, Role.OWNER),
         MEMBER_ID,
         role_value="member",
@@ -101,7 +106,7 @@ def test_explicit_null_clears_date_when_a_viewer_becomes_member(session):
     ).one() == ("member", None)
 
 
-def test_past_viewer_date_is_refused(session):
+def test_past_viewer_date_is_refused(session, directory):
     session.execute(
         text(
             """
@@ -115,6 +120,7 @@ def test_past_viewer_date_is_refused(session):
     with pytest.raises(InvalidAccessInput, match="past"):
         change_user(
             session,
+            directory,
             Principal(OWNER_ID, "cccccccccccccccc", False, Role.OWNER),
             MEMBER_ID,
             role_value="view_only",
@@ -122,31 +128,3 @@ def test_past_viewer_date_is_refused(session):
             viewer_until=date(2000, 1, 1),
             viewer_until_supplied=True,
         )
-
-
-def test_install_admin_row_alone_does_not_make_a_session_manageable(
-    session,
-    settings,
-):
-    directory = UserDirectory(settings)
-    try:
-        admin_id = directory.create_user("real-admin@example.test", "Real Admin")
-        user_id = directory.create_user("stale-admin@example.test", "Stale Admin")
-        session.execute(
-            text(
-                """
-                INSERT INTO install_admin (user_id, added_at)
-                VALUES (:user_id, '2026-12-20')
-                """
-            ),
-            {"user_id": user_id},
-        )
-        with pytest.raises(UnknownPerson):
-            ensure_household_user(
-                session,
-                directory,
-                Principal(admin_id, "cccccccccccccccc", True, None),
-                user_id,
-            )
-    finally:
-        directory.close()

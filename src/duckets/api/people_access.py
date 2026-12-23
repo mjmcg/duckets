@@ -14,7 +14,7 @@ from duckets.api.deps import get_session
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.api.inputs import DateText
-from duckets.auth.directory import DatabaseBusy, LastAdmin, UnknownUser
+from duckets.auth.directory import DatabaseBusy, UnknownUser
 from duckets.models.access import Need, NotAllowed, Principal
 from duckets.services.people_access import (
     AlreadyInHousehold,
@@ -125,6 +125,7 @@ def change_household_user(
         viewer_until_supplied = "viewer_until" in body.model_fields_set
         had_membership = change_user(
             session,
+            request.app.state.directory,
             request.state.principal,
             user_id,
             role_value=body.role,
@@ -209,8 +210,6 @@ def remove_user(
         )
     except UnknownPerson:
         return error_response(404, "unknown_user", "No such person.")
-    except LastAdmin:
-        return error_response(409, "last_admin", "Keep at least one trusted Duckets Admin.")
     except NotAllowed:
         return error_response(403, "not_allowed", "You can't do that.")
     session.commit()

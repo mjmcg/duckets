@@ -5,14 +5,10 @@ from __future__ import annotations
 import secrets
 import sys
 import threading
-from contextlib import ExitStack
 from datetime import UTC, datetime
-
-from sqlalchemy import text
 
 from duckets.auth.passkeys import Passkey
 from duckets.auth.sessions import SessionRecord, SessionStore
-from duckets.households.registry import HouseholdRegistry
 
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _CODE_LENGTH = 12
@@ -69,7 +65,6 @@ class SetupCode:
 
 def start_first_user(
     sessions: SessionStore,
-    households: HouseholdRegistry,
     email: str,
     display_name: str,
     password: str | None,
@@ -85,65 +80,21 @@ def start_first_user(
     device = device.strip()[:100] or "Unknown browser"
     now = datetime.now(UTC)
     prepared = sessions.directory.prepare_first_user(email, display_name, password)
-    opened_households = [households.open(household_id) for household_id in households.ids()]
-    with ExitStack() as stack:
-        for household in opened_households:
-            stack.enter_context(household.writing(timeout=30))
-        household_sessions = [
-            stack.enter_context(household.factory()) for household in opened_households
-        ]
-        adopted = []
-        try:
-            with sessions.directory.transaction() as connection:
-                user_id = sessions.directory._insert_first_user(
-                    connection,
-                    *prepared,
-                    user_id=user_id,
-                )
-                if passkey is not None:
-                    sessions.directory._insert_passkey(connection, user_id, passkey)
-                record = sessions._insert_session(
-                    connection,
-                    token=token,
-                    session_id=session_id,
-                    user_id=user_id,
-                    kind="browser",
-                    device=device,
-                    now=now,
-                )
-                for household_session in household_sessions:
-                    inserted = household_session.execute(
-                        text(
-                            """
-                            INSERT OR IGNORE INTO install_admin (user_id, added_at)
-                            VALUES (:user_id, :added_at)
-                            """
-                        ),
-                        {"user_id": user_id, "added_at": _stamp(now)},
-                    )
-                    if inserted.rowcount == 1:
-                        adopted.append(household_session)
-                    household_session.commit()
-        except BaseException as error:
-            cleanup_errors = []
-            for household_session in reversed(adopted):
-                try:
-                    household_session.rollback()
-                    household_session.execute(
-                        text("DELETE FROM install_admin WHERE user_id = :user_id"),
-                        {"user_id": user_id},
-                    )
-                    household_session.commit()
-                except BaseException as cleanup_error:
-                    cleanup_errors.append(cleanup_error)
-            if cleanup_errors:
-                raise BaseExceptionGroup(
-                    "setup failed and household adoption cleanup failed",
-                    [error, *cleanup_errors],
-                ) from None
-            raise
+    with sessions.directory.transaction() as connection:
+        user_id = sessions.directory._insert_first_user(
+            connection,
+            *prepared,
+            user_id=user_id,
+        )
+        if passkey is not None:
+            sessions.directory._insert_passkey(connection, user_id, passkey)
+        record = sessions._insert_session(
+            connection,
+            token=token,
+            session_id=session_id,
+            user_id=user_id,
+            kind="browser",
+            device=device,
+            now=now,
+        )
     return token, user_id, record
-
-
-def _stamp(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat(timespec="microseconds")
