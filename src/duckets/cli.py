@@ -9,6 +9,7 @@ import re
 import ssl
 import sys
 import warnings
+from contextlib import ExitStack
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -25,7 +26,7 @@ from duckets.households.owner import DataFolderBusy
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import read_settings, set_finnhub_api_key, set_quicken_path
 from duckets.households.store import HouseholdListError, valid_id
-from duckets.keys import ServerKeyError
+from duckets.keys import ServerKeyError, load_server_key
 from duckets.models.household import OPENING_MODES
 from duckets.settings import Settings
 from duckets.text import _LONG_NUMBER as _LONG_NUMBER
@@ -48,6 +49,9 @@ NO_HOUSEHOLD = "No such household."
 HOUSEHOLD_UNAVAILABLE = "This household can't be opened."
 HOUSEHOLD_LIST_UNREADABLE = "The household list can't be read."
 HOUSEHOLD_CREATE_FAILED = "The household couldn't be created."
+DATA_FOLDER_UNUSABLE = "The data folder can't be used."
+NOT_SET_UP = "No one has set up sign-in in this data folder. Check DUCKETS_DATA_DIR."
+NO_SUCH_ADMIN = "No Duckets Admin has that email address."
 _MAX_ACCOUNT_ID = 2**63 - 1
 _ARGUMENT_HEAD = re.compile(r"argument (?:-{1,2})?[A-Za-z][\w-]*(?=: )")
 _KNOWN_USAGE_MESSAGE = re.compile(
@@ -330,6 +334,38 @@ def _write_households(args, settings: Settings) -> int:
         registry.close()
 
 
+def _reset_admin(args, settings: Settings) -> int:
+    from duckets.auth.directory import UserDirectory
+    from duckets.services.people_access import create_reset
+
+    load_server_key(settings)
+    if not settings.install_db_path.exists():
+        print(NOT_SET_UP, file=sys.stderr)
+        return 1
+    with ExitStack() as stack:
+        try:
+            # The registry holds the folder's lock, so this never runs beside a server.
+            stack.callback(HouseholdRegistry(settings).close)
+            directory = UserDirectory(settings)
+        except (HouseholdUnavailable, OSError):
+            print(DATA_FOLDER_UNUSABLE, file=sys.stderr)
+            return 2
+        stack.callback(directory.close)
+        user = directory.find(args.email)
+        if user is None or not user.is_admin:
+            print(NO_SUCH_ADMIN, file=sys.stderr)
+            return 1
+        token = create_reset(directory, user.id, user.id).token
+    address = _page_address(settings) or _local_address(settings, "localhost")
+    print(
+        "Start Duckets, then open this link within 24 hours to choose a new password or passkey:\n"
+        f"{address}/reset/{token}\n"
+        "If you open Duckets at another address, use that address with the same ending.\n"
+        "Anyone with this link can take over the account. It works once."
+    )
+    return 0
+
+
 def _is_loopback(host: str) -> bool:
     if host == "localhost":
         return True
@@ -390,7 +426,13 @@ def _address_host(host: str) -> str:
     return host
 
 
-def _serve_banner(settings: Settings) -> str:
+def _local_address(settings: Settings, host: str) -> str:
+    scheme = "https" if settings.tls_cert is not None else "http"
+    return f"{scheme}://{host}:{settings.port}"
+
+
+def _page_address(settings: Settings) -> str | None:
+    """The address to open Duckets at, or None when the settings don't name one."""
     approved_remote_name = settings.hosts and (
         not _is_loopback(settings.host) or bool(settings.trusted_proxies)
     )
@@ -398,11 +440,17 @@ def _serve_banner(settings: Settings) -> str:
         address = f"https://{_address_host(settings.hosts[0])}"
         if not settings.trusted_proxies:
             address = f"{address}:{settings.port}"
-        return f"Duckets is running at {address}"
+        return address
     if not _is_loopback(settings.host) or settings.trusted_proxies:
+        return None
+    return _local_address(settings, _serve_host(settings.host))
+
+
+def _serve_banner(settings: Settings) -> str:
+    address = _page_address(settings)
+    if address is None:
         return f"Duckets is listening on {_address_host(settings.host)}:{settings.port}"
-    scheme = "https" if settings.tls_cert is not None else "http"
-    return f"Duckets is running at {scheme}://{_serve_host(settings.host)}:{settings.port}"
+    return f"Duckets is running at {address}"
 
 
 def _close_unserved_app(app) -> None:
@@ -496,7 +544,7 @@ def _serve(args) -> int:
         print(DATA_FOLDER_BUSY, file=sys.stderr)
         return 2
     except HouseholdUnavailable:
-        print("The data folder can't be used.", file=sys.stderr)
+        print(DATA_FOLDER_UNUSABLE, file=sys.stderr)
         return 2
     except OSError as error:
         print(f"The data folder can't be used ({error.strerror}).", file=sys.stderr)
@@ -598,6 +646,12 @@ def main(argv: list[str] | None = None) -> int:
     household_set.add_argument("--no-quicken-file", action="store_true")
     household_set.add_argument("--price-key-stdin", action="store_true")
     household_set.add_argument("--no-price-key", action="store_true")
+    reset = sub.add_parser(
+        "reset-admin",
+        help="print a link that resets a Duckets Admin's sign-in",
+        allow_abbrev=False,
+    )
+    reset.add_argument("email")
     args = parser.parse_args(argv)
     _validate_set_options(args, household_set)
 
@@ -609,6 +663,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.household_command is None:
                 return _list_households(settings)
             return _write_households(args, settings)
+        if args.command == "reset-admin":
+            return _reset_admin(args, settings)
         return _run_command(args, settings)
     except ServerKeyError as error:
         print(str(error), file=sys.stderr)

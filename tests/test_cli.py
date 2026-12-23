@@ -1,9 +1,10 @@
 import io
+import logging
 import os
 import ssl
 import sys
 import warnings
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,19 +14,22 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from duckets.auth.directory import UserDirectory
 from duckets.auth.passkeys import Passkey
+from duckets.auth.sessions import SessionStore
 from duckets.cli import main, mask_numbers
 from duckets.households.errors import HouseholdBusy
+from duckets.households.owner import OwnerLock
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import read_settings
 from duckets.importers import pipeline
 from duckets.importers.snapshot import parse_snapshot
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, ImportRun
-from tests.conftest import write_key_file
+from tests.conftest import connect_accounts, write_key_file
 from tests.quicken.synth import (
     SAccount,
     SPosition,
@@ -37,6 +41,9 @@ from tests.quicken.synth import (
 from tests.test_keys import NOT_SET, WRONG_KEY, snapshot
 
 FIXTURES = Path(__file__).parent / "fixtures" / "synthetic"
+ADMIN_EMAIL = "admin@example.test"
+OLD_PASSWORD = "Old-uncommon-secret-57391!"
+NEW_PASSWORD = "New-uncommon-secret-8472!"
 
 
 @pytest.fixture
@@ -575,6 +582,7 @@ def test_household_set_rejects_missing_and_conflicting_options(cli_env, capsys):
 def test_commands_refuse_while_served(cli_env, capsys):
     from duckets.dev.demo import _main as demo_main
 
+    _create_admin(cli_env)  # So reset-admin gets past its check for an accounts file.
     registry = HouseholdRegistry(cli_env)
     try:
         household_id = registry.ids()[0]
@@ -586,6 +594,7 @@ def test_commands_refuse_while_served(cli_env, capsys):
             ["households", "create", "Private household"],
             ["households", "remove", household_id, "--yes"],
             ["households", "set", household_id, "--no-price-key"],
+            ["reset-admin", ADMIN_EMAIL],
             ["serve"],
         ]
         for argv in commands:
@@ -628,7 +637,10 @@ def test_serve_invalid_settings_print_a_fixed_message(cli_env, monkeypatch, caps
 
 
 @pytest.mark.parametrize("problem", ["no-key", "wrong-key"])
-@pytest.mark.parametrize("command", ["serve", "households", "households create", "demo"])
+@pytest.mark.parametrize(
+    "command",
+    ["serve", "households", "households create", f"reset-admin {ADMIN_EMAIL}", "demo"],
+)
 def test_commands_need_the_server_key(command, problem, cli_env, tmp_path, monkeypatch, capfd):
     import uvicorn
 
@@ -655,6 +667,235 @@ def test_commands_need_the_server_key(command, problem, cli_env, tmp_path, monke
     assert (code, capfd.readouterr()) == (2, ("", f"{message}\n"))
     assert calls == []
     assert snapshot(cli_env.data_dir) == before
+
+
+def _create_admin(settings, *others):
+    """Make the first user, who is an Admin, then any others, who aren't."""
+    directory = UserDirectory(settings)
+    try:
+        return [
+            directory.create_user(email, "Test Person", OLD_PASSWORD)
+            for email in (ADMIN_EMAIL, *others)
+        ]
+    finally:
+        directory.close()
+
+
+def _stored_resets(settings):
+    with closing(connect_accounts(settings)) as connection:
+        return connection.execute("SELECT COUNT(*) FROM reset_token").fetchone()[0]
+
+
+def _reset_link(output):
+    """Check the whole of what reset-admin prints, and return its link."""
+    link = output.splitlines()[1]
+    assert output == (
+        "Start Duckets, then open this link within 24 hours to choose a new password or passkey:\n"
+        f"{link}\n"
+        "If you open Duckets at another address, use that address with the same ending.\n"
+        "Anyone with this link can take over the account. It works once.\n"
+    )
+    return link
+
+
+def _app_client(app):
+    return TestClient(
+        app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+        headers={"X-Duckets-Request": "1"},
+    )
+
+
+def test_reset_admin_prints_a_link_that_works(cli_env_empty, tmp_path, capsys, caplog):
+    from duckets.app import create_app
+
+    caplog.set_level(logging.DEBUG)
+    [user_id] = _create_admin(cli_env_empty)
+    directory = UserDirectory(cli_env_empty)
+    try:
+        directory.add_passkey(
+            user_id,
+            Passkey(
+                id=b"lost-passkey",
+                user_id=user_id,
+                rp_id="localhost",
+                user_handle=bytes.fromhex(user_id),
+                public_key=b"synthetic-public-key",
+                sign_count=0,
+                prf=True,
+                prf_salt=b"r" * 32,
+                name="Lost passkey",
+                created_at=datetime.now(UTC),
+            ),
+        )
+        with directory.transaction() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO totp_credential (user_id, secret, last_step) VALUES (?, ?, ?)",
+                (user_id, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", 1),
+            )
+        _token, old_session = SessionStore(directory).start(
+            user_id, kind="browser", device="Lost browser"
+        )
+        assert directory.totp_on(user_id) is True
+    finally:
+        directory.close()
+    capsys.readouterr()
+
+    assert main(["reset-admin", f" {ADMIN_EMAIL.upper()} "]) == 0
+
+    out = capsys.readouterr()
+    token = _reset_link(out.out).removeprefix("http://localhost:8423/reset/")
+    assert len(token) == 43
+    assert out.err == ""
+    assert token not in caplog.text
+    assert ADMIN_EMAIL not in (out.out + caplog.text).casefold()
+
+    app = create_app(cli_env_empty, web_dist=tmp_path / "dist")
+    with _app_client(app) as client:
+        finished = client.post(f"/api/auth/reset/{token}", json={"password": NEW_PASSWORD})
+        assert finished.status_code == 200
+        assert client.get("/api/auth/me").json()["is_admin"] is True
+        directory = app.state.directory
+        assert directory.verify_password(user_id, OLD_PASSWORD) is False
+        assert directory.verify_password(user_id, NEW_PASSWORD) is True
+        assert directory.list_passkeys(user_id) == []
+        assert directory.totp_on(user_id) is False
+        assert old_session.id not in {session.id for session in app.state.sessions.list(user_id)}
+
+        again = client.post(f"/api/auth/reset/{token}", json={"password": OLD_PASSWORD})
+        assert again.status_code == 404
+        assert again.json()["error"]["code"] == "reset_invalid"
+        assert directory.verify_password(user_id, NEW_PASSWORD) is True
+
+
+@pytest.mark.parametrize(
+    "email",
+    ["nobody@example.test", "member@example.test", "not-an-address"],
+    ids=["unknown", "not-an-admin", "invalid"],
+)
+def test_reset_admin_refuses_anyone_else(email, cli_env_empty, capsys, caplog):
+    caplog.set_level(logging.DEBUG)
+    _create_admin(cli_env_empty, "member@example.test")
+    capsys.readouterr()
+
+    assert main(["reset-admin", email]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "No Duckets Admin has that email address.\n")
+    assert email not in caplog.text
+    assert _stored_resets(cli_env_empty) == 0
+
+
+@pytest.mark.parametrize("folder", ["missing", "without-accounts"])
+def test_reset_admin_without_an_accounts_file_creates_nothing(folder, cli_env_empty, capsys):
+    if folder == "without-accounts":
+        _create_household(cli_env_empty, "Existing household")
+        before = snapshot(cli_env_empty.data_dir)
+
+    assert main(["reset-admin", ADMIN_EMAIL]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        "No one has set up sign-in in this data folder. Check DUCKETS_DATA_DIR.\n",
+    )
+    if folder == "missing":
+        assert not cli_env_empty.data_dir.exists()
+    else:
+        assert snapshot(cli_env_empty.data_dir) == before
+
+
+@pytest.mark.parametrize(
+    ("problem", "code", "message"),
+    [
+        ("linked-households", 2, "The data folder can't be used."),
+        ("accounts-refused", 2, "The data folder can't be used."),
+        ("newer-accounts", 1, "Unexpected error: CommandError"),
+    ],
+)
+def test_reset_admin_that_cannot_open_the_data_lets_go_of_the_folder(
+    problem, code, message, cli_env_empty, tmp_path, monkeypatch, capsys
+):
+    _create_admin(cli_env_empty)
+    if problem == "linked-households":
+        cli_env_empty.households_dir.symlink_to(tmp_path, target_is_directory=True)
+    elif problem == "accounts-refused":
+
+        def refuse(_settings):
+            raise PermissionError(13, "synthetic", "/private/synthetic")
+
+        monkeypatch.setattr("duckets.auth.directory.UserDirectory", refuse)
+    else:
+        with closing(connect_accounts(cli_env_empty)) as connection, connection:
+            connection.execute("UPDATE alembic_version SET version_num = 'i9999'")
+
+    assert main(["reset-admin", ADMIN_EMAIL]) == code
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{message}\n")
+    OwnerLock.acquire(cli_env_empty).release()
+
+
+@pytest.mark.parametrize(
+    ("variables", "address"),
+    [
+        ({}, "http://localhost:8423"),
+        (
+            {"HOST": "0.0.0.0", "HOSTS": '["home.example.test"]', "TLS": "yes"},
+            "https://home.example.test:8423",
+        ),
+        (
+            {"HOSTS": '["home.example.test"]', "TRUSTED_PROXIES": '["127.0.0.2"]'},
+            "https://home.example.test",
+        ),
+        ({"TLS": "yes", "PORT": "9123"}, "https://localhost:9123"),
+        ({"HOST": "0.0.0.0"}, "http://localhost:8423"),
+        ({"HOST": "0.0.0.0", "TLS": "yes"}, "https://localhost:8423"),
+    ],
+    ids=[
+        "default",
+        "name-with-certificate",
+        "name-behind-proxy",
+        "certificate-on-this-computer",
+        "network-without-a-name",
+        "network-without-a-name-with-certificate",
+    ],
+)
+def test_reset_admin_link_uses_the_served_address(
+    variables, address, cli_env_empty, tmp_path, monkeypatch, capsys
+):
+    _create_admin(cli_env_empty)
+    for name, value in variables.items():
+        if name == "TLS":
+            monkeypatch.setenv("DUCKETS_TLS_CERT", str(tmp_path / "cert.pem"))
+            monkeypatch.setenv("DUCKETS_TLS_KEY", str(tmp_path / "key.pem"))
+        else:
+            monkeypatch.setenv(f"DUCKETS_{name}", value)
+
+    assert main(["reset-admin", ADMIN_EMAIL]) == 0
+
+    link = _reset_link(capsys.readouterr().out)
+    assert link.rpartition("/")[0] == f"{address}/reset"
+
+
+def test_reset_link_stops_when_the_admin_is_demoted(cli_env_empty, tmp_path, capsys):
+    from duckets.app import create_app
+
+    user_id, other_id = _create_admin(cli_env_empty, "other@example.test")
+    assert main(["reset-admin", ADMIN_EMAIL]) == 0
+    token = _reset_link(capsys.readouterr().out).rpartition("/")[2]
+
+    app = create_app(cli_env_empty, web_dist=tmp_path / "dist")
+    with _app_client(app) as client:
+        assert client.get(f"/api/auth/reset/{token}").status_code == 200
+        app.state.directory.set_admin(other_id, True)
+        app.state.directory.set_admin(user_id, False)
+
+        assert client.get(f"/api/auth/reset/{token}").status_code == 404
+        refused = client.post(f"/api/auth/reset/{token}", json={"password": NEW_PASSWORD})
+        assert refused.status_code == 404
+        assert app.state.directory.verify_password(user_id, OLD_PASSWORD) is True
 
 
 def test_serve_help_documents_forwarded_proto(capsys):
