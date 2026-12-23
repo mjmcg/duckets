@@ -208,6 +208,7 @@ class HouseholdRegistry:
                             name=name,
                         )
                     )
+                    is_listed = True
                 except Exception as error:
                     failure_type = type(error).__name__
             finally:
@@ -223,12 +224,14 @@ class HouseholdRegistry:
                     except Exception as error:
                         if failure_type is None:
                             failure_type = type(error).__name__
-                # Ask the list itself: a flag set after its write would miss a Ctrl-C in between,
-                # and a listed household must keep its file. Unread, the list may hold it.
-                with suppress(Exception):
-                    is_listed = household_id in {entry.id for entry in self._households.entries()}
-                    if not is_listed:
-                        path.unlink(missing_ok=True)
+                # Not set, it may still be listed: a Ctrl-C can come right after the list's write.
+                # So ask the list, and keep the file if it can't be read.
+                if is_listed is None:
+                    with suppress(Exception):
+                        listed_ids = {entry.id for entry in self._households.entries()}
+                        is_listed = household_id in listed_ids
+                        if not is_listed:
+                            path.unlink(missing_ok=True)
             if failure_type is None or is_listed:
                 return household_id
             logger.warning("Household creation failed: %s", failure_type)

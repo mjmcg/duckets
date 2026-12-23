@@ -300,6 +300,23 @@ def test_create_returns_the_id_when_an_error_follows_the_listing(settings, monke
         registry.close()
 
 
+def test_create_keeps_the_file_when_the_list_goes_missing_after_the_save(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    real_write = HouseholdList._write
+
+    def write_then_lose_the_list(household_list, entries):
+        real_write(household_list, entries)
+        settings.list_path.unlink()
+
+    monkeypatch.setattr(HouseholdList, "_write", write_then_lose_the_list)
+    try:
+        household_id = registry.create("Example household")
+
+        assert (settings.households_dir / f"{household_id}.sqlite3").is_file()
+    finally:
+        registry.close()
+
+
 @pytest.mark.parametrize(
     ("failure", "raised"),
     [(OSError, HouseholdUnavailable), (KeyboardInterrupt, KeyboardInterrupt)],
