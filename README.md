@@ -43,9 +43,9 @@ If a Duckets Admin can't sign in and no other Admin can help, stop Duckets. Then
 duckets reset-admin you@example.com
 ```
 
-It prints a link that works once, for 24 hours. Anyone with the link can take over the account, so don't share it. Start Duckets again, open the link and choose a new password or passkey. That signs you out everywhere and removes your old password, passkeys and authenticator.
+It prints a link that works once, for 24 hours. Anyone with the link can take over the account, so don't share it. A proxy in front of Duckets may record the link in its log, so finish the reset as soon as you open it: after that the link is useless. Start Duckets again, open the link and choose a new password or passkey. That signs you out everywhere and removes your old password, passkeys and authenticator.
 
-If Duckets then says it only listens on this computer, start it without `DUCKETS_HOST` and `DUCKETS_TRUSTED_PROXIES`, open the link at localhost and choose a password. After that, start it as usual.
+If Duckets then says it only listens on this computer, start it without `DUCKETS_HOST`, `DUCKETS_TRUSTED_PROXIES`, `DUCKETS_TLS_CERT` and `DUCKETS_TLS_KEY`, open the link at localhost (the start-up line shows the address) and choose a password. After that, start it as usual.
 
 ## License
 

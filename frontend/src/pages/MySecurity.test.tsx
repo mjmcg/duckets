@@ -163,7 +163,7 @@ test("a non-Admin never loads the lone-Admin account list", async () => {
 
   await screen.findByText("Desk key");
   expect(calls.filter(({ path }) => path === "/api/admin/users")).toHaveLength(0);
-  expect(screen.queryByText("You're the only Duckets Admin.")).toBeNull();
+  expect(screen.queryByText(/^You're the only Duckets Admin\./)).toBeNull();
 });
 
 test("a refused directory read on My security reloads", async () => {
