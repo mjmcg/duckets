@@ -105,9 +105,9 @@ function installFetch(
   return calls;
 }
 
-function mountSecurity() {
+function mountSecurity(retry: false | number = false) {
   const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
+    defaultOptions: { queries: { retry, retryDelay: 0 } },
   });
   window.history.replaceState({}, "", "/me/security");
   const view = render(<App queryClient={queryClient} />);
@@ -577,6 +577,7 @@ test.each(
   stubPasskeyCreation();
   let sent = false;
   installFetch((request) => {
+    if (!onlineManager.isOnline()) throw new TypeError("Failed to fetch");
     if (request.path === "/api/auth/passkeys/options") {
       return Response.json({
         challenge_id: "add-challenge",
@@ -619,6 +620,141 @@ test.each(
   } else {
     expect(await screen.findByText(savedNotRefreshed)).not.toBeNull();
   }
+});
+
+const droppedReads = [
+  { name: "ending a session", drops: "/api/auth/sessions" },
+  { name: "renaming a passkey", drops: "/api/auth/passkeys" },
+  { name: "changing the password", drops: "/api/auth/state" },
+].map((row) => ({ ...row, ...securityChanges.find(({ change }) => change === row.name)! }));
+
+test.each(
+  droppedReads.flatMap((row) => [
+    { ...row, outcome: "saved, and says so until it's read", saved: true },
+    { ...row, outcome: "failed, and keeps its own message", saved: false },
+  ]),
+)("the connection drops while $drops is read: $outcome", async ({
+  act: change,
+  drops,
+  saved,
+  write,
+}) => {
+  const browserUser = userEvent.setup();
+  let sent = false;
+  let dropped = false;
+  installFetch((request) => {
+    if (sent && request.path === drops && !dropped) {
+      dropped = true;
+      onlineManager.setOnline(false);
+    }
+    if (!onlineManager.isOnline()) throw new TypeError("Failed to fetch");
+    if (`${request.method} ${request.path}` !== write) return undefined;
+    sent = true;
+    if (!saved) {
+      return Response.json(
+        { error: { code: "household_busy", message: "ignored" } },
+        { status: 503 },
+      );
+    }
+    // The stand-in server ends the session itself.
+    return drops === "/api/auth/sessions" ? undefined : new Response(null, { status: 204 });
+  });
+  const { queryClient } = mountSecurity(1);
+  await screen.findByText("Desk key");
+  await screen.findByText("Phone");
+
+  await change(browserUser);
+
+  const message = saved ? savedNotRefreshed : "Duckets is busy. Try again later.";
+  expect(await screen.findByText(message)).not.toBeNull();
+  const reads = [["auth", "snapshot"], ["security", "passkeys"], ["security", "sessions"]];
+  await waitFor(() =>
+    expect(
+      reads.some((key) => {
+        const state = queryClient.getQueryState(key);
+        return state?.status === "error" || state?.fetchStatus === "paused";
+      }),
+    ).toBe(true),
+  );
+
+  act(() => onlineManager.setOnline(true));
+
+  await waitFor(() => {
+    for (const key of reads) {
+      expect(queryClient.getQueryState(key)).toMatchObject({
+        status: "success",
+        fetchStatus: "idle",
+      });
+    }
+  });
+  if (saved) {
+    await waitFor(() => expect(screen.queryByText(savedNotRefreshed)).toBeNull());
+    if (drops === "/api/auth/sessions") expect(screen.queryByText("Phone")).toBeNull();
+  } else {
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+    expect(screen.getByText(message)).not.toBeNull();
+  }
+});
+
+test("the saved message stays while only the sign-in check fails, then goes", async () => {
+  const browserUser = userEvent.setup();
+  const { act: change, write } = securityChanges[0];
+  let checkFails = false;
+  installFetch((request) => {
+    if (`${request.method} ${request.path}` === write) {
+      checkFails = true;
+      return new Response(null, { status: 204 });
+    }
+    return checkFails && request.path === "/api/auth/state"
+      ? new Response(null, { status: 503 })
+      : undefined;
+  });
+  mountSecurity();
+  await screen.findByText("Phone");
+  await change(browserUser);
+  await screen.findByText(savedNotRefreshed);
+  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+  expect(screen.getByText(savedNotRefreshed)).not.toBeNull();
+
+  checkFails = false;
+  await browserUser.click(screen.getByRole("button", { name: "Try again" }));
+
+  await waitFor(() => expect(screen.queryByText(savedNotRefreshed)).toBeNull());
+});
+
+test("a sign-in check that recovers before the list is read leaves no saved message", async () => {
+  const browserUser = userEvent.setup();
+  const { act: change, write } = securityChanges[0];
+  let releaseSessions!: (response: Response) => void;
+  let sent = false;
+  let checksFailed = 0;
+  installFetch((request) => {
+    if (`${request.method} ${request.path}` === write) {
+      sent = true;
+      return new Response(null, { status: 204 });
+    }
+    if (sent && request.path === "/api/auth/state" && checksFailed === 0) {
+      checksFailed += 1;
+      return new Response(null, { status: 503 });
+    }
+    if (sent && request.path === "/api/auth/sessions") {
+      return new Promise<Response>((resolve) => {
+        releaseSessions = resolve;
+      });
+    }
+    return undefined;
+  });
+  mountSecurity();
+  await screen.findByText("Phone");
+  await change(browserUser);
+  await browserUser.click(await screen.findByRole("button", { name: "Try again" }));
+  await waitFor(() => expect(screen.queryByText(/Can't check sign-in/)).toBeNull());
+
+  await act(async () => releaseSessions(Response.json({ sessions: [] })));
+
+  await waitFor(() => expect(screen.queryByText("Phone")).toBeNull());
+  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+  expect(screen.queryByText(savedNotRefreshed)).toBeNull();
 });
 
 test("credential reconciliation starts a session read after the write", async () => {

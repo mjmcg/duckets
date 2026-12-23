@@ -46,6 +46,8 @@ export type AuthUser = {
 type AuthContextValue = {
   state: AuthState;
   user: AuthUser | undefined;
+  // The last check failed, so `user` may be out of date.
+  checkFailed: boolean;
   refresh: () => Promise<void>;
   // Called when an answer has signed someone in. Never rejects.
   finishSignIn: (
@@ -167,11 +169,12 @@ export function AuthGate({ children }: Props) {
         ? {
             state: snapshot.state,
             user: snapshot.user,
+            checkFailed: auth.isError,
             refresh,
             finishSignIn,
           }
         : null,
-    [finishSignIn, refresh, snapshot],
+    [auth.isError, finishSignIn, refresh, snapshot],
   );
 
   // Each path drawn is a new visit: a request left behind can't ask to be confirmed. Counted

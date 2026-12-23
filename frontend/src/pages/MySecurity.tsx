@@ -47,15 +47,15 @@ function outcomeMayHaveCommitted(error: unknown): boolean {
   return !(error instanceof ApiError && error.status >= 400 && error.status < 500);
 }
 
+const savedNotRefreshed = "Your change was saved, but Duckets couldn't refresh this page.";
+
 // With no failed change to report, the change was saved and only the refresh after it failed.
 function changeMessage(failure: unknown): string {
-  return failure === null
-    ? "Your change was saved, but Duckets couldn't refresh this page."
-    : authErrorMessage(failure);
+  return failure === null ? savedNotRefreshed : authErrorMessage(failure);
 }
 
 export function MySecurity() {
-  const { user, refresh } = useAuth();
+  const { user, checkFailed, refresh } = useAuth();
   const queryClient = useQueryClient();
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -81,12 +81,25 @@ export function MySecurity() {
   const passkeys = useQuery({
     queryKey: ["security", "passkeys"],
     queryFn: () => api.get<{ passkeys: Passkey[] }>("/api/auth/passkeys"),
+    // Offline, a read fails instead of waiting, so a saved change can say the page is behind.
+    networkMode: "always",
+    refetchOnReconnect: true,
   });
   const sessions = useQuery({
     queryKey: ["security", "sessions"],
     queryFn: () => api.get<{ sessions: AuthSession[] }>("/api/auth/sessions"),
+    networkMode: "always",
+    refetchOnReconnect: true,
   });
   const admins = useAdminDirectory();
+  const behind = checkFailed || passkeys.isError || sessions.isError;
+
+  useEffect(() => {
+    // The message can be drawn just before the gate says its check failed; the cache already knows.
+    const checkFailing =
+      queryClient.getQueryState(["auth", "snapshot"])?.status === "error";
+    if (!behind && !checkFailing && actionError === savedNotRefreshed) setActionError(null);
+  }, [actionError, behind, queryClient]);
 
   useEffect(() => {
     activeRef.current = true;
