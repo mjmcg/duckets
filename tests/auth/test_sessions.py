@@ -2,7 +2,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
-from tests.conftest import connect_accounts
+from tests.conftest import connect_accounts, everything_in_accounts
 
 
 def _directory(settings):
@@ -80,10 +80,9 @@ def test_tokens_stored_hashed(settings):
         token, record = SessionStore(directory).start(
             user_id, kind="browser", device="Test browser"
         )
-        with connect_accounts(settings) as database:
-            columns = str(database.execute("SELECT * FROM session").fetchall())
-        assert record.id in columns
-        assert token not in columns
+        everything = everything_in_accounts(settings)
+        assert record.id in everything
+        assert token not in everything
     finally:
         directory.close()
 

@@ -540,15 +540,16 @@ def test_readonly_connections_keep_the_five_second_timeout(settings, monkeypatch
     reader = None
     reader_handle = None
     timeouts = []
-    real_connect = engine_module.connect_encrypted
+    real_connect = engine_module.sqlcipher.connect
 
-    def observe_connect(*args, **kwargs):
-        timeouts.append(kwargs.get("timeout"))
-        return real_connect(*args, **kwargs)
+    def observe_connect(database, *args, **kwargs):
+        if database.endswith(f"{household_id}.sqlite3?mode=ro"):
+            timeouts.append(kwargs.get("timeout"))
+        return real_connect(database, *args, **kwargs)
 
     try:
         household_id = writer.create("Current household")
-        monkeypatch.setattr(engine_module, "connect_encrypted", observe_connect)
+        monkeypatch.setattr(engine_module.sqlcipher, "connect", observe_connect)
         reader = HouseholdRegistry(settings, read_only=True)
         reader_handle = reader.open(household_id)
 

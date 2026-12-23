@@ -71,7 +71,8 @@ def test_known_keys(tmp_path, monkeypatch):
     from duckets.keys import load_server_key
 
     key_file = tmp_path / "server.key"
-    key_file.write_bytes(b"\n  " + base64.b64encode(bytes(range(32))) + b" \r\n")
+    contents = b"\n  " + base64.b64encode(bytes(range(32))) + b" \r\n"
+    key_file.write_bytes(contents.ljust(1024))  # The longest file accepted.
     monkeypatch.setenv("DUCKETS_KEY_FILE", str(key_file))
 
     key = load_server_key(Settings(data_dir=tmp_path / "data"))
@@ -158,6 +159,14 @@ posix = pytest.mark.skipif(os.name == "nt", reason="POSIX files and permissions"
         ),
         pytest.param(
             _holding(base64.urlsafe_b64encode(b"\xff" * 32)), INVALID, id="not-standard-base64"
+        ),
+        pytest.param(
+            _holding(base64.b64encode(b"k" * 32).ljust(1025) + b"junk"),
+            INVALID,
+            id="junk-past-the-limit",
+        ),
+        pytest.param(
+            _holding(base64.b64encode(b"k" * 32).ljust(1025)), INVALID, id="spaces-past-the-limit"
         ),
         pytest.param(_in_data_folder, INSIDE, id="in-data-folder"),
         pytest.param(_link_into_data_folder, INSIDE, id="link-into-data-folder", marks=posix),

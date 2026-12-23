@@ -1,5 +1,6 @@
 import base64
 import os
+from contextlib import closing
 
 import pytest
 
@@ -25,6 +26,15 @@ def connect_accounts(settings, **kwargs):
 
     key = load_server_key(settings).for_accounts()
     return connect_encrypted(str(settings.install_db_path), key, **kwargs)
+
+
+def everything_in_accounts(settings) -> str:
+    """Every row of every table in the accounts file, as text, to search for a secret."""
+    with closing(connect_accounts(settings)) as connection:
+        tables = connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        return str(
+            [connection.execute(f'SELECT * FROM "{name}"').fetchall() for (name,) in list(tables)]
+        )
 
 
 @pytest.fixture(scope="session")

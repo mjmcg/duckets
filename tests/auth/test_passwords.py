@@ -1,6 +1,6 @@
 import pytest
 
-from tests.conftest import connect_accounts
+from tests.conftest import connect_accounts, everything_in_accounts
 
 
 def test_common_and_short_passwords_refused(settings):
@@ -41,10 +41,10 @@ def test_password_hashes_are_argon2id_and_verifiable(settings):
             stored = database.execute(
                 "SELECT password_hash FROM user WHERE id = ?", (user_id,)
             ).fetchone()[0]
-            columns = database.execute("SELECT * FROM user").fetchall()
         assert stored.startswith("$argon2id$")
-        assert stored in str(columns)
-        assert password not in str(columns)
+        everything = everything_in_accounts(settings)
+        assert stored in everything
+        assert password not in everything
     finally:
         directory.close()
 

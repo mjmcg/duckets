@@ -89,7 +89,7 @@ def _read_secret(key_file: Path, data_dir: Path) -> bytes:
         try:
             if stat.S_ISREG(os.fstat(descriptor).st_mode):
                 inside = _is_inside(path, data_dir) or _is_inside(path, _work_tree_root())
-                contents = os.read(descriptor, _MAX_FILE_BYTES).strip()
+                contents = os.read(descriptor, _MAX_FILE_BYTES + 1)  # One more shows it's too long.
         finally:
             os.close(descriptor)
     if contents is None:
@@ -99,8 +99,8 @@ def _read_secret(key_file: Path, data_dir: Path) -> bytes:
 
     secret = b""
     with suppress(ValueError):
-        secret = base64.b64decode(contents, validate=True)
-    if len(secret) != _KEY_BYTES:
+        secret = base64.b64decode(contents.strip(), validate=True)
+    if len(contents) > _MAX_FILE_BYTES or len(secret) != _KEY_BYTES:
         raise ServerKeyError(_INVALID)
     return secret
 
