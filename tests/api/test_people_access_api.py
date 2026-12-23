@@ -1,5 +1,4 @@
 import asyncio
-import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -17,6 +16,7 @@ from duckets.households.errors import HouseholdBusy, UnknownHousehold
 from duckets.services.people_access import set_admin
 from tests.api.conftest import _signed_client
 from tests.api.test_admin_api import _session_id
+from tests.conftest import connect_accounts
 
 
 def test_member_cannot_do_owner_things(client_as, hh):
@@ -1910,7 +1910,7 @@ def test_signing_out_everywhere_answers_503_when_it_cannot_finish(
         return response.json()["error"]["code"]
 
     with closing(_signed_client(api_app, laptop.user_id)) as phone:
-        with closing(sqlite3.connect(settings.install_db_path, isolation_level=None)) as blocker:
+        with closing(connect_accounts(settings, isolation_level=None)) as blocker:
             blocker.execute("BEGIN IMMEDIATE")
             assert refused_with() == "busy_try_again"
         assert _still_signed_in(laptop, phone)

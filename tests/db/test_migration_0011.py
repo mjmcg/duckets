@@ -1,8 +1,11 @@
+import os
+
 from alembic import command
 
 from duckets.db import make_engine
 from duckets.db.engine import alembic_config
 from duckets.households.registry import HouseholdRegistry
+from duckets.keys import load_server_key
 
 _TABLE = "SELECT sql FROM sqlite_master WHERE name = 'install_admin'"
 _VERSION = "SELECT version_num FROM alembic_version"
@@ -26,7 +29,8 @@ def test_a_household_at_0010_opens_without_its_admin_list(settings):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Older household")
     registry.close()
-    engine = make_engine(settings.households_dir / f"{household_id}.sqlite3")
+    key = load_server_key(settings).for_household(household_id)
+    engine = make_engine(settings.households_dir / f"{household_id}.sqlite3", key)
     _move(engine, command.downgrade, "0010")
     with engine.begin() as conn:
         conn.exec_driver_sql("INSERT INTO install_admin VALUES ('aaaaaaaaaaaaaaaa', '2026-12-20')")
@@ -55,7 +59,7 @@ def test_a_household_at_0010_opens_without_its_admin_list(settings):
 
 
 def test_0011_down_and_up_again(settings):
-    engine = make_engine(settings.data_dir / "test.sqlite3")
+    engine = make_engine(settings.data_dir / "test.sqlite3", os.urandom(32))
     try:
         _move(engine, command.upgrade, "0010")
         with engine.begin() as conn:

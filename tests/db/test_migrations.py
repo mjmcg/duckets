@@ -1,3 +1,5 @@
+import os
+
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
@@ -87,7 +89,7 @@ def test_upgrade_with_rows_present(settings):
     from duckets.db import make_engine
     from duckets.db.engine import alembic_config
 
-    eng = make_engine(settings.data_dir / "test.sqlite3")
+    eng = make_engine(settings.data_dir / "test.sqlite3", os.urandom(32))
     cfg = alembic_config()
     with eng.begin() as conn:
         cfg.attributes["connection"] = conn
@@ -169,7 +171,7 @@ def test_0007_copies_names(settings):
     from duckets.db import make_engine
     from duckets.db.engine import alembic_config
 
-    engine = make_engine(settings.data_dir / "test.sqlite3")
+    engine = make_engine(settings.data_dir / "test.sqlite3", os.urandom(32))
     cfg = alembic_config()
     names = {
         "account": ["Example Brokerage", "Example Long Brokerage Account"],
@@ -236,7 +238,7 @@ def test_0008_up_and_down(settings):
     from duckets.db import make_engine
     from duckets.db.engine import alembic_config
 
-    engine = make_engine(settings.data_dir / "test.sqlite3")
+    engine = make_engine(settings.data_dir / "test.sqlite3", os.urandom(32))
     cfg = alembic_config()
     try:
         with engine.begin() as conn:

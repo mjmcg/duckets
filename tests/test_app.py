@@ -450,7 +450,8 @@ def test_setup_code_never_in_a_response_or_log(settings, tmp_path, caplog, capsy
 
 def test_settings_ignore_the_shell():
     assert Settings().denylist == Path.home() / ".config/duckets/denylist.txt"
-    assert not [name for name in os.environ if name.upper().startswith("DUCKETS_")]
+    duckets_names = [name for name in os.environ if name.upper().startswith("DUCKETS_")]
+    assert duckets_names == ["DUCKETS_KEY_FILE"]
 
 
 def test_scrub_removes_duckets_variables_of_any_case(monkeypatch):

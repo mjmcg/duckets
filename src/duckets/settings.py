@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="DUCKETS_")
 
     data_dir: Path = Field(default_factory=lambda: Path(platformdirs.user_data_dir("duckets")))
+    key_file: Path | None = None
     host: str = "127.0.0.1"
     hosts: list[str] = Field(default_factory=list)
     port: int = 8423

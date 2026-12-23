@@ -1,7 +1,8 @@
-import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+
+from tests.conftest import connect_accounts, everything_in_accounts
 
 
 def _directory(settings):
@@ -76,10 +77,12 @@ def test_tokens_stored_hashed(settings):
     directory = _directory(settings)
     try:
         user_id = directory.create_user("person@example.test", "A person")
-        token, _record = SessionStore(directory).start(
+        token, record = SessionStore(directory).start(
             user_id, kind="browser", device="Test browser"
         )
-        assert token.encode() not in settings.install_db_path.read_bytes()
+        everything = everything_in_accounts(settings)
+        assert record.id in everything
+        assert token not in everything
     finally:
         directory.close()
 
@@ -143,7 +146,7 @@ def test_session_lookup_does_not_wait_for_the_writer_lock(settings):
         release = threading.Event()
 
         def hold_writer():
-            with sqlite3.connect(settings.install_db_path, isolation_level=None) as database:
+            with connect_accounts(settings, isolation_level=None) as database:
                 database.execute("BEGIN IMMEDIATE")
                 locked.set()
                 try:
@@ -188,7 +191,7 @@ def test_aged_session_lookup_survives_a_held_writer(settings, monkeypatch):
         monkeypatch.setattr(sessions, "_lookup_session", counted_lookup)
 
         def hold_writer():
-            with sqlite3.connect(settings.install_db_path, isolation_level=None) as database:
+            with connect_accounts(settings, isolation_level=None) as database:
                 database.execute("BEGIN IMMEDIATE")
                 locked.set()
                 try:
@@ -299,7 +302,7 @@ def test_expired_sessions_are_purged_in_their_own_write(settings):
         assert store.lookup(active_token, active.started_at + timedelta(hours=12)) is not None
         store.purge_expired(active.started_at + timedelta(hours=12))
 
-        with sqlite3.connect(settings.install_db_path) as database:
+        with connect_accounts(settings) as database:
             abandoned_rows = database.execute(
                 "SELECT COUNT(*) FROM session WHERE id = ?", (abandoned.id,)
             ).fetchone()[0]

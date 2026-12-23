@@ -1098,12 +1098,12 @@ def test_password_change_rechecks_the_calling_session(settings, tmp_path, monkey
 
 
 def test_read_survives_a_writer_lock_and_busy_write_is_503(settings, tmp_path):
-    import sqlite3
+    from tests.conftest import connect_accounts
 
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         assert _setup(client, app.state.setup_code).status_code == 201
-        with sqlite3.connect(settings.install_db_path, isolation_level=None) as database:
+        with connect_accounts(settings, isolation_level=None) as database:
             database.execute("BEGIN IMMEDIATE")
             try:
                 with ThreadPoolExecutor(max_workers=2) as pool:

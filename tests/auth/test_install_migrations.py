@@ -1,12 +1,15 @@
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import URL, create_engine, inspect
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.pool import NullPool
+from sqlcipher3 import dbapi2 as sqlcipher
 
 from duckets.app import create_app
 from duckets.auth.directory import INSTALL_MIGRATIONS
 from duckets.auth.passkeys import ceremonies, registration_options, verify_registration
 from tests.auth.software_authenticator import SoftwareAuthenticator
+from tests.conftest import connect_accounts
 
 
 def test_i0003_removes_inactive_passkeys_and_preserves_the_credential_table(
@@ -32,7 +35,12 @@ def test_i0003_removes_inactive_passkeys_and_preserves_the_credential_table(
         name="Migrated passkey",
     )
     settings.install_db_path.parent.mkdir(parents=True, exist_ok=True)
-    engine = create_engine(URL.create("sqlite+pysqlite", database=str(settings.install_db_path)))
+    engine = create_engine(
+        "sqlite+pysqlite://",
+        module=sqlcipher,
+        creator=lambda: connect_accounts(settings),
+        poolclass=NullPool,
+    )
     try:
         config = Config()
         config.set_main_option("script_location", str(INSTALL_MIGRATIONS))

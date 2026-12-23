@@ -5,6 +5,8 @@ temporary folder that is removed afterwards; the denylist comes from DUCKETS_DEN
 default, as for any read.
 """
 
+import base64
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -27,8 +29,10 @@ def main(argv: list[str]) -> int:
 
 
 def _check(bundle: Path) -> int:
-    with tempfile.TemporaryDirectory() as data_dir:
-        settings = Settings(data_dir=Path(data_dir), prices_enabled=False)
+    with tempfile.TemporaryDirectory() as data_dir, tempfile.TemporaryDirectory() as key_dir:
+        key_file = Path(key_dir) / "server.key"  # Throwaway: never the install's own key.
+        key_file.write_bytes(base64.b64encode(os.urandom(32)))
+        settings = Settings(data_dir=Path(data_dir), key_file=key_file, prices_enabled=False)
         registry = HouseholdRegistry(settings)
         try:
             household = registry.open(registry.create("Local Quicken check"))

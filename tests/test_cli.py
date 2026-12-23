@@ -25,6 +25,7 @@ from duckets.importers import pipeline
 from duckets.importers.snapshot import parse_snapshot
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, ImportRun
+from tests.conftest import write_key_file
 from tests.quicken.synth import (
     SAccount,
     SPosition,
@@ -33,6 +34,7 @@ from tests.quicken.synth import (
     SynthQuicken,
     build_quicken,
 )
+from tests.test_keys import NOT_SET, WRONG_KEY, snapshot
 
 FIXTURES = Path(__file__).parent / "fixtures" / "synthetic"
 
@@ -623,6 +625,36 @@ def test_serve_invalid_settings_print_a_fixed_message(cli_env, monkeypatch, caps
 
     assert main(["serve"]) == 2
     assert capsys.readouterr().err == ("The settings are invalid; check the DUCKETS_ variables.\n")
+
+
+@pytest.mark.parametrize("problem", ["no-key", "wrong-key"])
+@pytest.mark.parametrize("command", ["serve", "households", "households create", "demo"])
+def test_commands_need_the_server_key(command, problem, cli_env, tmp_path, monkeypatch, capfd):
+    import uvicorn
+
+    from duckets.dev.demo import _main as demo_main
+
+    UserDirectory(cli_env).close()
+    before = snapshot(cli_env.data_dir)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
+    if problem == "no-key":
+        monkeypatch.delenv("DUCKETS_KEY_FILE")
+        message = NOT_SET
+    else:
+        monkeypatch.setenv("DUCKETS_KEY_FILE", str(write_key_file(tmp_path / "other.key")))
+        message = WRONG_KEY
+    capfd.readouterr()
+
+    if command == "demo":
+        code = demo_main()
+    else:
+        argv = command.split()
+        code = main([*argv, "New household"] if argv[-1] == "create" else argv)
+
+    assert (code, capfd.readouterr()) == (2, ("", f"{message}\n"))
+    assert calls == []
+    assert snapshot(cli_env.data_dir) == before
 
 
 def test_serve_help_documents_forwarded_proto(capsys):

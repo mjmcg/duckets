@@ -13,6 +13,7 @@ from duckets.households.errors import HouseholdNameTaken, HouseholdUnavailable
 from duckets.households.owner import DataFolderBusy
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.store import HouseholdListError
+from duckets.keys import ServerKeyError
 from duckets.models import (
     Account,
     AccountOwner,
@@ -314,6 +315,9 @@ def _run_demo() -> int:
             return 1
         print(f"Demo household seeded: {household_id}")
         return 0
+    except ServerKeyError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     except DataFolderBusy:
         print(DATA_FOLDER_BUSY, file=sys.stderr)
         return 2

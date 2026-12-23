@@ -25,6 +25,7 @@ from duckets.households.owner import DataFolderBusy
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import read_settings, set_finnhub_api_key, set_quicken_path
 from duckets.households.store import HouseholdListError, valid_id
+from duckets.keys import ServerKeyError
 from duckets.models.household import OPENING_MODES
 from duckets.settings import Settings
 from duckets.text import _LONG_NUMBER as _LONG_NUMBER
@@ -488,6 +489,9 @@ def _serve(args) -> int:
         from duckets.auth.passkeys import usable_network_rp_ids
 
         app = create_app(settings)
+    except ServerKeyError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     except DataFolderBusy:
         print(DATA_FOLDER_BUSY, file=sys.stderr)
         return 2
@@ -606,6 +610,9 @@ def main(argv: list[str] | None = None) -> int:
                 return _list_households(settings)
             return _write_households(args, settings)
         return _run_command(args, settings)
+    except ServerKeyError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     except DataFolderBusy:
         print(DATA_FOLDER_BUSY, file=sys.stderr)
         return 2

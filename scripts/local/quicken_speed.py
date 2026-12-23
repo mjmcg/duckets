@@ -5,6 +5,8 @@ The first three timings isolate the named calls; the second read is the entire u
 """
 
 import argparse
+import base64
+import os
 import sys
 import tempfile
 from collections.abc import Iterator
@@ -127,9 +129,17 @@ def _history(years: int) -> synth.SynthQuicken:
 
 
 def _benchmark(folder: Path, years: int) -> list[str]:
+    with tempfile.TemporaryDirectory(prefix="duckets-quicken-speed-key-") as key_dir:
+        key_file = Path(key_dir) / "server.key"  # Throwaway: never the install's own key.
+        key_file.write_bytes(base64.b64encode(os.urandom(32)))
+        return _timings(folder, years, key_file)
+
+
+def _timings(folder: Path, years: int, key_file: Path) -> list[str]:
     bundle = synth.build_quicken(folder, _history(years))
     settings = Settings(
         data_dir=folder,
+        key_file=key_file,
         prices_enabled=False,
         denylist=folder / "unused-denylist.txt",
     )

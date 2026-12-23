@@ -4,6 +4,7 @@ import importlib.util
 import tempfile
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 from tests.quicken.synth import (
     SAccount,
@@ -129,16 +130,23 @@ def test_check_quicken_cleanup_failure_prints_class_only(tmp_path, monkeypatch, 
     denylist = tmp_path / "denylist.txt"
     denylist.write_text("", encoding="utf-8")
     monkeypatch.setenv("DUCKETS_DENYLIST", str(denylist))
+    ended_with = []
 
     class Broken:
         def __enter__(self):
-            return str(tmp_path / "scratch-data")
+            return tempfile.mkdtemp(dir=tmp_path)
 
-        def __exit__(self, *exc):
+        def __exit__(self, error_type, *_rest):
+            ended_with.append(error_type)
             raise OSError("Zanzibar /Users/marmoset/private")
 
-    monkeypatch.setattr(check_quicken.tempfile, "TemporaryDirectory", lambda: Broken())
+    # Only the script's own folders: the read makes one too, and must finish.
+    monkeypatch.setattr(check_quicken, "tempfile", SimpleNamespace(TemporaryDirectory=Broken))
 
     assert check_quicken.main([str(bundle)]) == 1
 
-    assert capsys.readouterr().err == "Unexpected error: OSError\n"
+    out = capsys.readouterr()
+    assert out.err == "Unexpected error: OSError\n"
+    # The check itself ended well: the first error is the first folder's clean-up.
+    assert ended_with == [None, OSError]
+    assert out.out.startswith("Read Quicken:")
