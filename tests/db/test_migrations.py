@@ -79,7 +79,7 @@ def test_alembic_env_needs_a_db_argument(tmp_path, monkeypatch, capfd):
         lambda _self, text, *args: messages.append(text % args if args else str(text)),
     )
     alembic_main(["-x", f"db={scratch}", "current"])
-    assert messages[-1].startswith("0011")
+    assert messages[-1].startswith("0012")
 
 
 def test_upgrade_with_rows_present(settings):
@@ -272,5 +272,60 @@ def test_0008_up_and_down(settings):
             assert conn.exec_driver_sql("SELECT id FROM activity").all() == [(1,)]
             assert conn.exec_driver_sql("SELECT activity_id FROM lot_assignment").all() == [(1,)]
             assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+    finally:
+        engine.dispose()
+
+
+def test_0012_down_and_up_again(settings):
+    from alembic import command
+
+    from duckets.db import make_engine
+    from duckets.db.engine import alembic_config
+
+    engine = make_engine(settings.data_dir / "test.sqlite3", os.urandom(32))
+    cfg = alembic_config()
+    try:
+        with engine.begin() as conn:
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, "0011")
+            conn.exec_driver_sql(
+                "INSERT INTO membership VALUES ('aaaaaaaaaaaaaaaa', 'owner', NULL, '2026-12-20')"
+            )
+            before = conn.exec_driver_sql("SELECT * FROM membership").all()
+
+            command.upgrade(cfg, "0012")
+            columns = {
+                c["name"]: c["nullable"] for c in inspect(conn).get_columns("security_event")
+            }
+            assert list(columns) == [
+                "id",
+                "at",
+                "actor_kind",
+                "actor_id",
+                "actor_name",
+                "session_id",
+                "device",
+                "action",
+                "subject_id",
+                "subject_name",
+                "detail",
+            ]
+            assert {name for name, nullable in columns.items() if not nullable} == {
+                "id",
+                "at",
+                "actor_kind",
+                "action",
+            }
+            assert inspect(conn).get_foreign_keys("security_event") == []
+            conn.exec_driver_sql(
+                "INSERT INTO security_event (at, actor_kind, action) "
+                "VALUES ('2026-12-20', 'maintenance', 'command_run')"
+            )
+
+            command.downgrade(cfg, "0011")
+            assert not inspect(conn).has_table("security_event")
+            command.upgrade(cfg, "0012")
+            assert conn.exec_driver_sql("SELECT * FROM security_event").all() == []
+            assert conn.exec_driver_sql("SELECT * FROM membership").all() == before
     finally:
         engine.dispose()

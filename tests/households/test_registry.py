@@ -76,7 +76,7 @@ def test_create_makes_a_migrated_file_named_by_id(settings):
         assert (path.exists(), row.name, row.uid) == (True, name, household_id)
         with opened.engine.connect() as conn:
             assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
-                "0011"
+                "0012"
             )
         assert household_id in registry.ids()
         assert all(name not in file.name for file in settings.data_dir.rglob("*"))
@@ -530,7 +530,7 @@ def test_reader_guard_refuses_multiple_revision_rows_on_returned_handle(settings
             connection.execute("CREATE TABLE alembic_version (version_num VARCHAR(32))")
             connection.executemany(
                 "INSERT INTO alembic_version (version_num) VALUES (?)",
-                [("0011",), ("0011",)],
+                [("0012",), ("0012",)],
             )
 
         with pytest.raises(HouseholdUnavailable):

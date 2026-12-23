@@ -973,6 +973,76 @@ def _usable_passkey_count(
     )
 
 
+def record_install(
+    connection: Connection,
+    action: str,
+    *,
+    by_session: str | None = None,
+    by_user: str | None = None,
+    maintenance: bool = False,
+    subject_id: str | None = None,
+    subject_email: str | None = None,
+    device: str | None = None,
+    address: str | None = None,
+    outcome: str = "ok",
+    detail: str | None = None,
+) -> None:
+    """Add one row to the install's security log, in the caller's transaction.
+
+    It reads the emails and the session's device here, so call it before deleting their rows.
+    """
+    actor_id, actor_email = by_user, None
+    if by_session is not None:
+        actor = connection.exec_driver_sql(
+            """
+            SELECT u.id, u.email, s.device
+            FROM session AS s
+            JOIN user AS u ON u.id = s.user_id
+            WHERE s.id = ?
+            """,
+            (by_session,),
+        ).first()
+        if actor is None:
+            raise SignedOut()
+        actor_id, actor_email, device = actor
+    elif by_user is not None:
+        actor_email = _email_of(connection, by_user)
+    elif outcome == "ok" and not maintenance:
+        raise ValueError("a security event needs an actor")
+    if subject_id is not None and subject_email is None:
+        subject_email = _email_of(connection, subject_id)
+    connection.exec_driver_sql(
+        """
+        INSERT INTO security_event
+            (
+                at, actor_kind, actor_id, actor_email, session_id, device, address,
+                action, outcome, subject_id, subject_email, detail
+            )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            _timestamp(),
+            "maintenance" if maintenance else "user",
+            actor_id,
+            actor_email,
+            by_session,
+            device,
+            address[:64] if address is not None else None,
+            action,
+            outcome,
+            subject_id,
+            subject_email,
+            detail,
+        ),
+    )
+
+
+def _email_of(connection: Connection, user_id: str) -> str | None:
+    return connection.exec_driver_sql(
+        "SELECT email FROM user WHERE id = ?", (user_id,)
+    ).scalar_one_or_none()
+
+
 def _require_session(
     connection: Connection,
     user_id: str,
