@@ -162,7 +162,8 @@ def reset_user(request: Request, user_id: str) -> JSONResponse:
             409,
             "use_recovery",
             "You can't reset your own sign-in here. Change your password, or ask another Duckets "
-            "Admin to reset it.",
+            "Admin to reset it. If there isn't one, run duckets reset-admin on the computer that "
+            "runs Duckets.",
         )
     try:
         grant = create_reset(

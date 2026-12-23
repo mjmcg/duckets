@@ -1986,7 +1986,8 @@ def test_admin_cannot_reset_their_own_sign_in(api_client, admin_user_id):
             "code": "use_recovery",
             "message": (
                 "You can't reset your own sign-in here. Change your password, or ask another "
-                "Duckets Admin to reset it."
+                "Duckets Admin to reset it. If there isn't one, run duckets reset-admin on the "
+                "computer that runs Duckets."
             ),
         }
     }

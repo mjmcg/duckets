@@ -146,7 +146,7 @@ test("shows the password warning, passkeys, sessions and lone-Admin guidance", a
   expect(screen.getByText("Phone")).not.toBeNull();
   expect(
     await screen.findByText(
-      "You're the only Duckets Admin. If you lose your way in, no one can reset it.",
+      "You're the only Duckets Admin. If you lose your way in, you can only reset it on the computer that runs Duckets, with the command duckets reset-admin.",
     ),
   ).not.toBeNull();
   expect(screen.getByRole("link", { name: "Add a second Admin." })).not.toBeNull();
@@ -195,7 +195,7 @@ test("after demotion the lone-Admin line and shared cache are gone", async () =>
   const queryClient = renderSecurity();
   expect(
     await screen.findByText(
-      "You're the only Duckets Admin. If you lose your way in, no one can reset it.",
+      "You're the only Duckets Admin. If you lose your way in, you can only reset it on the computer that runs Duckets, with the command duckets reset-admin.",
     ),
   ).not.toBeNull();
 
@@ -207,7 +207,7 @@ test("after demotion the lone-Admin line and shared cache are gone", async () =>
   await waitFor(() =>
     expect(
       screen.queryByText(
-        "You're the only Duckets Admin. If you lose your way in, no one can reset it.",
+        "You're the only Duckets Admin. If you lose your way in, you can only reset it on the computer that runs Duckets, with the command duckets reset-admin.",
       ),
     ).toBeNull(),
   );
@@ -1784,7 +1784,7 @@ test("a failed Admin-list recheck hides stale lone-Admin guidance", async () => 
   const queryClient = renderSecurity();
   expect(
     await screen.findByText(
-      "You're the only Duckets Admin. If you lose your way in, no one can reset it.",
+      "You're the only Duckets Admin. If you lose your way in, you can only reset it on the computer that runs Duckets, with the command duckets reset-admin.",
     ),
   ).not.toBeNull();
 
@@ -1796,7 +1796,7 @@ test("a failed Admin-list recheck hides stale lone-Admin guidance", async () => 
   await waitFor(() =>
     expect(
       screen.queryByText(
-        "You're the only Duckets Admin. If you lose your way in, no one can reset it.",
+        "You're the only Duckets Admin. If you lose your way in, you can only reset it on the computer that runs Duckets, with the command duckets reset-admin.",
       ),
     ).toBeNull(),
   );
