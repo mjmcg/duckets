@@ -407,6 +407,18 @@ function stuckButtons() {
   return screen.getAllByRole<HTMLButtonElement>("button").filter(({ disabled }) => disabled);
 }
 
+// Every button on the page itself, by name: the ones that are off, and the ones that aren't.
+function pageButtons() {
+  const buttons = within(screen.getByRole("main")).getAllByRole<HTMLButtonElement>("button");
+  const names = (off: boolean) =>
+    buttons
+      .filter(({ disabled }) => disabled === off)
+      .map((button) =>
+        (button.getAttribute("aria-label") ?? button.textContent!).replace(/, started .*/, ""),
+      );
+  return { off: names(true), on: names(false) };
+}
+
 async function confirmCurrent(browserUser: BrowserUser) {
   const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
   await browserUser.type(
@@ -459,12 +471,33 @@ async function renameDeskKey(browserUser: BrowserUser) {
   await browserUser.click(screen.getByRole("button", { name: "Save name" }));
 }
 
-// Every change on the page, and the write it sends.
-const securityChanges = [
+// Every button that starts a change, in the order they're shown.
+const changeButtons = {
+  password: ["Change password", "Remove password"],
+  codes: ["Turn on authenticator code"],
+  key: ["Rename Desk key", "Remove Desk key"],
+  add: ["Add passkey"],
+  session: ["Sign out Phone"],
+};
+
+// Every change on the page, and the write it sends. `buttons` differ while it's made, and
+// `failedButtons` if it fails, when its form stays open. `lists` are read again after it.
+type SecurityChange = {
+  change: string;
+  write: string;
+  make: (browserUser: BrowserUser) => Promise<void>;
+  totpOn?: boolean;
+  buttons?: Partial<typeof changeButtons>;
+  failedButtons?: Partial<typeof changeButtons>;
+  lists?: number;
+};
+
+const securityChanges: SecurityChange[] = [
   { change: "changing the password", write: "POST /api/auth/password", make: changePassword },
   {
     change: "removing the password",
     write: "DELETE /api/auth/password",
+    lists: 2,
     make: async (browserUser: BrowserUser) => {
       await browserUser.click(screen.getByRole("button", { name: "Remove password" }));
       await confirmCurrent(browserUser);
@@ -487,6 +520,7 @@ const securityChanges = [
     change: "turning authenticator codes off",
     write: "DELETE /api/auth/totp",
     totpOn: true,
+    buttons: { codes: ["Turn off authenticator code"] },
     make: async (browserUser: BrowserUser) => {
       await browserUser.click(screen.getByRole("button", { name: "Turn off authenticator code" }));
       await confirmCurrent(browserUser);
@@ -495,6 +529,7 @@ const securityChanges = [
   {
     change: "adding a passkey",
     write: "POST /api/auth/passkeys",
+    failedButtons: { add: ["Save passkey"] },
     make: async (browserUser: BrowserUser) => {
       await browserUser.click(screen.getByRole("button", { name: "Add passkey" }));
       await browserUser.type(screen.getByLabelText("Passkey name"), "Laptop key");
@@ -505,11 +540,13 @@ const securityChanges = [
   {
     change: "renaming a passkey",
     write: "PATCH /api/auth/passkeys/key-1",
+    failedButtons: { key: ["Save name"] },
     make: renameDeskKey,
   },
   {
     change: "removing a passkey",
     write: "DELETE /api/auth/passkeys/key-1",
+    lists: 2,
     make: removeDeskKey,
   },
   {
@@ -520,12 +557,22 @@ const securityChanges = [
 ];
 
 test.each(
-  securityChanges.flatMap((row) => [
-    { ...row, outcome: "saved", saved: true },
-    { ...row, outcome: "failed", saved: false },
-  ]),
-)("$change says so as soon as the server answers ($outcome)", async ({
+  securityChanges.flatMap((row) =>
+    [true, false].flatMap((saved) =>
+      [true, false].map((readable) => ({
+        ...row,
+        saved,
+        readable,
+        outcome: `${saved ? "saved" : "failed"}, then the reads ${readable ? "succeed" : "fail"}`,
+      })),
+    ),
+  ),
+)("$change says so as soon as the server answers, and the next waits ($outcome)", async ({
+  buttons,
+  failedButtons,
+  lists = 1,
   make,
+  readable,
   saved,
   totpOn = false,
   write,
@@ -543,11 +590,6 @@ test.each(
       sent = true;
       return saved ? new Response(null, { status: 204 }) : refused("household_busy");
     }
-    // Every read after the change waits, then fails.
-    if (sent && request.method === "GET") {
-      readsHeld += 1;
-      return readsReleased.then(() => refused("household_unavailable"));
-    }
     if (request.path === "/api/auth/me") return Response.json({ ...user, totp_on: totpOn });
     if (request.path === "/api/auth/totp/start") {
       return Response.json({ secret: "MADE-UP-SECRET", otpauth_uri: "otpauth://totp/made-up" });
@@ -563,10 +605,26 @@ test.each(
     }
     return undefined;
   });
+  // Every read after the change waits, then succeeds or fails.
+  const answer = globalThis.fetch;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (sent && readCall(input, init).method === "GET") {
+      readsHeld += 1;
+      await readsReleased;
+      if (!readable) return refused("household_unavailable");
+    }
+    return answer(input, init);
+  });
   renderSecurity();
   await screen.findByText("Desk key");
   await screen.findByText("Phone");
   const regions = screen.getAllByRole("status");
+  const startsAChange = Object.values({
+    ...changeButtons,
+    ...buttons,
+    ...(saved ? {} : failedButtons),
+  }).flat();
+  const cancel = !saved && failedButtons ? ["Cancel"] : [];
 
   await make(browserUser);
 
@@ -580,51 +638,128 @@ test.each(
     expect(screen.getByText("Duckets is busy. Try again later.")).not.toBeNull();
     expect(screen.queryByText(saveSuccessful)).toBeNull();
   }
-  // The change is over, whatever is still being read.
-  expect(stuckButtons()).toEqual([]);
+  expect(pageButtons()).toEqual({ off: startsAChange, on: cancel });
 
   releaseReads();
+  await waitFor(() => expect(pageButtons().off).toEqual([]));
+  expect(pageButtons().on.filter((name) => name !== "Cancel")).toEqual(startsAChange);
+  expect(screen.queryAllByText(listOutOfDate)).toHaveLength(readable ? 0 : lists);
   if (saved) {
-    await waitFor(() =>
-      expect([
-        ...screen.queryAllByText(listOutOfDate),
-        ...screen.queryAllByText(/Can't check sign-in/),
-      ]).not.toHaveLength(0),
-    );
-    await settle();
     // What failed after the change isn't reported as the change failing.
     expect(screen.getByText(saveSuccessful)).not.toBeNull();
     expect(screen.queryByText("Something went wrong. Try again.")).toBeNull();
     expect(screen.queryByText(listUnavailable)).toBeNull();
   } else {
-    await settle();
     expect(screen.getByText("Duckets is busy. Try again later.")).not.toBeNull();
     expect(screen.queryByText(saveSuccessful)).toBeNull();
   }
 });
 
-test("another change is sent while the last one's list is still being read", async () => {
+test("another change waits until the last one's list is read, and what's typed is kept", async () => {
   const browserUser = userEvent.setup();
+  stubPasskeyCreation();
+  let releaseList!: () => void;
+  const listReleased = new Promise<void>((resolve) => {
+    releaseList = resolve;
+  });
   let renamed = false;
   const calls = installFetch((request) => {
+    if (request.path === "/api/auth/totp/start") {
+      return Response.json({ secret: "MADE-UP-SECRET", otpauth_uri: "otpauth://totp/made-up" });
+    }
     if (request.method === "PATCH") {
       renamed = true;
       return new Response(null, { status: 204 });
     }
     return renamed && request.path === "/api/auth/passkeys"
-      ? new Promise<Response>(() => undefined)
+      ? listReleased.then(() => Response.json({ passkeys: [] }))
       : undefined;
   });
   renderSecurity();
   await screen.findByText("Desk key");
   await screen.findByText("Phone");
+  await browserUser.click(screen.getByRole("button", { name: "Turn on authenticator code" }));
+  await confirmCurrent(browserUser);
+  await screen.findByLabelText("Authenticator code");
+  await browserUser.click(screen.getByRole("button", { name: "Add passkey" }));
   await renameDeskKey(browserUser);
   await screen.findByText(saveSuccessful);
 
+  expect(pageButtons()).toEqual({
+    off: [
+      "Change password",
+      "Remove password",
+      "Verify code",
+      "Rename Desk key",
+      "Remove Desk key",
+      "Save passkey",
+      "Sign out Phone",
+    ],
+    on: ["Close enrollment", "Cancel"],
+  });
+  const typed = {
+    "New password": "a-made-up-new-password",
+    "Authenticator code": "123456",
+    "Passkey name": "Laptop key",
+  };
+  for (const [label, text] of Object.entries(typed)) {
+    await browserUser.type(screen.getByLabelText(label), text);
+  }
   await endPhone(browserUser);
+  expect(calls.filter(({ method }) => method === "DELETE")).toHaveLength(0);
 
+  releaseList();
+
+  await waitFor(() => expect(pageButtons().off).toEqual([]));
+  for (const [label, text] of Object.entries(typed)) {
+    expect(screen.getByLabelText<HTMLInputElement>(label).value).toBe(text);
+  }
+  await endPhone(browserUser);
   await waitFor(() => expect(screen.queryByText("Phone")).toBeNull());
   expect(calls.filter(({ method }) => method === "DELETE")).toHaveLength(1);
+});
+
+test.each([
+  { what: "session", list: "sessions", item: "Phone", remove: endPhone, again: /^Sign out Phone/ },
+  {
+    what: "passkey",
+    list: "passkeys",
+    item: "Desk key",
+    remove: removeDeskKey,
+    again: "Remove Desk key",
+  },
+])("a finished $what removal can't be sent again", async ({ again, item, list, remove }) => {
+  const browserUser = userEvent.setup();
+  let releaseList!: () => void;
+  const listReleased = new Promise<void>((resolve) => {
+    releaseList = resolve;
+  });
+  let removed = false;
+  const calls = installFetch((request) => {
+    if (request.method === "DELETE") {
+      removed = true;
+      return new Response(null, { status: 204 });
+    }
+    return removed && request.path === `/api/auth/${list}`
+      ? listReleased.then(() => Response.json({ [list]: [] }))
+      : undefined;
+  });
+  renderSecurity();
+  await screen.findByText("Desk key");
+  await screen.findByText("Phone");
+  await remove(browserUser);
+  await screen.findByText(saveSuccessful);
+
+  await browserUser.click(screen.getByRole("button", { name: again }));
+  await settle();
+
+  expect(calls.filter(({ method }) => method === "DELETE")).toHaveLength(1);
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  releaseList();
+
+  await waitFor(() => expect(screen.queryByText(item)).toBeNull());
+  await waitFor(() => expect(pageButtons().off).toEqual([]));
 });
 
 test("a button can't send again while its own request is on its way", async () => {
@@ -664,7 +799,7 @@ test("out of view, both lists say at once that they couldn't be read again", asy
 
   await waitFor(() => expect(screen.getAllByText(listOutOfDate)).toHaveLength(2));
   expect(screen.getByText(saveSuccessful)).not.toBeNull();
-  expect(stuckButtons()).toEqual([]);
+  await waitFor(() => expect(stuckButtons()).toEqual([]));
 
   act(() => focusManager.setFocused(true));
 
@@ -848,10 +983,11 @@ test("the saved message goes on a click outside it or the next action, not on a 
   await browserUser.click(heading);
   expect(screen.queryByText(saveSuccessful)).toBeNull();
 
+  await waitFor(() => expect(stuckButtons()).toEqual([]));
   await renameDeskKey(browserUser);
   await screen.findByText(saveSuccessful);
-  const remove = await screen.findByRole("button", { name: "Remove password" });
-  remove.focus();
+  await waitFor(() => expect(stuckButtons()).toEqual([]));
+  screen.getByRole("button", { name: "Remove password" }).focus();
   await browserUser.keyboard("{Enter}");
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   expect(screen.queryByText(saveSuccessful)).toBeNull();
