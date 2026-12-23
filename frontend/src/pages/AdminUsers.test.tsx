@@ -750,6 +750,21 @@ test("a directory refresh keeps the buttons, which send nothing until it's done"
   expect(kept.map((each) => each.getAttribute("aria-disabled"))).toEqual(Array(5).fill("false"));
 });
 
+test("an Admin invite sends nothing while the directory refreshes", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetchHoldingRefresh();
+  const { queryClient } = mountAdmin();
+  await browserUser.click(await screen.findByRole("button", { name: "Invite Duckets Admin" }));
+  await browserUser.type(screen.getByLabelText("Admin email"), "new@example.test");
+
+  await renderDirectoryRefresh(queryClient);
+  await browserUser.click(button("Create Admin invite"));
+  await settle();
+
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(writes(calls)).toEqual([]);
+});
+
 // Leaves every change to an account unanswered.
 function unansweredChanges() {
   return installFetch((request) =>
