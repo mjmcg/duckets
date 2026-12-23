@@ -70,14 +70,6 @@ function installSignInFetch(
         rpId: "duckets.test",
         userVerification: "required",
         allowCredentials: [{ id: "BAUG", type: "public-key" }],
-        extensions: {
-          prf: {
-            eval: {
-              first: "BwgJ",
-              second: "CgsM",
-            },
-          },
-        },
       });
     }
     if (path === "/api/auth/passkey/sign-in") {
@@ -579,16 +571,9 @@ test("signs in with a passkey and decodes every WebAuthn input", async () => {
   const options = get.mock.calls[0]![0].publicKey as {
     challenge: BufferSource;
     allowCredentials: Array<{ id: BufferSource }>;
-    extensions: {
-      prf: {
-        eval: { first: BufferSource; second: BufferSource };
-      };
-    };
   };
   expect(bytes(options.challenge)).toEqual([1, 2, 3]);
   expect(bytes(options.allowCredentials[0].id)).toEqual([4, 5, 6]);
-  expect(bytes(options.extensions.prf.eval.first)).toEqual([7, 8, 9]);
-  expect(bytes(options.extensions.prf.eval.second)).toEqual([10, 11, 12]);
   expect(calls.find(({ path }) => path === "/api/auth/passkey/sign-in")?.body).toEqual({
     challenge_id: "challenge-1",
     passkey: {
@@ -596,9 +581,6 @@ test("signs in with a passkey and decodes every WebAuthn input", async () => {
       rawId: "CQo",
       type: "public-key",
       authenticatorAttachment: "platform",
-      clientExtensionResults: {
-        prf: { results: { first: "ExQ" } },
-      },
       response: {
         clientDataJSON: "Cww",
         authenticatorData: "DQ4",

@@ -43,7 +43,7 @@ class SoftwareAuthenticator:
         options: dict[str, Any],
         *,
         origin: str,
-        prf_enabled: bool = True,
+        extension_results: dict[str, Any] | None = None,
         cross_origin: bool = False,
     ) -> dict[str, Any]:
         self.rp_id = options["rp"]["id"]
@@ -80,11 +80,7 @@ class SoftwareAuthenticator:
                 "clientDataJSON": _base64url(client_data),
                 "attestationObject": _base64url(attestation),
             },
-            "clientExtensionResults": {
-                "prf": {
-                    "enabled": prf_enabled,
-                }
-            },
+            "clientExtensionResults": extension_results or {},
         }
 
     def authenticate(

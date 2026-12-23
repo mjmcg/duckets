@@ -61,15 +61,6 @@ function installSetupFetch({
         },
         excludeCredentials: [{ id: "BwgJ", type: "public-key" }],
         pubKeyCredParams: [{ alg: -7, type: "public-key" }],
-        extensions: {
-          prf: {
-            eval: { first: "CgsM" },
-            evalByCredential: {
-              "credential-json": { first: "DQ4P", second: "EBES" },
-            },
-          },
-          largeBlob: { write: "ERIT" },
-        },
       });
     }
     if (path === "/api/auth/setup") {
@@ -274,39 +265,12 @@ test("uses a passkey by default and converts all registration input and output",
     challenge: BufferSource;
     user: { id: BufferSource };
     excludeCredentials: Array<{ id: BufferSource }>;
-    extensions: {
-      prf: {
-        eval: { first: BufferSource };
-        evalByCredential: Record<string, { first: BufferSource; second: BufferSource }>;
-      };
-      largeBlob: { write: BufferSource };
-    };
   };
   expect(Array.from(new Uint8Array(publicKey.challenge as ArrayBuffer))).toEqual([1, 2, 3]);
   expect(Array.from(new Uint8Array(publicKey.user.id as ArrayBuffer))).toEqual([4, 5, 6]);
   expect(Array.from(
     new Uint8Array(publicKey.excludeCredentials[0]!.id as ArrayBuffer),
   )).toEqual([7, 8, 9]);
-  expect(Array.from(
-    new Uint8Array(publicKey.extensions.prf.eval.first as ArrayBuffer),
-  )).toEqual([10, 11, 12]);
-  expect(
-    Array.from(
-      new Uint8Array(
-        publicKey.extensions.prf.evalByCredential["credential-json"]!.first as ArrayBuffer,
-      ),
-    ),
-  ).toEqual([13, 14, 15]);
-  expect(
-    Array.from(
-      new Uint8Array(
-        publicKey.extensions.prf.evalByCredential["credential-json"]!.second as ArrayBuffer,
-      ),
-    ),
-  ).toEqual([16, 17, 18]);
-  expect(
-    Array.from(new Uint8Array(publicKey.extensions.largeBlob.write as ArrayBuffer)),
-  ).toEqual([17, 18, 19]);
   expect(calls.find(({ path }) => path === "/api/auth/setup/passkey-options")?.body).toEqual({
     code: "ABCDEFGH1234",
   });
@@ -320,7 +284,6 @@ test("uses a passkey by default and converts all registration input and output",
       rawId: "CQo",
       type: "public-key",
       authenticatorAttachment: "platform",
-      clientExtensionResults: { prf: { enabled: true } },
       response: {
         clientDataJSON: "Cww",
         attestationObject: "DQ4",

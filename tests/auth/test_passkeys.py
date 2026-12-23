@@ -41,8 +41,8 @@ def _register(
     client: TestClient,
     *,
     name="Synthetic passkey",
-    prf_enabled=True,
     origin="https://localhost",
+    extension_results=None,
 ) -> SoftwareAuthenticator:
     options = client.post("/api/auth/passkeys/options")
     assert options.status_code == 200
@@ -55,7 +55,7 @@ def _register(
             "passkey": authenticator.register(
                 options.json(),
                 origin=origin,
-                prf_enabled=prf_enabled,
+                extension_results=extension_results,
             ),
         },
     )
@@ -428,34 +428,34 @@ def test_zero_sign_count_can_stay_zero(settings, tmp_path):
             client.post("/api/auth/sign-out")
 
 
-def test_prf_support_recorded(settings, tmp_path):
+def test_registration_asks_for_no_extensions(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         _setup(client, app.state.setup_code)
         assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
         options = client.post("/api/auth/passkeys/options")
-        assert options.json()["extensions"] == {"prf": {}}
-        authenticator = SoftwareAuthenticator()
-        registered = client.post(
-            "/api/auth/passkeys",
+
+    assert options.status_code == 200
+    assert "extensions" not in options.json()
+
+
+def test_registration_accepts_reported_extensions(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = _register(client, extension_results={"prf": {"enabled": True}})
+        client.post("/api/auth/sign-out")
+        options = client.post("/api/auth/passkey/sign-in/options")
+        signed_in = client.post(
+            "/api/auth/passkey/sign-in",
             json={
                 "challenge_id": options.json()["challenge_id"],
-                "name": "PRF passkey",
-                "passkey": authenticator.register(
-                    options.json(),
-                    origin="https://localhost",
-                    prf_enabled=True,
-                ),
+                "passkey": authenticator.authenticate(options.json(), origin="https://localhost"),
             },
         )
-        assert registered.status_code == 201
-        with app.state.directory.read() as connection:
-            prf, salt_length = connection.exec_driver_sql(
-                "SELECT prf, length(prf_salt) FROM passkey"
-            ).one()
 
-    assert prf == 1
-    assert salt_length == 32
+    assert signed_in.status_code == 200
 
 
 def test_trailing_dot_host_refused_for_passkeys(settings, tmp_path):
@@ -1241,8 +1241,6 @@ def test_unapproved_passkey_does_not_keep_password_removable(settings, tmp_path)
                 user_handle=bytes.fromhex(user.id),
                 public_key=b"synthetic-public-key",
                 sign_count=0,
-                prf=True,
-                prf_salt=b"s" * 32,
                 name="Old host passkey",
                 created_at=datetime.now(UTC),
             ),
@@ -1279,8 +1277,6 @@ def test_network_removal_refuses_the_last_non_loopback_sign_in(
             user_handle=bytes.fromhex(user.id),
             public_key=b"local-public-key",
             sign_count=0,
-            prf=True,
-            prf_salt=b"l" * 32,
             name="Local passkey",
             created_at=datetime.now(UTC),
         )
@@ -1295,8 +1291,6 @@ def test_network_removal_refuses_the_last_non_loopback_sign_in(
                 user_handle=bytes.fromhex(user.id),
                 public_key=b"network-public-key",
                 sign_count=0,
-                prf=True,
-                prf_salt=b"n" * 32,
                 name="Network passkey",
                 created_at=datetime.now(UTC) + timedelta(seconds=1),
             )
@@ -1391,8 +1385,6 @@ def test_unapproved_remaining_passkey_does_not_allow_last_passkey_removal(
             user_handle=bytes.fromhex(user.id),
             public_key=b"approved-public-key",
             sign_count=0,
-            prf=True,
-            prf_salt=b"a" * 32,
             name="Approved passkey",
             created_at=datetime.now(UTC),
         )
@@ -1403,8 +1395,6 @@ def test_unapproved_remaining_passkey_does_not_allow_last_passkey_removal(
             user_handle=bytes.fromhex(user.id),
             public_key=b"unapproved-public-key",
             sign_count=0,
-            prf=True,
-            prf_salt=b"u" * 32,
             name="Unapproved passkey",
             created_at=datetime.now(UTC) + timedelta(seconds=1),
         )

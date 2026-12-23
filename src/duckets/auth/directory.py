@@ -676,10 +676,10 @@ class UserDirectory:
             """
             INSERT INTO passkey
                 (
-                    id, user_id, rp_id, user_handle, public_key, sign_count, prf,
-                    prf_salt, name, created_at, last_used_at
+                    id, user_id, rp_id, user_handle, public_key, sign_count,
+                    name, created_at, last_used_at
                 )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 passkey.id,
@@ -688,8 +688,6 @@ class UserDirectory:
                 passkey.user_handle,
                 passkey.public_key,
                 passkey.sign_count,
-                int(passkey.prf),
-                passkey.prf_salt,
                 name,
                 passkey.created_at.astimezone(UTC).isoformat(timespec="microseconds"),
                 (
@@ -929,8 +927,6 @@ def _passkey(row) -> Passkey:
         user_handle=bytes(row["user_handle"]),
         public_key=bytes(row["public_key"]),
         sign_count=int(row["sign_count"]),
-        prf=bool(row["prf"]),
-        prf_salt=bytes(row["prf_salt"]),
         name=row["name"],
         created_at=_utc_time(row["created_at"]),
         last_used_at=_utc_time(row["last_used_at"]) if row["last_used_at"] is not None else None,
