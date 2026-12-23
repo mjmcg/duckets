@@ -18,7 +18,6 @@ from duckets.api.encode import respond
 from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
 from duckets.models.access import Need, NotAllowed
 from duckets.services import people_access
-from duckets.services.people_access import admin_ids_for_new_household
 from duckets.text import mask_numbers
 
 router = APIRouter()
@@ -79,14 +78,5 @@ def create_household(request: Request, body: _CreateHousehold) -> JSONResponse:
             raise DirectoryUnavailable() from error
         if creator is None or not creator.is_admin:
             raise NotAllowed()
-        admins = admin_ids_for_new_household(
-            registry,
-            request.app.state.directory,
-            principal.user_id,
-        )
-        household_id = registry.create(
-            body.name,
-            creator=principal.user_id,
-            admins=admins,
-        )
+        household_id = registry.create(body.name)
     return respond({"id": household_id}, status=201)

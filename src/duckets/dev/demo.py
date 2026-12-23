@@ -9,7 +9,6 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from duckets.auth.directory import UserDirectory
 from duckets.households.errors import HouseholdNameTaken, HouseholdUnavailable
 from duckets.households.owner import DataFolderBusy
 from duckets.households.registry import HouseholdRegistry
@@ -278,21 +277,11 @@ def seed_demo(session: Session, today: date = DEMO_TODAY) -> DemoIds:
 
 def _run_demo() -> int:
     registry = None
-    directory = None
     try:
         settings = Settings()
         registry = HouseholdRegistry(settings)
-        directory = UserDirectory(settings)
         try:
-            admin_ids = [user.id for user in directory.list_users() if user.is_admin]
-            if admin_ids:
-                household_id = registry.create(
-                    DEMO_NAME,
-                    creator=admin_ids[0],
-                    admins=admin_ids,
-                )
-            else:
-                household_id = registry.create(DEMO_NAME)
+            household_id = registry.create(DEMO_NAME)
         except HouseholdNameTaken:
             print(
                 'A household named "Demo household" already exists. Remove it first '
@@ -335,8 +324,6 @@ def _run_demo() -> int:
         print(f"Unexpected error: {type(error).__name__}", file=sys.stderr)
         return 1
     finally:
-        if directory is not None:
-            directory.close()
         if registry is not None:
             registry.close()
 

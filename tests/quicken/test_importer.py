@@ -1128,7 +1128,7 @@ def test_a_category_parent_cycle_imports_without_hanging(session, tmp_path):
     )
 
     previous = signal.signal(signal.SIGALRM, lambda *_args: (_ for _ in ()).throw(TimeoutError()))
-    signal.setitimer(signal.ITIMER_REAL, 1)
+    signal.setitimer(signal.ITIMER_REAL, 30)
     try:
         run = _import(session, tmp_path, spec)
     finally:

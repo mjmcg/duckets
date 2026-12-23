@@ -3,7 +3,7 @@
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
-from duckets.models.access import InstallAdmin, Invite, Membership
+from duckets.models.access import Invite, Membership
 from duckets.models.employer import (
     AwardTranche,
     DeferredCompPayout,
@@ -48,7 +48,6 @@ from duckets.models.portfolio import (
 from duckets.models.results import AccountValuation, EngineDiagnostic, EngineRun, ReconciliationRow
 
 __all__ = [
-    "InstallAdmin",
     "Invite",
     "Membership",
     "AwardTranche",

@@ -4,6 +4,8 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from sqlalchemy import inspect, text
 
+from tests.api.conftest import _signed_client
+
 
 def _client_for(app, user_id: str) -> TestClient:
     token, _record = app.state.sessions.start(
@@ -87,9 +89,9 @@ def test_every_route_declares_access(api_app):
 
 def test_access_migrations_create_role_and_token_tables(api_app, household_id):
     household = api_app.state.households.open(household_id)
-    assert {"membership", "install_admin", "invite"} <= set(
-        inspect(household.engine).get_table_names()
-    )
+    tables = set(inspect(household.engine).get_table_names())
+    assert {"membership", "invite"} <= tables
+    assert "install_admin" not in tables
     with api_app.state.directory.transaction() as connection:
         tables = {
             row[0]
@@ -101,17 +103,9 @@ def test_access_migrations_create_role_and_token_tables(api_app, household_id):
 
 
 def test_member_of_a_cannot_read_b(api_app):
-    admin_id = _admin(api_app)
-    first = api_app.state.households.create(
-        "First household",
-        creator=admin_id,
-        admins=[admin_id],
-    )
-    second = api_app.state.households.create(
-        "Second household",
-        creator=admin_id,
-        admins=[admin_id],
-    )
+    _admin(api_app)
+    first = api_app.state.households.create("First household")
+    second = api_app.state.households.create("Second household")
     member_id = api_app.state.directory.create_user("member@example.test", "Member")
     _add_member(api_app, member_id, first, "member")
     client = _client_for(api_app, member_id)
@@ -132,17 +126,13 @@ def test_member_of_a_cannot_read_b(api_app):
         client.close()
 
 
-def test_admin_not_in_household_list_refused(api_app):
+def test_admin_opens_a_household_they_have_no_role_in(api_app):
     admin_id = _admin(api_app)
     household_id = api_app.state.households.create("Closed household")
     client = _client_for(api_app, admin_id)
     try:
         response = client.get(f"/api/households/{household_id}/accounts")
-        assert response.status_code == 404
-        assert response.json()["error"] == {
-            "code": "unknown_household",
-            "message": "No such household.",
-        }
+        assert response.status_code == 200
     finally:
         client.close()
 
@@ -153,17 +143,66 @@ def test_admin_sees_every_household(
     client_as,
     household_id,
 ):
-    second = api_app.state.households.create(
-        "Second household",
-        creator=api_app.state.directory.find("admin@example.test").id,
-        admins=[api_app.state.directory.find("admin@example.test").id],
-    )
+    second = api_app.state.households.create("Second household")
     member_households = client_as("member").get("/api/households").json()["households"]
     assert [item["id"] for item in member_households] == [household_id]
     assert {item["id"] for item in api_client.get("/api/households").json()["households"]} == {
         household_id,
         second,
     }
+
+
+def test_every_admin_opens_every_household(api_app):
+    early_id = _admin(api_app)
+    early = _signed_client(api_app, early_id)
+    from_registry = api_app.state.households.create("Registry household")
+    late_id = api_app.state.directory.create_user("late-admin@example.test", "Late Admin")
+    assert early.patch(f"/api/admin/users/{late_id}", json={"admin": True}).status_code == 200
+    late = _signed_client(api_app, late_id)
+    try:
+        created = late.post("/api/households", json={"name": "API household"})
+        assert created.status_code == 201
+        household_ids = {from_registry, created.json()["id"]}
+
+        for client in (early, late):
+            assert [
+                client.get(f"/api/households/{household_id}/access/users").status_code
+                for household_id in household_ids
+            ] == [200, 200]
+            listed = client.get("/api/households").json()["households"]
+            assert {household["id"] for household in listed} == household_ids
+    finally:
+        early.close()
+        late.close()
+
+
+def test_a_demoted_admin_loses_every_household_at_once(api_app, api_client, household_id):
+    created = api_client.post("/api/households", json={"name": "Member household"})
+    assert created.status_code == 201
+    member_of = created.json()["id"]
+    target_id = api_app.state.directory.create_user("demoted@example.test", "Demoted")
+    promoted = api_client.patch(f"/api/admin/users/{target_id}", json={"admin": True})
+    assert promoted.status_code == 200
+    _add_member(api_app, target_id, member_of, "member")
+    target = _client_for(api_app, target_id)
+    owner_route = f"/api/households/{member_of}/access/users/{target_id}/sessions"
+    try:
+        for current_id in (household_id, member_of):
+            assert target.get(f"/api/households/{current_id}/accounts").status_code == 200
+        assert target.get(owner_route).status_code == 200
+
+        demoted = api_client.patch(f"/api/admin/users/{target_id}", json={"admin": False})
+        assert demoted.status_code == 200
+
+        lost = target.get(f"/api/households/{household_id}/accounts")
+        assert lost.status_code == 404
+        assert lost.json()["error"]["code"] == "unknown_household"
+        assert target.get(f"/api/households/{member_of}/accounts").status_code == 200
+        refused = target.get(owner_route)
+        assert refused.status_code == 403
+        assert refused.json()["error"]["code"] == "not_allowed"
+    finally:
+        target.close()
 
 
 def test_sensitive_actions_need_recent_confirm(api_app, admin_user_id):

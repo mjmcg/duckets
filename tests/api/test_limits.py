@@ -1137,7 +1137,7 @@ def test_ninth_waiting_price_refresh_is_busy(
         assert [future.result(timeout=3).status_code for future in waiting] == [200] * 8
 
 
-def test_admin_promotion_is_busy_before_waiting_for_a_writer(
+def test_admin_promotion_does_not_wait_for_a_busy_household(
     api_app,
     api_client,
     household_id,
@@ -1179,17 +1179,8 @@ def test_admin_promotion_is_busy_before_waiting_for_a_writer(
         assert [future.result(timeout=3).status_code for future in waiting] == [200] * 8
 
     assert immediate
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "household_busy"
-    assert api_app.state.directory.get(target_id).is_admin is False
-    with household.factory() as session:
-        assert (
-            session.execute(
-                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
-                {"user_id": target_id},
-            ).first()
-            is None
-        )
+    assert response.status_code == 200
+    assert api_app.state.directory.get(target_id).is_admin is True
 
 
 def test_invite_acceptance_is_busy_before_creating_a_user(
@@ -1265,11 +1256,7 @@ def test_account_delete_is_atomic_before_a_full_second_household(
     monkeypatch,
 ):
     target = client_as("member")
-    second_id = api_app.state.households.create(
-        "Second busy deletion household",
-        creator=admin_user_id,
-        admins=[admin_user_id],
-    )
+    second_id = api_app.state.households.create("Second busy deletion household")
     api_app.state.directory.add_household(target.user_id, second_id)
     second = api_app.state.households.open(second_id)
     with second.factory() as session:
@@ -1286,10 +1273,10 @@ def test_account_delete_is_atomic_before_a_full_second_household(
 
     original_target_ids = people_access_service._target_household_ids
 
-    def ordered_target_ids(registry, connection, user_id, target_is_admin):
+    def ordered_target_ids(registry, connection, user_id):
         if user_id == target.user_id:
             return [household_id, second_id]
-        return original_target_ids(registry, connection, user_id, target_is_admin)
+        return original_target_ids(registry, connection, user_id)
 
     monkeypatch.setattr(people_access_service, "_target_household_ids", ordered_target_ids)
     lock = _RecordingLock()
@@ -1340,7 +1327,7 @@ def test_account_delete_is_atomic_before_a_full_second_household(
             )
 
 
-def test_account_delete_and_promotion_take_household_writers_in_one_order(
+def test_account_delete_takes_household_writers_in_order_and_holds_off_a_promotion(
     api_app,
     api_client,
     admin_user_id,
@@ -1350,19 +1337,11 @@ def test_account_delete_and_promotion_take_household_writers_in_one_order(
 ):
     deletion_target = client_as("member")
     concurrent_deletion_target = client_as("member")
-    promotion_target = api_app.state.directory.create_user(
-        "ordered-promotion@example.test",
-        "Ordered Promotion",
-    )
     concurrent_promotion_target = api_app.state.directory.create_user(
         "concurrent-promotion@example.test",
         "Concurrent Promotion",
     )
-    second_id = api_app.state.households.create(
-        "Second ordered writer household",
-        creator=admin_user_id,
-        admins=[admin_user_id],
-    )
+    second_id = api_app.state.households.create("Second ordered writer household")
     registry_order = sorted([household_id, second_id], reverse=True)
     target_order = list(reversed(registry_order))
     deletion_targets = {deletion_target.user_id, concurrent_deletion_target.user_id}
@@ -1383,10 +1362,10 @@ def test_account_delete_and_promotion_take_household_writers_in_one_order(
 
     original_target_ids = people_access_service._target_household_ids
 
-    def target_ids(registry, connection, target, target_is_admin):
+    def target_ids(registry, connection, target):
         if target in deletion_targets:
             return target_order
-        return original_target_ids(registry, connection, target, target_is_admin)
+        return original_target_ids(registry, connection, target)
 
     monkeypatch.setattr(api_app.state.households, "ids", lambda: registry_order.copy())
     monkeypatch.setattr(people_access_service, "_target_household_ids", target_ids)
@@ -1396,9 +1375,6 @@ def test_account_delete_and_promotion_take_household_writers_in_one_order(
     pause_writers = threading.Event()
     first_writer_started = threading.Event()
     release_first_writer = threading.Event()
-    second_writer_started = threading.Event()
-    writer_state_lock = threading.Lock()
-    first_writer_thread = None
 
     for current_id in registry_order:
         household = api_app.state.households.open(current_id)
@@ -1413,18 +1389,8 @@ def test_account_delete_and_promotion_take_household_writers_in_one_order(
         ):
             @contextmanager
             def writing():
-                nonlocal first_writer_thread
-                pause_before_writer = False
-                thread_id = threading.get_ident()
                 writer_order.append(current_id)
-                if pause_writers.is_set():
-                    with writer_state_lock:
-                        if first_writer_thread is None:
-                            first_writer_thread = thread_id
-                            pause_before_writer = True
-                        elif thread_id != first_writer_thread:
-                            second_writer_started.set()
-                if pause_before_writer:
+                if pause_writers.is_set() and not first_writer_started.is_set():
                     first_writer_started.set()
                     assert release_first_writer.wait(5)
                 with original(timeout=1):
@@ -1437,12 +1403,6 @@ def test_account_delete_and_promotion_take_household_writers_in_one_order(
     try:
         deleted = api_client.delete(f"/api/admin/users/{deletion_target.user_id}")
         deletion_order = writer_order.copy()
-        writer_order.clear()
-        promoted = api_client.patch(
-            f"/api/admin/users/{promotion_target}",
-            json={"admin": True},
-        )
-        promotion_order = writer_order.copy()
 
         underlying_admin_lock = api_app.state.households._admin_changes_lock
         second_admin_lock_attempted = threading.Event()
@@ -1482,7 +1442,7 @@ def test_account_delete_and_promotion_take_household_writers_in_one_order(
                 json={"admin": True},
             )
             assert second_admin_lock_attempted.wait(5)
-            assert not second_writer_started.is_set()
+            assert not api_app.state.directory.get(concurrent_promotion_target).is_admin
             release_first_writer.set()
             deletion_result = concurrent_deletion.result(timeout=5)
             promotion_result = concurrent_promotion.result(timeout=5)
@@ -1492,14 +1452,12 @@ def test_account_delete_and_promotion_take_household_writers_in_one_order(
             monkeypatch.setattr(household, "writing", original_writing)
 
     assert deleted.status_code == 204
-    assert promoted.status_code == 200
     assert deletion_order == registry_order
-    assert promotion_order == registry_order
+    assert writer_order == registry_order
     assert deletion_result.status_code == 204
     assert promotion_result.status_code == 200
     assert api_app.state.directory.get(deletion_target.user_id) is None
     assert api_app.state.directory.get(concurrent_deletion_target.user_id) is None
-    assert api_app.state.directory.get(promotion_target).is_admin
     assert api_app.state.directory.get(concurrent_promotion_target).is_admin
 
 

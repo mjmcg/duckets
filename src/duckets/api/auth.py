@@ -58,7 +58,6 @@ from duckets.auth.totp import new_secret, otpauth_uri
 from duckets.models.access import Need
 from duckets.services.people_access import (
     AlreadyInHousehold,
-    HouseholdsLocked,
     InvalidAccessInput,
     InvalidInvite,
     InvalidReset,
@@ -162,7 +161,7 @@ def state(request: Request) -> JSONResponse:
     return respond(
         {
             "setup_needed": not directory.has_users(),
-            "signed_in": _signed_in(request) is not None,
+            "signed_in": signed_in(request, touch=False) is not None,
         }
     )
 
@@ -205,7 +204,6 @@ async def setup(request: Request, body: _Setup) -> JSONResponse:
             request,
             start_first_user,
             request.app.state.sessions,
-            request.app.state.households,
             body.email,
             body.display_name,
             body.password,
@@ -472,9 +470,9 @@ async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse
     return response
 
 
-@router.get("/me", dependencies=[needs(Need.SIGNED_IN)])
+@router.get("/me", dependencies=[needs(Need.SIGNED_IN, touch=False)])
 def me(request: Request) -> JSONResponse:
-    current = _signed_in(request)
+    current = signed_in(request, touch=False)
     if current is None:
         return _sign_in_required()
     _token, _record, user = current
@@ -964,7 +962,6 @@ async def accept_invite(
                 signed_user_id=signed_user_id,
                 display_name=body.display_name,
                 password_hash=password_hash,
-                admit=partial(acquire_write_admission, request),
             )
         else:
             user_id, created = await run_in_threadpool(
@@ -1001,12 +998,6 @@ async def accept_invite(
             "already_in_household",
             "That person already belongs to this household.",
         )
-    except HouseholdsLocked:
-        return error_response(
-            409,
-            "households_locked",
-            "Unlock every household before accepting an Admin invite.",
-        )
     except InvalidAccessInput as error:
         return error_response(422, error.code, error.message)
     except (InvalidEmail, InvalidDisplayName):
@@ -1031,11 +1022,7 @@ async def accept_invite(
 @router.get("/reset/{token}", dependencies=[needs(Need.PUBLIC)])
 def read_reset_token(request: Request, token: str) -> JSONResponse:
     try:
-        grant = read_reset(
-            request.app.state.households,
-            request.app.state.directory,
-            token,
-        )
+        grant = read_reset(request.app.state.directory, token)
     except InvalidReset:
         return error_response(404, "reset_invalid", "That reset link is no longer valid.")
     return respond(
@@ -1050,7 +1037,6 @@ async def reset_passkey_options(request: Request, token: str) -> JSONResponse:
     try:
         grant = await run_in_threadpool(
             read_reset,
-            request.app.state.households,
             request.app.state.directory,
             token,
         )
@@ -1093,7 +1079,6 @@ async def finish_reset(request: Request, token: str, body: _ResetPassword) -> JS
     try:
         grant = await run_in_threadpool(
             read_reset,
-            request.app.state.households,
             request.app.state.directory,
             token,
         )
@@ -1117,7 +1102,6 @@ async def finish_reset(request: Request, token: str, body: _ResetPassword) -> JS
                 return _passkey_failed()
         session_token, user_id, _record = await run_in_threadpool(
             finish_password_reset,
-            request.app.state.households,
             request.app.state.sessions,
             token,
             password_hash,

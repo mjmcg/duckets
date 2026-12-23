@@ -57,12 +57,13 @@ class _ConfirmRequirement:
 @dataclass(frozen=True)
 class _AccessRequirement:
     duckets_need: Need
+    touch: bool = True
 
     def __call__(self, request: Request) -> Principal | None:
         if self.duckets_need is Need.PUBLIC:
             return None
 
-        current = signed_in(request)
+        current = signed_in(request, touch=self.touch)
         if current is None:
             raise SignedOut()
         _token, record, user = current
@@ -106,20 +107,20 @@ class _AccessRequirement:
         return principal
 
 
-def needs(level: Need) -> DependsParam:
-    return Depends(_AccessRequirement(level))
+def needs(level: Need, *, touch: bool = True) -> DependsParam:
+    return Depends(_AccessRequirement(level, touch))
 
 
 def requires_confirm() -> DependsParam:
     return Depends(_ConfirmRequirement())
 
 
-def signed_in(request: Request) -> tuple[str, SessionRecord, User] | None:
+def signed_in(request: Request, *, touch: bool = True) -> tuple[str, SessionRecord, User] | None:
     token = request.cookies.get("duckets_session")
     if token is None:
         return None
     try:
-        record = request.app.state.sessions.lookup(token, datetime.now(UTC))
+        record = request.app.state.sessions.lookup(token, datetime.now(UTC), touch=touch)
     except Exception as error:
         raise DirectoryUnavailable() from error
     if record is None:

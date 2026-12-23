@@ -113,11 +113,7 @@ def client_as(api_app, household_id, admin_user_id):
 
 @pytest.fixture
 def household_id(api_app, admin_user_id):
-    return api_app.state.households.create(
-        "Example household",
-        creator=admin_user_id,
-        admins=[admin_user_id],
-    )
+    return api_app.state.households.create("Example household")
 
 
 @pytest.fixture

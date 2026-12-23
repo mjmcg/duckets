@@ -14,8 +14,7 @@ from duckets.api import deps
 from duckets.api.access import household_read_authority
 from duckets.auth.directory import DatabaseBusy, UnknownUser
 from duckets.households.errors import HouseholdBusy, UnknownHousehold
-from duckets.models.access import Principal
-from duckets.services.people_access import remove_household_user, set_admin
+from duckets.services.people_access import set_admin
 from tests.api.conftest import _signed_client
 
 
@@ -100,13 +99,6 @@ def test_owner_cannot_manage_a_trusted_admin_with_a_member_row(
             ).scalar_one()
             == "member"
         )
-        assert (
-            session.execute(
-                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
-                {"user_id": admin_user_id},
-            ).first()
-            is not None
-        )
 
 
 def test_owner_cannot_remove_another_owner(client_as, hh, api_app):
@@ -154,58 +146,73 @@ def test_get_users_lists_people_and_trusted_admin(api_client, hh, admin_user_id)
     ]
 
 
+def _admin_with_role(api_app, household_id, role):
+    """A second Duckets Admin, with a household role too when `role` is given."""
+    user_id = api_app.state.directory.create_user("second-admin@example.test", "Second Admin")
+    api_app.state.directory.set_admin(user_id, True)
+    if role is not None:
+        api_app.state.directory.add_household(user_id, household_id)
+        with api_app.state.households.open(household_id).factory() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO membership (user_id, role, viewer_until, created_at)
+                    VALUES (:user_id, :role, NULL, '2026-12-23')
+                    """
+                ),
+                {"user_id": user_id, "role": role},
+            )
+            session.commit()
+    return user_id
+
+
+@pytest.mark.parametrize("role", [None, "member"])
+def test_people_list_shows_every_admin_as_admin(
+    api_app, api_client, household_id, hh, admin_user_id, role
+):
+    second_id = _admin_with_role(api_app, household_id, role)
+
+    listed = api_client.get(f"{hh}/access/users").json()["users"]
+
+    assert [(person["id"], person["role"]) for person in listed] == [
+        (admin_user_id, "admin"),
+        (second_id, "admin"),
+    ]
+
+
+def test_removing_an_admin_from_a_household_keeps_them_an_admin(
+    api_app, api_client, household_id, hh
+):
+    target_id = _admin_with_role(api_app, household_id, "member")
+
+    removed = api_client.delete(f"{hh}/access/users/{target_id}")
+
+    assert removed.status_code == 204
+    assert api_app.state.directory.get(target_id).is_admin is True
+    assert api_app.state.directory.household_ids(target_id) == []
+    with api_app.state.households.open(household_id).factory() as session:
+        assert session.execute(text("SELECT user_id FROM membership")).all() == []
+    with closing(_signed_client(api_app, target_id)) as target:
+        assert target.get(f"{hh}/accounts").status_code == 200
+
+
+def test_removing_an_admin_with_no_household_role_is_404(api_app, api_client, hh):
+    target_id = api_app.state.directory.create_user("no-role@example.test", "No Role")
+    promoted = api_client.patch(f"/api/admin/users/{target_id}", json={"admin": True})
+    assert promoted.status_code == 200
+
+    refused = api_client.delete(f"{hh}/access/users/{target_id}")
+
+    assert refused.status_code == 404
+    assert refused.json()["error"]["code"] == "unknown_user"
+    assert api_app.state.directory.get(target_id).is_admin is True
+
+
 def test_household_link_add_reports_ownership(api_app, household_id):
     user_id = api_app.state.directory.create_user("link-report@example.test", "Link Report")
 
     assert api_app.state.directory.add_household(user_id, household_id) is True
     assert api_app.state.directory.add_household(user_id, household_id) is False
-
-
-def test_admin_without_local_trust_uses_their_owner_membership_to_issue_invites(
-    api_app,
-    api_client,
-    admin_user_id,
-    household_id,
-    hh,
-):
-    backup_id = api_app.state.directory.create_user("issuer-backup@example.test", "Backup")
-    set_admin(
-        api_app.state.households,
-        api_app.state.directory,
-        approver=admin_user_id,
-        user_id=backup_id,
-        value=True,
-    )
-    api_app.state.directory.add_household(admin_user_id, household_id)
-    household = api_app.state.households.open(household_id)
-    with household.factory() as session:
-        session.execute(
-            text(
-                """
-                INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'owner', NULL, '2026-12-20T00:00:00+00:00')
-                """
-            ),
-            {"user_id": admin_user_id},
-        )
-        session.execute(
-            text("DELETE FROM install_admin WHERE user_id = :user_id"),
-            {"user_id": admin_user_id},
-        )
-        session.commit()
-
-    member = api_client.post(
-        f"{hh}/access/invites",
-        json={"email": "owner-effective@example.test", "role": "member"},
-    )
-    owner = api_client.post(
-        f"{hh}/access/invites",
-        json={"email": "owner-effective-admin@example.test", "role": "owner"},
-    )
-
-    assert member.status_code == 201
-    assert owner.status_code == 403
-    assert owner.json()["error"]["code"] == "not_allowed"
 
 
 def test_household_invite_replaces_leftover_membership_without_link(
@@ -281,11 +288,8 @@ def test_admin_membership_without_directory_link_is_unknown(
             ),
             {"user_id": admin_user_id},
         )
-        session.execute(
-            text("DELETE FROM install_admin WHERE user_id = :user_id"),
-            {"user_id": admin_user_id},
-        )
         session.commit()
+    api_app.state.directory.set_admin(admin_user_id, False)
     assert household_id not in api_app.state.directory.household_ids(admin_user_id)
 
     response = api_client.get(f"{hh}/accounts")
@@ -328,11 +332,8 @@ def test_invite_redeems_under_the_creators_effective_owner_membership(
             ),
             {"user_id": admin_user_id},
         )
-        session.execute(
-            text("DELETE FROM install_admin WHERE user_id = :user_id"),
-            {"user_id": admin_user_id},
-        )
         session.commit()
+    api_app.state.directory.set_admin(admin_user_id, False)
 
     accepted = anon_client.post(
         f"/api/auth/invite/{token}",
@@ -993,7 +994,7 @@ def test_invite_preview_masks_household_numbers(
     assert preview.json()["household_name"] == "Preview household …3456"
 
 
-def test_owner_can_invite_an_admin_without_local_standing(
+def test_owner_cannot_invite_an_admin(
     api_app,
     client_as,
     hh,
@@ -1009,10 +1010,11 @@ def test_owner_can_invite_an_admin_without_local_standing(
         json={"email": "untrusted-admin@example.test", "role": "member"},
     )
 
-    assert response.status_code == 201
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "already_in_household"
 
 
-def test_trusted_admin_can_invite_an_admin_without_local_standing_as_owner(
+def test_admin_cannot_invite_an_admin_as_owner(
     api_app,
     api_client,
     hh,
@@ -1028,10 +1030,11 @@ def test_trusted_admin_can_invite_an_admin_without_local_standing_as_owner(
         json={"email": "owner-invited-admin@example.test", "role": "owner"},
     )
 
-    assert response.status_code == 201
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "already_in_household"
 
 
-def test_household_invite_accepts_an_admin_promoted_after_creation(
+def test_household_invite_refuses_an_admin_promoted_after_creation(
     api_app,
     client_as,
     hh,
@@ -1050,16 +1053,17 @@ def test_household_invite_accepts_an_admin_promoted_after_creation(
     client = _signed_client(api_app, user_id)
     try:
         response = client.post(f"/api/auth/invite/{token}", json={})
-        assert response.status_code == 200
-        assert api_app.state.directory.household_ids(user_id) == [hh.rsplit("/", 1)[1]]
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "already_in_household"
+        assert api_app.state.directory.household_ids(user_id) == []
         household = api_app.state.households.open(hh.rsplit("/", 1)[1])
         with household.factory() as session:
             assert (
                 session.execute(
-                    text("SELECT role FROM membership WHERE user_id = :user_id"),
+                    text("SELECT 1 FROM membership WHERE user_id = :user_id"),
                     {"user_id": user_id},
-                ).scalar_one()
-                == "member"
+                ).first()
+                is None
             )
     finally:
         client.close()
@@ -1595,17 +1599,6 @@ def test_role_edit_reports_missing_account_as_unknown(
 ):
     missing_id = "deadbeefdeadbeef"
     household = api_app.state.households.open(household_id)
-    with household.factory() as session:
-        session.execute(
-            text(
-                """
-                INSERT INTO install_admin (user_id, added_at)
-                VALUES (:user_id, '2026-12-20T00:00:00+00:00')
-                """
-            ),
-            {"user_id": missing_id},
-        )
-        session.commit()
 
     changed = api_client.patch(
         f"{hh}/access/users/{missing_id}",
@@ -1729,51 +1722,6 @@ def test_membership_removal_drops_link_after_commit_and_tolerates_failure(
         )
 
 
-def test_household_removal_does_not_count_nonadmin_trust_row_as_live(
-    api_app,
-    admin_user_id,
-    household_id,
-):
-    target_id = api_app.state.directory.create_user("stale-remove@example.test", "Stale Remove")
-    household = api_app.state.households.open(household_id)
-    with household.factory() as session:
-        session.execute(
-            text(
-                """
-                INSERT INTO install_admin (user_id, added_at)
-                VALUES (:user_id, '2026-12-20T00:00:00+00:00')
-                """
-            ),
-            {"user_id": target_id},
-        )
-        session.execute(
-            text("DELETE FROM install_admin WHERE user_id = :user_id"),
-            {"user_id": admin_user_id},
-        )
-        session.commit()
-        remove_household_user(
-            session,
-            api_app.state.directory,
-            Principal(
-                user_id=admin_user_id,
-                session_id="synthetic-admin-session",
-                is_admin=True,
-                role=None,
-            ),
-            target_id,
-        )
-        session.commit()
-
-    with household.factory() as session:
-        assert (
-            session.execute(
-                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
-                {"user_id": target_id},
-            ).first()
-            is None
-        )
-
-
 def test_owner_can_end_a_household_users_install_session(
     api_app,
     client_as,
@@ -1853,11 +1801,7 @@ def test_signing_out_everywhere_refuses_owners_admins_and_self(
 ):
     acting_owner = client_as("owner")
     other_owner = client_as("owner")
-    second_id = api_app.state.households.create(
-        "Second sign-out household",
-        creator=admin_user_id,
-        admins=[admin_user_id],
-    )
+    second_id = api_app.state.households.create("Second sign-out household")
     stranger = client_as("member", second_id)
 
     for user_id in (
@@ -2155,7 +2099,7 @@ def test_owner_cannot_change_or_remove_self(client_as, hh):
     assert owner.delete(f"{hh}/access/users/{owner.user_id}").status_code == 404
 
 
-def test_cannot_remove_a_households_last_trusted_admin(
+def test_cannot_remove_the_last_admin_from_a_household(
     api_app,
     api_client,
     hh,
@@ -2163,15 +2107,7 @@ def test_cannot_remove_a_households_last_trusted_admin(
 ):
     response = api_client.delete(f"{hh}/access/users/{admin_user_id}")
 
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "last_admin"
-    household_id = hh.rsplit("/", 1)[1]
-    household = api_app.state.households.open(household_id)
-    with household.factory() as session:
-        assert (
-            session.execute(
-                text("SELECT 1 FROM install_admin WHERE user_id = :user_id"),
-                {"user_id": admin_user_id},
-            ).first()
-            is not None
-        )
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "unknown_user"
+    assert api_app.state.directory.get(admin_user_id).is_admin is True
+    assert api_client.get(f"{hh}/accounts").status_code == 200

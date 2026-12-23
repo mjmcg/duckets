@@ -35,11 +35,7 @@ UPLOAD_LIMIT = 10_485_760
 def quicken_client(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     client, admin_id = sign_in_admin(app)
-    household_id = app.state.households.create(
-        "Quicken household",
-        creator=admin_id,
-        admins=[admin_id],
-    )
+    household_id = app.state.households.create("Quicken household")
     household = app.state.households.open(household_id)
     with household.writing(), household.factory() as session:
         set_quicken_path(session, tmp_path / "fake.quicken")

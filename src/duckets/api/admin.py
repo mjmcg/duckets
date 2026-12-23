@@ -11,10 +11,9 @@ from duckets.api.deps import acquire_write_admission
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.auth.directory import LastAdmin, UnknownUser
-from duckets.models.access import Need, NotAllowed
+from duckets.models.access import Need
 from duckets.services.people_access import (
     AlreadyInHousehold,
-    HouseholdsLocked,
     InvalidAccessInput,
     create_admin_invite,
     create_reset,
@@ -117,18 +116,11 @@ def change_admin(request: Request, user_id: str, body: _AdminUpdate) -> JSONResp
             approver=request.state.principal.user_id,
             user_id=user_id,
             value=body.admin,
-            admit=partial(acquire_write_admission, request),
         )
     except UnknownUser:
         return error_response(404, "unknown_user", "No such person.")
     except LastAdmin:
         return error_response(409, "last_admin", "Keep at least one Duckets Admin.")
-    except HouseholdsLocked:
-        return error_response(
-            409,
-            "households_locked",
-            "Unlock every household before making a Duckets Admin.",
-        )
     return respond({"id": user_id, "admin": body.admin})
 
 
@@ -172,19 +164,12 @@ def reset_user(request: Request, user_id: str) -> JSONResponse:
         )
     try:
         grant = create_reset(
-            request.app.state.households,
             request.app.state.directory,
             request.state.principal.user_id,
             user_id,
         )
     except UnknownUser:
         return error_response(404, "unknown_user", "No such person.")
-    except NotAllowed:
-        return error_response(
-            403,
-            "not_allowed",
-            "Every household must trust this Duckets Admin.",
-        )
     return respond(
         {
             "link": f"/reset/{grant.token}",

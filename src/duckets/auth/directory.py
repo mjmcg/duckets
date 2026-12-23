@@ -188,6 +188,7 @@ class UserDirectory:
         password: str | None = None,
         *,
         password_hash: str | None = None,
+        connection: Connection | None = None,
     ) -> str:
         email = _email_key(email)
         display_name = _display_name(display_name)
@@ -195,26 +196,37 @@ class UserDirectory:
             raise ValueError("Choose one prepared password or raw password.")
         if password is not None:
             password_hash = hash_password(password)
-        with self._transaction() as connection:
-            if (
-                connection.exec_driver_sql("SELECT 1 FROM user WHERE email = ?", (email,)).scalar()
-                is not None
-            ):
-                raise EmailTaken()
-            user_id = _new_user_id(connection)
-            first = not bool(
-                connection.exec_driver_sql("SELECT EXISTS (SELECT 1 FROM user)").scalar_one()
-            )
-            now = _timestamp()
-            connection.exec_driver_sql(
-                """
-                INSERT INTO user
-                    (id, email, display_name, password_hash, is_admin, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (user_id, email, display_name, password_hash, int(first), now, now),
-            )
-            return user_id
+        if connection is not None:
+            return self._insert_user(connection, email, display_name, password_hash)
+        with self._transaction() as owned_connection:
+            return self._insert_user(owned_connection, email, display_name, password_hash)
+
+    @staticmethod
+    def _insert_user(
+        connection: Connection,
+        email: str,
+        display_name: str,
+        password_hash: str | None,
+    ) -> str:
+        if (
+            connection.exec_driver_sql("SELECT 1 FROM user WHERE email = ?", (email,)).scalar()
+            is not None
+        ):
+            raise EmailTaken()
+        user_id = _new_user_id(connection)
+        first = not bool(
+            connection.exec_driver_sql("SELECT EXISTS (SELECT 1 FROM user)").scalar_one()
+        )
+        now = _timestamp()
+        connection.exec_driver_sql(
+            """
+            INSERT INTO user
+                (id, email, display_name, password_hash, is_admin, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (user_id, email, display_name, password_hash, int(first), now, now),
+        )
+        return user_id
 
     def create_first_user(
         self,
@@ -687,21 +699,33 @@ class UserDirectory:
 
     def set_admin(self, user_id: str, value: bool) -> None:
         with self._transaction() as connection:
-            row = connection.exec_driver_sql(
-                "SELECT is_admin FROM user WHERE id = ?", (user_id,)
-            ).first()
-            if row is None:
-                raise UnknownUser()
-            if not value and bool(row[0]):
-                admins = connection.exec_driver_sql(
-                    "SELECT COUNT(*) FROM user WHERE is_admin = 1"
-                ).scalar_one()
-                if admins <= 1:
-                    raise LastAdmin()
-            connection.exec_driver_sql(
-                "UPDATE user SET is_admin = ?, updated_at = ? WHERE id = ?",
-                (int(value), _timestamp(), user_id),
-            )
+            self._set_admin(connection, user_id, value)
+
+    @classmethod
+    def _set_admin(cls, connection: Connection, user_id: str, value: bool) -> None:
+        if not value:
+            cls._require_another_admin(connection, user_id)
+        updated = connection.exec_driver_sql(
+            "UPDATE user SET is_admin = ?, updated_at = ? WHERE id = ?",
+            (int(value), _timestamp(), user_id),
+        )
+        if updated.rowcount != 1:
+            raise UnknownUser()
+
+    @staticmethod
+    def _require_another_admin(connection: Connection, user_id: str) -> None:
+        """Refuse to go on if this person doesn't exist or is the last Duckets Admin."""
+        is_admin = connection.exec_driver_sql(
+            "SELECT is_admin FROM user WHERE id = ?", (user_id,)
+        ).scalar_one_or_none()
+        if is_admin is None:
+            raise UnknownUser()
+        if is_admin:
+            admins = connection.exec_driver_sql(
+                "SELECT COUNT(*) FROM user WHERE is_admin = 1"
+            ).scalar_one()
+            if admins <= 1:
+                raise LastAdmin()
 
     def delete_user(
         self,
@@ -715,20 +739,9 @@ class UserDirectory:
         with self._transaction() as owned_connection:
             self._delete_user(owned_connection, user_id)
 
-    @staticmethod
-    def _delete_user(connection: Connection, user_id: str) -> None:
-        row = connection.exec_driver_sql(
-            "SELECT is_admin FROM user WHERE id = ?",
-            (user_id,),
-        ).first()
-        if row is None:
-            raise UnknownUser()
-        if row[0]:
-            admins = connection.exec_driver_sql(
-                "SELECT COUNT(*) FROM user WHERE is_admin = 1"
-            ).scalar_one()
-            if admins <= 1:
-                raise LastAdmin()
+    @classmethod
+    def _delete_user(cls, connection: Connection, user_id: str) -> None:
+        cls._require_another_admin(connection, user_id)
         connection.exec_driver_sql("DELETE FROM user WHERE id = ?", (user_id,))
 
     def add_household(self, user_id: str, household_id: str) -> bool:

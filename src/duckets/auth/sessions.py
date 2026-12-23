@@ -364,7 +364,8 @@ class SessionStore:
             None,
         )
 
-    def lookup(self, token: str, now: datetime) -> SessionRecord | None:
+    def lookup(self, token: str, now: datetime, *, touch: bool = True) -> SessionRecord | None:
+        """Find a live session; `touch=False` reads it without counting as use."""
         now = _utc(now)
         token_hash = _token_hash(token)
         absolute_cutoff = _stamp(now - _ABSOLUTE_LIFETIME)
@@ -381,7 +382,7 @@ class SessionStore:
             return None
 
         record = _record(row)
-        if record.last_used_at > now - _LAST_USED_INTERVAL:
+        if not touch or record.last_used_at > now - _LAST_USED_INTERVAL:
             return record
 
         # Idle expiry can be up to one minute early, or sooner when a busy touch is skipped.

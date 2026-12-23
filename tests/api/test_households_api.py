@@ -42,8 +42,6 @@ from duckets.models import (
 from duckets.prices.provider import Quote
 from duckets.prices.registry import ProviderRegistry
 from duckets.prices.service import PriceRefresh
-from duckets.services.people_access import set_admin
-from tests.api.conftest import _signed_client
 from tests.api.test_imports_api import _snapshot
 
 DbSession = Annotated[Session, Depends(deps.get_session)]
@@ -84,41 +82,6 @@ def test_household_list_omits_expired_view_only_access(
 
     listed = viewer.get("/api/households")
     opened = viewer.get(f"/api/households/{household_id}/accounts")
-
-    assert listed.status_code == 200
-    assert listed.json() == {"households": []}
-    assert opened.status_code == 404
-
-
-def test_household_list_omits_admin_without_effective_access(
-    api_app,
-    admin_user_id,
-    household_id,
-):
-    target_id = api_app.state.directory.create_user(
-        "listed-untrusted@example.test",
-        "Listed Untrusted",
-    )
-    set_admin(
-        api_app.state.households,
-        api_app.state.directory,
-        approver=admin_user_id,
-        user_id=target_id,
-        value=True,
-    )
-    household = api_app.state.households.open(household_id)
-    with household.factory() as session:
-        session.execute(
-            text("DELETE FROM install_admin WHERE user_id = :user_id"),
-            {"user_id": target_id},
-        )
-        session.commit()
-    target = _signed_client(api_app, target_id)
-    try:
-        listed = target.get("/api/households")
-        opened = target.get(f"/api/households/{household_id}/accounts")
-    finally:
-        target.close()
 
     assert listed.status_code == 200
     assert listed.json() == {"households": []}
@@ -773,12 +736,8 @@ def test_background_stop_prevents_new_household_refresh(api_app, household_id, m
 def test_shutdown_drains_the_worker(settings, tmp_path, monkeypatch):
     enabled = settings.model_copy(update={"prices_enabled": True})
     app = create_app(enabled, web_dist=tmp_path / "dist")
-    admin_id = app.state.directory.create_user("admin@example.test", "Admin")
-    household_id = app.state.households.create(
-        "Shutdown household",
-        creator=admin_id,
-        admins=[admin_id],
-    )
+    app.state.directory.create_user("admin@example.test", "Admin")
+    household_id = app.state.households.create("Shutdown household")
     household = app.state.households.open(household_id)
     from duckets.dev.demo import seed_demo
 
@@ -852,12 +811,8 @@ def test_shutdown_drains_the_worker(settings, tmp_path, monkeypatch):
 def test_shutdown_cancellation_still_drains_and_closes(settings, tmp_path, monkeypatch):
     enabled = settings.model_copy(update={"prices_enabled": True})
     app = create_app(enabled, web_dist=tmp_path / "dist")
-    admin_id = app.state.directory.create_user("admin@example.test", "Admin")
-    app.state.households.create(
-        "Cancelled shutdown household",
-        creator=admin_id,
-        admins=[admin_id],
-    )
+    app.state.directory.create_user("admin@example.test", "Admin")
+    app.state.households.create("Cancelled shutdown household")
     entered = threading.Event()
     release = threading.Event()
     stops = []
