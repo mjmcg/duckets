@@ -403,6 +403,10 @@ function settle() {
   return act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
 }
 
+function stuckButtons() {
+  return screen.getAllByRole<HTMLButtonElement>("button").filter(({ disabled }) => disabled);
+}
+
 async function confirmCurrent(browserUser: BrowserUser) {
   const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
   await browserUser.type(
@@ -442,6 +446,11 @@ async function changePassword(browserUser: BrowserUser) {
 
 async function endPhone(browserUser: BrowserUser) {
   await browserUser.click(screen.getByRole("button", { name: /^Sign out Phone, started / }));
+}
+
+async function removeDeskKey(browserUser: BrowserUser) {
+  await browserUser.click(screen.getByRole("button", { name: "Remove Desk key" }));
+  await confirmCurrent(browserUser);
 }
 
 async function renameDeskKey(browserUser: BrowserUser) {
@@ -501,10 +510,7 @@ const securityChanges = [
   {
     change: "removing a passkey",
     write: "DELETE /api/auth/passkeys/key-1",
-    make: async (browserUser: BrowserUser) => {
-      await browserUser.click(screen.getByRole("button", { name: "Remove Desk key" }));
-      await confirmCurrent(browserUser);
-    },
+    make: removeDeskKey,
   },
   {
     change: "ending a session",
@@ -571,8 +577,11 @@ test.each(
     const region = screen.getByText(saveSuccessful).closest<HTMLElement>('[role="status"]')!;
     expect(regions).toContain(region);
   } else {
+    expect(screen.getByText("Duckets is busy. Try again later.")).not.toBeNull();
     expect(screen.queryByText(saveSuccessful)).toBeNull();
   }
+  // The change is over, whatever is still being read.
+  expect(stuckButtons()).toEqual([]);
 
   releaseReads();
   if (saved) {
@@ -588,9 +597,112 @@ test.each(
     expect(screen.queryByText("Something went wrong. Try again.")).toBeNull();
     expect(screen.queryByText(listUnavailable)).toBeNull();
   } else {
-    expect(await screen.findByText("Duckets is busy. Try again later.")).not.toBeNull();
+    await settle();
+    expect(screen.getByText("Duckets is busy. Try again later.")).not.toBeNull();
     expect(screen.queryByText(saveSuccessful)).toBeNull();
   }
+});
+
+test("another change is sent while the last one's list is still being read", async () => {
+  const browserUser = userEvent.setup();
+  let renamed = false;
+  const calls = installFetch((request) => {
+    if (request.method === "PATCH") {
+      renamed = true;
+      return new Response(null, { status: 204 });
+    }
+    return renamed && request.path === "/api/auth/passkeys"
+      ? new Promise<Response>(() => undefined)
+      : undefined;
+  });
+  renderSecurity();
+  await screen.findByText("Desk key");
+  await screen.findByText("Phone");
+  await renameDeskKey(browserUser);
+  await screen.findByText(saveSuccessful);
+
+  await endPhone(browserUser);
+
+  await waitFor(() => expect(screen.queryByText("Phone")).toBeNull());
+  expect(calls.filter(({ method }) => method === "DELETE")).toHaveLength(1);
+});
+
+test("a button can't send again while its own request is on its way", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) =>
+    request.method === "DELETE" ? new Promise<Response>(() => undefined) : undefined,
+  );
+  renderSecurity();
+  const signOut = await screen.findByRole("button", { name: /^Sign out Phone, started / });
+
+  await browserUser.dblClick(signOut);
+  await browserUser.click(signOut);
+
+  expect(signOut.textContent).toBe("Signing out…");
+  expect(calls.filter(({ method }) => method === "DELETE")).toHaveLength(1);
+});
+
+test("out of view, both lists say at once that they couldn't be read again", async () => {
+  const browserUser = userEvent.setup();
+  let removed = false;
+  installFetch((request) => {
+    if (request.method === "DELETE") {
+      removed = true;
+      focusManager.setFocused(false);
+      return new Response(null, { status: 204 });
+    }
+    if (!focusManager.isFocused()) throw new TypeError("Failed to fetch");
+    return removed && request.path === "/api/auth/passkeys"
+      ? Response.json({ passkeys: [] })
+      : undefined;
+  });
+  mountSecurity(1);
+  await screen.findByText("Desk key");
+  await screen.findByText("Phone");
+
+  await removeDeskKey(browserUser);
+
+  await waitFor(() => expect(screen.getAllByText(listOutOfDate)).toHaveLength(2));
+  expect(screen.getByText(saveSuccessful)).not.toBeNull();
+  expect(stuckButtons()).toEqual([]);
+
+  act(() => focusManager.setFocused(true));
+
+  await waitFor(() => expect(screen.queryByText(listOutOfDate)).toBeNull());
+  expect(screen.queryByText("Desk key")).toBeNull();
+});
+
+test("removing a passkey reads the passkey list again", async () => {
+  const browserUser = userEvent.setup();
+  let removed = false;
+  let failing = true;
+  installFetch((request) => {
+    if (request.method === "DELETE") {
+      removed = true;
+      return new Response(null, { status: 204 });
+    }
+    if (!removed || request.path !== "/api/auth/passkeys") return undefined;
+    return failing ? refused("household_unavailable") : Response.json({ passkeys: [] });
+  });
+  mountSecurity(1);
+  await screen.findByText("Desk key");
+  await screen.findByText("Phone");
+
+  await removeDeskKey(browserUser);
+
+  // Only the passkeys say so: the sessions were read.
+  const line = await screen.findByText(listOutOfDate);
+  expect(line.closest("section")).toBe(
+    screen.getByRole("heading", { name: "Passkeys" }).closest("section"),
+  );
+  expect(screen.getByText("Desk key")).not.toBeNull();
+
+  failing = false;
+  act(() => focusManager.setFocused(false));
+  act(() => focusManager.setFocused(true));
+
+  await waitFor(() => expect(screen.queryByText("Desk key")).toBeNull());
+  expect(screen.queryByText(listOutOfDate)).toBeNull();
 });
 
 test.each([
@@ -622,7 +734,7 @@ test.each([
 
   expect(await screen.findByText(saveSuccessful)).not.toBeNull();
   await waitFor(() =>
-    expect(queryClient.getQueryState(["security", "sessions"])?.fetchStatus).toBe("paused"),
+    expect(queryClient.getQueryState(["security", "sessions"])?.status).toBe("error"),
   );
   expect(screen.getByText(saveSuccessful)).not.toBeNull();
 
@@ -632,11 +744,7 @@ test.each([
   });
 
   await waitFor(() => expect(screen.queryByText("Phone")).toBeNull());
-  await waitFor(() =>
-    expect(
-      screen.getAllByRole<HTMLButtonElement>("button").filter(({ disabled }) => disabled),
-    ).toEqual([]),
-  );
+  await waitFor(() => expect(stuckButtons()).toEqual([]));
   expect(screen.queryByText(listOutOfDate)).toBeNull();
 });
 
@@ -645,12 +753,11 @@ test.each([
   { list: "passkeys", make: renameDeskKey, write: "PATCH /api/auth/passkeys/key-1" },
 ])("the $list list says it may be out of date until it's read", async ({ list, make, write }) => {
   const browserUser = userEvent.setup();
-  let sent = false;
   installFetch((request) => {
-    if (sent && request.path === `/api/auth/${list}`) onlineManager.setOnline(false);
     if (!onlineManager.isOnline()) throw new TypeError("Failed to fetch");
     if (`${request.method} ${request.path}` !== write) return undefined;
-    sent = true;
+    // Offline before the list is read again, not during it.
+    onlineManager.setOnline(false);
     return new Response(null, { status: 204 });
   });
   mountSecurity(1);
@@ -674,7 +781,6 @@ test.each([
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(screen.getByText(listOutOfDate)).not.toBeNull();
 
-  sent = false;
   act(() => onlineManager.setOnline(true));
 
   await waitFor(() => expect(screen.queryByText(listOutOfDate)).toBeNull());

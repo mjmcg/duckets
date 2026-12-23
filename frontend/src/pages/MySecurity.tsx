@@ -83,13 +83,15 @@ export function MySecurity() {
   const passkeys = useQuery({
     queryKey: ["security", "passkeys"],
     queryFn: () => api.get<{ passkeys: Passkey[] }>("/api/auth/passkeys"),
-    // Offline, a read fails instead of waiting, so the list can say it may be out of date.
+    // Offline or out of view, a read fails at once, so the list can say it may be out of date.
+    retry: false,
     networkMode: "always",
     refetchOnReconnect: true,
   });
   const sessions = useQuery({
     queryKey: ["security", "sessions"],
     queryFn: () => api.get<{ sessions: AuthSession[] }>("/api/auth/sessions"),
+    retry: false,
     networkMode: "always",
     refetchOnReconnect: true,
   });
@@ -135,7 +137,8 @@ export function MySecurity() {
     setSaved(false);
   }
 
-  // What can't be read again says so itself: each list, and the gate's notice for the account.
+  // Nothing waits for this: a change is over when the server answers. What can't be read again
+  // says so itself: each list, and the gate's notice for the account.
   async function reconcileCredentialState(options: {
     account?: boolean;
     passkeys?: boolean;
@@ -176,7 +179,7 @@ export function MySecurity() {
           setCurrentPassword("");
           setNewPassword("");
         }
-        await reconcileCredentialState();
+        void reconcileCredentialState();
       }
       inFlight.current = false;
       if (activeRef.current) {
@@ -228,7 +231,7 @@ export function MySecurity() {
           setEnrollment(null);
           setTotpCode("");
         }
-        await reconcileCredentialState();
+        void reconcileCredentialState();
       }
       inFlight.current = false;
       if (activeRef.current) {
@@ -261,7 +264,7 @@ export function MySecurity() {
           setEnrollment(null);
           setTotpCode("");
         }
-        await reconcileCredentialState();
+        void reconcileCredentialState();
       }
       inFlight.current = false;
       if (activeRef.current) {
@@ -296,7 +299,7 @@ export function MySecurity() {
           setCurrentPassword("");
           setNewPassword("");
         }
-        await reconcileCredentialState({ passkeys: true });
+        void reconcileCredentialState({ passkeys: true });
       }
       inFlight.current = false;
       if (activeRef.current) {
@@ -326,7 +329,7 @@ export function MySecurity() {
       failure = caught;
     } finally {
       if (sent && activeRef.current) {
-        await reconcileCredentialState({
+        void reconcileCredentialState({
           account: false,
           passkeys: true,
         });
@@ -369,7 +372,7 @@ export function MySecurity() {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (activeRef.current) {
-        await refetchAfterWrite(queryClient, ["security", "passkeys"]);
+        void refetchAfterWrite(queryClient, ["security", "passkeys"]);
       }
       inFlight.current = false;
       if (activeRef.current) setSavingPasskey(false);
@@ -395,7 +398,7 @@ export function MySecurity() {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (activeRef.current) {
-        await refetchAfterWrite(queryClient, ["security", "passkeys"]);
+        void refetchAfterWrite(queryClient, ["security", "passkeys"]);
       }
       inFlight.current = false;
       if (activeRef.current) setSavingRename(false);
@@ -414,7 +417,7 @@ export function MySecurity() {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (activeRef.current) {
-        await refetchAfterWrite(queryClient, ["security", "sessions"]);
+        void refetchAfterWrite(queryClient, ["security", "sessions"]);
       }
       inFlight.current = false;
       if (activeRef.current) setEndingSession(null);
@@ -423,12 +426,15 @@ export function MySecurity() {
 
   return (
     <div className="mx-auto w-full max-w-3xl space-y-8">
-      {/* Always here, so what it says is read out. No height or margin, so nothing moves. */}
-      <div className="sticky top-4 z-30 mb-0 h-0" role="status">
+      {/* Always here, so what it says is read out. Only the box itself takes clicks. */}
+      <div
+        className="pointer-events-none fixed inset-x-0 top-4 z-30 flex justify-center"
+        role="status"
+      >
         {saved ? (
           <p
             ref={savedMessage}
-            className="absolute right-0 rounded-lg border border-border bg-surface px-4 py-2 text-sm font-medium shadow-xl"
+            className="pointer-events-auto rounded-lg border border-border bg-surface px-4 py-2 text-sm font-medium shadow-xl"
           >
             Save successful
           </p>
