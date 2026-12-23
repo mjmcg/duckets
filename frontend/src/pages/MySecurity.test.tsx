@@ -1,5 +1,5 @@
-import { onlineManager, QueryClient } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { focusManager, onlineManager, QueryClient } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
@@ -122,6 +122,7 @@ beforeEach(() => localStorage.clear());
 
 afterEach(() => {
   onlineManager.setOnline(true);
+  focusManager.setFocused(undefined);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -387,85 +388,20 @@ test("changes the password only after the existing confirmation step", async () 
   expect(calls.filter(({ path }) => path === "/api/auth/sessions")).toHaveLength(2);
 });
 
-const savedNotRefreshed = "Your change was saved, but Duckets couldn't refresh this page.";
-
-test.each([
-  ["succeeds", () => new Response(null, { status: 204 }), savedNotRefreshed],
-  [
-    "fails",
-    () =>
-      Response.json(
-        { error: { code: "household_busy", message: "ignored" } },
-        { status: 503 },
-      ),
-    "Duckets is busy. Try again later.",
-  ],
-])(
-  "a saved password isn't reported as failed when only the refresh fails (the change %s)",
-  async (_name, answer, expected) => {
-    const browserUser = userEvent.setup();
-    let sent = false;
-    installFetch((request) => {
-      if (request.path === "/api/auth/password" && request.method === "POST") {
-        sent = true;
-        return answer();
-      }
-      if (request.path === "/api/auth/state" && sent) {
-        throw new TypeError("Failed to fetch");
-      }
-      return undefined;
-    });
-    renderSecurity();
-
-    await browserUser.type(
-      await screen.findByLabelText("New password"),
-      "a-made-up-new-password",
-    );
-    await browserUser.type(
-      screen.getByLabelText("Current password for this change"),
-      "a-made-up-current-password",
-    );
-    await browserUser.click(screen.getByRole("button", { name: "Change password" }));
-    const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
-    await browserUser.type(
-      within(dialog).getByLabelText("Current password"),
-      "a-made-up-confirm-password",
-    );
-    await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
-
-    expect((await screen.findByRole("alert")).textContent).toBe(expected);
-  },
-);
-
-test.each([
-  ["Remove password", "/api/auth/password", false],
-  ["Turn off authenticator code", "/api/auth/totp", true],
-])("%s isn't reported as failed when only the refresh fails", async (name, path, totpOn) => {
-  const browserUser = userEvent.setup();
-  let sent = false;
-  installFetch((request) => {
-    if (request.path === "/api/auth/me") return Response.json({ ...user, totp_on: totpOn });
-    if (request.path === path && request.method === "DELETE") {
-      sent = true;
-      return new Response(null, { status: 204 });
-    }
-    if (request.path === "/api/auth/state" && sent) throw new TypeError("Failed to fetch");
-    return undefined;
-  });
-  renderSecurity();
-
-  await browserUser.click(await screen.findByRole("button", { name }));
-  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
-  await browserUser.type(
-    within(dialog).getByLabelText("Current password"),
-    "a-made-up-confirm-password",
-  );
-  await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
-
-  expect((await screen.findByRole("alert")).textContent).toBe(savedNotRefreshed);
-});
+const saveSuccessful = "Save successful";
+const listOutOfDate = "Duckets couldn't refresh this list. It may be out of date.";
+const listUnavailable = "This household can't be opened. Try again later.";
 
 type BrowserUser = ReturnType<typeof userEvent.setup>;
+
+function refused(code: string) {
+  return Response.json({ error: { code, message: "ignored" } }, { status: 503 });
+}
+
+// Long enough for anything that's going to be drawn to be drawn.
+function settle() {
+  return act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+}
 
 async function confirmCurrent(browserUser: BrowserUser) {
   const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
@@ -494,31 +430,64 @@ function stubPasskeyCreation() {
   });
 }
 
-// Each change on the page, the write it sends and a list it reads again.
+async function changePassword(browserUser: BrowserUser) {
+  await browserUser.type(screen.getByLabelText("New password"), "a-made-up-new-password");
+  await browserUser.type(
+    screen.getByLabelText("Current password for this change"),
+    "a-made-up-current-password",
+  );
+  await browserUser.click(screen.getByRole("button", { name: "Change password" }));
+  await confirmCurrent(browserUser);
+}
+
+async function endPhone(browserUser: BrowserUser) {
+  await browserUser.click(screen.getByRole("button", { name: /^Sign out Phone, started / }));
+}
+
+async function renameDeskKey(browserUser: BrowserUser) {
+  await browserUser.click(screen.getByRole("button", { name: "Rename Desk key" }));
+  await browserUser.type(screen.getByLabelText("New name for Desk key"), " two");
+  await browserUser.click(screen.getByRole("button", { name: "Save name" }));
+}
+
+// Every change on the page, and the write it sends.
 const securityChanges = [
+  { change: "changing the password", write: "POST /api/auth/password", make: changePassword },
   {
-    change: "changing the password",
-    write: "POST /api/auth/password",
-    list: "/api/auth/sessions",
-    act: async (browserUser: BrowserUser) => {
-      await browserUser.type(
-        await screen.findByLabelText("New password"),
-        "a-made-up-new-password",
-      );
-      await browserUser.type(
-        screen.getByLabelText("Current password for this change"),
-        "a-made-up-current-password",
-      );
-      await browserUser.click(screen.getByRole("button", { name: "Change password" }));
+    change: "removing the password",
+    write: "DELETE /api/auth/password",
+    make: async (browserUser: BrowserUser) => {
+      await browserUser.click(screen.getByRole("button", { name: "Remove password" }));
+      await confirmCurrent(browserUser);
+    },
+  },
+  {
+    change: "turning authenticator codes on",
+    write: "POST /api/auth/totp/finish",
+    make: async (browserUser: BrowserUser) => {
+      await browserUser.click(screen.getByRole("button", { name: "Turn on authenticator code" }));
+      await confirmCurrent(browserUser);
+      await browserUser.type(await screen.findByLabelText("Authenticator code"), "123456");
+      // Starting isn't a change yet.
+      expect(screen.queryByText(saveSuccessful)).toBeNull();
+      await browserUser.click(screen.getByRole("button", { name: "Verify code" }));
+      await confirmCurrent(browserUser);
+    },
+  },
+  {
+    change: "turning authenticator codes off",
+    write: "DELETE /api/auth/totp",
+    totpOn: true,
+    make: async (browserUser: BrowserUser) => {
+      await browserUser.click(screen.getByRole("button", { name: "Turn off authenticator code" }));
       await confirmCurrent(browserUser);
     },
   },
   {
     change: "adding a passkey",
     write: "POST /api/auth/passkeys",
-    list: "/api/auth/passkeys",
-    act: async (browserUser: BrowserUser) => {
-      await browserUser.click(await screen.findByRole("button", { name: "Add passkey" }));
+    make: async (browserUser: BrowserUser) => {
+      await browserUser.click(screen.getByRole("button", { name: "Add passkey" }));
       await browserUser.type(screen.getByLabelText("Passkey name"), "Laptop key");
       await browserUser.click(screen.getByRole("button", { name: "Save passkey" }));
       await confirmCurrent(browserUser);
@@ -527,57 +496,56 @@ const securityChanges = [
   {
     change: "renaming a passkey",
     write: "PATCH /api/auth/passkeys/key-1",
-    list: "/api/auth/passkeys",
-    act: async (browserUser: BrowserUser) => {
-      await browserUser.click(await screen.findByRole("button", { name: "Rename Desk key" }));
-      await browserUser.type(screen.getByLabelText("New name for Desk key"), " two");
-      await browserUser.click(screen.getByRole("button", { name: "Save name" }));
-    },
+    make: renameDeskKey,
   },
   {
-    change: "removing a passkey (its own list)",
+    change: "removing a passkey",
     write: "DELETE /api/auth/passkeys/key-1",
-    list: "/api/auth/passkeys",
-    act: async (browserUser: BrowserUser) => {
-      await browserUser.click(await screen.findByRole("button", { name: "Remove Desk key" }));
-      await confirmCurrent(browserUser);
-    },
-  },
-  {
-    change: "removing a passkey (the sessions)",
-    write: "DELETE /api/auth/passkeys/key-1",
-    list: "/api/auth/sessions",
-    act: async (browserUser: BrowserUser) => {
-      await browserUser.click(await screen.findByRole("button", { name: "Remove Desk key" }));
+    make: async (browserUser: BrowserUser) => {
+      await browserUser.click(screen.getByRole("button", { name: "Remove Desk key" }));
       await confirmCurrent(browserUser);
     },
   },
   {
     change: "ending a session",
     write: "DELETE /api/auth/sessions/session-phone",
-    list: "/api/auth/sessions",
-    act: async (browserUser: BrowserUser) => {
-      await browserUser.click(
-        await screen.findByRole("button", { name: /^Sign out Phone, started / }),
-      );
-    },
+    make: endPhone,
   },
 ];
 
 test.each(
-  securityChanges.flatMap((change) =>
-    // The last one's list answers 503 too: the change's own message still wins.
-    (["the list answers 503", "offline", "the change fails"] as const).map((when) => ({
-      ...change,
-      when,
-    })),
-  ),
-)("$change says it was saved only when it was ($when)", async ({ write, list, act: change, when }) => {
+  securityChanges.flatMap((row) => [
+    { ...row, outcome: "saved", saved: true },
+    { ...row, outcome: "failed", saved: false },
+  ]),
+)("$change says so as soon as the server answers ($outcome)", async ({
+  make,
+  saved,
+  totpOn = false,
+  write,
+}) => {
   const browserUser = userEvent.setup();
   stubPasskeyCreation();
   let sent = false;
+  let releaseReads!: () => void;
+  const readsReleased = new Promise<void>((resolve) => {
+    releaseReads = resolve;
+  });
+  let readsHeld = 0;
   installFetch((request) => {
-    if (!onlineManager.isOnline()) throw new TypeError("Failed to fetch");
+    if (`${request.method} ${request.path}` === write) {
+      sent = true;
+      return saved ? new Response(null, { status: 204 }) : refused("household_busy");
+    }
+    // Every read after the change waits, then fails.
+    if (sent && request.method === "GET") {
+      readsHeld += 1;
+      return readsReleased.then(() => refused("household_unavailable"));
+    }
+    if (request.path === "/api/auth/me") return Response.json({ ...user, totp_on: totpOn });
+    if (request.path === "/api/auth/totp/start") {
+      return Response.json({ secret: "MADE-UP-SECRET", otpauth_uri: "otpauth://totp/made-up" });
+    }
     if (request.path === "/api/auth/passkeys/options") {
       return Response.json({
         challenge_id: "add-challenge",
@@ -587,174 +555,200 @@ test.each(
         pubKeyCredParams: [{ type: "public-key", alg: -7 }],
       });
     }
-    if (`${request.method} ${request.path}` === write) {
-      sent = true;
-      if (when === "the change fails") {
-        return Response.json(
-          { error: { code: "household_busy", message: "ignored" } },
-          { status: 503 },
-        );
-      }
-      if (when === "offline") onlineManager.setOnline(false);
-      return new Response(null, { status: 204 });
-    }
-    if (sent && when !== "offline" && request.path === list) {
-      return Response.json(
-        { error: { code: "household_unavailable", message: "ignored" } },
-        { status: 503 },
-      );
-    }
     return undefined;
   });
   renderSecurity();
   await screen.findByText("Desk key");
   await screen.findByText("Phone");
+  const regions = screen.getAllByRole("status");
 
-  await change(browserUser);
+  await make(browserUser);
 
-  if (when === "the change fails") {
-    await screen.findByText("This household can't be opened. Try again later.");
-    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
-    expect(screen.getByText("Duckets is busy. Try again later.")).not.toBeNull();
-    expect(screen.queryByText(savedNotRefreshed)).toBeNull();
+  await waitFor(() => expect(readsHeld).toBeGreaterThan(0));
+  await settle();
+  if (saved) {
+    // Said in a region that was there before it, or a screen reader may miss it.
+    const region = screen.getByText(saveSuccessful).closest<HTMLElement>('[role="status"]')!;
+    expect(regions).toContain(region);
   } else {
-    expect(await screen.findByText(savedNotRefreshed)).not.toBeNull();
+    expect(screen.queryByText(saveSuccessful)).toBeNull();
+  }
+
+  releaseReads();
+  if (saved) {
+    await waitFor(() =>
+      expect([
+        ...screen.queryAllByText(listOutOfDate),
+        ...screen.queryAllByText(/Can't check sign-in/),
+      ]).not.toHaveLength(0),
+    );
+    await settle();
+    // What failed after the change isn't reported as the change failing.
+    expect(screen.getByText(saveSuccessful)).not.toBeNull();
+    expect(screen.queryByText("Something went wrong. Try again.")).toBeNull();
+    expect(screen.queryByText(listUnavailable)).toBeNull();
+  } else {
+    expect(await screen.findByText("Duckets is busy. Try again later.")).not.toBeNull();
+    expect(screen.queryByText(saveSuccessful)).toBeNull();
   }
 });
 
-const droppedReads = [
-  { name: "ending a session", drops: "/api/auth/sessions" },
-  { name: "renaming a passkey", drops: "/api/auth/passkeys" },
-  { name: "changing the password", drops: "/api/auth/state" },
-].map((row) => ({ ...row, ...securityChanges.find(({ change }) => change === row.name)! }));
-
-test.each(
-  droppedReads.flatMap((row) => [
-    { ...row, outcome: "saved, and says so until it's read", saved: true },
-    { ...row, outcome: "failed, and keeps its own message", saved: false },
-  ]),
-)("the connection drops while $drops is read: $outcome", async ({
-  act: change,
-  drops,
-  saved,
-  write,
-}) => {
+test.each([
+  { timing: "before", when: "DELETE /api/auth/sessions/session-phone" },
+  { timing: "during", when: "GET /api/auth/sessions" },
+])("out of view, a connection lost $timing the re-read leaves nothing stuck", async ({ when }) => {
   const browserUser = userEvent.setup();
   let sent = false;
   let dropped = false;
   installFetch((request) => {
-    if (sent && request.path === drops && !dropped) {
+    const call = `${request.method} ${request.path}`;
+    if (call === "DELETE /api/auth/sessions/session-phone") sent = true;
+    const drops = sent && !dropped && call === when;
+    if (drops) {
       dropped = true;
+      focusManager.setFocused(false);
       onlineManager.setOnline(false);
     }
-    if (!onlineManager.isOnline()) throw new TypeError("Failed to fetch");
-    if (`${request.method} ${request.path}` !== write) return undefined;
-    sent = true;
-    if (!saved) {
-      return Response.json(
-        { error: { code: "household_busy", message: "ignored" } },
-        { status: 503 },
-      );
-    }
-    // The stand-in server ends the session itself.
-    return drops === "/api/auth/sessions" ? undefined : new Response(null, { status: 204 });
-  });
-  const { queryClient } = mountSecurity(1);
-  await screen.findByText("Desk key");
-  await screen.findByText("Phone");
-
-  await change(browserUser);
-
-  const message = saved ? savedNotRefreshed : "Duckets is busy. Try again later.";
-  expect(await screen.findByText(message)).not.toBeNull();
-  const reads = [["auth", "snapshot"], ["security", "passkeys"], ["security", "sessions"]];
-  await waitFor(() =>
-    expect(
-      reads.some((key) => {
-        const state = queryClient.getQueryState(key);
-        return state?.status === "error" || state?.fetchStatus === "paused";
-      }),
-    ).toBe(true),
-  );
-
-  act(() => onlineManager.setOnline(true));
-
-  await waitFor(() => {
-    for (const key of reads) {
-      expect(queryClient.getQueryState(key)).toMatchObject({
-        status: "success",
-        fetchStatus: "idle",
-      });
-    }
-  });
-  if (saved) {
-    await waitFor(() => expect(screen.queryByText(savedNotRefreshed)).toBeNull());
-    if (drops === "/api/auth/sessions") expect(screen.queryByText("Phone")).toBeNull();
-  } else {
-    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
-    expect(screen.getByText(message)).not.toBeNull();
-  }
-});
-
-test("the saved message stays while only the sign-in check fails, then goes", async () => {
-  const browserUser = userEvent.setup();
-  const { act: change, write } = securityChanges[0];
-  let checkFails = false;
-  installFetch((request) => {
-    if (`${request.method} ${request.path}` === write) {
-      checkFails = true;
-      return new Response(null, { status: 204 });
-    }
-    return checkFails && request.path === "/api/auth/state"
-      ? new Response(null, { status: 503 })
-      : undefined;
-  });
-  mountSecurity();
-  await screen.findByText("Phone");
-  await change(browserUser);
-  await screen.findByText(savedNotRefreshed);
-  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
-  expect(screen.getByText(savedNotRefreshed)).not.toBeNull();
-
-  checkFails = false;
-  await browserUser.click(screen.getByRole("button", { name: "Try again" }));
-
-  await waitFor(() => expect(screen.queryByText(savedNotRefreshed)).toBeNull());
-});
-
-test("a sign-in check that recovers before the list is read leaves no saved message", async () => {
-  const browserUser = userEvent.setup();
-  const { act: change, write } = securityChanges[0];
-  let releaseSessions!: (response: Response) => void;
-  let sent = false;
-  let checksFailed = 0;
-  installFetch((request) => {
-    if (`${request.method} ${request.path}` === write) {
-      sent = true;
-      return new Response(null, { status: 204 });
-    }
-    if (sent && request.path === "/api/auth/state" && checksFailed === 0) {
-      checksFailed += 1;
-      return new Response(null, { status: 503 });
-    }
-    if (sent && request.path === "/api/auth/sessions") {
-      return new Promise<Response>((resolve) => {
-        releaseSessions = resolve;
-      });
+    // The answer to the change itself still arrives.
+    if (!onlineManager.isOnline() && !(drops && request.method === "DELETE")) {
+      throw new TypeError("Failed to fetch");
     }
     return undefined;
   });
-  mountSecurity();
+  const { queryClient } = mountSecurity(1);
   await screen.findByText("Phone");
-  await change(browserUser);
-  await browserUser.click(await screen.findByRole("button", { name: "Try again" }));
-  await waitFor(() => expect(screen.queryByText(/Can't check sign-in/)).toBeNull());
 
-  await act(async () => releaseSessions(Response.json({ sessions: [] })));
+  await endPhone(browserUser);
+
+  expect(await screen.findByText(saveSuccessful)).not.toBeNull();
+  await waitFor(() =>
+    expect(queryClient.getQueryState(["security", "sessions"])?.fetchStatus).toBe("paused"),
+  );
+  expect(screen.getByText(saveSuccessful)).not.toBeNull();
+
+  act(() => {
+    onlineManager.setOnline(true);
+    focusManager.setFocused(true);
+  });
 
   await waitFor(() => expect(screen.queryByText("Phone")).toBeNull());
-  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
-  expect(screen.queryByText(savedNotRefreshed)).toBeNull();
+  await waitFor(() =>
+    expect(
+      screen.getAllByRole<HTMLButtonElement>("button").filter(({ disabled }) => disabled),
+    ).toEqual([]),
+  );
+  expect(screen.queryByText(listOutOfDate)).toBeNull();
+});
+
+test.each([
+  { list: "sessions", make: endPhone, write: "DELETE /api/auth/sessions/session-phone" },
+  { list: "passkeys", make: renameDeskKey, write: "PATCH /api/auth/passkeys/key-1" },
+])("the $list list says it may be out of date until it's read", async ({ list, make, write }) => {
+  const browserUser = userEvent.setup();
+  let sent = false;
+  installFetch((request) => {
+    if (sent && request.path === `/api/auth/${list}`) onlineManager.setOnline(false);
+    if (!onlineManager.isOnline()) throw new TypeError("Failed to fetch");
+    if (`${request.method} ${request.path}` !== write) return undefined;
+    sent = true;
+    return new Response(null, { status: 204 });
+  });
+  mountSecurity(1);
+  await screen.findByText("Desk key");
+  await screen.findByText("Phone");
+  expect(screen.queryByText(listOutOfDate)).toBeNull();
+
+  await make(browserUser);
+
+  // One list says so, above what it last held.
+  const section = screen
+    .getByRole("heading", { name: list === "sessions" ? "Signed-in sessions" : "Passkeys" })
+    .closest("section")!;
+  expect(await within(section).findByText(listOutOfDate)).not.toBeNull();
+  expect(screen.getAllByText(listOutOfDate)).toHaveLength(1);
+  expect(within(section).getByText(list === "sessions" ? "Phone" : "Desk key")).not.toBeNull();
+
+  await browserUser.click(screen.getByRole("button", { name: "Remove password" }));
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.getByText(listOutOfDate)).not.toBeNull();
+
+  sent = false;
+  act(() => onlineManager.setOnline(true));
+
+  await waitFor(() => expect(screen.queryByText(listOutOfDate)).toBeNull());
+});
+
+test.each(["sessions", "passkeys"])(
+  "a %s list never read keeps its own error, and the saved message while it loads",
+  async (list) => {
+    const browserUser = userEvent.setup();
+    let releaseList!: (response: Response) => void;
+    let back = false;
+    installFetch((request) => {
+      if (request.path === `/api/auth/${list}`) {
+        return back
+          ? new Promise<Response>((resolve) => {
+              releaseList = resolve;
+            })
+          : refused("household_unavailable");
+      }
+      if (!onlineManager.isOnline()) throw new TypeError("Failed to fetch");
+      if (request.path !== "/api/auth/password") return undefined;
+      onlineManager.setOnline(false);
+      return new Response(null, { status: 204 });
+    });
+    renderSecurity();
+    await screen.findByText(listUnavailable);
+
+    await changePassword(browserUser);
+
+    await screen.findByText(/Can't check sign-in/);
+    await screen.findByRole("button", { name: "Change password" });
+    expect(screen.getByText(saveSuccessful)).not.toBeNull();
+    expect(screen.getByText(listUnavailable)).not.toBeNull();
+
+    back = true;
+    act(() => onlineManager.setOnline(true));
+
+    expect(await screen.findByText(`Loading ${list}…`)).not.toBeNull();
+    await settle();
+    expect(screen.getByText(saveSuccessful)).not.toBeNull();
+    await act(async () => releaseList(Response.json({ [list]: [] })));
+    await waitFor(() => expect(screen.queryByText(`Loading ${list}…`)).toBeNull());
+  },
+);
+
+test("the saved message goes on a click outside it or the next action, not on a scroll", async () => {
+  const browserUser = userEvent.setup();
+  installFetch((request) =>
+    request.path === "/api/auth/passkeys/key-1" ? new Response(null, { status: 204 }) : undefined,
+  );
+  renderSecurity();
+  await screen.findByText("Desk key");
+  await screen.findByText("Phone");
+  const heading = screen.getByRole("heading", { name: "My security" });
+
+  await endPhone(browserUser);
+  await browserUser.click(await screen.findByText(saveSuccessful));
+  expect(screen.getByText(saveSuccessful)).not.toBeNull();
+
+  // What a browser sends when a touch turns into a scroll.
+  fireEvent.pointerDown(heading, { pointerType: "touch" });
+  fireEvent.pointerCancel(heading, { pointerType: "touch" });
+  expect(screen.getByText(saveSuccessful)).not.toBeNull();
+
+  await browserUser.click(heading);
+  expect(screen.queryByText(saveSuccessful)).toBeNull();
+
+  await renameDeskKey(browserUser);
+  await screen.findByText(saveSuccessful);
+  const remove = await screen.findByRole("button", { name: "Remove password" });
+  remove.focus();
+  await browserUser.keyboard("{Enter}");
+  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  expect(screen.queryByText(saveSuccessful)).toBeNull();
 });
 
 test("credential reconciliation starts a session read after the write", async () => {

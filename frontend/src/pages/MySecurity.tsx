@@ -47,15 +47,15 @@ function outcomeMayHaveCommitted(error: unknown): boolean {
   return !(error instanceof ApiError && error.status >= 400 && error.status < 500);
 }
 
-const savedNotRefreshed = "Your change was saved, but Duckets couldn't refresh this page.";
-
-// With no failed change to report, the change was saved and only the refresh after it failed.
-function changeMessage(failure: unknown): string {
-  return failure === null ? savedNotRefreshed : authErrorMessage(failure);
+// A list that was read before and couldn't be read again still shows what it held.
+function listMessage({ data, error }: { data: unknown; error: unknown }): string {
+  return data
+    ? "Duckets couldn't refresh this list. It may be out of date."
+    : authErrorMessage(error);
 }
 
 export function MySecurity() {
-  const { user, checkFailed, refresh } = useAuth();
+  const { user, refresh } = useAuth();
   const queryClient = useQueryClient();
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -75,13 +75,15 @@ export function MySecurity() {
   const [savingRename, setSavingRename] = useState(false);
   const [endingSession, setEndingSession] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+  const savedMessage = useRef<HTMLParagraphElement>(null);
   const inFlight = useRef(false);
   const activeRef = useRef(true);
   const supportsPasskeys = canCreatePasskeys();
   const passkeys = useQuery({
     queryKey: ["security", "passkeys"],
     queryFn: () => api.get<{ passkeys: Passkey[] }>("/api/auth/passkeys"),
-    // Offline, a read fails instead of waiting, so a saved change can say the page is behind.
+    // Offline, a read fails instead of waiting, so the list can say it may be out of date.
     networkMode: "always",
     refetchOnReconnect: true,
   });
@@ -92,14 +94,16 @@ export function MySecurity() {
     refetchOnReconnect: true,
   });
   const admins = useAdminDirectory();
-  const behind = checkFailed || passkeys.isError || sessions.isError;
 
   useEffect(() => {
-    // The message can be drawn just before the gate says its check failed; the cache already knows.
-    const checkFailing =
-      queryClient.getQueryState(["auth", "snapshot"])?.status === "error";
-    if (!behind && !checkFailing && actionError === savedNotRefreshed) setActionError(null);
-  }, [actionError, behind, queryClient]);
+    if (!saved) return;
+    // Not pointerdown: a touch that turns into a scroll sends that, but never pointerup.
+    const onPointerUp = (event: PointerEvent) => {
+      if (!savedMessage.current?.contains(event.target as Node)) setSaved(false);
+    };
+    document.addEventListener("pointerup", onPointerUp);
+    return () => document.removeEventListener("pointerup", onPointerUp);
+  }, [saved]);
 
   useEffect(() => {
     activeRef.current = true;
@@ -126,32 +130,23 @@ export function MySecurity() {
     listedAdmins.length === 1 && listedAdmins[0].id === user.id;
   const hasPassword = user.has_password;
 
-  // Says whether the page now shows what the server has.
+  function clearMessages() {
+    setActionError(null);
+    setSaved(false);
+  }
+
+  // What can't be read again says so itself: each list, and the gate's notice for the account.
   async function reconcileCredentialState(options: {
     account?: boolean;
     passkeys?: boolean;
-  } = {}): Promise<boolean> {
-    let current = true;
-    if (options.account !== false) {
-      try {
-        await refresh();
-      } catch {
-        current = false;
-      }
-    }
+  } = {}): Promise<void> {
+    if (options.account !== false) await refresh().catch(() => undefined);
     if (activeRef.current) {
-      current = (await refetchAfterWrite(queryClient, ["security", "sessions"])) && current;
+      await refetchAfterWrite(queryClient, ["security", "sessions"]);
     }
     if (options.passkeys && activeRef.current) {
-      current = (await refetchAfterWrite(queryClient, ["security", "passkeys"])) && current;
+      await refetchAfterWrite(queryClient, ["security", "passkeys"]);
     }
-    return current;
-  }
-
-  async function refreshList(list: "passkeys" | "sessions", saved: boolean) {
-    if (!activeRef.current) return;
-    const current = await refetchAfterWrite(queryClient, ["security", list]);
-    if (saved && !current && activeRef.current) setActionError(changeMessage(null));
   }
 
   async function changePassword(event: FormEvent) {
@@ -159,7 +154,7 @@ export function MySecurity() {
     if (inFlight.current) return;
     inFlight.current = true;
     setSavingPassword(true);
-    setActionError(null);
+    clearMessages();
     let sent = false;
     let completed = false;
     let failure: unknown = null;
@@ -172,23 +167,21 @@ export function MySecurity() {
         });
       });
       completed = true;
+      setSaved(true);
     } catch (caught) {
       failure = caught;
     } finally {
-      let current = true;
       if (sent && activeRef.current) {
         if (completed || outcomeMayHaveCommitted(failure)) {
           setCurrentPassword("");
           setNewPassword("");
         }
-        current = await reconcileCredentialState();
+        await reconcileCredentialState();
       }
       inFlight.current = false;
       if (activeRef.current) {
         setSavingPassword(false);
-        if ((sent && failure !== null) || !current) {
-          setActionError(changeMessage(failure));
-        }
+        if (sent && failure !== null) setActionError(authErrorMessage(failure));
       }
     }
   }
@@ -197,7 +190,7 @@ export function MySecurity() {
     if (inFlight.current) return;
     inFlight.current = true;
     setStartingTotp(true);
-    setActionError(null);
+    clearMessages();
     try {
       const next = await confirmAction(() =>
         api.send<TotpEnrollment>("POST", "/api/auth/totp/start"),
@@ -216,7 +209,7 @@ export function MySecurity() {
     if (!enrollment || inFlight.current) return;
     inFlight.current = true;
     setVerifyingTotp(true);
-    setActionError(null);
+    clearMessages();
     let sent = false;
     let completed = false;
     let failure: unknown = null;
@@ -226,23 +219,21 @@ export function MySecurity() {
         await api.send("POST", "/api/auth/totp/finish", { code: totpCode });
       });
       completed = true;
+      setSaved(true);
     } catch (caught) {
       failure = caught;
     } finally {
-      let current = true;
       if (sent && activeRef.current) {
         if (completed || outcomeMayHaveCommitted(failure)) {
           setEnrollment(null);
           setTotpCode("");
         }
-        current = await reconcileCredentialState();
+        await reconcileCredentialState();
       }
       inFlight.current = false;
       if (activeRef.current) {
         setVerifyingTotp(false);
-        if ((sent && failure !== null) || !current) {
-          setActionError(changeMessage(failure));
-        }
+        if (sent && failure !== null) setActionError(authErrorMessage(failure));
       }
     }
   }
@@ -251,7 +242,7 @@ export function MySecurity() {
     if (inFlight.current) return;
     inFlight.current = true;
     setTurningOffTotp(true);
-    setActionError(null);
+    clearMessages();
     let sent = false;
     let completed = false;
     let failure: unknown = null;
@@ -261,23 +252,21 @@ export function MySecurity() {
         await api.send("DELETE", "/api/auth/totp");
       });
       completed = true;
+      setSaved(true);
     } catch (caught) {
       failure = caught;
     } finally {
-      let current = true;
       if (sent && activeRef.current) {
         if (completed || outcomeMayHaveCommitted(failure)) {
           setEnrollment(null);
           setTotpCode("");
         }
-        current = await reconcileCredentialState();
+        await reconcileCredentialState();
       }
       inFlight.current = false;
       if (activeRef.current) {
         setTurningOffTotp(false);
-        if ((sent && failure !== null) || !current) {
-          setActionError(changeMessage(failure));
-        }
+        if (sent && failure !== null) setActionError(authErrorMessage(failure));
       }
     }
   }
@@ -286,7 +275,7 @@ export function MySecurity() {
     if (inFlight.current) return;
     inFlight.current = true;
     setRemovingPassword(true);
-    setActionError(null);
+    clearMessages();
     let sent = false;
     let completed = false;
     let failure: unknown = null;
@@ -296,10 +285,10 @@ export function MySecurity() {
         await api.send("DELETE", "/api/auth/password");
       });
       completed = true;
+      setSaved(true);
     } catch (caught) {
       failure = caught;
     } finally {
-      let current = true;
       if (sent && activeRef.current) {
         if (completed || outcomeMayHaveCommitted(failure)) {
           setEnrollment(null);
@@ -307,14 +296,12 @@ export function MySecurity() {
           setCurrentPassword("");
           setNewPassword("");
         }
-        current = await reconcileCredentialState({ passkeys: true });
+        await reconcileCredentialState({ passkeys: true });
       }
       inFlight.current = false;
       if (activeRef.current) {
         setRemovingPassword(false);
-        if ((sent && failure !== null) || !current) {
-          setActionError(changeMessage(failure));
-        }
+        if (sent && failure !== null) setActionError(authErrorMessage(failure));
       }
     }
   }
@@ -323,7 +310,7 @@ export function MySecurity() {
     if (inFlight.current) return;
     inFlight.current = true;
     setRemovingPasskey(passkey.id);
-    setActionError(null);
+    clearMessages();
     let sent = false;
     let failure: unknown = null;
     try {
@@ -334,12 +321,12 @@ export function MySecurity() {
           `/api/auth/passkeys/${encodeURIComponent(passkey.id)}`,
         );
       });
+      setSaved(true);
     } catch (caught) {
       failure = caught;
     } finally {
-      let current = true;
       if (sent && activeRef.current) {
-        current = await reconcileCredentialState({
+        await reconcileCredentialState({
           account: false,
           passkeys: true,
         });
@@ -347,9 +334,7 @@ export function MySecurity() {
       inFlight.current = false;
       if (activeRef.current) {
         setRemovingPasskey(null);
-        if ((sent && failure !== null) || !current) {
-          setActionError(changeMessage(failure));
-        }
+        if (sent && failure !== null) setActionError(authErrorMessage(failure));
       }
     }
   }
@@ -359,8 +344,7 @@ export function MySecurity() {
     if (inFlight.current) return;
     inFlight.current = true;
     setSavingPasskey(true);
-    setActionError(null);
-    let saved = false;
+    clearMessages();
     try {
       await confirmAction(async () => {
         const options = await api.send<PasskeyOptions>(
@@ -375,16 +359,18 @@ export function MySecurity() {
           name: passkeyName,
           passkey,
         });
-        saved = true;
       });
       if (activeRef.current) {
+        setSaved(true);
         setAddingPasskey(false);
         setPasskeyName("");
       }
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      await refreshList("passkeys", saved);
+      if (activeRef.current) {
+        await refetchAfterWrite(queryClient, ["security", "passkeys"]);
+      }
       inFlight.current = false;
       if (activeRef.current) setSavingPasskey(false);
     }
@@ -396,20 +382,21 @@ export function MySecurity() {
     const passkey = renamingPasskey;
     inFlight.current = true;
     setSavingRename(true);
-    setActionError(null);
-    let saved = false;
+    clearMessages();
     try {
       await api.send(
         "PATCH",
         `/api/auth/passkeys/${encodeURIComponent(passkey.id)}`,
         { name: renameName },
       );
-      saved = true;
+      setSaved(true);
       if (activeRef.current) setRenamingPasskey(null);
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      await refreshList("passkeys", saved);
+      if (activeRef.current) {
+        await refetchAfterWrite(queryClient, ["security", "passkeys"]);
+      }
       inFlight.current = false;
       if (activeRef.current) setSavingRename(false);
     }
@@ -419,15 +406,16 @@ export function MySecurity() {
     if (inFlight.current) return;
     inFlight.current = true;
     setEndingSession(session.id);
-    setActionError(null);
-    let saved = false;
+    clearMessages();
     try {
       await api.send("DELETE", `/api/auth/sessions/${encodeURIComponent(session.id)}`);
-      saved = true;
+      setSaved(true);
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      await refreshList("sessions", saved);
+      if (activeRef.current) {
+        await refetchAfterWrite(queryClient, ["security", "sessions"]);
+      }
       inFlight.current = false;
       if (activeRef.current) setEndingSession(null);
     }
@@ -435,6 +423,17 @@ export function MySecurity() {
 
   return (
     <div className="mx-auto w-full max-w-3xl space-y-8">
+      {/* Always here, so what it says is read out. No height or margin, so nothing moves. */}
+      <div className="sticky top-4 z-30 mb-0 h-0" role="status">
+        {saved ? (
+          <p
+            ref={savedMessage}
+            className="absolute right-0 rounded-lg border border-border bg-surface px-4 py-2 text-sm font-medium shadow-xl"
+          >
+            Save successful
+          </p>
+        ) : null}
+      </div>
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">My security</h1>
         <p className="mt-2 text-sm text-muted">
@@ -604,7 +603,7 @@ export function MySecurity() {
         <h2 className="text-lg font-semibold">Passkeys</h2>
         {passkeys.isPending ? <p className="text-sm text-muted">Loading passkeys…</p> : null}
         {passkeys.isError ? (
-          <p role="alert">{authErrorMessage(passkeys.error)}</p>
+          <p role="alert">{listMessage(passkeys)}</p>
         ) : null}
         {passkeys.data?.passkeys.length === 0 ? (
           <p className="text-sm text-muted">No passkeys are registered.</p>
@@ -740,7 +739,7 @@ export function MySecurity() {
         </div>
         {sessions.isPending ? <p className="text-sm text-muted">Loading sessions…</p> : null}
         {sessions.isError ? (
-          <p role="alert">{authErrorMessage(sessions.error)}</p>
+          <p role="alert">{listMessage(sessions)}</p>
         ) : null}
         <ul className="divide-y divide-border">
           {sessions.data?.sessions.map((session) => (
