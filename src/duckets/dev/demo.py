@@ -32,7 +32,7 @@ from duckets.models import (
     Security,
 )
 from duckets.portfolio.runner import run_engine
-from duckets.settings import Settings
+from duckets.settings import Settings, _work_tree_root
 
 DEMO_TODAY = date(2026, 6, 15)
 DEMO_NAME = "Demo household"
@@ -277,12 +277,15 @@ def seed_demo(session: Session, today: date = DEMO_TODAY) -> DemoIds:
 
 
 def _run_demo() -> int:
+    if _work_tree_root() is None:
+        print("The demo only runs from a git clone of Duckets.", file=sys.stderr)
+        return 2
     registry = None
     try:
         settings = Settings()
         registry = HouseholdRegistry(settings)
         try:
-            household_id = registry.create(DEMO_NAME)
+            household_id = registry.create(DEMO_NAME, seed_demo)
         except HouseholdNameTaken:
             print(
                 'A household named "Demo household" already exists. Remove it first '
@@ -292,26 +295,6 @@ def _run_demo() -> int:
             return 1
         except HouseholdUnavailable:
             print("The household couldn't be created.", file=sys.stderr)
-            return 1
-        try:
-            household = registry.open(household_id)
-            with household.writing(), household.factory() as session:
-                seed_demo(session)
-                session.commit()
-        except KeyboardInterrupt:
-            try:
-                registry.remove(household_id)
-            except Exception as cleanup:
-                print(f"Unexpected error: {type(cleanup).__name__}", file=sys.stderr)
-                return 1
-            raise
-        except Exception as error:
-            try:
-                registry.remove(household_id)
-            except Exception as cleanup:
-                print(f"Unexpected error: {type(cleanup).__name__}", file=sys.stderr)
-                return 1
-            print(f"Unexpected error: {type(error).__name__}", file=sys.stderr)
             return 1
         print(f"Demo household seeded: {household_id}")
         return 0

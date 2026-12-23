@@ -9,8 +9,8 @@ import secrets
 import stat
 import threading
 import unicodedata
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from weakref import WeakSet
@@ -128,15 +128,20 @@ class HouseholdRegistry:
         finally:
             lock.release()
 
-    def create(self, name: str) -> str:
+    def create(self, name: str, fill: Callable[[Session], object] | None = None) -> str:
+        """Make a household, fill it, then list it.
+
+        `fill` gets the new household's session before its one commit. It must never call this
+        registry, whose lock is held meanwhile.
+        """
         try:
-            return self._create(name)
+            return self._create(name, fill)
         except OSError as error:
             failure_type = type(error).__name__
         logger.warning("Household creation failed: %s", failure_type)
         raise HouseholdUnavailable("Household is unavailable.") from None
 
-    def _create(self, name: str) -> str:
+    def _create(self, name: str, fill: Callable[[Session], object] | None) -> str:
         with self._state_changed:
             self._wait_for_close()
             self._require_writable()
@@ -173,7 +178,7 @@ class HouseholdRegistry:
                 break
 
             engine = None
-            listed_household = False
+            is_listed = None
             failure_type = None
             try:
                 file_descriptor = descriptor
@@ -191,6 +196,8 @@ class HouseholdRegistry:
                             raise RuntimeError("household migration did not create its row")
                         household.name = name
                         household.uid = household_id
+                        if fill is not None:
+                            fill(session)
                         session.commit()
                     engine.dispose()
                     engine = None
@@ -201,8 +208,6 @@ class HouseholdRegistry:
                             name=name,
                         )
                     )
-                    listed_household = True
-                    return household_id
                 except Exception as error:
                     failure_type = type(error).__name__
             finally:
@@ -218,15 +223,16 @@ class HouseholdRegistry:
                     except Exception as error:
                         if failure_type is None:
                             failure_type = type(error).__name__
-                if not listed_household:
-                    try:
+                # Ask the list itself: a flag set after its write would miss a Ctrl-C in between,
+                # and a listed household must keep its file. Unread, the list may hold it.
+                with suppress(Exception):
+                    is_listed = household_id in {entry.id for entry in self._households.entries()}
+                    if not is_listed:
                         path.unlink(missing_ok=True)
-                    except Exception as error:
-                        if failure_type is None:
-                            failure_type = type(error).__name__
-            if failure_type is not None:
-                logger.warning("Household creation failed: %s", failure_type)
-                raise HouseholdUnavailable("Household is unavailable.") from None
+            if failure_type is None or is_listed:
+                return household_id
+            logger.warning("Household creation failed: %s", failure_type)
+            raise HouseholdUnavailable("Household is unavailable.") from None
 
     def open(self, household_id: str) -> OpenHousehold:
         with self._state_changed:
