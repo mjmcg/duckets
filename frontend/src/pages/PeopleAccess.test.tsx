@@ -1325,6 +1325,34 @@ test("a failed sign-out says nothing worked", async () => {
   expect(screen.queryByText(saysSignedOut)).toBeNull();
 });
 
+test.each([
+  "Change role for Viewer One",
+  "Remove Member One",
+  "Create invite",
+  "Save role for Viewer One",
+])("starting the next action clears the signed-out message (%s)", async (next) => {
+  const browserUser = userEvent.setup();
+  installFetch({
+    handle: (request) =>
+      request.path === signOutEverywhereRequest.path
+        ? new Response(null, { status: 204 })
+        : undefined,
+  });
+  mountPeople();
+  await browserUser.click(await screen.findByRole("button", { name: "Invite person" }));
+  await browserUser.type(screen.getByLabelText("Email"), "new@example.test");
+  if (next === "Save role for Viewer One") {
+    await browserUser.click(button("Change role for Viewer One"));
+  }
+  await browserUser.click(button("Sign out Member One everywhere"));
+  await screen.findByText("Member One is signed out everywhere.");
+  await settle();
+
+  await browserUser.click(button(next));
+
+  expect(screen.queryByText(saysSignedOut)).toBeNull();
+});
+
 test.each(
   [
     "Create invite",
