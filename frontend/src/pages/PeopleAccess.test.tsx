@@ -1093,3 +1093,548 @@ async function confirmCurrent(browserUser: ReturnType<typeof userEvent.setup>) {
     within(dialog).getByRole("button", { name: "Confirm" }),
   );
 }
+
+type BrowserUser = ReturnType<typeof userEvent.setup>;
+
+const peoplePath = "/api/households/known/access/users";
+const peopleKey = ["household", "known", "access", "users"];
+const saysSignedOut = /is signed out everywhere\./;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+// Long enough for anything that's going to be drawn to be drawn.
+function settle() {
+  return act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+}
+
+function button(name: string) {
+  return screen.getByRole<HTMLButtonElement>("button", { name });
+}
+
+function writes(calls: Call[]) {
+  return calls.filter(({ path, method }) => method !== "GET" && path !== "/api/auth/confirm");
+}
+
+// Answers reads until `hold()`, which starts a refresh and leaves it unanswered until `release()`.
+function refreshablePeople() {
+  const held = deferred<Response>();
+  let holding = false;
+  const calls = installFetch({
+    handle: (request) =>
+      holding && request.path === peoplePath ? held.promise : undefined,
+  });
+  return {
+    calls,
+    hold: async (queryClient: QueryClient) => {
+      holding = true;
+      act(() => {
+        void queryClient.refetchQueries({ queryKey: peopleKey });
+      });
+      await waitFor(() =>
+        expect(button("Invite person").getAttribute("aria-disabled")).toBe("true"),
+      );
+    },
+    release: async () => {
+      await act(async () => held.resolve(Response.json({ users: basePeople })));
+      await settle();
+    },
+  };
+}
+
+test("a list refresh keeps a half-filled invite form, its text and the cursor", async () => {
+  const browserUser = userEvent.setup();
+  const read = refreshablePeople();
+  const { queryClient } = mountPeople();
+  await browserUser.click(await screen.findByRole("button", { name: "Invite person" }));
+  const email = screen.getByLabelText<HTMLInputElement>("Email");
+  await browserUser.type(email, "half@exam");
+
+  await read.hold(queryClient);
+  expect(screen.queryByLabelText("Email")).toBe(email);
+  await browserUser.keyboard("ple");
+  expect(document.activeElement).toBe(email);
+  await read.release();
+
+  expect(screen.getByLabelText("Email")).toBe(email);
+  expect(document.activeElement).toBe(email);
+  expect(email.value).toBe("half@example");
+});
+
+test("a list refresh keeps a half-filled role form, its text and the cursor", async () => {
+  const browserUser = userEvent.setup();
+  const read = refreshablePeople();
+  const { queryClient } = mountPeople();
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Change role for Member One" }),
+  );
+  const role = screen.getByLabelText<HTMLSelectElement>("Role for Member One");
+  await browserUser.selectOptions(role, "view_only");
+  const until = screen.getByLabelText<HTMLInputElement>("View only until");
+  await browserUser.type(until, "2031-05-06");
+
+  await read.hold(queryClient);
+  expect(screen.queryByLabelText("View only until")).toBe(until);
+  expect(document.activeElement).toBe(until);
+  await read.release();
+
+  expect(screen.getByLabelText("View only until")).toBe(until);
+  expect(document.activeElement).toBe(until);
+  expect(until.value).toBe("2031-05-06");
+  expect(role.value).toBe("view_only");
+});
+
+test("a list refresh keeps the row buttons, which send nothing until it's done", async () => {
+  const browserUser = userEvent.setup();
+  const read = refreshablePeople();
+  const { queryClient } = mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
+  const row = [
+    "Change role for Member One",
+    "Remove Member One",
+    "Sign out Member One everywhere",
+  ].map(button);
+  act(() => row[0].focus());
+
+  await read.hold(queryClient);
+  expect(document.activeElement).toBe(row[0]);
+  for (const kept of row) {
+    expect(kept.isConnected).toBe(true);
+    expect(kept.getAttribute("aria-disabled")).toBe("true");
+    await browserUser.click(kept);
+  }
+  await settle();
+
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByLabelText("Role for Member One")).toBeNull();
+  expect(writes(read.calls)).toEqual([]);
+  await read.release();
+  expect(row.map((kept) => kept.getAttribute("aria-disabled"))).toEqual([
+    "false",
+    "false",
+    "false",
+  ]);
+});
+
+test("a failed list refresh keeps the forms but sends nothing", async () => {
+  const browserUser = userEvent.setup();
+  let failing = false;
+  const calls = installFetch({
+    handle: (request) =>
+      failing && request.path === peoplePath
+        ? Response.json(
+            { error: { code: "household_busy", message: "ignored" } },
+            { status: 503 },
+          )
+        : undefined,
+  });
+  const { queryClient } = mountPeople(
+    new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } }),
+  );
+  await browserUser.click(await screen.findByRole("button", { name: "Invite person" }));
+  await browserUser.type(screen.getByLabelText("Email"), "new@example.test");
+  await browserUser.click(button("Change role for Member One"));
+
+  failing = true;
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: peopleKey });
+  });
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Duckets is busy. Try again later.",
+  );
+
+  expect(screen.getByLabelText<HTMLInputElement>("Email").value).toBe("new@example.test");
+  expect(screen.getByLabelText("Role for Member One")).not.toBeNull();
+  for (const name of ["Create invite", "Save role for Member One"]) {
+    expect(button(name).getAttribute("aria-disabled")).toBe("true");
+    await browserUser.click(button(name));
+  }
+  await browserUser.type(screen.getByLabelText("Email"), "{Enter}");
+  await settle();
+
+  expect(screen.getByLabelText<HTMLInputElement>("Email").value).toBe("new@example.test");
+  expect(screen.getByLabelText("Role for Member One")).not.toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(writes(calls)).toEqual([]);
+});
+
+test("signing out everywhere says it worked and keeps the cursor on the button", async () => {
+  const browserUser = userEvent.setup();
+  const first = deferred<Response>();
+  const second = deferred<Response>();
+  installFetch({
+    handle: (request) => {
+      if (request.path === signOutEverywhereRequest.path) return first.promise;
+      if (request.path === `${peoplePath}/viewer-1/sessions`) return second.promise;
+      return undefined;
+    },
+  });
+  mountPeople();
+  const member = await screen.findByRole("button", {
+    name: "Sign out Member One everywhere",
+  });
+  const regions = screen.getAllByRole("status");
+
+  await browserUser.click(member);
+  expect(screen.queryByText(saysSignedOut)).toBeNull();
+  await act(async () => first.resolve(new Response(null, { status: 204 })));
+
+  const message = await screen.findByText("Member One is signed out everywhere.");
+  expect(regions).toContain(message.closest('[role="status"]'));
+  await settle();
+  expect(document.activeElement).toBe(member);
+
+  await browserUser.click(button("Sign out Viewer One everywhere"));
+  expect(screen.queryByText(saysSignedOut)).toBeNull();
+  await act(async () => second.resolve(new Response(null, { status: 204 })));
+  expect(await screen.findByText("Viewer One is signed out everywhere.")).not.toBeNull();
+});
+
+test("a failed sign-out says nothing worked", async () => {
+  const browserUser = userEvent.setup();
+  installFetch({
+    handle: (request) => {
+      if (request.path === `${peoplePath}/viewer-1/sessions`) {
+        return new Response(null, { status: 204 });
+      }
+      if (request.path === signOutEverywhereRequest.path) {
+        return Response.json(
+          { error: { code: "household_busy", message: "ignored" } },
+          { status: 503 },
+        );
+      }
+      return undefined;
+    },
+  });
+  mountPeople();
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Sign out Viewer One everywhere" }),
+  );
+  await screen.findByText("Viewer One is signed out everywhere.");
+  await settle();
+
+  await browserUser.click(button("Sign out Member One everywhere"));
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Duckets is busy. Try again later.",
+  );
+  await settle();
+  expect(screen.queryByText(saysSignedOut)).toBeNull();
+});
+
+test.each([
+  "Change role for Viewer One",
+  "Remove Member One",
+  "Create invite",
+  "Save role for Viewer One",
+])("starting the next action clears the signed-out message (%s)", async (next) => {
+  const browserUser = userEvent.setup();
+  installFetch({
+    handle: (request) =>
+      request.path === signOutEverywhereRequest.path
+        ? new Response(null, { status: 204 })
+        : undefined,
+  });
+  mountPeople();
+  await browserUser.click(await screen.findByRole("button", { name: "Invite person" }));
+  await browserUser.type(screen.getByLabelText("Email"), "new@example.test");
+  if (next === "Save role for Viewer One") {
+    await browserUser.click(button("Change role for Viewer One"));
+  }
+  await browserUser.click(button("Sign out Member One everywhere"));
+  await screen.findByText("Member One is signed out everywhere.");
+  await settle();
+
+  await browserUser.click(button(next));
+
+  expect(screen.queryByText(saysSignedOut)).toBeNull();
+});
+
+test.each(
+  [
+    "Create invite",
+    "Create invite, by Enter",
+    "Save role",
+    "Save role, by Enter",
+    "Remove",
+  ].flatMap((asked) => [
+    [asked, "Cancel"],
+    [asked, "Escape"],
+  ]),
+)(
+  "cancelling the confirmation returns the cursor to the button that asked (%s, %s)",
+  async (asked, way) => {
+    const browserUser = userEvent.setup();
+    const calls = installFetch();
+    mountPeople();
+    await screen.findByRole("button", { name: "Invite person" });
+    const byEnter = asked.endsWith("by Enter");
+    let back: HTMLElement;
+    if (asked.startsWith("Create invite")) {
+      await browserUser.click(button("Invite person"));
+      await browserUser.type(screen.getByLabelText("Email"), "new@example.test");
+      back = byEnter ? screen.getByLabelText("Email") : button("Create invite");
+    } else if (asked.startsWith("Save role")) {
+      await browserUser.click(button("Change role for Viewer One"));
+      back = byEnter
+        ? screen.getByLabelText("View only until")
+        : button("Save role for Viewer One");
+    } else {
+      back = button("Remove Member One");
+    }
+    if (byEnter) await browserUser.type(back, "{Enter}");
+    else await browserUser.click(back);
+    const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
+
+    if (way === "Escape") await browserUser.keyboard("{Escape}");
+    else await browserUser.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    await settle();
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(back);
+    expect(writes(calls)).toEqual([]);
+  },
+);
+
+test.each(["Create invite", "Save role for Viewer One", "Remove Member One"])(
+  "cancelling the confirmation shows no error (%s)",
+  async (asked) => {
+    const browserUser = userEvent.setup();
+    installFetch();
+    mountPeople();
+    await screen.findByRole("button", { name: "Invite person" });
+    if (asked === "Create invite") {
+      await browserUser.click(button("Invite person"));
+      await browserUser.type(screen.getByLabelText("Email"), "new@example.test");
+    } else if (asked === "Save role for Viewer One") {
+      await browserUser.click(button("Change role for Viewer One"));
+    }
+    await browserUser.click(button(asked));
+    const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
+
+    await browserUser.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    await settle();
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  },
+);
+
+test.each(["Save role for Viewer One", "Remove Member One"])(
+  "a list that can't be read after confirming still shows an error (%s)",
+  async (asked) => {
+    const browserUser = userEvent.setup();
+    let confirmed = false;
+    const calls = installFetch({
+      handle: (request) => {
+        if (request.path === "/api/auth/confirm") confirmed = true;
+        return confirmed && request.path === peoplePath
+          ? Response.json(
+              { error: { code: "household_busy", message: "ignored" } },
+              { status: 503 },
+            )
+          : undefined;
+      },
+    });
+    mountPeople(
+      new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } }),
+    );
+    await screen.findByRole("button", { name: "Invite person" });
+    if (asked === "Save role for Viewer One") {
+      await browserUser.click(button("Change role for Viewer One"));
+    }
+    await browserUser.click(button(asked));
+    await confirmCurrent(browserUser);
+
+    // The action's message is by the heading. The list shows one of its own lower down.
+    const heading = screen.getByRole("heading", { name: "People & roles" });
+    expect((await within(heading.parentElement!).findByRole("alert")).textContent).toBe(
+      "Duckets is busy. Try again later.",
+    );
+    expect(writes(calls)).toEqual([]);
+  },
+);
+
+// Leaves every change in this household unanswered.
+function unansweredChanges() {
+  return installFetch({
+    handle: (request) =>
+      request.method !== "GET" && request.path.startsWith("/api/households/")
+        ? new Promise<Response>(() => undefined)
+        : undefined,
+  });
+}
+
+// Each starts an action and returns the button that asked for it.
+const busyActions = [
+  {
+    action: "signing out",
+    start: async (browserUser: BrowserUser) => {
+      const asked = button("Sign out Member One everywhere");
+      await browserUser.click(asked);
+      return asked;
+    },
+  },
+  {
+    action: "removing",
+    start: async (browserUser: BrowserUser) => {
+      const asked = button("Remove Member One");
+      await browserUser.click(asked);
+      await confirmCurrent(browserUser);
+      return asked;
+    },
+  },
+  {
+    action: "inviting",
+    start: async (browserUser: BrowserUser) => {
+      await browserUser.click(button("Invite person"));
+      await browserUser.type(screen.getByLabelText("Email"), "new@example.test");
+      const asked = button("Create invite");
+      await browserUser.click(asked);
+      await confirmCurrent(browserUser);
+      return asked;
+    },
+  },
+  {
+    action: "saving a role",
+    start: async (browserUser: BrowserUser) => {
+      await browserUser.click(button("Change role for Viewer One"));
+      const asked = button("Save role for Viewer One");
+      await browserUser.click(asked);
+      await confirmCurrent(browserUser);
+      return asked;
+    },
+  },
+];
+
+test.each(busyActions)("a second click while busy sends nothing ($action)", async ({ start }) => {
+  const browserUser = userEvent.setup();
+  const calls = unansweredChanges();
+  mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
+  const others = [
+    "Change role for Member One",
+    "Remove Member One",
+    "Sign out Member One everywhere",
+  ].map(button);
+
+  const asked = await start(browserUser);
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  expect(document.activeElement).toBe(asked);
+
+  for (const busy of [asked, ...others]) {
+    expect(busy.isConnected).toBe(true);
+    expect(busy.getAttribute("aria-disabled")).toBe("true");
+    await browserUser.click(busy);
+  }
+  await settle();
+
+  expect(writes(calls)).toHaveLength(1);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByLabelText("Role for Member One")).toBeNull();
+});
+
+test.each([
+  ["Create invite", "Invite person"],
+  ["Save role for Viewer One", "Change role for Viewer One"],
+])("a form's button looks off while another action is under way (%s)", async (name, opens) => {
+  const browserUser = userEvent.setup();
+  const held = deferred<Response>();
+  installFetch({
+    handle: (request) =>
+      request.path === signOutEverywhereRequest.path ? held.promise : undefined,
+  });
+  mountPeople();
+  await browserUser.click(await screen.findByRole("button", { name: opens }));
+  const submit = button(name);
+
+  await browserUser.click(button("Sign out Member One everywhere"));
+  expect(submit.getAttribute("aria-disabled")).toBe("true");
+
+  await act(async () => held.resolve(new Response(null, { status: 204 })));
+  await waitFor(() => expect(submit.getAttribute("aria-disabled")).toBe("false"));
+});
+
+test("an invite form's fields keep the cursor and can't be changed while it's sent", async () => {
+  const browserUser = userEvent.setup();
+  const calls = unansweredChanges();
+  mountPeople();
+  await browserUser.click(await screen.findByRole("button", { name: "Invite person" }));
+  const email = screen.getByLabelText<HTMLInputElement>("Email");
+  const role = screen.getByLabelText<HTMLSelectElement>("Role");
+  await browserUser.type(email, "new@example.test");
+  await browserUser.selectOptions(role, "view_only");
+  const until = screen.getByLabelText<HTMLInputElement>("View only until");
+  await browserUser.type(until, "2031-05-06");
+  await browserUser.type(email, "{Enter}");
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  expect(document.activeElement).toBe(email);
+
+  await browserUser.type(email, "x{Enter}");
+  await browserUser.selectOptions(role, "member");
+  await browserUser.type(until, "2032-01-01");
+  await settle();
+
+  expect([email.readOnly, until.readOnly, role.getAttribute("aria-disabled")]).toEqual([
+    true,
+    true,
+    "true",
+  ]);
+  expect([email.value, role.value, until.value]).toEqual([
+    "new@example.test",
+    "view_only",
+    "2031-05-06",
+  ]);
+  expect(writes(calls)).toHaveLength(1);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("a role form's fields keep the cursor and can't be changed while it's sent", async () => {
+  const browserUser = userEvent.setup();
+  const calls = unansweredChanges();
+  mountPeople();
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Change role for Viewer One" }),
+  );
+  const role = screen.getByLabelText<HTMLSelectElement>("Role for Viewer One");
+  const until = screen.getByLabelText<HTMLInputElement>("View only until");
+  await browserUser.type(until, "{Enter}");
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  expect(document.activeElement).toBe(until);
+
+  await browserUser.selectOptions(role, "member");
+  await browserUser.type(until, "2032-01-01{Enter}");
+  await settle();
+
+  expect([until.readOnly, role.getAttribute("aria-disabled")]).toEqual([true, "true"]);
+  expect([role.value, until.value]).toEqual(["view_only", "2030-01-01"]);
+  expect(writes(calls)).toHaveLength(1);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("the cursor stays where the person has since put it", async () => {
+  const browserUser = userEvent.setup();
+  const held = deferred<Response>();
+  installFetch({
+    handle: (request) =>
+      request.path === signOutEverywhereRequest.path ? held.promise : undefined,
+  });
+  mountPeople();
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Sign out Member One everywhere" }),
+  );
+  const elsewhere = button("Change role for Viewer One");
+  act(() => elsewhere.focus());
+
+  await act(async () => held.resolve(new Response(null, { status: 204 })));
+  await settle();
+
+  expect(document.activeElement).toBe(elsewhere);
+});

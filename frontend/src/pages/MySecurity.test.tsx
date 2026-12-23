@@ -403,8 +403,12 @@ function settle() {
   return act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
 }
 
+function isOff(button: HTMLButtonElement) {
+  return button.disabled || button.getAttribute("aria-disabled") === "true";
+}
+
 function stuckButtons() {
-  return screen.getAllByRole<HTMLButtonElement>("button").filter(({ disabled }) => disabled);
+  return screen.getAllByRole<HTMLButtonElement>("button").filter(isOff);
 }
 
 // Every button on the page itself, by name: the ones that are off, and the ones that aren't.
@@ -412,7 +416,7 @@ function pageButtons() {
   const buttons = within(screen.getByRole("main")).getAllByRole<HTMLButtonElement>("button");
   const names = (off: boolean) =>
     buttons
-      .filter(({ disabled }) => disabled === off)
+      .filter((button) => isOff(button) === off)
       .map((button) =>
         (button.getAttribute("aria-label") ?? button.textContent!).replace(/, started .*/, ""),
       );
@@ -1874,3 +1878,357 @@ test("a late passkey response after unmount does not refetch or repeat a write",
     ),
   ).toHaveLength(1);
 });
+
+function writes(calls: Call[]) {
+  return calls.filter(({ path, method }) => method !== "GET" && path !== "/api/auth/confirm");
+}
+
+function button(name: string | RegExp) {
+  return screen.getByRole<HTMLButtonElement>("button", { name });
+}
+
+function totpStarted() {
+  return Response.json({ secret: "MADE-UP-SECRET", otpauth_uri: "otpauth://totp/made-up" });
+}
+
+function passkeyOptions() {
+  return Response.json({
+    challenge_id: "add-challenge",
+    challenge: "AQID",
+    rp: { id: "duckets.test", name: "Duckets" },
+    user: { id: "BAUG", name: user.email, displayName: user.display_name },
+    pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+  });
+}
+
+async function fillPasswords(browserUser: BrowserUser) {
+  await browserUser.type(
+    screen.getByLabelText("Current password for this change"),
+    "a-made-up-current-password",
+  );
+  await browserUser.type(screen.getByLabelText("New password"), "a-made-up-new-password");
+}
+
+async function click(browserUser: BrowserUser, target: HTMLElement) {
+  await browserUser.click(target);
+  return target;
+}
+
+async function enterIn(browserUser: BrowserUser, field: HTMLElement) {
+  await browserUser.type(field, "{Enter}");
+  return field;
+}
+
+// Every click or Enter that asks "Confirm it's you". Each returns where the cursor should come back to.
+type Asking = {
+  asked: string;
+  totpOn?: boolean;
+  ask: (browserUser: BrowserUser) => Promise<HTMLElement>;
+};
+
+async function enrollment(browserUser: BrowserUser) {
+  await browserUser.click(button("Turn on authenticator code"));
+  await confirmCurrent(browserUser);
+  const code = await screen.findByLabelText("Authenticator code");
+  await browserUser.type(code, "123456");
+  return code;
+}
+
+async function newPasskeyForm(browserUser: BrowserUser) {
+  await browserUser.click(button("Add passkey"));
+  const name = screen.getByLabelText("Passkey name");
+  await browserUser.type(name, "Laptop key");
+  return name;
+}
+
+const askings: Asking[] = [
+  {
+    asked: "Change password",
+    ask: async (browserUser) => {
+      await fillPasswords(browserUser);
+      return click(browserUser, button("Change password"));
+    },
+  },
+  {
+    asked: "Enter in New password",
+    ask: async (browserUser) => {
+      await fillPasswords(browserUser);
+      return enterIn(browserUser, screen.getByLabelText("New password"));
+    },
+  },
+  {
+    asked: "Enter in Current password",
+    ask: async (browserUser) => {
+      await fillPasswords(browserUser);
+      return enterIn(browserUser, screen.getByLabelText("Current password for this change"));
+    },
+  },
+  {
+    asked: "Remove password",
+    ask: (browserUser) => click(browserUser, button("Remove password")),
+  },
+  {
+    asked: "Turn on authenticator code",
+    ask: (browserUser) => click(browserUser, button("Turn on authenticator code")),
+  },
+  {
+    asked: "Verify code",
+    ask: async (browserUser) => {
+      await enrollment(browserUser);
+      return click(browserUser, button("Verify code"));
+    },
+  },
+  {
+    asked: "Enter in Authenticator code",
+    ask: async (browserUser) => enterIn(browserUser, await enrollment(browserUser)),
+  },
+  {
+    asked: "Turn off authenticator code",
+    totpOn: true,
+    ask: (browserUser) => click(browserUser, button("Turn off authenticator code")),
+  },
+  {
+    asked: "Save passkey",
+    ask: async (browserUser) => {
+      await newPasskeyForm(browserUser);
+      return click(browserUser, button("Save passkey"));
+    },
+  },
+  {
+    asked: "Enter in Passkey name",
+    ask: async (browserUser) => enterIn(browserUser, await newPasskeyForm(browserUser)),
+  },
+  {
+    asked: "Remove Desk key",
+    ask: (browserUser) => click(browserUser, button("Remove Desk key")),
+  },
+];
+
+// Asks, then leaves "Confirm it's you" without confirming.
+async function askAndCancel({ totpOn = false, ask }: Asking, way: string) {
+  stubPasskeyCreation();
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/me") return Response.json({ ...user, totp_on: totpOn });
+    if (request.path === "/api/auth/totp/start") return totpStarted();
+    return undefined;
+  });
+  renderSecurity();
+  await screen.findByText("Desk key");
+  await screen.findByText("Phone");
+
+  const back = await ask(browserUser);
+  const sent = writes(calls).length;
+  const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  if (way === "Escape") await browserUser.keyboard("{Escape}");
+  else await browserUser.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+  await settle();
+
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(writes(calls)).toHaveLength(sent);
+  return back;
+}
+
+test.each(
+  askings.flatMap((asking) => ["Cancel", "Escape"].map((way) => ({ ...asking, way }))),
+)(
+  "cancelling the confirmation returns the cursor to the button that asked ($asked, $way)",
+  async (asking) => {
+    const back = await askAndCancel(asking, asking.way);
+
+    expect(document.activeElement).toBe(back);
+  },
+);
+
+test.each(askings)("cancelling the confirmation shows no error ($asked)", async (asking) => {
+  await askAndCancel(asking, "Cancel");
+
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test.each([
+  { name: "NotAllowedError", message: "No passkey was added." },
+  { name: "InvalidStateError", message: "Something went wrong. Try again." },
+])(
+  "a passkey prompt that's cancelled or refused says no passkey was added ($name)",
+  async ({ name, message }) => {
+    stubPasskeyCreation();
+    const sent = await addLaptopKey(
+      () => new Response(null, { status: 204 }),
+      async (browserUser) => {
+        vi.mocked(navigator.credentials.create).mockRejectedValue(
+          new DOMException("refused", name),
+        );
+        await confirmCurrent(browserUser);
+      },
+    );
+
+    expect((await screen.findByRole("alert")).textContent).toBe(message);
+    await settle();
+    expect(sent("POST")).toBe(0);
+    expect(screen.getByLabelText<HTMLInputElement>("Passkey name").value).toBe("Laptop key");
+    expect(document.activeElement).toBe(button("Save passkey"));
+  },
+);
+
+test("a second click while busy sends nothing (the page's buttons)", async () => {
+  stubPasskeyCreation();
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) =>
+    request.method === "DELETE" ? new Promise<Response>(() => undefined) : undefined,
+  );
+  renderSecurity();
+  await screen.findByText("Desk key");
+  const phone = await screen.findByRole<HTMLButtonElement>("button", {
+    name: /^Sign out Phone, started /,
+  });
+  await fillPasswords(browserUser);
+  const others = [
+    "Change password",
+    "Remove password",
+    "Turn on authenticator code",
+    "Rename Desk key",
+    "Remove Desk key",
+    "Add passkey",
+  ].map((name) => button(name));
+
+  await browserUser.click(phone);
+  expect(document.activeElement).toBe(phone);
+  for (const busy of [phone, ...others]) {
+    expect(busy.getAttribute("aria-disabled")).toBe("true");
+    await browserUser.click(busy);
+  }
+  await settle();
+
+  expect(writes(calls)).toHaveLength(1);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByLabelText("New name for Desk key")).toBeNull();
+  expect(screen.queryByLabelText("Passkey name")).toBeNull();
+});
+
+test("a second click while busy sends nothing (the open forms' buttons)", async () => {
+  stubPasskeyCreation();
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/totp/start") return totpStarted();
+    if (request.method === "DELETE") return new Promise<Response>(() => undefined);
+    return undefined;
+  });
+  renderSecurity();
+  await screen.findByText("Desk key");
+  await screen.findByText("Phone");
+  await enrollment(browserUser);
+  await browserUser.click(button("Rename Desk key"));
+  await newPasskeyForm(browserUser);
+  await endPhone(browserUser);
+  const sent = writes(calls).length;
+
+  for (const name of ["Verify code", "Save name", "Save passkey"]) {
+    expect(button(name).getAttribute("aria-disabled")).toBe("true");
+    await browserUser.click(button(name));
+  }
+  for (const label of ["Authenticator code", "New name for Desk key", "Passkey name"]) {
+    await browserUser.type(screen.getByLabelText(label), "{Enter}");
+  }
+  await settle();
+
+  expect(writes(calls)).toHaveLength(sent);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("a second click while busy sends nothing (turning codes off)", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/me") return Response.json({ ...user, totp_on: true });
+    if (request.method === "DELETE") return new Promise<Response>(() => undefined);
+    return undefined;
+  });
+  renderSecurity();
+  const turnOff = await screen.findByRole<HTMLButtonElement>("button", {
+    name: "Turn off authenticator code",
+  });
+  await browserUser.click(turnOff);
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  expect(document.activeElement).toBe(turnOff);
+  expect(turnOff.getAttribute("aria-disabled")).toBe("true");
+
+  await browserUser.click(turnOff);
+  await settle();
+
+  expect(writes(calls)).toHaveLength(1);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test.each([
+  {
+    form: "password",
+    write: "POST /api/auth/password",
+    labels: ["New password", "Current password for this change"],
+    send: async (browserUser: BrowserUser) => {
+      await fillPasswords(browserUser);
+      await enterIn(browserUser, screen.getByLabelText("New password"));
+      await confirmCurrent(browserUser);
+    },
+  },
+  {
+    form: "authenticator code",
+    write: "POST /api/auth/totp/finish",
+    labels: ["Authenticator code"],
+    send: async (browserUser: BrowserUser) => {
+      await enterIn(browserUser, await enrollment(browserUser));
+      await confirmCurrent(browserUser);
+    },
+  },
+  {
+    form: "passkey rename",
+    write: "PATCH /api/auth/passkeys/key-1",
+    labels: ["New name for Desk key"],
+    send: async (browserUser: BrowserUser) => {
+      await browserUser.click(button("Rename Desk key"));
+      await enterIn(browserUser, screen.getByLabelText("New name for Desk key"));
+    },
+  },
+  {
+    form: "new passkey",
+    write: "POST /api/auth/passkeys",
+    labels: ["Passkey name"],
+    send: async (browserUser: BrowserUser) => {
+      await enterIn(browserUser, await newPasskeyForm(browserUser));
+      await confirmCurrent(browserUser);
+    },
+  },
+])(
+  "a form's fields keep the cursor and can't be changed while it's sent ($form)",
+  async ({ write, labels, send }) => {
+    stubPasskeyCreation();
+    const browserUser = userEvent.setup();
+    const calls = installFetch((request) => {
+      if (request.path === "/api/auth/totp/start") return totpStarted();
+      if (request.path === "/api/auth/passkeys/options") return passkeyOptions();
+      return `${request.method} ${request.path}` === write
+        ? new Promise<Response>(() => undefined)
+        : undefined;
+    });
+    const writeCalls = () =>
+      calls.filter(({ path, method }) => `${method} ${path}` === write);
+    renderSecurity();
+    await screen.findByText("Desk key");
+
+    await send(browserUser);
+    await waitFor(() => expect(writeCalls()).toHaveLength(1));
+    expect(document.activeElement).toBe(screen.getByLabelText(labels[0]));
+
+    for (const label of labels) {
+      const field = screen.getByLabelText<HTMLInputElement>(label);
+      const typed = field.value;
+      expect(field.readOnly).toBe(true);
+      await browserUser.type(field, "x{Enter}");
+      expect(field.value).toBe(typed);
+    }
+    await settle();
+
+    expect(writeCalls()).toHaveLength(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  },
+);

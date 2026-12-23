@@ -593,14 +593,12 @@ function installFetchHoldingRefresh() {
 }
 
 async function renderDirectoryRefresh(queryClient: QueryClient) {
-  expect(screen.getByRole("button", { name: "Invite Duckets Admin" })).not.toBeNull();
+  const invite = screen.getByRole("button", { name: "Invite Duckets Admin" });
   act(() => {
     void queryClient.refetchQueries({ queryKey: ["admin", "users"] });
   });
-  // The page has rendered the read once the invite button is gone.
-  await waitFor(() =>
-    expect(screen.queryByRole("button", { name: "Invite Duckets Admin" })).toBeNull(),
-  );
+  // The page has rendered the read once the invite button says it can't be used.
+  await waitFor(() => expect(invite.getAttribute("aria-disabled")).toBe("true"));
 }
 
 test("a directory refresh leaves the cursor in the confirmation", async () => {
@@ -697,6 +695,239 @@ test("the refresh after a delete is a new read", async () => {
   ).toHaveLength(1);
   resolveBackground(Response.json({ users }));
   await backgroundRead;
+});
+
+// Long enough for anything that's going to be drawn to be drawn.
+function settle() {
+  return act(() => new Promise<void>((resolve) => setTimeout(resolve, 10)));
+}
+
+function button(name: string) {
+  return screen.getByRole<HTMLButtonElement>("button", { name });
+}
+
+function writes(calls: Call[]) {
+  return calls.filter(({ path, method }) => method !== "GET" && path !== "/api/auth/confirm");
+}
+
+const rowButtons = [
+  "Make Target Person a Duckets Admin",
+  "Reset sign-in for Target Person",
+  "Delete account for Target Person",
+  "Stop Admin Two being a Duckets Admin",
+];
+
+test("a directory refresh keeps the buttons, which send nothing until it's done", async () => {
+  const browserUser = userEvent.setup();
+  let holding = false;
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  const calls = installFetch((request) =>
+    holding && request.path === "/api/admin/users" ? held : undefined,
+  );
+  const { queryClient } = mountAdmin();
+  await screen.findByText("Target Person");
+  const kept = ["Invite Duckets Admin", ...rowButtons].map(button);
+  act(() => kept[1].focus());
+
+  holding = true;
+  await renderDirectoryRefresh(queryClient);
+  expect(document.activeElement).toBe(kept[1]);
+  for (const each of kept) {
+    expect(each.isConnected).toBe(true);
+    expect(each.getAttribute("aria-disabled")).toBe("true");
+    await browserUser.click(each);
+  }
+  await settle();
+
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("heading", { name: "Invite a Duckets Admin" })).toBeNull();
+  expect(writes(calls)).toEqual([]);
+  await act(async () => release(Response.json({ users })));
+  await settle();
+  expect(kept.map((each) => each.getAttribute("aria-disabled"))).toEqual(Array(5).fill("false"));
+});
+
+test("an Admin invite sends nothing while the directory refreshes", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetchHoldingRefresh();
+  const { queryClient } = mountAdmin();
+  await browserUser.click(await screen.findByRole("button", { name: "Invite Duckets Admin" }));
+  await browserUser.type(screen.getByLabelText("Admin email"), "new@example.test");
+
+  await renderDirectoryRefresh(queryClient);
+  await browserUser.click(button("Create Admin invite"));
+  await settle();
+
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(writes(calls)).toEqual([]);
+});
+
+test("a form's button looks off while another action is under way", async () => {
+  const browserUser = userEvent.setup();
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  installFetch((request) => (request.method === "PATCH" ? held : undefined));
+  mountAdmin();
+  await browserUser.click(await screen.findByRole("button", { name: "Invite Duckets Admin" }));
+  const submit = button("Create Admin invite");
+
+  await browserUser.click(button("Make Target Person a Duckets Admin"));
+  await confirmCurrent(browserUser);
+  expect(submit.getAttribute("aria-disabled")).toBe("true");
+
+  await act(async () => release(new Response(null, { status: 204 })));
+  await waitFor(() => expect(submit.getAttribute("aria-disabled")).toBe("false"));
+});
+
+test("Create Admin invite looks off while the list refreshes", async () => {
+  const browserUser = userEvent.setup();
+  let holding = false;
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  installFetch((request) =>
+    holding && request.path === "/api/admin/users" ? held : undefined,
+  );
+  const { queryClient } = mountAdmin();
+  await browserUser.click(await screen.findByRole("button", { name: "Invite Duckets Admin" }));
+  const submit = button("Create Admin invite");
+
+  holding = true;
+  await renderDirectoryRefresh(queryClient);
+  expect(submit.getAttribute("aria-disabled")).toBe("true");
+
+  await act(async () => release(Response.json({ users })));
+  await waitFor(() => expect(submit.getAttribute("aria-disabled")).toBe("false"));
+});
+
+// Leaves every change to an account unanswered.
+function unansweredChanges() {
+  return installFetch((request) =>
+    request.method !== "GET" && request.path.startsWith("/api/admin/")
+      ? new Promise<Response>(() => undefined)
+      : undefined,
+  );
+}
+
+test.each([
+  ["changing an Admin", "Make Target Person a Duckets Admin"],
+  ["resetting a sign-in", "Reset sign-in for Target Person"],
+  ["inviting an Admin", "Create Admin invite"],
+])("a second click while busy sends nothing (%s)", async (_action, asks) => {
+  const browserUser = userEvent.setup();
+  const calls = unansweredChanges();
+  mountAdmin();
+  await screen.findByText("Target Person");
+  const rows = rowButtons.map(button);
+  if (asks === "Create Admin invite") {
+    await browserUser.click(button("Invite Duckets Admin"));
+    await browserUser.type(screen.getByLabelText("Admin email"), "new@example.test");
+  }
+  const asked = button(asks);
+  await browserUser.click(asked);
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  expect(document.activeElement).toBe(asked);
+
+  for (const busy of [asked, ...rows]) {
+    expect(busy.isConnected).toBe(true);
+    expect(busy.getAttribute("aria-disabled")).toBe("true");
+    await browserUser.click(busy);
+  }
+  await settle();
+
+  expect(writes(calls)).toHaveLength(1);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("an Admin invite's email keeps the cursor and can't be changed while it's sent", async () => {
+  const browserUser = userEvent.setup();
+  const calls = unansweredChanges();
+  mountAdmin();
+  await browserUser.click(await screen.findByRole("button", { name: "Invite Duckets Admin" }));
+  const email = screen.getByLabelText<HTMLInputElement>("Admin email");
+  await browserUser.type(email, "new@example.test{Enter}");
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  expect(document.activeElement).toBe(email);
+
+  await browserUser.type(email, "x{Enter}");
+  await settle();
+
+  expect(email.readOnly).toBe(true);
+  expect(email.value).toBe("new@example.test");
+  expect(writes(calls)).toHaveLength(1);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test.each(
+  [
+    "Make Target Person a Duckets Admin",
+    "Stop Admin Two being a Duckets Admin",
+    "Reset sign-in for Target Person",
+    "Create Admin invite",
+    "Create Admin invite, by Enter",
+  ].flatMap((asked) => [
+    [asked, "Cancel"],
+    [asked, "Escape"],
+  ]),
+)(
+  "cancelling the confirmation returns the cursor to the button that asked (%s, %s)",
+  async (asked, way) => {
+    const browserUser = userEvent.setup();
+    const calls = installFetch();
+    mountAdmin();
+    await screen.findByText("Target Person");
+    const byEnter = asked.endsWith("by Enter");
+    let back: HTMLElement;
+    if (asked.startsWith("Create Admin invite")) {
+      await browserUser.click(button("Invite Duckets Admin"));
+      await browserUser.type(screen.getByLabelText("Admin email"), "new@example.test");
+      back = byEnter ? screen.getByLabelText("Admin email") : button("Create Admin invite");
+    } else {
+      back = button(asked);
+    }
+    if (byEnter) await browserUser.type(back, "{Enter}");
+    else await browserUser.click(back);
+    const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
+
+    if (way === "Escape") await browserUser.keyboard("{Escape}");
+    else await browserUser.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    await settle();
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(back);
+    expect(writes(calls)).toEqual([]);
+  },
+);
+
+test.each([
+  "Make Target Person a Duckets Admin",
+  "Reset sign-in for Target Person",
+  "Create Admin invite",
+])("cancelling the confirmation shows no error (%s)", async (asked) => {
+  const browserUser = userEvent.setup();
+  installFetch();
+  mountAdmin();
+  await screen.findByText("Target Person");
+  if (asked === "Create Admin invite") {
+    await browserUser.click(button("Invite Duckets Admin"));
+    await browserUser.type(screen.getByLabelText("Admin email"), "new@example.test");
+  }
+  await browserUser.click(button(asked));
+  const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
+
+  await browserUser.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+  await settle();
+
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 test("an uncertain delete reports a refresh failure instead of calling it current", async () => {
