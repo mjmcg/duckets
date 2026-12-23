@@ -775,6 +775,129 @@ test("a button can't send again while its own request is on its way", async () =
 
   expect(signOut.textContent).toBe("Signing out…");
   expect(calls.filter(({ method }) => method === "DELETE")).toHaveLength(1);
+  // The other buttons are off already, not only once the server has answered.
+  expect(pageButtons().off).toContain("Remove password");
+});
+
+// Starts adding a passkey and confirms it. Every read of the list after the first one is held.
+async function addLaptopKey(answer: () => Response, confirm = confirmCurrent) {
+  const browserUser = userEvent.setup();
+  let listReads = 0;
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/passkeys/options") {
+      return Response.json({
+        challenge_id: "add-challenge",
+        challenge: "AQID",
+        rp: { id: "duckets.test", name: "Duckets" },
+        user: { id: "BAUG", name: user.email, displayName: user.display_name },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+      });
+    }
+    if (request.path !== "/api/auth/passkeys") return undefined;
+    if (request.method === "POST") return answer();
+    listReads += 1;
+    return listReads > 1 ? new Promise<Response>(() => undefined) : undefined;
+  });
+  renderSecurity();
+  await screen.findByText("Desk key");
+  await screen.findByText("Phone");
+  await browserUser.click(screen.getByRole("button", { name: "Add passkey" }));
+  await browserUser.type(screen.getByLabelText("Passkey name"), "Laptop key");
+  await browserUser.click(screen.getByRole("button", { name: "Save passkey" }));
+  await confirm(browserUser);
+  return (method: string) =>
+    calls.filter((call) => call.path === "/api/auth/passkeys" && call.method === method).length;
+}
+
+test.each([
+  {
+    where: "Confirm it's you",
+    confirm: async (browserUser: BrowserUser) => {
+      const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+      await browserUser.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    },
+  },
+  {
+    where: "the browser's passkey prompt",
+    confirm: async (browserUser: BrowserUser) => {
+      const create = vi.mocked(navigator.credentials.create);
+      create.mockRejectedValue(new DOMException("cancelled", "NotAllowedError"));
+      await confirmCurrent(browserUser);
+      await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    },
+  },
+])("cancelling a new passkey in $where reads nothing and keeps its name", async ({ confirm }) => {
+  stubPasskeyCreation();
+  const sent = await addLaptopKey(() => new Response(null, { status: 204 }), confirm);
+
+  await screen.findByRole("button", { name: "Save passkey" });
+  await settle();
+
+  expect(sent("POST")).toBe(0);
+  expect(sent("GET")).toBe(1);
+  expect(pageButtons().off).toEqual([]);
+  expect(screen.getByLabelText<HTMLInputElement>("Passkey name").value).toBe("Laptop key");
+});
+
+test.each([
+  { outcome: "worked", answer: () => new Response(null, { status: 204 }) },
+  { outcome: "failed", answer: () => refused("household_busy") },
+  {
+    outcome: "lost its answer",
+    answer: () => {
+      throw new TypeError("connection lost");
+    },
+  },
+])("a new passkey that was sent and $outcome reads the list again", async ({ answer }) => {
+  stubPasskeyCreation();
+  const sent = await addLaptopKey(answer);
+
+  await waitFor(() => expect(sent("GET")).toBe(2));
+  expect(sent("POST")).toBe(1);
+});
+
+test("a new password typed while the old one is being removed is kept", async () => {
+  const browserUser = userEvent.setup();
+  let answerRemoval!: (response: Response) => void;
+  const removal = new Promise<Response>((resolve) => {
+    answerRemoval = resolve;
+  });
+  let releaseAccount!: () => void;
+  const accountReleased = new Promise<void>((resolve) => {
+    releaseAccount = resolve;
+  });
+  let sent = false;
+  installFetch((request) => {
+    if (request.method === "DELETE") {
+      sent = true;
+      return removal;
+    }
+    return sent && request.path === "/api/auth/me"
+      ? accountReleased.then(() => Response.json({ ...user, has_password: false }))
+      : undefined;
+  });
+  renderSecurity();
+  await browserUser.type(
+    await screen.findByLabelText("Current password for this change"),
+    "a-made-up-current-password",
+  );
+  await browserUser.click(screen.getByRole("button", { name: "Remove password" }));
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(sent).toBe(true));
+  await browserUser.type(screen.getByLabelText("New password"), "a-made-up-new-password");
+
+  await act(async () => answerRemoval(new Response(null, { status: 204 })));
+
+  await screen.findByText(saveSuccessful);
+  const current = screen.getByLabelText<HTMLInputElement>("Current password for this change");
+  expect(current.value).toBe("");
+
+  releaseAccount();
+
+  await screen.findByRole("button", { name: "Set password" });
+  expect(screen.getByLabelText<HTMLInputElement>("New password").value).toBe(
+    "a-made-up-new-password",
+  );
 });
 
 test("out of view, both lists say at once that they couldn't be read again", async () => {

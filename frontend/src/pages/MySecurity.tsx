@@ -304,7 +304,6 @@ export function MySecurity() {
           setEnrollment(null);
           setTotpCode("");
           setCurrentPassword("");
-          setNewPassword("");
         }
         await reconcileCredentialState({ passkeys: true });
       }
@@ -349,6 +348,7 @@ export function MySecurity() {
     if (inFlight.current) return;
     startChange();
     setSavingPasskey(true);
+    let sent = false;
     try {
       await confirmAction(async () => {
         const options = await api.send<PasskeyOptions>(
@@ -358,6 +358,7 @@ export function MySecurity() {
         if (!activeRef.current) return;
         const passkey = await createPasskey(options);
         if (!activeRef.current) return;
+        sent = true;
         await api.send("POST", "/api/auth/passkeys", {
           challenge_id: options.challenge_id,
           name: passkeyName,
@@ -374,7 +375,7 @@ export function MySecurity() {
     } finally {
       if (activeRef.current) {
         setSavingPasskey(false);
-        await refetchAfterWrite(queryClient, ["security", "passkeys"]);
+        if (sent) await refetchAfterWrite(queryClient, ["security", "passkeys"]);
       }
       endChange();
     }
