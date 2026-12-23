@@ -3,9 +3,12 @@
 import base64
 import hashlib
 import hmac
+import io
 import logging
+import re
 import socket
 import struct
+import sys
 import threading
 import time
 from contextlib import closing
@@ -17,10 +20,13 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from duckets.auth.directory import DatabaseBusy, record_install
+from duckets.app import create_app
+from duckets.auth.directory import DatabaseBusy, UserDirectory, record_install
+from duckets.cli import main
 from duckets.services.security_log import MAINTENANCE, record_household
 from tests.api.conftest import _signed_client
 from tests.auth.software_authenticator import SoftwareAuthenticator
+from tests.test_cli import _distinctive_bundle
 
 ADMIN_EMAIL = "admin@example.test"
 ORIGIN = "https://localhost"
@@ -1204,6 +1210,150 @@ def test_log_pages(api_app, log):
     assert admin.get(f"{path}?before={2**63 - 1}").json()["events"] == due[:100]
     for bad in ("0", "-1", "text", "", "1.5", str(2**63), "9" * 5000):
         assert admin.get(path, params={"before": bad}).status_code == 422
+
+
+_ID = re.compile(r"[0-9a-f]{16}")
+_DETAILS = {
+    *("password", "passkey", "code", "invite", "reset", "setup", "code_needed"),
+    *("owner", "member", "view_only", "viewer_until"),
+    *("quicken_file_set", "quicken_file_cleared", "price_key_set", "price_key_cleared"),
+    *("read-quicken", "import-snapshot", "refresh-prices", "accounts"),
+}
+_INSTALL_ACTIONS = {
+    *("signed_in", "signed_out", "session_ended", "signed_out_everywhere", "confirm"),
+    *("password_set", "password_removed", "passkey_added", "passkey_removed"),
+    *("code_turned_on", "code_turned_off", "admin_invite_created", "admin_invite_removed"),
+    *("admin_added", "admin_removed", "reset_link_created", "account_deleted"),
+    "household_removed",
+}
+_HOUSEHOLD_ACTIONS = {
+    *("household_created", "setting_changed", "command_run"),
+    *("invite_created", "invite_removed", "invite_accepted", "role_changed", "user_removed"),
+}
+
+
+def _only_expected_values(row, people):
+    """Every column holds one of the few things it may: an amount or a name can't hide in one."""
+    allowed = {
+        "id": isinstance(row["id"], int),
+        "at": datetime.fromisoformat(row["at"]).tzinfo is not None,
+        "actor_kind": row["actor_kind"] in {"user", "maintenance"},
+        "device": row["device"] in {None, SIGNED_CLIENT_DEVICE, REQUEST_DEVICE},
+        "address": row.get("address") in {None, ADDRESS},
+        "action": row["action"] in _INSTALL_ACTIONS | _HOUSEHOLD_ACTIONS,
+        "outcome": row.get("outcome", "ok") in {"ok", "refused"},
+        **{
+            name: row[name] is None or bool(_ID.fullmatch(row[name]))
+            for name in ("actor_id", "session_id", "subject_id")
+        },
+        "detail": row["detail"] in {None, *_DETAILS} or bool(_ID.fullmatch(row["detail"])),
+        **{
+            name: row.get(name) in {None, *people}
+            for name in ("actor_email", "actor_name", "subject_email", "subject_name")
+        },
+    }
+    return set(row) <= set(allowed) and all(allowed.values())
+
+
+def test_log_has_no_household_data(settings, tmp_path, monkeypatch, capsys):
+    name, key = "Marmoset Family", "synthetic-price-key"
+    bundle = _distinctive_bundle(tmp_path)
+    snapshot = tmp_path / "Wombat holdings.csv"
+    snapshot.write_text(
+        "account,security,units,cost_basis,price,as_of,lot_acquired,lot_units,lot_cost_basis\n"
+        "Wombat Retirement Plan,abc,10,4321.09,765.43,2026-06-30,,,\n"
+    )
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
+    monkeypatch.setenv("DUCKETS_PRICES_ENABLED", "false")
+    settings.denylist.write_text("", encoding="utf-8")
+
+    def run(*argv):
+        assert main([str(part) for part in argv]) == 0
+        return capsys.readouterr().out.strip()
+
+    household_id = run("households", "create", name)
+    change = ("households", "set", household_id)
+    run(*change, "--no-quicken-file", "--no-price-key")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{key}\n"))
+    run(*change, "--quicken-file", bundle, "--price-key-stdin")
+    run("read-quicken")
+    run("import-snapshot", snapshot, "--commit")
+    run("refresh-prices")
+    run("accounts", "--confirm-all")
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    try:
+        admin = _person(app, password=PASSWORD)
+        other = _person(app, "other@example.test", password=PASSWORD)
+        access = f"/api/households/{household_id}/access"
+        user, everywhere = f"/api/admin/users/{other.user_id}", f"{access}/users/{admin.user_id}"
+        second = admin.post("/api/households", json={"name": f"{name} 2"}).json()["id"]
+        accepted = _invited(admin, access, other.email)["link"]
+        removed = _invited(admin, access, "never@example.test")["id"]
+        admin_invite = _admin_invite(admin, "never@example.test")["id"]
+        passkeys = [_add_passkey(other)[1]().json()["id"] for _passkey in range(2)]
+        spare = _signed_client(app, other.user_id)
+        [spare_id] = [
+            record.id
+            for record in app.state.sessions.list(other.user_id)
+            if record.id != other.session_id
+        ]
+        answers = [
+            other.post(f"/api/auth{accepted}", json={}),
+            admin.delete(f"{access}/invites/{removed}"),
+            admin.patch(f"{access}/users/{other.user_id}", json={"role": "view_only"}),
+            admin.delete(f"{access}/users/{other.user_id}"),
+            other.delete(f"/api/auth/sessions/{spare_id}"),
+            other.delete(f"/api/auth/passkeys/{passkeys[0]}"),
+            _turn_on_code(other)[1](),
+            other.delete("/api/auth/totp"),
+            other.delete("/api/auth/password"),
+            admin.delete(f"/api/admin/invites/{admin_invite}"),
+            admin.patch(user, json={"admin": True}),
+            admin.patch(user, json={"admin": False}),
+            admin.post(f"{user}/reset"),
+            other.post("/api/auth/sign-out"),
+            admin.delete(user),
+            admin.post("/api/auth/password", json={"current": PASSWORD, "new": NEW_PASSWORD}),
+            admin.delete(f"{everywhere}/sessions"),
+        ]
+        assert [answer.status_code for answer in answers if answer.status_code >= 300] == []
+        assert spare.get("/api/auth/me").status_code == 401
+        again = _signed_client(app, admin.user_id)
+        wrong = {"password": f"{name} 1234.56"}
+        assert again.post("/api/auth/confirm", json=wrong).status_code == 401
+        for typed in (name, key, "Zanzibar Quokka Brokerage", str(bundle), ADMIN_EMAIL):
+            assert _try_password(app, typed, f"{name} 1234.56").status_code == 401
+        household_rows = [
+            *_household_rows(app, household_id),
+            *_household_rows(app, second),
+        ]
+        with app.state.households.open(household_id).factory() as session:
+            stored = str(session.execute(text("SELECT name FROM account")).all())
+        assert "Zanzibar Quokka Brokerage" in stored and "Wombat Retirement Plan" in stored
+    finally:
+        app.state.households.close()
+        app.state.directory.close()
+
+    run("reset-admin", ADMIN_EMAIL)
+    run("households", "remove", household_id, "--yes")
+    with closing(UserDirectory(settings)) as directory, directory.read() as connection:
+        query = "SELECT * FROM security_event ORDER BY id"
+        install_rows = [dict(row) for row in connection.exec_driver_sql(query).mappings()]
+
+    assert {row["action"] for row in household_rows} == _HOUSEHOLD_ACTIONS
+    assert {row["action"] for row in install_rows} == _INSTALL_ACTIONS
+    emails = {ADMIN_EMAIL, "other@example.test", "never@example.test"}
+    names = {f"{email.split('@')[0]} name" for email in emails}
+    assert [row for row in household_rows if not _only_expected_values(row, names)] == []
+    assert [row for row in install_rows if not _only_expected_values(row, emails)] == []
+    logged = str(household_rows + install_rows).casefold()
+    for private in (
+        *("Marmoset", "Zanzibar", "Quokka", "000000987654", "Wombat", "1234.56", "4321.09"),
+        *("765.43", key, str(tmp_path), PASSWORD, NEW_PASSWORD),
+    ):
+        assert private.casefold() not in logged
 
 
 def test_log_is_never_cached(api_app):
