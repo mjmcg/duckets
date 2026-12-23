@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import event, text
+from sqlalchemy.exc import OperationalError
 
 from duckets.auth.directory import DatabaseBusy, LastAdmin
 from duckets.households.errors import HouseholdUnavailable
@@ -1842,6 +1843,15 @@ def test_delete_holds_all_writers_through_successful_deletes(
         target.close()
 
 
+def _locked():
+    return OperationalError("synthetic", {}, sqlite3.OperationalError("database is locked"))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [OSError("synthetic household storage failure"), _locked()],
+    ids=["storage", "locked"],
+)
 def test_admin_account_delete_retries_a_storage_failure(
     api_app,
     api_client,
@@ -1850,6 +1860,7 @@ def test_admin_account_delete_retries_a_storage_failure(
     household_id,
     hh,
     monkeypatch,
+    error,
 ):
     target = client_as("member")
     second_id = api_app.state.households.create("Second deletion household")
@@ -1878,7 +1889,7 @@ def test_admin_account_delete_retries_a_storage_failure(
                 nonlocal failed
                 if not failed:
                     failed = True
-                    raise OSError("synthetic household storage failure")
+                    raise error
                 original_commit()
 
             monkeypatch.setattr(session, "commit", commit)
@@ -1896,6 +1907,52 @@ def test_admin_account_delete_retries_a_storage_failure(
     second = api_client.delete(f"/api/admin/users/{target.user_id}")
     assert second.status_code == 204
     assert api_app.state.directory.get(target.user_id) is None
+
+
+@pytest.mark.parametrize(
+    ("fails", "code"),
+    [("second-household", "household_unavailable"), ("account", "busy_try_again")],
+)
+def test_a_failed_account_deletion_changes_no_household(
+    api_app,
+    api_client,
+    client_as,
+    household_id,
+    fails,
+    code,
+):
+    target_id = client_as("member").user_id
+    second_id = api_app.state.households.create("Second failed deletion household")
+    _add_role(api_app, target_id, second_id, "member")
+    last_id = api_app.state.households.ids()[-1]
+    engine = (
+        api_app.state.directory._engine
+        if fails == "account"
+        else api_app.state.households.open(last_id).engine
+    )
+    failed = []
+
+    def fail_statement(_connection, _cursor, statement, _parameters, _context, _executemany):
+        if fails == "account" and not statement.casefold().startswith("delete from user"):
+            return
+        failed.append(True)
+        raise _locked()
+
+    event.listen(engine, "before_cursor_execute", fail_statement)
+    try:
+        refused = api_client.delete(f"/api/admin/users/{target_id}")
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_statement)
+
+    assert failed == [True]
+    assert refused.status_code == 503
+    assert refused.json()["error"]["code"] == code
+    assert api_app.state.directory.get(target_id) is not None
+    assert api_app.state.directory.household_ids(target_id) == sorted([household_id, second_id])
+    assert [_role(api_app, target_id, current_id) for current_id in (household_id, second_id)] == [
+        "member",
+        "member",
+    ]
 
 
 def test_admin_cannot_reset_their_own_sign_in(api_client, admin_user_id):

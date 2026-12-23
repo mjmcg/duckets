@@ -428,23 +428,36 @@ def delete_account(
                     household.id for household in households
                 }:
                     raise NotAllowed()
-                for household in households:
-                    _delete_account_from_household(household, user_id)
-                directory.delete_user(user_id, connection=connection)
+                with ExitStack() as stack:
+                    sessions = [
+                        stack.enter_context(household.factory()) for household in households
+                    ]
+                    for session in sessions:
+                        _delete_account_from_household(session, user_id)
+                    directory.delete_user(user_id, connection=connection)
+                    # Nothing is saved until every delete has worked.
+                    with _household_storage():
+                        for session in sessions:
+                            session.commit()
         except (OSError, SQLAlchemyError):
             raise HouseholdUnavailable() from None
 
 
-def _delete_account_from_household(household: OpenHousehold, user_id: str) -> None:
+@contextmanager
+def _household_storage() -> Iterator[None]:
+    """Name a household's failure here; the directory would take a locked one for its own."""
     try:
-        with household.factory() as session:
-            session.execute(
-                text("DELETE FROM membership WHERE user_id = :user_id"),
-                {"user_id": user_id},
-            )
-            session.commit()
+        yield
     except (OSError, SQLAlchemyError):
         raise HouseholdUnavailable() from None
+
+
+def _delete_account_from_household(session: Session, user_id: str) -> None:
+    with _household_storage():
+        session.execute(
+            text("DELETE FROM membership WHERE user_id = :user_id"),
+            {"user_id": user_id},
+        )
 
 
 def create_invite(

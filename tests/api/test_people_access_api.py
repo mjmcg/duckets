@@ -1599,6 +1599,17 @@ def test_role_edit_reports_missing_account_as_unknown(
 ):
     missing_id = "deadbeefdeadbeef"
     household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO membership (user_id, role, viewer_until, created_at)
+                VALUES (:user_id, 'view_only', '2030-01-01', '2026-12-20T00:00:00+00:00')
+                """
+            ),
+            {"user_id": missing_id},
+        )
+        session.commit()
 
     changed = api_client.patch(
         f"{hh}/access/users/{missing_id}",
@@ -1608,13 +1619,10 @@ def test_role_edit_reports_missing_account_as_unknown(
     assert changed.status_code == 404
     assert changed.json()["error"]["code"] == "unknown_user"
     with household.factory() as session:
-        assert (
-            session.execute(
-                text("SELECT 1 FROM membership WHERE user_id = :user_id"),
-                {"user_id": missing_id},
-            ).first()
-            is None
-        )
+        assert session.execute(
+            text("SELECT role, viewer_until, created_at FROM membership WHERE user_id = :user_id"),
+            {"user_id": missing_id},
+        ).one() == ("view_only", "2030-01-01", "2026-12-20T00:00:00+00:00")
 
 
 @pytest.mark.parametrize(
