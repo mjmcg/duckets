@@ -90,6 +90,7 @@ class InvalidHouseholdId(Exception):
 
 _NO_EXPECTED_HASH = object()
 _PENDING_TOTP_LIFETIME = timedelta(minutes=10)
+_UNKNOWN_REFUSALS_A_DAY = 100
 
 
 @dataclass(frozen=True)
@@ -794,6 +795,48 @@ class UserDirectory:
                 (user_id,),
             ).all()
         return [row[0] for row in rows]
+
+    def log_refusal(
+        self,
+        action: str,
+        *,
+        user_id: str | None,
+        session_id: str | None,
+        device: str,
+        address: str,
+        detail: str,
+    ) -> None:
+        """Log a refused try at a sign-in; `user_id` is None when no account is behind it."""
+        with self._transaction() as connection:
+            if user_id is None:
+                a_day_ago = datetime.now(UTC) - timedelta(hours=24)
+                logged = connection.exec_driver_sql(
+                    """
+                    SELECT COUNT(*)
+                    FROM security_event
+                    WHERE outcome = 'refused' AND action = ? AND at > ? AND actor_id IS NULL
+                    """,
+                    (action, a_day_ago.isoformat(timespec="microseconds")),
+                ).scalar_one()
+                # shortcut: a flood of made-up names hides that day's other made-up names,
+                # count them instead of dropping them if that ever matters.
+                if logged >= _UNKNOWN_REFUSALS_A_DAY:
+                    return
+            if session_id is not None:
+                try:
+                    _require_session(connection, user_id, session_id)
+                except SignedOut:
+                    session_id = None  # Signing out meanwhile mustn't lose the row.
+            record_install(
+                connection,
+                action,
+                by_session=session_id,
+                by_user=user_id,
+                device=device,
+                address=address,
+                outcome="refused",
+                detail=detail,
+            )
 
     @contextmanager
     def transaction(self) -> Iterator[Connection]:

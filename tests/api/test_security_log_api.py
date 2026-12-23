@@ -3,14 +3,20 @@
 import base64
 import hashlib
 import hmac
+import logging
+import socket
 import struct
+import threading
+import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
 
+from duckets.auth.directory import record_install
 from tests.api.conftest import _signed_client
 from tests.auth.software_authenticator import SoftwareAuthenticator
 
@@ -439,6 +445,294 @@ def test_a_change_that_cannot_be_logged_is_not_saved(api_app, change):
     assert [record.id for record in api_app.state.sessions.list(admin.user_id)] == [
         admin.session_id
     ]
+
+
+def _refused(person, detail, *, action="signed_in"):
+    """The row for a refused try at a sign-in; `person` is None for a name nobody has."""
+    return {
+        **INSTALL_EMPTY,
+        "actor_kind": "user",
+        "actor_id": person.user_id if person else None,
+        "actor_email": person.email if person else None,
+        "device": REQUEST_DEVICE,
+        "address": ADDRESS,
+        "action": action,
+        "outcome": "refused",
+        "detail": detail,
+    }
+
+
+def _try_password(app, email, password="Not-the-password-4821!"):
+    return _browser(app).post("/api/auth/sign-in", json={"email": email, "password": password})
+
+
+def _try_passkey(app, authenticator, *, origin="https://elsewhere.example.test"):
+    """Sign in with a passkey made for another site, which is refused."""
+    browser = _browser(app)
+    options = browser.post("/api/auth/passkey/sign-in/options").json()
+    body = {
+        "challenge_id": options["challenge_id"],
+        "passkey": authenticator.authenticate(options, origin=origin),
+    }
+    return browser.post("/api/auth/passkey/sign-in", json=body)
+
+
+@pytest.mark.parametrize(
+    ("method", "known"),
+    [
+        ("password", True),
+        ("password", False),
+        ("code", True),  # It needs a ticket, and only an account gets one.
+        ("passkey", True),
+        ("passkey", False),
+    ],
+)
+def test_failed_sign_in_logged_to_install_log(api_app, method, known):
+    person = _person(api_app, password=PASSWORD)
+    if method == "password":
+        email = person.email if known else "nobody@example.test"
+        answer, rows = _new_rows(api_app, lambda: _try_password(api_app, email))
+    elif method == "code":
+        secret, finish = _turn_on_code(person)
+        assert finish().status_code == 204
+        browser = _browser(api_app)
+        wrong = f"{(int(_code(secret)) + 500_000) % 1_000_000:06d}"
+        body = {"ticket": _need_code(browser, person.email), "code": wrong}
+        answer, rows = _new_rows(api_app, lambda: browser.post("/api/auth/sign-in/code", json=body))
+    else:
+        authenticator, add = _add_passkey(person)
+        passkey_id = add().json()["id"]
+        if not known:
+            removed = person.delete(f"/api/auth/passkeys/{passkey_id}")
+            assert removed.status_code == 204
+        answer, rows = _new_rows(api_app, lambda: _try_passkey(api_app, authenticator))
+
+    assert answer.status_code == 401
+    assert rows == [_refused(person if known else None, method)]
+
+
+@pytest.mark.parametrize("method", ["password", "passkey", "current-password"])
+def test_failed_confirm_logged(api_app, method):
+    person = _person(api_app, password=PASSWORD)
+    if method == "passkey":
+        authenticator, add = _add_passkey(person)
+        assert add().status_code == 201
+        options = person.post("/api/auth/confirm/options").json()
+        passkey = authenticator.authenticate(options, origin="https://elsewhere.example.test")
+        body = {"challenge_id": options["challenge_id"], "passkey": passkey}
+        path = "/api/auth/confirm"
+    elif method == "password":
+        path, body = "/api/auth/confirm", {"password": "Not-the-password-4821!"}
+    else:
+        path = "/api/auth/password"
+        body = {"current": "Not-the-password-4821!", "new": NEW_PASSWORD}
+
+    answer, rows = _new_rows(api_app, lambda: person.post(path, json=body))
+
+    assert answer.status_code == 401
+    due = _by(
+        person,
+        "confirm",
+        outcome="refused",
+        address=ADDRESS,
+        detail="passkey" if method == "passkey" else "password",
+    )
+    assert rows == [due]
+
+
+def test_signing_out_does_not_lose_a_refused_confirm(api_app, monkeypatch):
+    person = _person(api_app, password=PASSWORD)
+    directory = api_app.state.directory
+    real_verify = directory.verify_password
+
+    def sign_out_meanwhile(*args):
+        api_app.state.sessions.end(person.session_id, by=person.session_id)
+        return real_verify(*args)
+
+    monkeypatch.setattr(directory, "verify_password", sign_out_meanwhile)
+    body = {"password": "Not-the-password-4821!"}
+    answer, rows = _new_rows(api_app, lambda: person.post("/api/auth/confirm", json=body))
+
+    assert answer.status_code == 401
+    assert rows == [
+        _by(person, "signed_out"),
+        _refused(person, "password", action="confirm"),
+    ]
+
+
+def test_right_password_without_the_code_logged(api_app):
+    person = _person(api_app, password=PASSWORD)
+    secret, finish = _turn_on_code(person)
+    assert finish().status_code == 204
+    browser = _browser(api_app)
+
+    ticket, rows = _new_rows(api_app, lambda: _need_code(browser, person.email))
+    assert rows == [_refused(person, "code_needed")]
+
+    body = {"ticket": ticket, "code": _code(secret, later=30)}
+    answer, rows = _new_rows(api_app, lambda: browser.post("/api/auth/sign-in/code", json=body))
+    assert answer.status_code == 200
+    assert rows == [_signed_in(api_app, browser, person.email, "code")]
+
+
+def test_refusals_for_unknown_names_stop_at_the_daily_limit(api_app):
+    person = _person(api_app, password=PASSWORD)
+    directory = api_app.state.directory
+    with directory.transaction() as connection:
+        for _try in range(99):
+            record_install(connection, "signed_in", outcome="refused", detail="password")
+        for _try in range(5):  # Neither of these counts towards the limit.
+            record_install(
+                connection,
+                "signed_in",
+                by_user=person.user_id,
+                outcome="refused",
+                detail="password",
+            )
+            record_install(connection, "confirm", outcome="refused", detail="password")
+
+    def tried(email):
+        answer, rows = _new_rows(api_app, lambda: _try_password(api_app, email))
+        assert answer.status_code == 401
+        return rows
+
+    assert tried("first@example.test") == [_refused(None, "password")]
+    assert tried("second@example.test") == []
+    assert tried(person.email) == [_refused(person, "password")]
+
+    a_day_ago = datetime.now(UTC) - timedelta(hours=24)
+    with directory.transaction() as connection:
+        connection.exec_driver_sql(
+            "UPDATE security_event SET at = ?", (a_day_ago.isoformat(timespec="microseconds"),)
+        )
+    assert tried("third@example.test") == [_refused(None, "password")]
+
+
+def test_a_refusal_is_written_after_the_answer_and_off_the_event_loop(api_app, monkeypatch):
+    seen = []
+
+    async def watched(scope, receive, send):
+        async def watched_send(message):
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                seen.append(("answered", threading.get_ident()))
+
+        await api_app(scope, receive, watched_send)
+
+    def watched_record(*args, **kwargs):
+        seen.append(("logged", threading.get_ident()))
+        return record_install(*args, **kwargs)
+
+    monkeypatch.setattr("duckets.auth.directory.record_install", watched_record)
+    body = {"email": "nobody@example.test", "password": PASSWORD}
+    answer, rows = _new_rows(
+        api_app, lambda: _browser(watched).post("/api/auth/sign-in", json=body)
+    )
+
+    assert answer.status_code == 401
+    assert rows == [_refused(None, "password")]
+    [(first, event_loop), (second, writer)] = seen
+    assert (first, second) == ("answered", "logged")
+    assert writer != event_loop
+
+
+def test_hanging_up_before_the_answer_does_not_hide_a_refusal(api_app, monkeypatch):
+    directory = api_app.state.directory
+    real_verify = directory.verify_password_snapshot
+    checking, hung_up = threading.Event(), threading.Event()
+
+    def slow_verify(*args):
+        checking.set()
+        assert hung_up.wait(5)
+        return real_verify(*args)
+
+    monkeypatch.setattr(directory, "verify_password_snapshot", slow_verify)
+    listener = socket.create_server(("127.0.0.1", 0))
+    config = uvicorn.Config(api_app, lifespan="off", log_config=None, access_log=False)
+    server = uvicorn.Server(config)
+    serving = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
+    serving.start()
+    try:
+        body = b'{"email": "nobody@example.test", "password": "Not-the-password-4821!"}'
+        with socket.create_connection(listener.getsockname(), timeout=5) as caller:
+            caller.sendall(
+                b"POST /api/auth/sign-in HTTP/1.1\r\nHost: localhost\r\nX-Duckets-Request: 1\r\n"
+                b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+            )
+            assert checking.wait(5)
+        deadline = time.monotonic() + 5
+        while server.server_state.connections and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not server.server_state.connections  # The server knows the caller has gone.
+        hung_up.set()
+        while not (rows := _install_rows(api_app)) and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        hung_up.set()
+        server.should_exit = True
+        serving.join(timeout=10)
+        listener.close()
+
+    assert [(row["action"], row["outcome"], row["detail"]) for row in rows] == [
+        ("signed_in", "refused", "password")
+    ]
+
+
+def test_unknown_name_is_not_stored(api_app, settings, caplog):
+    caplog.set_level(logging.DEBUG)
+    _person(api_app)
+    typed = "My-secret-in-the-wrong-box-9034!"
+
+    for name in (typed, f"{typed}@example.test"):
+        answer, rows = _new_rows(api_app, lambda name=name: _try_password(api_app, name))
+        assert answer.status_code == 401
+        assert rows == [_refused(None, "password")]
+        assert typed.casefold() not in answer.text.casefold()
+
+    assert typed.casefold() not in str(_install_rows(api_app)).casefold()
+    assert typed.casefold() not in caplog.text.casefold()
+
+
+def test_a_refusal_that_cannot_be_logged_is_still_401(api_app, caplog):
+    person = _person(api_app, password=PASSWORD)
+    logged = {email: _try_password(api_app, email) for email in (person.email, "no@example.test")}
+    with api_app.state.directory.transaction() as connection:
+        connection.exec_driver_sql(REFUSE_ROWS)
+
+    for email, before in logged.items():
+        caplog.clear()
+        answer, rows = _new_rows(api_app, lambda email=email: _try_password(api_app, email))
+
+        assert rows == []
+        assert (answer.status_code, answer.content) == (401, before.content)
+        assert answer.headers == before.headers
+        [warning] = [record for record in caplog.records if record.name == "duckets"]
+        assert (warning.levelname, warning.getMessage()) == (
+            "WARNING",
+            "Skipped logging a refused try: IntegrityError",
+        )
+        assert warning.exc_info is None
+
+
+def test_other_refusals_leave_no_row(api_app):
+    person = _person(api_app, password=PASSWORD)
+    browser = _browser(api_app)
+    assert person.post("/api/auth/totp/start").status_code == 200
+
+    def refused():
+        code = {"ticket": "expired", "code": "000000"}
+        assert browser.post("/api/auth/sign-in/code", json=code).status_code == 401
+        assert person.post("/api/auth/totp/finish", json={"code": "nope"}).status_code == 401
+        new = {"password": NEW_PASSWORD}
+        assert browser.post("/api/auth/reset/made-up", json=new).status_code == 404
+        assert browser.post("/api/auth/invite/admin.made-up", json={}).status_code == 404
+        for _try in range(5):
+            api_app.state.sign_in_limiter.failed(person.email, ADDRESS, datetime.now(UTC))
+        assert _try_password(api_app, person.email).status_code == 429
+
+    _nothing, rows = _new_rows(api_app, refused)
+
+    assert rows == []
 
 
 def test_no_row_when_nothing_changed(api_app):
