@@ -1257,6 +1257,8 @@ test("a failed list refresh keeps the forms but sends nothing", async () => {
   await browserUser.type(screen.getByLabelText("Email"), "{Enter}");
   await settle();
 
+  expect(screen.getByLabelText<HTMLInputElement>("Email").value).toBe("new@example.test");
+  expect(screen.getByLabelText("Role for Member One")).not.toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(writes(calls)).toEqual([]);
 });
