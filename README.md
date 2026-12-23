@@ -19,7 +19,7 @@ names, employers, address, account numbers, distinctive amounts). It never goes 
 
 ## The server key
 
-Duckets encrypts everything it stores with one key, which you make and keep. Without it, nobody can open your data, you included, so save a copy in a password manager.
+Duckets encrypts your data with one key, which you make and keep: every household, and the file with everyone's sign-ins. Only the list of household names stays readable. Without the key, nobody can open your data, you included, so save a copy in a password manager.
 
 Make it once, in a file outside the data folder and outside any git repository:
 

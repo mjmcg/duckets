@@ -2,6 +2,7 @@
 
 import shutil
 import sqlite3
+from contextlib import closing
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,7 +14,7 @@ from duckets.db import migrate
 from duckets.households.registry import HouseholdRegistry, HouseholdUnavailable
 from duckets.settings import Settings
 from tests.api.conftest import sign_in_admin
-from tests.conftest import write_key_file
+from tests.conftest import connect_accounts, write_key_file
 from tests.test_keys import WRONG_KEY, _everything_said_by, assert_refused, snapshot
 
 SQLITE_HEADER = b"SQLite format 3\x00"
@@ -111,6 +112,40 @@ def test_wrong_key_refuses_to_start(settings, tmp_path, monkeypatch, capfd):
     assert snapshot(settings.data_dir) == before
     assert not (settings.data_dir / "duckets.lock").exists()
     assert capfd.readouterr() == ("", "")
+
+
+def test_wrong_key_after_a_crash_loses_nothing(settings, tmp_path, monkeypatch):
+    directory = UserDirectory(settings)
+    directory.create_user("person@example.test", "A person")
+    directory.close()
+    before = settings.install_db_path.read_bytes()
+    crashed = Settings(data_dir=tmp_path / "crashed")
+    crashed.data_dir.mkdir(mode=0o700)
+    journal = f"{settings.install_db_path.name}-journal"
+
+    with closing(connect_accounts(settings, isolation_level=None)) as writer:
+        users = writer.execute("SELECT * FROM user").fetchall()
+        writer.execute("PRAGMA cache_size = 2")  # Too small to hold the write, so it reaches disk.
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE user SET display_name = 'Unfinished'")
+        writer.execute("CREATE TABLE unfinished (filler BLOB)")
+        for _ in range(50):
+            writer.execute("INSERT INTO unfinished VALUES (randomblob(1000))")
+        shutil.copyfile(settings.install_db_path, crashed.install_db_path)
+        shutil.copyfile(settings.data_dir / journal, crashed.data_dir / journal)
+        writer.execute("ROLLBACK")
+    assert crashed.install_db_path.read_bytes()[: len(before)] != before
+
+    with monkeypatch.context() as wrong:
+        wrong.setenv("DUCKETS_KEY_FILE", str(write_key_file(tmp_path / "other.key")))
+        assert_refused(Settings(data_dir=crashed.data_dir), WRONG_KEY)
+
+    UserDirectory(crashed).close()
+    with closing(connect_accounts(crashed)) as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert connection.execute("SELECT * FROM user").fetchall() == users
+        unfinished = "SELECT name FROM sqlite_master WHERE name = 'unfinished'"
+        assert connection.execute(unfinished).fetchall() == []
 
 
 def test_plain_accounts_file_refused(settings):

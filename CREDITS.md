@@ -56,9 +56,10 @@ Duckets' own.
 
 ### SQLCipher
 
-From [SQLCipher's license](https://www.zetetic.net/sqlcipher/license/):
+From [SQLCipher's license](https://github.com/sqlcipher/sqlcipher/blob/v4.20.0/LICENSE.md):
 
-> Copyright (c) ZETETIC LLC. All rights reserved.
+> Copyright (c) 2025, ZETETIC LLC
+> All rights reserved.
 >
 > Redistribution and use in source and binary forms, with or without modification, are permitted
 > provided that the following conditions are met:
