@@ -966,6 +966,8 @@ async def accept_invite(
     try:
         current = await run_in_threadpool(signed_in, request)
         signed_user_id = current[2].id if current is not None else None
+        session_id = current[1].id if current is not None else None
+        device = current[1].device if current is not None else _device(request)
         needs_signup = await run_in_threadpool(
             invite_signup_needed,
             request.app.state.households,
@@ -983,8 +985,8 @@ async def accept_invite(
                 request.app.state.directory,
                 token,
                 signed_user_id=signed_user_id,
-                session_id=current[1].id if current is not None else None,
-                device=_device(request),
+                session_id=session_id,
+                device=device,
                 display_name=body.display_name,
                 password_hash=password_hash,
             )
@@ -995,6 +997,8 @@ async def accept_invite(
                 request.app.state.directory,
                 token,
                 signed_user_id=signed_user_id,
+                session_id=session_id,
+                device=device,
                 display_name=body.display_name,
                 password_hash=password_hash,
                 admit=partial(acquire_write_admission, request),

@@ -31,6 +31,7 @@ from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import household_today
 from duckets.models.access import NotAllowed, Principal, Role
+from duckets.services.security_log import Actor, record_household
 
 ADMIN_CHANGE_WAIT_SECONDS = 30
 _TOKEN_LIFETIME = timedelta(hours=24)
@@ -485,8 +486,12 @@ def delete_account(
                     sessions = [
                         stack.enter_context(household.factory()) for household in households
                     ]
+                    actor = _actor(connection, approver_session)
+                    name = connection.exec_driver_sql(
+                        "SELECT display_name FROM user WHERE id = ?", (user_id,)
+                    ).scalar_one()
                     for session in sessions:
-                        _delete_account_from_household(session, user_id)
+                        _delete_account_from_household(session, user_id, actor, name)
                     record_install(
                         connection,
                         "account_deleted",
@@ -511,12 +516,27 @@ def _household_storage() -> Iterator[None]:
         raise HouseholdUnavailable() from None
 
 
-def _delete_account_from_household(session: Session, user_id: str) -> None:
+def _actor(connection: Connection, session_id: str) -> Actor:
+    row = connection.exec_driver_sql(
+        """
+        SELECT u.id, u.display_name, s.id, s.device
+        FROM session AS s
+        JOIN user AS u ON u.id = s.user_id
+        WHERE s.id = ?
+        """,
+        (session_id,),
+    ).one()
+    return Actor(*row)
+
+
+def _delete_account_from_household(session: Session, user_id: str, actor: Actor, name: str) -> None:
     with _household_storage():
-        session.execute(
+        removed = session.execute(
             text("DELETE FROM membership WHERE user_id = :user_id"),
             {"user_id": user_id},
         )
+        if removed.rowcount == 1:
+            record_household(session, actor, "user_removed", subject_id=user_id, subject_name=name)
 
 
 def create_invite(
@@ -662,10 +682,13 @@ def accept_household_invite(
     token: str,
     *,
     signed_user_id: str | None,
+    session_id: str | None,
+    device: str,
     display_name: str | None,
     password_hash: str | None,
     admit: Callable[[OpenHousehold], WriteAdmission] = _no_write_admission,
 ) -> tuple[str, bool]:
+    """Let the invited person in. `session_id` is None for someone new."""
     invite = read_household_invite(registry, token)
     existing = directory.find(invite.email)
     if existing is not None:
@@ -798,6 +821,13 @@ def accept_household_invite(
                         "viewer_until": _day(invite.viewer_until),
                         "created_at": _stamp(datetime.now(UTC)),
                     },
+                )
+                record_household(
+                    session,
+                    Actor(user_id, accepted_user.display_name, session_id, device),
+                    "invite_accepted",
+                    subject_id=invite.invite_id,
+                    detail=invite.role.value,
                 )
                 session.commit()
             except BaseException as error:

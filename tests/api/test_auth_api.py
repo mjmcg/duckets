@@ -1651,10 +1651,10 @@ def test_admin_invite_waits_for_household_creation(
     original_create = api_app.state.households.create
     original_is_admin = people_access_service._is_admin
 
-    def pause_before_create(name):
+    def pause_before_create(name, fill):
         create_reached.set()
         assert release_creation.wait(5)
-        return original_create(name)
+        return original_create(name, fill)
 
     def observe_first_check(*args, **kwargs):
         acceptance_started.set()

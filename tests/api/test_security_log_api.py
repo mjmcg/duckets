@@ -14,9 +14,10 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from duckets.auth.directory import record_install
+from duckets.auth.directory import DatabaseBusy, record_install
 from tests.api.conftest import _signed_client
 from tests.auth.software_authenticator import SoftwareAuthenticator
 
@@ -747,7 +748,7 @@ def test_no_row_when_nothing_changed(api_app):
 
     def nothing():
         users = "/api/admin/users"
-        sessions = api_app.state.sessions
+        api_app.state.sessions.end("0" * 16, by=admin.session_id)
         assert admin.patch(f"{users}/{second.user_id}", json={"admin": True}).status_code == 200
         assert admin.patch(f"{users}/{member.user_id}", json={"admin": False}).status_code == 200
         assert admin.delete(f"/api/admin/invites/{invite_id}").status_code == 404
@@ -756,8 +757,375 @@ def test_no_row_when_nothing_changed(api_app):
         assert member.delete("/api/auth/password").status_code == 204
         assert admin.delete("/api/auth/passkeys/AAAA").status_code == 404
         assert admin.delete(f"/api/auth/sessions/{second.session_id}").status_code == 404
-        return sessions
 
-    _sessions, rows = _new_rows(api_app, nothing)
+    _nothing, rows = _new_rows(api_app, nothing)
 
     assert rows == []
+
+
+HOUSEHOLD_EMPTY = dict.fromkeys(("subject_id", "subject_name", "detail"))
+
+
+def _household_rows(app, household_id):
+    with app.state.households.open(household_id).factory() as session:
+        rows = session.execute(text("SELECT * FROM security_event ORDER BY id")).mappings()
+        return [dict(row) for row in rows]
+
+
+def _new_household_rows(app, household_id, act):
+    """As `_new_rows`, for a household's log; the change must add nothing to the install's."""
+    before = len(_household_rows(app, household_id))
+    started = datetime.now(UTC).isoformat(timespec="microseconds")
+    answer, installs = _new_rows(app, act)
+    rows = _household_rows(app, household_id)[before:]
+    for row in rows:
+        row.pop("id")
+        assert started <= row.pop("at") <= datetime.now(UTC).isoformat(timespec="microseconds")
+    return answer, rows, installs
+
+
+def _name(person):
+    return f"{person.email.split('@')[0]} name"
+
+
+def _in_household(client, action, **fields):
+    return {
+        **HOUSEHOLD_EMPTY,
+        "actor_kind": "user",
+        "actor_id": client.user_id,
+        "actor_name": _name(client),
+        "session_id": client.session_id,
+        "device": SIGNED_CLIENT_DEVICE,
+        "action": action,
+        **fields,
+    }
+
+
+def _to(person):
+    return {"subject_id": person.user_id, "subject_name": _name(person)}
+
+
+def _household(app):
+    """A household with an Owner and a Member, after a Duckets Admin."""
+    admin = _person(app)
+    household_id = app.state.households.create("Example household")
+    owner = _join(app, household_id, _person(app, "owner@example.test"), "owner")
+    member = _join(app, household_id, _person(app, "member@example.test"), "member")
+    return household_id, f"/api/households/{household_id}/access", admin, owner, member
+
+
+def _join(app, household_id, person, role, *, linked=True):
+    if linked:
+        app.state.directory.add_household(person.user_id, household_id)
+    with app.state.households.open(household_id).factory() as session:
+        session.execute(
+            text(
+                "INSERT INTO membership (user_id, role, viewer_until, created_at) "
+                "VALUES (:user_id, :role, NULL, '2026-12-20T00:00:00+00:00')"
+            ),
+            {"user_id": person.user_id, "role": role},
+        )
+        session.commit()
+    return person
+
+
+def _roles(app, household_id):
+    with app.state.households.open(household_id).factory() as session:
+        rows = session.execute(text("SELECT user_id, role FROM membership"))
+        return {user_id: role for user_id, role in rows}
+
+
+def _invited(client, access, email, role="member"):
+    answer = client.post(f"{access}/invites", json={"email": email, "role": role})
+    assert answer.status_code == 201
+    return answer.json()
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "invite_created",
+        "invite_removed",
+        "accepted_by_someone_new",
+        "accepted_by_someone_signed_in",
+        "role_changed",
+        "added_by_an_admin",
+        "viewer_until",
+        "user_removed",
+    ],
+)
+def test_each_household_action_logged(api_app, action):
+    household_id, access, admin, owner, member = _household(api_app)
+    installs_due = []
+    if action == "invite_created":
+        answer, rows, installs = _new_household_rows(
+            api_app,
+            household_id,
+            lambda: owner.post(
+                f"{access}/invites", json={"email": "new@example.test", "role": "view_only"}
+            ),
+        )
+        invite_id = answer.json()["id"]
+        due = _in_household(owner, "invite_created", subject_id=invite_id, detail="view_only")
+    elif action == "invite_removed":
+        invite_id = _invited(owner, access, "new@example.test")["id"]
+        answer, rows, installs = _new_household_rows(
+            api_app, household_id, lambda: owner.delete(f"{access}/invites/{invite_id}")
+        )
+        due = _in_household(owner, "invite_removed", subject_id=invite_id)
+    elif action == "accepted_by_someone_new":
+        invite = _invited(owner, access, "new@example.test")
+        browser = _browser(api_app)
+        body = {"display_name": "new name", "password": PASSWORD}
+        answer, rows, installs = _new_household_rows(
+            api_app,
+            household_id,
+            lambda: browser.post(f"/api/auth{invite['link']}", json=body),
+        )
+        due = {
+            **HOUSEHOLD_EMPTY,
+            "actor_kind": "user",
+            "actor_id": answer.json()["id"],
+            "actor_name": "new name",
+            "session_id": None,
+            "device": REQUEST_DEVICE,
+            "action": "invite_accepted",
+            "subject_id": invite["id"],
+            "detail": "member",
+        }
+        installs_due = [_signed_in(api_app, browser, "new@example.test", "invite")]
+    elif action == "accepted_by_someone_signed_in":
+        guest = _person(api_app, "guest@example.test")
+        invite = _invited(admin, access, guest.email, "owner")
+        answer, rows, installs = _new_household_rows(
+            api_app, household_id, lambda: guest.post(f"/api/auth{invite['link']}", json={})
+        )
+        due = _in_household(guest, "invite_accepted", subject_id=invite["id"], detail="owner")
+    elif action == "role_changed":
+        answer, rows, installs = _new_household_rows(
+            api_app,
+            household_id,
+            lambda: owner.patch(f"{access}/users/{member.user_id}", json={"role": "view_only"}),
+        )
+        due = _in_household(owner, "role_changed", **_to(member), detail="view_only")
+    elif action == "added_by_an_admin":
+        other = _person(api_app, "other@example.test", admin=True)
+        answer, rows, installs = _new_household_rows(
+            api_app,
+            household_id,
+            lambda: admin.patch(f"{access}/users/{other.user_id}", json={"role": "owner"}),
+        )
+        due = _in_household(admin, "role_changed", **_to(other), detail="owner")
+    elif action == "viewer_until":
+        viewer = _join(api_app, household_id, _person(api_app, "viewer@example.test"), "view_only")
+        answer, rows, installs = _new_household_rows(
+            api_app,
+            household_id,
+            lambda: owner.patch(
+                f"{access}/users/{viewer.user_id}", json={"viewer_until": "2999-01-01"}
+            ),
+        )
+        due = _in_household(owner, "role_changed", **_to(viewer), detail="viewer_until")
+    else:
+        answer, rows, installs = _new_household_rows(
+            api_app, household_id, lambda: owner.delete(f"{access}/users/{member.user_id}")
+        )
+        due = _in_household(owner, "user_removed", **_to(member))
+
+    assert answer.status_code in {200, 201, 204}
+    assert rows == [due]
+    assert installs == installs_due
+
+
+def test_a_new_household_is_logged_in_itself(api_app):
+    admin = _person(api_app)
+
+    answer, installs = _new_rows(
+        api_app, lambda: admin.post("/api/households", json={"name": "Example household"})
+    )
+
+    assert answer.status_code == 201
+    [row] = _household_rows(api_app, answer.json()["id"])
+    assert row.pop("id") == 1
+    assert row.pop("at") <= datetime.now(UTC).isoformat(timespec="microseconds")
+    assert row == _in_household(admin, "household_created")
+    assert installs == []
+
+
+@pytest.mark.parametrize("link_works", [True, False], ids=["linked", "busy"])
+def test_same_role_with_a_missing_link_is_logged(api_app, monkeypatch, link_works):
+    household_id, access, _admin, owner, member = _household(api_app)
+    directory = api_app.state.directory
+    directory.remove_household(member.user_id, household_id)
+    if not link_works:
+
+        def busy(*_args):
+            raise DatabaseBusy()
+
+        monkeypatch.setattr(directory, "add_household", busy)
+
+    answer, rows, installs = _new_household_rows(
+        api_app,
+        household_id,
+        lambda: owner.patch(f"{access}/users/{member.user_id}", json={"role": "member"}),
+    )
+
+    assert answer.status_code == (200 if link_works else 503)
+    assert (household_id in directory.household_ids(member.user_id)) is link_works
+    assert _roles(api_app, household_id)[member.user_id] == "member"
+    assert rows == [_in_household(owner, "role_changed", **_to(member), detail="member")]
+    assert installs == []
+
+
+def test_deleting_an_account_logs_in_both(api_app):
+    first_id, _access, admin, _owner, member = _household(api_app)
+    second_id = api_app.state.households.create("Second household")
+    _join(api_app, second_id, member, "view_only")
+    link_only_id = api_app.state.households.create("Third household")
+    api_app.state.directory.add_household(member.user_id, link_only_id)
+
+    answer, installs = _new_rows(
+        api_app, lambda: admin.delete(f"/api/admin/users/{member.user_id}")
+    )
+
+    assert answer.status_code == 204
+    assert installs == [_by(admin, "account_deleted", **_about(member))]
+    for household_id in (first_id, second_id):
+        [row] = _household_rows(api_app, household_id)
+        assert (row.pop("id"), len(row.pop("at"))) == (1, 32)
+        assert row == _in_household(admin, "user_removed", **_to(member))
+    assert _household_rows(api_app, link_only_id) == []
+
+
+def test_names_outlive_the_account(api_app):
+    household_id, access, admin, owner, member = _household(api_app)
+    changed = owner.patch(f"{access}/users/{member.user_id}", json={"role": "view_only"})
+    assert changed.status_code == 200
+    assert admin.post(f"/api/admin/users/{member.user_id}/reset").status_code == 201
+    household_log, install_log = _household_rows(api_app, household_id), _install_rows(api_app)
+
+    for person in (member, owner):
+        assert admin.delete(f"/api/admin/users/{person.user_id}").status_code == 204
+
+    assert _household_rows(api_app, household_id)[: len(household_log)] == household_log
+    assert _install_rows(api_app)[: len(install_log)] == install_log
+    assert (household_log[0]["actor_name"], household_log[0]["subject_name"]) == (
+        "owner name",
+        "member name",
+    )
+    assert install_log[-1]["subject_email"] == "member@example.test"
+
+
+def _refused_changes(app, household_id, access, admin, owner, member):
+    """Each refused change as its answer's status and how to ask for it."""
+    users, invites = f"{access}/users", f"{access}/invites"
+    guest = _person(app, "guest@example.test")
+    # Their old membership outlived its link, and the invite's maker loses the right to invite.
+    _join(app, household_id, guest, "member", linked=False)
+    helper = _person(app, "helper@example.test", admin=True)
+    stale = _invited(helper, access, guest.email, "owner")
+    app.state.directory.set_admin(helper.user_id, False)
+    mine, theirs = f"{users}/{owner.user_id}", f"{users}/{member.user_id}"
+    return {
+        "owner-makes-an-owner": (403, lambda: owner.patch(theirs, json={"role": "owner"})),
+        "a-role-nobody-has": (422, lambda: owner.patch(theirs, json={"role": "chief"})),
+        "an-end-date-for-a-member": (
+            422,
+            lambda: owner.patch(theirs, json={"viewer_until": "2999-01-01"}),
+        ),
+        "their-own-role": (404, lambda: owner.patch(mine, json={"role": "member"})),
+        "nothing-sent": (200, lambda: owner.patch(theirs, json={})),
+        "a-stranger": (404, lambda: owner.delete(f"{users}/{'0' * 16}")),
+        "themselves": (404, lambda: owner.delete(mine)),
+        "a-member-asking": (403, lambda: member.delete(mine)),
+        "no-such-invite": (404, lambda: owner.delete(f"{invites}/{'0' * 16}")),
+        "already-here": (
+            409,
+            lambda: owner.post(invites, json={"email": member.email, "role": "member"}),
+        ),
+        "no-such-account": (404, lambda: admin.delete(f"/api/admin/users/{'0' * 16}")),
+        "leftover-membership": (403, lambda: guest.post(f"/api/auth{stale['link']}", json={})),
+    }
+
+
+REFUSED_CHANGES = (
+    "owner-makes-an-owner",
+    "a-role-nobody-has",
+    "an-end-date-for-a-member",
+    "their-own-role",
+    "nothing-sent",
+    "a-stranger",
+    "themselves",
+    "a-member-asking",
+    "no-such-invite",
+    "already-here",
+    "no-such-account",
+    "leftover-membership",
+)
+
+
+@pytest.mark.parametrize("change", REFUSED_CHANGES)
+def test_a_refused_change_leaves_no_row(api_app, change):
+    household_id, access, admin, owner, member = _household(api_app)
+    status, act = _refused_changes(api_app, household_id, access, admin, owner, member)[change]
+
+    answer, rows, installs = _new_household_rows(api_app, household_id, act)
+
+    assert answer.status_code == status
+    assert (rows, installs) == ([], [])
+
+
+@pytest.mark.parametrize("change", ["role", "removal", "invite", "acceptance", "account"])
+def test_a_household_change_that_cannot_be_logged_is_not_saved(api_app, change):
+    household_id, access, admin, owner, member = _household(api_app)
+    guest = _person(api_app, "guest@example.test")
+    invite = _invited(owner, access, guest.email)
+    path = f"{access}/users/{member.user_id}"
+    act = {
+        "role": lambda: owner.patch(path, json={"role": "view_only"}),
+        "removal": lambda: owner.delete(path),
+        "invite": lambda: owner.delete(f"{access}/invites/{invite['id']}"),
+        "acceptance": lambda: guest.post(f"/api/auth{invite['link']}", json={}),
+        "account": lambda: admin.delete(f"/api/admin/users/{member.user_id}"),
+    }[change]
+    with api_app.state.households.open(household_id).factory() as session:
+        session.execute(text(REFUSE_ROWS))
+        session.commit()
+    roles, installs = _roles(api_app, household_id), _install_rows(api_app)
+
+    try:
+        assert act().status_code >= 500
+    except IntegrityError:
+        pass  # A 500 outside the tests.
+
+    assert _roles(api_app, household_id) == roles
+    assert _install_rows(api_app) == installs
+    assert api_app.state.directory.get(member.user_id) is not None
+    assert api_app.state.directory.household_ids(guest.user_id) == []
+    assert _browser(api_app).get(f"/api/auth{invite['link']}").status_code == 200
+
+
+def test_household_log_holds_no_email(api_app):
+    household_id, access, admin, owner, member = _household(api_app)
+    guest = _person(api_app, "guest@example.test")
+    invite = _invited(owner, access, guest.email)
+    assert guest.post(f"/api/auth{invite['link']}", json={}).status_code == 200
+    removed = _invited(owner, access, "never@example.test")
+    assert owner.delete(f"{access}/invites/{removed['id']}").status_code == 204
+    changed = owner.patch(f"{access}/users/{member.user_id}", json={"role": "view_only"})
+    assert changed.status_code == 200
+    assert owner.delete(f"{access}/users/{member.user_id}").status_code == 204
+    assert admin.delete(f"/api/admin/users/{guest.user_id}").status_code == 204
+
+    rows = _household_rows(api_app, household_id)
+
+    assert [row["action"] for row in rows] == [
+        "invite_created",
+        "invite_accepted",
+        "invite_created",
+        "invite_removed",
+        "role_changed",
+        "user_removed",
+        "user_removed",
+    ]
+    assert "@" not in str(rows)
