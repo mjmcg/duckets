@@ -396,7 +396,7 @@ export function AdminUsers() {
             <div className="flex gap-3">
               <button
                 className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
-                aria-disabled={inviting}
+                aria-disabled={rowOff}
                 type="submit"
               >
                 {inviting ? "Creating…" : "Create Admin invite"}

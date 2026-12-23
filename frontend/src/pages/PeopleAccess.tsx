@@ -543,7 +543,7 @@ export function PeopleAccess() {
                 <div className="flex gap-3">
                   <button
                     className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
-                    aria-disabled={!managementCurrent || rolePending}
+                    aria-disabled={rowOff}
                     type="submit"
                   >
                     {rolePending ? "Saving…" : `Save role for ${person.display_name}`}
@@ -623,7 +623,7 @@ export function PeopleAccess() {
             <div className="flex gap-3">
               <button
                 className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
-                aria-disabled={!managementCurrent || invitePending}
+                aria-disabled={rowOff}
                 type="submit"
               >
                 {invitePending ? "Creating…" : "Create invite"}

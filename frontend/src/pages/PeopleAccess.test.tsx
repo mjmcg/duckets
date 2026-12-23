@@ -1539,6 +1539,27 @@ test.each(busyActions)("a second click while busy sends nothing ($action)", asyn
   expect(screen.queryByLabelText("Role for Member One")).toBeNull();
 });
 
+test.each([
+  ["Create invite", "Invite person"],
+  ["Save role for Viewer One", "Change role for Viewer One"],
+])("a form's button looks off while another action is under way (%s)", async (name, opens) => {
+  const browserUser = userEvent.setup();
+  const held = deferred<Response>();
+  installFetch({
+    handle: (request) =>
+      request.path === signOutEverywhereRequest.path ? held.promise : undefined,
+  });
+  mountPeople();
+  await browserUser.click(await screen.findByRole("button", { name: opens }));
+  const submit = button(name);
+
+  await browserUser.click(button("Sign out Member One everywhere"));
+  expect(submit.getAttribute("aria-disabled")).toBe("true");
+
+  await act(async () => held.resolve(new Response(null, { status: 204 })));
+  await waitFor(() => expect(submit.getAttribute("aria-disabled")).toBe("false"));
+});
+
 test("an invite form's fields keep the cursor and can't be changed while it's sent", async () => {
   const browserUser = userEvent.setup();
   const calls = unansweredChanges();

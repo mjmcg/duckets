@@ -765,6 +765,47 @@ test("an Admin invite sends nothing while the directory refreshes", async () => 
   expect(writes(calls)).toEqual([]);
 });
 
+test("a form's button looks off while another action is under way", async () => {
+  const browserUser = userEvent.setup();
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  installFetch((request) => (request.method === "PATCH" ? held : undefined));
+  mountAdmin();
+  await browserUser.click(await screen.findByRole("button", { name: "Invite Duckets Admin" }));
+  const submit = button("Create Admin invite");
+
+  await browserUser.click(button("Make Target Person a Duckets Admin"));
+  await confirmCurrent(browserUser);
+  expect(submit.getAttribute("aria-disabled")).toBe("true");
+
+  await act(async () => release(new Response(null, { status: 204 })));
+  await waitFor(() => expect(submit.getAttribute("aria-disabled")).toBe("false"));
+});
+
+test("Create Admin invite looks off while the list refreshes", async () => {
+  const browserUser = userEvent.setup();
+  let holding = false;
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  installFetch((request) =>
+    holding && request.path === "/api/admin/users" ? held : undefined,
+  );
+  const { queryClient } = mountAdmin();
+  await browserUser.click(await screen.findByRole("button", { name: "Invite Duckets Admin" }));
+  const submit = button("Create Admin invite");
+
+  holding = true;
+  await renderDirectoryRefresh(queryClient);
+  expect(submit.getAttribute("aria-disabled")).toBe("true");
+
+  await act(async () => release(Response.json({ users })));
+  await waitFor(() => expect(submit.getAttribute("aria-disabled")).toBe("false"));
+});
+
 // Leaves every change to an account unanswered.
 function unansweredChanges() {
   return installFetch((request) =>
