@@ -360,6 +360,8 @@ def accept_admin_invite(
         ).scalar_one_or_none()
         if signed_user_id != user_id:
             raise SignInFirst()
+        if session_id is not None:
+            _require_session(connection, user_id, session_id)
         created = user_id is None
         if created and (display_name is None or password_hash is None):
             raise InvalidAccessInput("Enter a display name and password.")
@@ -744,6 +746,9 @@ def accept_household_invite(
                 accepted_user = directory.get(user_id)
                 if accepted_user is None:
                     raise UnknownUser()
+                if session_id is not None:  # They may have been signed out during the wait.
+                    with directory.read() as connection:
+                        _require_session(connection, user_id, session_id)
                 accepted_authority = effective_household_authority(
                     session,
                     directory,

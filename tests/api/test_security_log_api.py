@@ -11,6 +11,7 @@ import struct
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
@@ -25,6 +26,7 @@ from duckets.auth.directory import DatabaseBusy, UserDirectory, record_install
 from duckets.cli import main
 from duckets.services.security_log import MAINTENANCE, record_household
 from tests.api.conftest import _signed_client
+from tests.api.test_admin_api import _dump, _HeldLock
 from tests.auth.software_authenticator import SoftwareAuthenticator
 from tests.test_cli import _distinctive_bundle
 
@@ -1110,6 +1112,56 @@ def test_a_household_change_that_cannot_be_logged_is_not_saved(api_app, change):
     assert api_app.state.directory.get(member.user_id) is not None
     assert api_app.state.directory.household_ids(guest.user_id) == []
     assert _browser(api_app).get(f"/api/auth{invite['link']}").status_code == 200
+
+
+@pytest.mark.parametrize(
+    "invited", ["household", "leftover-membership", "new-admin", "already-an-admin"]
+)
+def test_signed_out_while_accepting_an_invite_is_refused(api_app, monkeypatch, invited):
+    household_id, access, admin, owner, _member = _household(api_app)
+    registry, directory = api_app.state.households, api_app.state.directory
+    household = registry.open(household_id)
+    guest = _person(api_app, "guest@example.test")
+    to_household = invited in {"household", "leftover-membership"}
+    if to_household:
+        if invited == "leftover-membership":
+            _join(api_app, household_id, guest, "owner", linked=False)
+        path = f"/api/auth{_invited(owner, access, guest.email)['link']}"
+        waits_for = (household, "write_lock")
+    else:
+        path = f"/api/auth{_admin_invite(admin, guest.email)['link']}"
+        directory.set_admin(guest.user_id, invited == "already-an-admin")
+        waits_for = (registry, "_admin_changes_lock")
+
+    def stored():
+        return _dump(directory._engine), _dump(household.engine)
+
+    lock = _HeldLock()
+    with monkeypatch.context() as held, ThreadPoolExecutor(max_workers=1) as pool:
+        held.setattr(*waits_for, lock)
+        try:
+            waiting = pool.submit(guest.post, path, json={})
+            assert lock.arrived.acquire(timeout=5)
+            api_app.state.sessions.end(guest.session_id, by=guest.session_id)
+            before = stored()
+        finally:
+            lock.release()
+        answer = waiting.result(timeout=5)
+
+    assert answer.status_code == 401
+    assert answer.json()["error"]["code"] == "signed_out"
+    assert stored() == before  # No role, link, Admin or row, and the invite is unused.
+    left = "owner" if invited == "leftover-membership" else None
+    assert _roles(api_app, household_id).get(guest.user_id) == left
+
+    again = _signed_client(api_app, guest.user_id)
+    assert again.post(path, json={}).status_code == 200
+    if to_household:
+        assert _roles(api_app, household_id)[guest.user_id] == "member"
+        assert directory.household_ids(guest.user_id) == [household_id]
+    else:
+        assert directory.get(guest.user_id).is_admin is True
+    assert again.post(path, json={}).status_code == 404
 
 
 def test_household_log_holds_no_email(api_app):
