@@ -103,6 +103,7 @@ export function PeopleAccess() {
   const [removingPerson, setRemovingPerson] = useState<string | null>(null);
   const [signingOutPerson, setSigningOutPerson] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [signedOut, setSignedOut] = useState<string | null>(null);
   const inFlight = useRef(false);
   const activeRef = useRef(true);
   const inviteButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -151,6 +152,12 @@ export function PeopleAccess() {
     return managementCurrent && maySignOut(current, user?.id ?? "", person);
   };
   const roleOptions = roleOptionsFor(current?.role);
+  const rowOff =
+    !managementCurrent ||
+    invitePending ||
+    rolePending ||
+    removingPerson !== null ||
+    signingOutPerson !== null;
 
   useEffect(() => {
     if (!canManage) {
@@ -200,6 +207,7 @@ export function PeopleAccess() {
     inFlight.current = true;
     setInvitePending(true);
     setActionError(null);
+    setSignedOut(null);
     try {
       const response = await confirmAction(() =>
         api.send<Invite>("POST", `${basePath}/invites`, {
@@ -245,8 +253,9 @@ export function PeopleAccess() {
   }
 
   function startRoleChange(person: Person) {
-    if (!managementCurrent || !canActOn(person)) return;
+    if (inFlight.current || !managementCurrent || !canActOn(person)) return;
     setActionError(null);
+    setSignedOut(null);
     setRoleTarget(person);
     setRoleValue(
       person.role === "admin"
@@ -271,6 +280,7 @@ export function PeopleAccess() {
     inFlight.current = true;
     setRolePending(true);
     setActionError(null);
+    setSignedOut(null);
     let sent = false;
     let accessChanged = false;
     try {
@@ -327,6 +337,7 @@ export function PeopleAccess() {
     inFlight.current = true;
     setRemovingPerson(person.id);
     setActionError(null);
+    setSignedOut(null);
     let sent = false;
     let accessChanged = false;
     try {
@@ -368,11 +379,13 @@ export function PeopleAccess() {
     inFlight.current = true;
     setSigningOutPerson(person.id);
     setActionError(null);
+    setSignedOut(null);
     try {
       await api.send(
         "DELETE",
         `${basePath}/users/${encodeURIComponent(person.id)}/sessions`,
       );
+      if (activeRef.current) setSignedOut(person.display_name);
     } catch (caught) {
       if (activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
@@ -393,6 +406,9 @@ export function PeopleAccess() {
             Household roles control what each person can open and change.
           </p>
           {actionError ? <p role="alert">{actionError}</p> : null}
+          <div role="status">
+            {signedOut ? <p>{signedOut} is signed out everywhere.</p> : null}
+          </div>
         </div>
         {canManage ? (
           <button
@@ -409,7 +425,7 @@ export function PeopleAccess() {
         ) : null}
       </div>
 
-      {managementCurrent ? (
+      {canManage ? (
         <p className="text-sm text-muted">
           This signs them out of every household.
         </p>
@@ -437,21 +453,21 @@ export function PeopleAccess() {
                   </p>
                 ) : null}
               </div>
-              {canSignOut(person) ? (
+              {maySignOut(current, currentUserId, person) ? (
                 <div className="flex flex-wrap gap-3">
-                  {canActOn(person) ? (
+                  {mayActOn(current, currentUserId, person) ? (
                     <>
                       <button
-                        className="text-sm font-medium underline disabled:opacity-60"
-                        disabled={rolePending || removingPerson !== null || signingOutPerson !== null}
+                        className="text-sm font-medium underline aria-disabled:opacity-60"
+                        aria-disabled={rowOff}
                         type="button"
                         onClick={() => startRoleChange(person)}
                       >
                         Change role for {person.display_name}
                       </button>
                       <button
-                        className="text-sm font-medium underline disabled:opacity-60"
-                        disabled={rolePending || removingPerson !== null || signingOutPerson !== null}
+                        className="text-sm font-medium underline aria-disabled:opacity-60"
+                        aria-disabled={rowOff}
                         type="button"
                         onClick={() => void removePerson(person)}
                       >
@@ -462,8 +478,8 @@ export function PeopleAccess() {
                     </>
                   ) : null}
                   <button
-                    className="text-sm font-medium underline disabled:opacity-60"
-                    disabled={rolePending || removingPerson !== null || signingOutPerson !== null}
+                    className="text-sm font-medium underline aria-disabled:opacity-60"
+                    aria-disabled={rowOff}
                     type="button"
                     onClick={() => void signOutEverywhere(person)}
                   >
@@ -475,7 +491,7 @@ export function PeopleAccess() {
               ) : null}
             </div>
 
-            {managementCurrent && roleTarget?.id === person.id ? (
+            {canManage && roleTarget?.id === person.id ? (
               <form className="space-y-3 rounded-lg bg-subtle p-4" onSubmit={changeRole}>
                 <div>
                   <label
@@ -486,12 +502,12 @@ export function PeopleAccess() {
                   </label>
                   <select
                     id={`person-role-${person.id}`}
-                    className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
-                    disabled={rolePending}
+                    className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2 aria-disabled:opacity-60"
+                    aria-disabled={rolePending}
                     value={roleValue}
-                    onChange={(event) =>
-                      setRoleValue(event.target.value as HouseholdRole)
-                    }
+                    onChange={(event) => {
+                      if (!rolePending) setRoleValue(event.target.value as HouseholdRole);
+                    }}
                   >
                     {roleOptions.map((role) => (
                       <option key={role} value={role}>
@@ -512,7 +528,7 @@ export function PeopleAccess() {
                       id={`person-until-${person.id}`}
                       className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
                       type="date"
-                      disabled={rolePending}
+                      readOnly={rolePending}
                       value={roleUntil}
                       onChange={(event) => setRoleUntil(event.target.value)}
                     />
@@ -520,8 +536,8 @@ export function PeopleAccess() {
                 ) : null}
                 <div className="flex gap-3">
                   <button
-                    className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
-                    disabled={rolePending}
+                    className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+                    aria-disabled={!managementCurrent || rolePending}
                     type="submit"
                   >
                     {rolePending ? "Saving…" : `Save role for ${person.display_name}`}
@@ -541,7 +557,7 @@ export function PeopleAccess() {
         ))}
       </ul>
 
-      {managementCurrent && inviteOpen ? (
+      {canManage && inviteOpen ? (
         <section className="rounded-xl border border-border bg-surface p-5">
           <h2 className="text-lg font-semibold">Invite someone to this household</h2>
           <form className="mt-4 space-y-4" onSubmit={createInvite}>
@@ -554,7 +570,7 @@ export function PeopleAccess() {
                 className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
                 type="email"
                 autoComplete="email"
-                disabled={invitePending}
+                readOnly={invitePending}
                 required
                 value={inviteEmail}
                 onChange={(event) => setInviteEmail(event.target.value)}
@@ -566,12 +582,12 @@ export function PeopleAccess() {
               </label>
               <select
                 id="household-invite-role"
-                className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
-                disabled={invitePending}
+                className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2 aria-disabled:opacity-60"
+                aria-disabled={invitePending}
                 value={inviteRole}
-                onChange={(event) =>
-                  setInviteRole(event.target.value as HouseholdRole)
-                }
+                onChange={(event) => {
+                  if (!invitePending) setInviteRole(event.target.value as HouseholdRole);
+                }}
               >
                 {roleOptions.map((role) => (
                   <option key={role} value={role}>
@@ -592,7 +608,7 @@ export function PeopleAccess() {
                   id="household-invite-until"
                   className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
                   type="date"
-                  disabled={invitePending}
+                  readOnly={invitePending}
                   value={inviteUntil}
                   onChange={(event) => setInviteUntil(event.target.value)}
                 />
@@ -600,8 +616,8 @@ export function PeopleAccess() {
             ) : null}
             <div className="flex gap-3">
               <button
-                className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
-                disabled={invitePending}
+                className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+                aria-disabled={!managementCurrent || invitePending}
                 type="submit"
               >
                 {invitePending ? "Creating…" : "Create invite"}

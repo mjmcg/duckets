@@ -95,6 +95,8 @@ export function AdminUsers() {
     users.fetchStatus === "idle";
   const listedUsers = users.data?.users ?? [];
   const currentUserId = user?.id;
+  const rowOff =
+    !directoryCurrent || inviting || changingAdmin !== null || resetting !== null;
 
   async function changeAdmin(target: AdminUser) {
     if (inFlight.current || !directoryCurrent) return;
@@ -281,12 +283,15 @@ export function AdminUsers() {
           </p>
           {actionError ? <p role="alert">{actionError}</p> : null}
         </div>
-        {directoryCurrent ? (
+        {users.data ? (
           <button
-            className="rounded-lg bg-ink px-4 py-2 font-medium text-surface"
+            className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+            aria-disabled={!directoryCurrent}
             ref={inviteButtonRef}
             type="button"
-            onClick={() => setInviteOpen(true)}
+            onClick={() => {
+              if (directoryCurrent) setInviteOpen(true);
+            }}
           >
             Invite Duckets Admin
           </button>
@@ -321,11 +326,11 @@ export function AdminUsers() {
                 </p>
               </div>
 
-              {directoryCurrent && account.id !== user.id ? (
+              {account.id !== user.id ? (
                 <div className="flex flex-wrap justify-end gap-3">
                   <button
-                    className="text-sm font-medium underline disabled:opacity-60"
-                    disabled={changingAdmin !== null || resetting !== null}
+                    className="text-sm font-medium underline aria-disabled:opacity-60"
+                    aria-disabled={rowOff}
                     type="button"
                     onClick={() => void changeAdmin(account)}
                   >
@@ -336,8 +341,8 @@ export function AdminUsers() {
                         : `Make ${account.display_name} a Duckets Admin`}
                   </button>
                   <button
-                    className="text-sm font-medium underline disabled:opacity-60"
-                    disabled={changingAdmin !== null || resetting !== null}
+                    className="text-sm font-medium underline aria-disabled:opacity-60"
+                    aria-disabled={rowOff}
                     type="button"
                     onClick={(event) => void resetSignIn(account, event.currentTarget)}
                   >
@@ -346,10 +351,11 @@ export function AdminUsers() {
                       : `Reset sign-in for ${account.display_name}`}
                   </button>
                   <button
-                    className="text-sm font-medium underline disabled:opacity-60"
-                    disabled={changingAdmin !== null || resetting !== null}
+                    className="text-sm font-medium underline aria-disabled:opacity-60"
+                    aria-disabled={rowOff}
                     type="button"
                     onClick={() => {
+                      if (inFlight.current || !directoryCurrent) return;
                       setDeleteTarget(account);
                       setDeleteEmail("");
                       setActionError(null);
@@ -377,7 +383,7 @@ export function AdminUsers() {
                 className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
                 type="email"
                 autoComplete="email"
-                disabled={inviting}
+                readOnly={inviting}
                 required
                 value={inviteEmail}
                 onChange={(event) => setInviteEmail(event.target.value)}
@@ -385,8 +391,8 @@ export function AdminUsers() {
             </div>
             <div className="flex gap-3">
               <button
-                className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
-                disabled={inviting}
+                className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+                aria-disabled={inviting}
                 type="submit"
               >
                 {inviting ? "Creating…" : "Create Admin invite"}

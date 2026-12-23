@@ -200,13 +200,15 @@ export function MySecurity() {
     if (inFlight.current) return;
     startChange();
     setStartingTotp(true);
+    let sent = false;
     try {
-      const next = await confirmAction(() =>
-        api.send<TotpEnrollment>("POST", "/api/auth/totp/start"),
-      );
+      const next = await confirmAction(() => {
+        sent = true;
+        return api.send<TotpEnrollment>("POST", "/api/auth/totp/start");
+      });
       if (activeRef.current) setEnrollment(next);
     } catch (caught) {
-      if (activeRef.current) setActionError(authErrorMessage(caught));
+      if (sent && activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
       if (activeRef.current) setStartingTotp(false);
       endChange();
@@ -348,9 +350,11 @@ export function MySecurity() {
     if (inFlight.current) return;
     startChange();
     setSavingPasskey(true);
+    let confirmed = false;
     let sent = false;
     try {
       await confirmAction(async () => {
+        confirmed = true;
         const options = await api.send<PasskeyOptions>(
           "POST",
           "/api/auth/passkeys/options",
@@ -371,7 +375,14 @@ export function MySecurity() {
         setPasskeyName("");
       }
     } catch (caught) {
-      if (activeRef.current) setActionError(authErrorMessage(caught));
+      if (confirmed && activeRef.current) {
+        // A browser gives this one answer for a prompt that's cancelled, refused or timed out.
+        setActionError(
+          caught instanceof DOMException && caught.name === "NotAllowedError"
+            ? "No passkey was added."
+            : authErrorMessage(caught),
+        );
+      }
     } finally {
       if (activeRef.current) {
         setSavingPasskey(false);
@@ -477,7 +488,7 @@ export function MySecurity() {
                 className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
                 type="password"
                 autoComplete="current-password"
-                disabled={savingPassword}
+                readOnly={savingPassword}
                 required
                 value={currentPassword}
                 onChange={(event) => setCurrentPassword(event.target.value)}
@@ -496,15 +507,15 @@ export function MySecurity() {
               className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
               type="password"
               autoComplete="new-password"
-              disabled={savingPassword}
+              readOnly={savingPassword}
               required
               value={newPassword}
               onChange={(event) => setNewPassword(event.target.value)}
             />
           </div>
           <button
-            className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
-            disabled={changing}
+            className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+            aria-disabled={changing}
             type="submit"
           >
             {savingPassword
@@ -522,8 +533,8 @@ export function MySecurity() {
                 </p>
             ) : null}
             <button
-                className="text-sm font-medium underline disabled:opacity-60"
-                disabled={changing}
+                className="text-sm font-medium underline aria-disabled:opacity-60"
+                aria-disabled={changing}
                 type="button"
                 onClick={() => void removePassword()}
             >
@@ -535,8 +546,8 @@ export function MySecurity() {
           <div className="space-y-2">
             <p className="text-sm text-muted">Authenticator codes are on.</p>
             <button
-              className="text-sm font-medium underline disabled:opacity-60"
-              disabled={changing}
+              className="text-sm font-medium underline aria-disabled:opacity-60"
+              aria-disabled={changing}
               type="button"
               onClick={() => void turnOffTotp()}
             >
@@ -567,15 +578,15 @@ export function MySecurity() {
                   className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
                   autoComplete="one-time-code"
                   inputMode="numeric"
-                  disabled={verifyingTotp}
+                  readOnly={verifyingTotp}
                   required
                   value={totpCode}
                   onChange={(event) => setTotpCode(event.target.value)}
                 />
               </div>
               <button
-                className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
-                disabled={changing}
+                className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+                aria-disabled={changing}
                 type="submit"
               >
                 {verifyingTotp ? "Verifying…" : "Verify code"}
@@ -595,8 +606,8 @@ export function MySecurity() {
           </div>
         ) : (
           <button
-            className="rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
-            disabled={changing}
+            className="rounded-lg border border-border bg-surface px-4 py-2 font-medium aria-disabled:opacity-60"
+            aria-disabled={changing}
             type="button"
             onClick={() => void startTotp()}
           >
@@ -632,15 +643,15 @@ export function MySecurity() {
                     <input
                       id={`passkey-rename-${passkey.id}`}
                       className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
-                      disabled={savingRename}
+                      readOnly={savingRename}
                       required
                       value={renameName}
                       onChange={(event) => setRenameName(event.target.value)}
                     />
                   </div>
                   <button
-                    className="rounded-lg bg-ink px-3 py-2 text-sm font-medium text-surface disabled:opacity-60"
-                    disabled={changing}
+                    className="rounded-lg bg-ink px-3 py-2 text-sm font-medium text-surface aria-disabled:opacity-60"
+                    aria-disabled={changing}
                     type="submit"
                   >
                     {savingRename ? "Saving…" : "Save name"}
@@ -659,10 +670,11 @@ export function MySecurity() {
                   <p className="font-medium">{passkey.name}</p>
                   <div className="flex gap-3">
                     <button
-                      className="text-sm font-medium underline disabled:opacity-60"
-                      disabled={changing}
+                      className="text-sm font-medium underline aria-disabled:opacity-60"
+                      aria-disabled={changing}
                       type="button"
                       onClick={() => {
+                        if (inFlight.current) return;
                         setRenamingPasskey(passkey);
                         setRenameName(passkey.name);
                       }}
@@ -670,8 +682,8 @@ export function MySecurity() {
                       Rename {passkey.name}
                     </button>
                     <button
-                      className="text-sm font-medium underline disabled:opacity-60"
-                      disabled={changing}
+                      className="text-sm font-medium underline aria-disabled:opacity-60"
+                      aria-disabled={changing}
                       type="button"
                       onClick={() => void removePasskey(passkey)}
                     >
@@ -694,7 +706,7 @@ export function MySecurity() {
               <input
                 id="new-passkey-name"
                 className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
-                disabled={savingPasskey}
+                readOnly={savingPasskey}
                 required
                 value={passkeyName}
                 onChange={(event) => setPasskeyName(event.target.value)}
@@ -702,8 +714,8 @@ export function MySecurity() {
             </div>
             <div className="flex gap-3">
               <button
-                className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
-                disabled={changing}
+                className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+                aria-disabled={changing}
                 type="submit"
               >
                 {savingPasskey ? "Adding…" : "Save passkey"}
@@ -723,10 +735,12 @@ export function MySecurity() {
           </form>
         ) : supportsPasskeys ? (
           <button
-            className="rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
-            disabled={changing}
+            className="rounded-lg border border-border bg-surface px-4 py-2 font-medium aria-disabled:opacity-60"
+            aria-disabled={changing}
             type="button"
-            onClick={() => setAddingPasskey(true)}
+            onClick={() => {
+              if (!inFlight.current) setAddingPasskey(true);
+            }}
           >
             Add passkey
           </button>
@@ -770,8 +784,8 @@ export function MySecurity() {
                       ? undefined
                       : `Sign out ${session.device}, started ${formatDateTime(session.started_at)}`
                   }
-                  className="text-sm font-medium underline disabled:opacity-60"
-                  disabled={changing}
+                  className="text-sm font-medium underline aria-disabled:opacity-60"
+                  aria-disabled={changing}
                   type="button"
                   onClick={() => void endSession(session)}
                 >
