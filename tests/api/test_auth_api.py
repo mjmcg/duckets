@@ -17,6 +17,7 @@ from duckets.households.registry import HouseholdRegistry
 from duckets.models.access import NotAllowed
 from duckets.services.people_access import create_reset, delete_account, set_admin
 from tests.api.conftest import _signed_client
+from tests.api.test_admin_api import _session_id
 
 REQUEST_HEADERS = {"X-Duckets-Request": "1"}
 PASSWORD = "A-very-uncommon-secret-57391!"
@@ -520,6 +521,7 @@ def test_reset_dies_when_its_issuer_loses_authority(settings, tmp_path, loss):
             app.state.households,
             app.state.directory,
             approver=admin_id,
+            approver_session=_session_id(app, admin_id),
             user_id=replacement_id,
             value=True,
         )
@@ -528,6 +530,7 @@ def test_reset_dies_when_its_issuer_loses_authority(settings, tmp_path, loss):
                 app.state.households,
                 app.state.directory,
                 approver=replacement_id,
+                approver_session=_session_id(app, replacement_id),
                 user_id=admin_id,
                 value=False,
             )
@@ -536,6 +539,7 @@ def test_reset_dies_when_its_issuer_loses_authority(settings, tmp_path, loss):
                 app.state.households,
                 app.state.directory,
                 approver=replacement_id,
+                approver_session=_session_id(app, replacement_id),
                 user_id=admin_id,
             )
 

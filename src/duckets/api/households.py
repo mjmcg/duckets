@@ -15,6 +15,7 @@ from duckets.api.access import (
     requires_confirm,
 )
 from duckets.api.encode import respond
+from duckets.auth.directory import SignedOut, _require_session
 from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
 from duckets.models.access import Need, NotAllowed
 from duckets.services import people_access
@@ -71,12 +72,17 @@ def list_households(request: Request) -> JSONResponse:
 def create_household(request: Request, body: _CreateHousehold) -> JSONResponse:
     principal = request.state.principal
     registry = request.app.state.households
+    directory = request.app.state.directory
     with registry.changing_admins(people_access.ADMIN_CHANGE_WAIT_SECONDS):
         try:
-            creator = request.app.state.directory.get(principal.user_id)
+            creator = directory.get(principal.user_id)
+            if creator is None or not creator.is_admin:
+                raise NotAllowed()
+            with directory.read() as connection:
+                _require_session(connection, principal.user_id, principal.session_id)
+        except (NotAllowed, SignedOut):
+            raise
         except Exception as error:
             raise DirectoryUnavailable() from error
-        if creator is None or not creator.is_admin:
-            raise NotAllowed()
         household_id = registry.create(body.name)
     return respond({"id": household_id}, status=201)

@@ -16,6 +16,7 @@ from duckets.auth.directory import DatabaseBusy, UnknownUser
 from duckets.households.errors import HouseholdBusy, UnknownHousehold
 from duckets.services.people_access import set_admin
 from tests.api.conftest import _signed_client
+from tests.api.test_admin_api import _session_id
 
 
 def test_member_cannot_do_owner_things(client_as, hh):
@@ -274,6 +275,7 @@ def test_admin_membership_without_directory_link_is_unknown(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=backup_id,
         value=True,
     )
@@ -317,6 +319,7 @@ def test_invite_redeems_under_the_creators_effective_owner_membership(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=backup_id,
         value=True,
     )
@@ -1089,6 +1092,7 @@ def test_owner_invite_requires_its_creator_to_remain_an_admin(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=replacement_id,
         value=True,
     )
@@ -1108,6 +1112,7 @@ def test_owner_invite_requires_its_creator_to_remain_an_admin(
         api_app.state.households,
         api_app.state.directory,
         approver=replacement_id,
+        approver_session=_session_id(api_app, replacement_id),
         user_id=admin_user_id,
         value=False,
     )
@@ -1155,6 +1160,7 @@ def test_new_membership_link_tracks_household_commit(
         api_app.state.households,
         api_app.state.directory,
         approver=admin_user_id,
+        approver_session=_session_id(api_app, admin_user_id),
         user_id=target_id,
         value=True,
     )

@@ -8,6 +8,7 @@ from typing import Annotated
 from fastapi import Depends, Request
 from sqlalchemy.orm import Session
 
+from duckets.api.access import check_again
 from duckets.households.errors import HouseholdBusy
 from duckets.households.registry import OpenHousehold
 from duckets.households.settings import household_today
@@ -67,6 +68,7 @@ def get_session(
         with household.writing(timeout=WRITE_WAIT_SECONDS):
             admission.release()
             admitted = True
+            check_again(request)
             with household.factory() as session:
                 yield session
     finally:

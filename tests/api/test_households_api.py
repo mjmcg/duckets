@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from duckets import app as app_module
 from duckets.api import deps
+from duckets.api.access import needs
 from duckets.app import create_app
 from duckets.dev.demo import DEMO_TODAY
 from duckets.households.errors import HouseholdUnavailable
@@ -39,6 +40,7 @@ from duckets.models import (
     ImportRun,
     ReconciliationRow,
 )
+from duckets.models.access import Need
 from duckets.prices.provider import Quote
 from duckets.prices.registry import ProviderRegistry
 from duckets.prices.service import PriceRefresh
@@ -408,7 +410,12 @@ def test_write_holds_the_gate_from_its_first_read(
         return {"locked": locked}
 
     path = "/api/households/{household_id}/test/gate"
-    api_app.add_api_route(path, gate, methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+    api_app.add_api_route(
+        path,
+        gate,
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        dependencies=[needs(Need.WRITE)],
+    )
 
     response = api_client.request(method, f"{hh}/test/gate")
     assert response.status_code == 200
