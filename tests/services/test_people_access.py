@@ -145,8 +145,12 @@ def test_admin_links_are_refused_after_the_wait(directory, monkeypatch, action, 
     admin_id = directory.create_user("admin@example.test", "Admin")
     other_id = directory.create_user("other@example.test", "Other Admin")
     directory.set_admin(other_id, True)
-    _token, record = sessions.start(admin_id, kind="browser", device="Admin browser")
-    _token, other = sessions.start(other_id, kind="browser", device="Other browser")
+    _token, record = sessions.start(
+        admin_id, kind="browser", how="password", address="127.0.0.1", device="Admin browser"
+    )
+    _token, other = sessions.start(
+        other_id, kind="browser", how="password", address="127.0.0.1", device="Other browser"
+    )
     approver = {"approver": admin_id, "approver_session": record.id}
     by_other = {"approver": other_id, "approver_session": other.id}
     waiting = create_admin_invite(directory, **by_other, email="waiting@example.test")

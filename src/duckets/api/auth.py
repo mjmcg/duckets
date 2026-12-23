@@ -208,6 +208,7 @@ async def setup(request: Request, body: _Setup) -> JSONResponse:
             body.display_name,
             body.password,
             _device(request),
+            address=_address(request),
             passkey=passkey,
             user_id=passkey.user_handle.hex() if passkey is not None else None,
         )
@@ -292,6 +293,7 @@ async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
             user.id,
             kind="browser",
             device=_device(request),
+            address=address,
             expected_password_hash=expected_hash,
         )
     except TOTPRequired:
@@ -351,6 +353,7 @@ async def sign_in_code(request: Request, body: _SignInCode) -> JSONResponse:
                 body.code,
                 kind="browser",
                 device=_device(request),
+                address=address,
             )
         except CredentialChanged:
             limiter.failed(key, address, datetime.now(UTC))
@@ -381,7 +384,7 @@ def sign_out(request: Request) -> Response:
     if current is None:
         return _sign_in_required()
     _token, record, _user = current
-    request.app.state.sessions.end(record.id)
+    request.app.state.sessions.end(record.id, by=record.id)
     response = Response(status_code=204)
     _clear_cookie(response)
     return response
@@ -460,6 +463,7 @@ async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse
             new_sign_count,
             kind="browser",
             device=_device(request),
+            address=address,
         )
     except CredentialChanged:
         limiter.failed(key, address, datetime.now(UTC))
@@ -960,6 +964,8 @@ async def accept_invite(
                 request.app.state.directory,
                 token,
                 signed_user_id=signed_user_id,
+                session_id=current[1].id if current is not None else None,
+                device=_device(request),
                 display_name=body.display_name,
                 password_hash=password_hash,
             )
@@ -1014,6 +1020,8 @@ async def accept_invite(
             user_id,
             kind="browser",
             device=_device(request),
+            how="invite",
+            address=_address(request),
         )
         _set_cookie(response, session_token)
     return response
@@ -1106,6 +1114,7 @@ async def finish_reset(request: Request, token: str, body: _ResetPassword) -> JS
             token,
             password_hash,
             _device(request),
+            address=_address(request),
             passkey=passkey,
         )
     except TimeoutError:
@@ -1153,7 +1162,7 @@ def delete_session(request: Request, session_id: str) -> Response:
     _token, record, user = current
     if not any(item.id == session_id for item in request.app.state.sessions.list(user.id)):
         return error_response(404, "unknown_session", "No such session.")
-    request.app.state.sessions.end(session_id)
+    request.app.state.sessions.end(session_id, by=record.id)
     response = Response(status_code=204)
     if session_id == record.id:
         _clear_cookie(response)

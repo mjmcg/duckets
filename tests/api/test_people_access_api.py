@@ -1922,7 +1922,7 @@ def test_signing_out_everywhere_answers_503_when_it_cannot_finish(
                     raise error
                 return original_get(user_id)
 
-            def fail_end_all(_user_id, error=error):
+            def fail_end_all(_user_id, *, by, error=error):
                 raise error
 
             with monkeypatch.context() as failing:

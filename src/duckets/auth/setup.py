@@ -70,6 +70,7 @@ def start_first_user(
     password: str | None,
     device: str,
     *,
+    address: str,
     passkey: Passkey | None = None,
     user_id: str | None = None,
 ) -> tuple[str, str, SessionRecord]:
@@ -96,5 +97,7 @@ def start_first_user(
             kind="browser",
             device=device,
             now=now,
+            how="setup",
+            address=address,
         )
     return token, user_id, record

@@ -733,7 +733,11 @@ def test_reset_admin_prints_a_link_that_works(cli_env_empty, tmp_path, capsys, c
                 (user_id, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", 1),
             )
         _token, old_session = SessionStore(directory).start(
-            user_id, kind="browser", device="Lost browser"
+            user_id,
+            kind="browser",
+            device="Lost browser",
+            how="password",
+            address="127.0.0.1",
         )
         assert directory.totp_on(user_id) is True
     finally:

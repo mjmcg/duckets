@@ -21,6 +21,8 @@ def _client_for(app, user_id: str) -> TestClient:
         user_id,
         kind="browser",
         device="Access test browser",
+        how="password",
+        address="127.0.0.1",
     )
     client = TestClient(
         app,
@@ -170,6 +172,11 @@ def _demote(app, _household_id, user_id):
     app.state.directory.set_admin(user_id, False)
 
 
+def _sign_out_everywhere(app, _household_id, user_id):
+    sessions = app.state.sessions
+    sessions.end_all(user_id, by=sessions.list(user_id)[0].id)
+
+
 def _owner_write(client, hh):
     return client.put(f"{hh}/settings/household", json={"time_zone": "Europe/London"})
 
@@ -218,7 +225,7 @@ def _member_write(client, hh):
             False,
             "member",
             _member_write,
-            lambda app, _household_id, user_id: app.state.sessions.end_all(user_id),
+            _sign_out_everywhere,
             401,
             "signed_out",
             id="signed-out-everywhere",

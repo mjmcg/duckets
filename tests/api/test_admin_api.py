@@ -55,7 +55,10 @@ def _break_household(app, household_id):
 
 
 def _session_id(app, user_id):
-    return app.state.sessions.start(user_id, kind="browser", device="Approver")[1].id
+    _token, record = app.state.sessions.start(
+        user_id, kind="browser", device="Approver", how="password", address="127.0.0.1"
+    )
+    return record.id
 
 
 def _dump(engine):
@@ -2752,7 +2755,8 @@ def test_a_signed_out_admins_waiting_action_is_refused(
         try:
             waiting = pool.submit(send)
             assert lock.arrived.acquire(timeout=5)
-            api_app.state.sessions.end_all(admin_user_id)
+            sessions = api_app.state.sessions
+            sessions.end_all(admin_user_id, by=sessions.list(admin_user_id)[0].id)
             before = stored()
         finally:
             lock.release()

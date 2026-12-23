@@ -22,6 +22,7 @@ from duckets.auth.directory import (
     User,
     UserDirectory,
     _require_session,
+    record_install,
     validated_email_key,
 )
 from duckets.auth.passkeys import Passkey
@@ -260,6 +261,12 @@ def create_admin_invite(
                 _stamp(expires_at),
             ),
         )
+        record_install(
+            connection,
+            "admin_invite_created",
+            by_session=approver_session,
+            subject_email=email_value,
+        )
     return AdminInviteGrant(invite_id, f"admin.{code}", expires_at)
 
 
@@ -273,15 +280,24 @@ def revoke_admin_invite(
     with directory.transaction() as connection:
         _require_admin(connection, approver, approver_session)
         now = _stamp(datetime.now(UTC))
-        result = connection.exec_driver_sql(
+        email = connection.exec_driver_sql(
             """
             UPDATE admin_invite
             SET used_at = ?
             WHERE id = ? AND used_at IS NULL AND expires_at > ?
+            RETURNING email_key
             """,
             (now, invite_id, now),
+        ).scalar_one_or_none()
+        if email is None:
+            return False
+        record_install(
+            connection,
+            "admin_invite_removed",
+            by_session=approver_session,
+            subject_email=email,
         )
-    return result.rowcount == 1
+    return True
 
 
 def read_admin_invite(
@@ -324,9 +340,12 @@ def accept_admin_invite(
     token: str,
     *,
     signed_user_id: str | None,
+    session_id: str | None,
+    device: str,
     display_name: str | None,
     password_hash: str | None,
 ) -> tuple[str, bool]:
+    """Make the invited person an Admin. `session_id` is None for someone new."""
     invite = read_admin_invite(directory, token)
     with (
         registry.changing_admins(ADMIN_CHANGE_WAIT_SECONDS),
@@ -362,7 +381,18 @@ def accept_admin_invite(
                 password_hash=password_hash,
                 connection=connection,
             )
+        was_admin = _is_admin(connection, user_id)
         directory._set_admin(connection, user_id, True)
+        if not was_admin:
+            record_install(
+                connection,
+                "admin_added",
+                by_session=session_id,
+                by_user=user_id,
+                device=device,
+                subject_id=user_id,
+                detail="invite",
+            )
     return user_id, created
 
 
@@ -409,7 +439,15 @@ def set_admin(
         if not _is_admin(connection, approver):
             raise NotAllowed()
         _require_session(connection, approver, approver_session)
+        was_admin = _is_admin(connection, user_id)
         directory._set_admin(connection, user_id, value)
+        if was_admin != value:
+            record_install(
+                connection,
+                "admin_added" if value else "admin_removed",
+                by_session=approver_session,
+                subject_id=user_id,
+            )
 
 
 def delete_account(
@@ -449,6 +487,12 @@ def delete_account(
                     ]
                     for session in sessions:
                         _delete_account_from_household(session, user_id)
+                    record_install(
+                        connection,
+                        "account_deleted",
+                        by_session=approver_session,
+                        subject_id=user_id,
+                    )
                     directory.delete_user(user_id, connection=connection)
                     # Nothing is saved until every delete has worked.
                     with _household_storage():
@@ -960,6 +1004,13 @@ def create_reset(
                 _stamp(expires_at),
             ),
         )
+        record_install(
+            connection,
+            "reset_link_created",
+            by_session=approver_session,
+            maintenance=approver_session is None,
+            subject_id=user_id,
+        )
     return ResetGrant(token, user["id"], user["email"], approver, expires_at)
 
 
@@ -1000,6 +1051,7 @@ def finish_reset(
     password_hash: str | None,
     device: str,
     *,
+    address: str,
     passkey: Passkey | None = None,
 ) -> tuple[str, str, SessionRecord]:
     if (password_hash is None) == (passkey is None):
@@ -1069,6 +1121,8 @@ def finish_reset(
             kind="browser",
             device=device,
             now=now,
+            how="reset",
+            address=address,
         )
     return new_token, row["user_id"], record
 

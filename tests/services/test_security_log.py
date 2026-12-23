@@ -27,7 +27,9 @@ def _install_rows(directory):
 def test_install_writer_reads_the_actor_from_the_session(directory):
     user_id = directory.create_user(EMAIL, "Actor")
     subject_id = directory.create_user("subject@example.test", "Subject")
-    _token, record = SessionStore(directory).start(user_id, kind="browser", device="Test browser")
+    _token, record = SessionStore(directory).start(
+        user_id, kind="browser", how="password", address="127.0.0.1", device="Test browser"
+    )
     before = datetime.now(UTC).isoformat(timespec="microseconds")
 
     with directory.transaction() as connection:

@@ -268,7 +268,7 @@ def end_household_user_sessions(
             request.state.principal,
             user_id,
         )
-        request.app.state.sessions.end_all(user_id)
+        request.app.state.sessions.end_all(user_id, by=request.state.principal.session_id)
     except UnknownPerson:
         return error_response(404, "unknown_user", "No such person.")
     except (OSError, SQLAlchemyError) as error:
@@ -303,7 +303,7 @@ def end_household_user_session(
         )
     except UnknownPerson:
         return error_response(404, "unknown_session", "No such session.")
-    request.app.state.sessions.end(session_id)
+    request.app.state.sessions.end(session_id, by=request.state.principal.session_id)
     response = Response(status_code=204)
     if session_id == request.state.principal.session_id:
         response.delete_cookie(

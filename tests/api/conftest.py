@@ -19,6 +19,8 @@ def sign_in_admin(app) -> tuple[TestClient, str]:
         user_id,
         kind="browser",
         device="API test browser",
+        how="password",
+        address="127.0.0.1",
     )
     app.state.sessions.confirm(record.id, datetime.now(UTC))
     client = TestClient(
@@ -141,6 +143,8 @@ def _signed_client(app, user_id: str) -> TestClient:
         user_id,
         kind="browser",
         device="API test browser",
+        how="password",
+        address="127.0.0.1",
     )
     app.state.sessions.confirm(record.id, datetime.now(UTC))
     client = TestClient(

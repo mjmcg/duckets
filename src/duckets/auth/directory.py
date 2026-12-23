@@ -366,6 +366,7 @@ class UserDirectory:
                     "DELETE FROM session WHERE user_id = ? AND id != ?",
                     (user_id, except_session),
                 )
+            record_install(connection, "password_set", by_session=except_session, by_user=user_id)
 
     def verify_password_snapshot(
         self, user_id: str | None, password: str
@@ -471,6 +472,7 @@ class UserDirectory:
             )
             if result.rowcount == 1:
                 _revoke_other_sessions(connection, user_id, except_session)
+                record_install(connection, "passkey_removed", by_session=except_session)
             return result.rowcount == 1
 
     def mark_passkey_used(self, passkey: Passkey, new_sign_count: int) -> bool:
@@ -532,6 +534,7 @@ class UserDirectory:
                 (changed_at, user_id),
             )
             _revoke_other_sessions(connection, user_id, except_session)
+            record_install(connection, "password_removed", by_session=except_session)
 
     @staticmethod
     def _start_totp(
@@ -597,6 +600,7 @@ class UserDirectory:
             )
             connection.exec_driver_sql("DELETE FROM totp_pending WHERE user_id = ?", (user_id,))
             _revoke_other_sessions(connection, user_id, except_session)
+            record_install(connection, "code_turned_on", by_session=except_session)
             return True
 
     def totp_on(self, user_id: str) -> bool:
@@ -638,6 +642,7 @@ class UserDirectory:
             connection.exec_driver_sql("DELETE FROM totp_pending WHERE user_id = ?", (user_id,))
             if removed == 1:
                 _revoke_other_sessions(connection, user_id, except_session)
+                record_install(connection, "code_turned_off", by_session=except_session)
 
     @staticmethod
     def _discard_expired_totp_pending(
