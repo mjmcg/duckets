@@ -1,4 +1,3 @@
-import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -8,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
+from sqlcipher3 import dbapi2 as sqlcipher
 
 from duckets.auth.directory import DatabaseBusy, LastAdmin
 from duckets.households.errors import HouseholdUnavailable
@@ -18,6 +18,7 @@ from duckets.services.people_access import (
     set_admin,
 )
 from tests.api.conftest import _signed_client
+from tests.conftest import connect_accounts
 
 
 def test_only_admin_creates_household(api_client, client_as):
@@ -59,7 +60,10 @@ def _session_id(app, user_id):
 def _dump(engine):
     """Everything a database holds, to show that nothing in it changed."""
     with engine.connect() as connection:
-        return list(connection.connection.driver_connection.iterdump())
+        schema = connection.exec_driver_sql("SELECT type, name, sql FROM sqlite_master").all()
+        tables = [name for kind, name, _sql in schema if kind == "table"]
+        rows = [connection.exec_driver_sql(f'SELECT * FROM "{name}"').all() for name in tables]
+        return schema, rows
 
 
 def _add_role(app, user_id, household_id, role):
@@ -1383,7 +1387,7 @@ def test_delete_busy_install_before_final_authorization_preserves_household(
     @contextmanager
     def observe_writer(*args, **kwargs):
         with original_writing(*args, **kwargs):
-            with sqlite3.connect(settings.install_db_path, isolation_level=None) as blocker:
+            with connect_accounts(settings, isolation_level=None) as blocker:
                 blocker.execute("BEGIN IMMEDIATE")
                 writer_entered.set()
                 yield
@@ -1468,7 +1472,7 @@ def test_delete_holds_install_writer_through_directory_cleanup(
         final_transaction_released.set()
 
     def attempt_competing_write():
-        with sqlite3.connect(settings.install_db_path, timeout=0, isolation_level=None) as blocker:
+        with connect_accounts(settings, timeout=0, isolation_level=None) as blocker:
             blocker.execute("BEGIN IMMEDIATE")
             blocker.execute(
                 "UPDATE user SET updated_at = updated_at WHERE id = ?",
@@ -1503,7 +1507,7 @@ def test_delete_holds_install_writer_through_directory_cleanup(
             future = pool.submit(attempt_competing_write)
             try:
                 future.result(timeout=2)
-            except sqlite3.OperationalError as error:
+            except sqlcipher.OperationalError as error:
                 contention_errors.append(str(error))
         else:
             released_at_second_delete.append(final_transaction_released.is_set())
@@ -1863,7 +1867,7 @@ def test_delete_holds_all_writers_through_successful_deletes(
 
 
 def _locked():
-    return OperationalError("synthetic", {}, sqlite3.OperationalError("database is locked"))
+    return OperationalError("synthetic", {}, sqlcipher.OperationalError("database is locked"))
 
 
 @pytest.mark.parametrize(

@@ -17,6 +17,24 @@ scripts/install-hooks.sh
 The guard needs a private denylist at `~/.config/duckets/denylist.txt` (one entry per line:
 names, employers, address, account numbers, distinctive amounts). It never goes in the repo.
 
+## The server key
+
+Duckets encrypts everything it stores with one key, which you make and keep. Without it, nobody can open your data, you included, so save a copy in a password manager.
+
+Make it once, in a file outside the data folder and outside any git repository:
+
+```bash
+(umask 077 && set -C && openssl rand -base64 32 > ~/duckets-server.key)
+```
+
+If it says the file exists, you already have a key: keep it. Then tell Duckets where it is:
+
+```bash
+export DUCKETS_KEY_FILE=~/duckets-server.key
+```
+
+Never change or replace the file once Duckets has data. If you back up the whole computer, leave the key out or encrypt that backup.
+
 ## License
 
 AGPL-3.0. Duckets builds on other open-source projects; see [CREDITS.md](CREDITS.md).

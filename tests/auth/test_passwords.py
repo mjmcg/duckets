@@ -1,6 +1,6 @@
-import sqlite3
-
 import pytest
+
+from tests.conftest import connect_accounts
 
 
 def test_common_and_short_passwords_refused(settings):
@@ -37,12 +37,14 @@ def test_password_hashes_are_argon2id_and_verifiable(settings):
         assert directory.verify_password(user_id, password)
         assert not directory.verify_password(user_id, "not-the-password")
 
-        with sqlite3.connect(settings.install_db_path) as database:
+        with connect_accounts(settings) as database:
             stored = database.execute(
                 "SELECT password_hash FROM user WHERE id = ?", (user_id,)
             ).fetchone()[0]
+            columns = database.execute("SELECT * FROM user").fetchall()
         assert stored.startswith("$argon2id$")
-        assert password.encode() not in settings.install_db_path.read_bytes()
+        assert stored in str(columns)
+        assert password not in str(columns)
     finally:
         directory.close()
 

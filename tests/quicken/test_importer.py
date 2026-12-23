@@ -1,6 +1,7 @@
 """Exercise the Quicken importer with synthetic bundles and migrated SQLite."""
 
 import json
+import os
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -480,7 +481,7 @@ def test_reread_after_reordered_lot_assignments_matches_fresh_read(
         _specific_engine_lots(session, {"buy", "expensive-buy"}),
     )
 
-    fresh_engine = make_engine(tmp_path / "fresh-database" / "test.sqlite3")
+    fresh_engine = make_engine(tmp_path / "fresh-database" / "test.sqlite3", os.urandom(32))
     migrate(fresh_engine)
     try:
         with session_factory(fresh_engine)() as fresh_session:

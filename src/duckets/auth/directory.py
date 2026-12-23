@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 import secrets
-import sqlite3
 import stat
 import unicodedata
 from collections.abc import Iterator
@@ -18,11 +17,14 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import URL, Connection, Engine, create_engine, event
 from sqlalchemy.exc import OperationalError
+from sqlcipher3 import dbapi2 as sqlcipher
 
 from duckets.auth import totp
 from duckets.auth.passkeys import Passkey
 from duckets.auth.passwords import hash_password, verify_password_hash
+from duckets.db.engine import connect_encrypted
 from duckets.households.store import valid_id, valid_name
+from duckets.keys import load_server_key
 from duckets.settings import Settings
 
 INSTALL_MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations_install"
@@ -101,9 +103,10 @@ class User:
 
 class UserDirectory:
     def __init__(self, settings: Settings) -> None:
+        key = load_server_key(settings).for_accounts()  # First: a refused key changes nothing.
         self._engine: Engine | None = None
         open_private_install_database(settings.install_db_path)
-        engine = _install_engine(settings.install_db_path)
+        engine = _install_engine(settings.install_db_path, key)
         try:
             self._migrate(engine)
         except BaseException:
@@ -805,7 +808,7 @@ class UserDirectory:
                 finally:
                     connection.info.pop("duckets_write", None)
         except OperationalError as error:
-            if isinstance(error.orig, sqlite3.OperationalError) and (
+            if isinstance(error.orig, sqlcipher.OperationalError) and (
                 "locked" in str(error.orig).casefold() or "busy" in str(error.orig).casefold()
             ):
                 raise DatabaseBusy() from None
@@ -834,9 +837,11 @@ def open_private_install_database(path: Path) -> None:
         os.close(descriptor)
 
 
-def _install_engine(path: Path) -> Engine:
+def _install_engine(path: Path, key: bytes) -> Engine:
     engine = create_engine(
         URL.create("sqlite+pysqlite", database=str(path)),
+        module=sqlcipher,
+        creator=lambda: connect_encrypted(str(path), key, check_same_thread=False),
         hide_parameters=True,
     )
 

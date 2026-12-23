@@ -42,6 +42,7 @@ from duckets.households.store import (
     household_name_key,
     valid_id,
 )
+from duckets.keys import load_server_key
 from duckets.models import Household
 from duckets.settings import Settings
 
@@ -83,6 +84,7 @@ class OpenHousehold:
 
 class HouseholdRegistry:
     def __init__(self, settings: Settings, *, read_only: bool = False):
+        self._key = load_server_key(settings)  # First: a refused key must change nothing.
         self.settings = settings
         self._households = HouseholdList(settings)
         self._lock = threading.Lock()
@@ -180,7 +182,7 @@ class HouseholdRegistry:
                 if os.name != "nt":
                     path.chmod(0o600)
                 try:
-                    engine = make_engine(path)
+                    engine = make_engine(path, self._key.for_household(household_id))
                     migrate(engine)
                     factory = session_factory(engine)
                     with factory() as session:
@@ -273,7 +275,7 @@ class HouseholdRegistry:
             engine = None
             retirement = threading.Event()
             try:
-                engine = open_existing_engine(path)
+                engine = open_existing_engine(path, self._key.for_household(household_id))
                 self._check_file_household_id(engine, household_id)
                 self._guard_household_id(
                     engine,
@@ -448,7 +450,7 @@ class HouseholdRegistry:
                 self.settings.households_dir,
                 path,
             )
-            engine = open_readonly_engine(path)
+            engine = open_readonly_engine(path, self._key.for_household(household_id))
             self._check_file_household_id(engine, household_id)
             expected_revision = self._current_revision()
             self._guard_household_id(

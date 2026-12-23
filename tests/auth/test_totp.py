@@ -861,13 +861,13 @@ def test_pending_totp_secret_is_expired_without_write_on_read(settings, tmp_path
 
 
 def test_me_reads_totp_state_while_an_install_writer_is_held(settings, tmp_path):
-    import sqlite3
+    from tests.conftest import connect_accounts
 
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         _setup(client, app.state.setup_code)
         assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
-        with sqlite3.connect(settings.install_db_path, isolation_level=None) as database:
+        with connect_accounts(settings, isolation_level=None) as database:
             database.execute("BEGIN IMMEDIATE")
             with ThreadPoolExecutor(max_workers=1) as pool:
                 pending = pool.submit(client.get, "/api/auth/me")

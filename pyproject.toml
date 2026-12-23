@@ -8,10 +8,12 @@ requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.20.1",
     "argon2-cffi>=25.1.0",
+    "cryptography>=51.0.1",
     "fastapi>=0.167.0",
     "platformdirs>=4.14.10",
     "pydantic-settings>=2.16.4",
     "sqlalchemy>=2.1.10",
+    "sqlcipher3>=0.6.5",
     "tzdata>=2026.6",
     "uvicorn>=0.56.0",
     "webauthn>=3.1.0",
@@ -46,7 +48,6 @@ select = ["E", "F", "I", "UP", "B"]
 [dependency-groups]
 dev = [
     "cbor2>=6.3.0",
-    "cryptography>=51.0.1",
     "httpx2>=2.18.1",
     "pytest>=9.2.0",
     "pyyaml>=6.0.4",
