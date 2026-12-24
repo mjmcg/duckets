@@ -31,7 +31,7 @@ type Invite = {
 
 type HouseholdRole = "owner" | "member" | "view_only";
 
-function roleName(role: Person["role"]): string {
+export function roleName(role: Person["role"]): string {
   if (role === "admin") return "Duckets Admin";
   if (role === "owner") return "Owner";
   if (role === "member") return "Member";
@@ -76,7 +76,7 @@ function absoluteInviteLink(path: string): string {
   return new URL(path, window.location.origin).href;
 }
 
-function accessDenied(error: unknown): boolean {
+export function accessDenied(error: unknown): boolean {
   return (
     error instanceof ApiError &&
     (error.status === 404 ||
