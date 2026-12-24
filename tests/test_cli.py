@@ -771,6 +771,37 @@ def test_reset_admin_prints_a_link_that_works(cli_env_empty, tmp_path, capsys, c
         assert directory.verify_password(user_id, NEW_PASSWORD) is True
 
 
+def test_reset_admin_unlocks_a_lone_admin(cli_env_empty, tmp_path, capsys):
+    from duckets.app import create_app
+
+    [user_id] = _create_admin(cli_env_empty)
+
+    def started():
+        return _app_client(create_app(cli_env_empty, web_dist=tmp_path / "dist"))
+
+    def try_password(client, password):
+        body = {"email": ADMIN_EMAIL, "password": password}
+        return client.post("/api/auth/sign-in", json=body).status_code
+
+    for _start in range(2):  # A restart forgets the wait, not the wrong tries.
+        with started() as client:
+            for _try in range(5):
+                assert try_password(client, "Not-the-password-4821!") == 401
+    with started() as client:
+        assert try_password(client, OLD_PASSWORD) == 401
+    capsys.readouterr()
+
+    assert main(["reset-admin", ADMIN_EMAIL]) == 0
+    token = _reset_link(capsys.readouterr().out).removeprefix("http://localhost:8423/reset/")
+    with started() as client:
+        finished = client.post(f"/api/auth/reset/{token}", json={"password": NEW_PASSWORD})
+        assert finished.status_code == 200
+        assert client.post("/api/auth/sign-out").status_code == 204
+
+        assert try_password(client, NEW_PASSWORD) == 200
+        assert client.get("/api/auth/me").json()["id"] == user_id
+
+
 @pytest.mark.parametrize(
     "email",
     ["nobody@example.test", "member@example.test", "not-an-address"],

@@ -1,6 +1,9 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
 
 from tests.conftest import connect_accounts, everything_in_accounts
 
@@ -77,6 +80,42 @@ def test_is_live_agrees_with_lookup_for_live_and_expired_sessions(settings):
         assert store.is_live(absolute_token, just_before_deadline)
         assert not store.is_live(absolute_token, deadline)
         assert store.lookup(absolute_token, deadline) is None
+    finally:
+        directory.close()
+
+
+@pytest.mark.parametrize(
+    ("column", "limit"), [("started_at", timedelta(days=30)), ("last_used_at", timedelta(hours=12))]
+)
+def test_a_change_needs_a_session_that_lookup_finds(settings, monkeypatch, column, limit):
+    from duckets.auth import directory as directory_module
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        store = SessionStore(directory)
+        token, record = store.start(
+            user_id, kind="browser", how="password", address="127.0.0.1", device="Test browser"
+        )
+        now = record.started_at
+
+        def found(at):
+            monkeypatch.setattr(
+                directory_module, "datetime", SimpleNamespace(now=lambda _zone: now)
+            )
+            with directory.transaction() as connection:
+                stamp = at.isoformat(timespec="microseconds")
+                connection.exec_driver_sql(f"UPDATE session SET {column} = ?", (stamp,))
+                try:
+                    directory_module._require_session(connection, user_id, record.id)
+                    required = True
+                except directory_module.SignedOut:
+                    required = False
+            return required, store.lookup(token, now, touch=False) is not None
+
+        assert found(now - limit + timedelta(microseconds=1)) == (True, True)
+        assert found(now - limit) == (False, False)
     finally:
         directory.close()
 

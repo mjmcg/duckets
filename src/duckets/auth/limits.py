@@ -13,6 +13,8 @@ from duckets.auth.directory import MAX_EMAIL_LENGTH
 SIGN_IN_CONCURRENCY = 2
 _WINDOW = timedelta(minutes=15)
 _LOCKOUT = timedelta(minutes=15)
+_TRIES_BEFORE_A_WAIT = 5
+_WAIT = timedelta(minutes=5)
 _OVERSIZED_EMAIL_KEY = "<oversized>"
 _PASSKEY_OPTIONS_LIMIT = 20
 _PASSKEY_OPTIONS_LOCK = threading.Lock()
@@ -58,13 +60,15 @@ class PasskeyOptionsLimiter:
 
 
 class SignInLimiter:
+    """Waits for a typed name and for an address; a name of None counts only the address."""
+
     def __init__(self) -> None:
         self._emails: dict[str, _EmailFailures] = {}
         self._addresses: dict[str, _AddressFailures] = {}
         self._lock = threading.Lock()
 
-    def check(self, email_key: str, address: str, now: datetime) -> None:
-        if len(email_key) > MAX_EMAIL_LENGTH:
+    def check(self, email_key: str | None, address: str, now: datetime) -> None:
+        if email_key is not None and len(email_key) > MAX_EMAIL_LENGTH:
             email_key = _OVERSIZED_EMAIL_KEY
         with self._lock:
             self._purge(now)
@@ -82,20 +86,17 @@ class SignInLimiter:
                 seconds = math.ceil(max((deadline - now).total_seconds() for deadline in deadlines))
                 raise TooManyAttempts(max(1, seconds))
 
-    def failed(self, email_key: str, address: str, now: datetime) -> None:
-        if len(email_key) > MAX_EMAIL_LENGTH:
+    def failed(self, email_key: str | None, address: str, now: datetime) -> None:
+        if email_key is not None and len(email_key) > MAX_EMAIL_LENGTH:
             email_key = _OVERSIZED_EMAIL_KEY
         with self._lock:
             self._purge(now)
-            email = self._emails.get(email_key)
-            if email is None:
-                email = _EmailFailures(0, now)
-                self._emails[email_key] = email
-            email.count += 1
-            if email.count >= 10:
-                email.blocked_until = now + _LOCKOUT
-            elif email.count >= 5:
-                email.blocked_until = now + timedelta(seconds=2 ** (email.count - 5))
+            if email_key is not None:
+                email = self._emails.setdefault(email_key, _EmailFailures(0, now))
+                email.count += 1
+                if email.count >= _TRIES_BEFORE_A_WAIT:
+                    email.count = 0
+                    email.blocked_until = now + _WAIT
 
             address_entry = self._addresses.get(address)
             if address_entry is None:

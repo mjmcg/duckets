@@ -93,8 +93,41 @@ def test_passkey_sign_in_round_trip(settings, tmp_path):
         assert client.get("/api/auth/me").status_code == 200
 
 
-def test_passkey_sign_in_rechecks_the_account_limiter(settings, tmp_path):
-    from duckets.auth.limits import SignInLimiter
+def _passkey_sign_in(client, authenticator, origin="https://localhost"):
+    options = client.post("/api/auth/passkey/sign-in/options")
+    assert options.status_code == 200
+    return client.post(
+        "/api/auth/passkey/sign-in",
+        json={
+            "challenge_id": options.json()["challenge_id"],
+            "passkey": authenticator.authenticate(options.json(), origin=origin),
+        },
+    )
+
+
+def test_passkey_sign_in_works_while_the_password_waits(settings, tmp_path):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app) as client:
+        _setup(client, app.state.setup_code)
+        assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+        authenticator = _register(client)
+        client.post("/api/auth/sign-out")
+        password = {"email": "admin@example.test", "password": "not the password"}
+        for _attempt in range(5):
+            assert client.post("/api/auth/sign-in", json=password).status_code == 401
+        assert client.post("/api/auth/sign-in", json=password).status_code == 429
+
+        signed_in = _passkey_sign_in(client, authenticator)
+        client.post("/api/auth/sign-out")
+
+        assert signed_in.status_code == 200
+        # The passkey didn't end the password's wait.
+        assert client.post("/api/auth/sign-in", json=password).status_code == 429
+
+
+@pytest.mark.parametrize("bad, expected", [(5, 200), (19, 200), (20, 429)])
+def test_bad_passkeys_stop_an_address_only_at_twenty(settings, tmp_path, bad, expected):
+    from duckets.auth.limits import PasskeyOptionsLimiter
 
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
@@ -102,25 +135,13 @@ def test_passkey_sign_in_rechecks_the_account_limiter(settings, tmp_path):
         assert client.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
         authenticator = _register(client)
         client.post("/api/auth/sign-out")
-        now = datetime.now(UTC)
-        for _attempt in range(5):
-            app.state.sign_in_limiter.failed("admin@example.test", "127.0.0.1", now)
-        options = client.post("/api/auth/passkey/sign-in/options")
+        for _attempt in range(bad):
+            refused = _passkey_sign_in(client, authenticator, "https://elsewhere.example.test")
+            assert refused.status_code == 401
+        # Asking for options has its own limit of twenty: start it again to reach this one.
+        app.state.passkey_options_limiter = PasskeyOptionsLimiter()
 
-        refused = client.post(
-            "/api/auth/passkey/sign-in",
-            json={
-                "challenge_id": options.json()["challenge_id"],
-                "passkey": authenticator.authenticate(
-                    options.json(),
-                    origin="https://localhost",
-                ),
-            },
-        )
-
-    assert isinstance(app.state.sign_in_limiter, SignInLimiter)
-    assert refused.status_code == 429
-    assert refused.headers["Retry-After"] == "1"
+        assert _passkey_sign_in(client, authenticator).status_code == expected
 
 
 def test_passkey_for_another_host_refused(settings, tmp_path):
@@ -1739,7 +1760,7 @@ def test_add_passkey_decoder_error_is_a_counted_safe_failure(
     assert refused.status_code == 401
     assert refused.json()["error"]["code"] == "passkey_failed"
     assert len(charges) == 1
-    assert charges[0][0] == "passkey:127.0.0.1"
+    assert charges[0][:2] == (None, "127.0.0.1")
     assert "Passkey rejected: UnicodeDecodeError" in caplog.messages
 
 
@@ -1833,7 +1854,7 @@ def test_sign_in_decoder_error_is_a_counted_safe_failure(settings, tmp_path):
 
         options = client.post("/api/auth/passkey/sign-in/options")
         credential = authenticator.authenticate(options.json(), origin="https://localhost")
-        limited = client.post(
+        signed_in = client.post(
             "/api/auth/passkey/sign-in",
             json={
                 "challenge_id": options.json()["challenge_id"],
@@ -1841,7 +1862,10 @@ def test_sign_in_decoder_error_is_a_counted_safe_failure(settings, tmp_path):
             },
         )
 
-    assert limited.status_code == 429
+    # Counted against the address, which twenty stop, and not against a name.
+    assert len(app.state.sign_in_limiter._addresses["127.0.0.1"].failed_at) == 5
+    assert app.state.sign_in_limiter._emails == {}
+    assert signed_in.status_code == 200
 
 
 def test_challenge_user_binding_is_checked_without_consuming_another_case(monkeypatch):
