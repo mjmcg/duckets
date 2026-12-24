@@ -217,6 +217,8 @@ def test_reset_token_hashed_and_single_use(settings, tmp_path):
             user_id,
             kind="browser",
             device="Old browser",
+            how="password",
+            address="127.0.0.1",
         )
 
         reset = admin.post(f"/api/admin/users/{user_id}/reset")
@@ -362,7 +364,7 @@ def test_a_reset_link_needs_its_maker_to_still_be_an_admin(api_app, admin_user_i
     maker_id = directory.create_user("former-admin@example.test", "Former Admin")
 
     with pytest.raises(NotAllowed):
-        create_reset(directory, maker_id, admin_user_id)
+        create_reset(directory, approver=maker_id, approver_session=None, user_id=admin_user_id)
 
     with directory.read() as connection:
         assert connection.exec_driver_sql("SELECT COUNT(*) FROM reset_token").scalar_one() == 0
@@ -654,6 +656,8 @@ def test_reset_link_replaces_sign_in(settings, tmp_path):
             user_id,
             kind="browser",
             device="Old browser",
+            how="password",
+            address="127.0.0.1",
         )
         with _client(app) as old_client:
             old_client.cookies.set("duckets_session", old_token)
@@ -1047,7 +1051,7 @@ def test_in_flight_sign_in_cannot_survive_password_change(settings, tmp_path, mo
             pending = pool.submit(client.post, "/api/auth/sign-in", json=body)
             assert verify_started.wait(5)
             directory.set_password(user.id, "Another-uncommon-secret-8472!")
-            app.state.sessions.end_all(user.id)
+            app.state.sessions.end_all(user.id, by="no session left to ask")
             release_verify.set()
             response = pending.result(timeout=5)
 
@@ -1083,7 +1087,7 @@ def test_password_change_rechecks_the_calling_session(settings, tmp_path, monkey
             pending = pool.submit(client.post, "/api/auth/password", json=body)
             assert verified.wait(5)
             directory.set_password(user.id, "Concurrent-new-secret-9473!")
-            app.state.sessions.end(calling_session.id)
+            app.state.sessions.end(calling_session.id, by=calling_session.id)
             release.set()
             response = pending.result(timeout=5)
 
@@ -1647,10 +1651,10 @@ def test_admin_invite_waits_for_household_creation(
     original_create = api_app.state.households.create
     original_is_admin = people_access_service._is_admin
 
-    def pause_before_create(name):
+    def pause_before_create(name, fill):
         create_reached.set()
         assert release_creation.wait(5)
-        return original_create(name)
+        return original_create(name, fill)
 
     def observe_first_check(*args, **kwargs):
         acceptance_started.set()

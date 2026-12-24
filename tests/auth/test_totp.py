@@ -142,6 +142,8 @@ def test_totp_start_needs_a_password(settings, tmp_path):
             user_id,
             kind="browser",
             device="Synthetic browser",
+            how="password",
+            address="127.0.0.1",
         )
         app.state.sessions.confirm(record.id, datetime.now(UTC))
         client.cookies.set("duckets_session", token)
@@ -1095,6 +1097,8 @@ def test_changing_totp_revokes_other_sessions(settings, tmp_path):
             user.id,
             kind="browser",
             device="Second browser",
+            how="password",
+            address="127.0.0.1",
         )
         second.cookies.set("duckets_session", token)
         started = first.post("/api/auth/totp/start")
@@ -1130,6 +1134,8 @@ def test_removing_totp_revokes_other_sessions(settings, tmp_path):
             user.id,
             kind="browser",
             device="Second browser",
+            how="password",
+            address="127.0.0.1",
         )
         second.cookies.set("duckets_session", token)
 
@@ -1151,6 +1157,8 @@ def test_removing_only_a_pending_totp_secret_keeps_other_sessions(settings, tmp_
             user.id,
             kind="browser",
             device="Second browser",
+            how="password",
+            address="127.0.0.1",
         )
         second.cookies.set("duckets_session", token)
         assert first.post("/api/auth/totp/start").status_code == 200

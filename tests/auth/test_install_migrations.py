@@ -12,6 +12,83 @@ from tests.auth.software_authenticator import SoftwareAuthenticator
 from tests.conftest import connect_accounts
 
 
+def test_i0005_keeps_accounts(settings):
+    user_id, time = "0123456789abcdef", "2026-12-20T12:00:00.000000+00:00"
+    settings.install_db_path.parent.mkdir(parents=True)
+    engine = create_engine(
+        "sqlite+pysqlite://",
+        module=sqlcipher,
+        creator=lambda: connect_accounts(settings),
+        poolclass=NullPool,
+    )
+    config = Config()
+    config.set_main_option("script_location", str(INSTALL_MIGRATIONS))
+
+    def accounts(connection):
+        tables = set(inspect(connection).get_table_names()) - {"alembic_version", "security_event"}
+        return {
+            name: connection.exec_driver_sql(f'SELECT * FROM "{name}"').all() for name in tables
+        }
+
+    try:
+        with engine.connect() as connection, connection.begin():
+            config.attributes["connection"] = connection
+            command.upgrade(config, "i0004")
+            connection.exec_driver_sql(
+                "INSERT INTO user VALUES (?, 'kept@example.test', 'Kept', 'hash', 1, ?, ?)",
+                (user_id, time, time),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO session VALUES (?, ?, ?, 'browser', 'Kept browser', ?, ?, NULL)",
+                ("a" * 16, "b" * 64, user_id, time, time),
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO user_household VALUES (?, ?)", (user_id, "c" * 16)
+            )
+            before = accounts(connection)
+
+            command.upgrade(config, "i0005")
+            assert accounts(connection) == before
+            columns = {
+                column["name"]: column["nullable"]
+                for column in inspect(connection).get_columns("security_event")
+            }
+            assert list(columns) == [
+                "id",
+                "at",
+                "actor_kind",
+                "actor_id",
+                "actor_email",
+                "session_id",
+                "device",
+                "address",
+                "action",
+                "outcome",
+                "subject_id",
+                "subject_email",
+                "detail",
+            ]
+            assert {name for name, nullable in columns.items() if not nullable} == {
+                "id",
+                "at",
+                "actor_kind",
+                "action",
+                "outcome",
+            }
+            assert inspect(connection).get_foreign_keys("security_event") == []
+            assert [
+                index["column_names"] for index in inspect(connection).get_indexes("security_event")
+            ] == [["outcome", "action", "at"]]
+
+            command.downgrade(config, "i0004")
+            assert not inspect(connection).has_table("security_event")
+            command.upgrade(config, "i0005")
+            assert accounts(connection) == before
+            assert connection.exec_driver_sql("SELECT * FROM security_event").all() == []
+    finally:
+        engine.dispose()
+
+
 def test_i0004_keeps_passkeys(settings, tmp_path):
     user_id = "0123456789abcdef"
     options = registration_options(

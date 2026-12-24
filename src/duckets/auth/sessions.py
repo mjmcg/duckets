@@ -11,13 +11,20 @@ from typing import Literal
 from sqlalchemy import Connection, RowMapping
 
 from duckets.auth import totp
-from duckets.auth.directory import CredentialChanged, DatabaseBusy, SignedOut, UserDirectory
+from duckets.auth.directory import (
+    CredentialChanged,
+    DatabaseBusy,
+    SignedOut,
+    UserDirectory,
+    record_install,
+)
 from duckets.auth.passkeys import Passkey, SignInTicket
 
 _ABSOLUTE_LIFETIME = timedelta(days=30)
 _IDLE_LIFETIME = timedelta(hours=12)
 _LAST_USED_INTERVAL = timedelta(minutes=1)
 _NO_EXPECTED_HASH = object()
+SignInMethod = Literal["password", "passkey", "code", "invite", "reset", "setup"]
 
 
 class TOTPRequired(Exception):
@@ -45,6 +52,8 @@ class SessionStore:
         kind: Literal["browser"],
         device: str,
         *,
+        how: SignInMethod,
+        address: str,
         expected_password_hash: str | None | object = _NO_EXPECTED_HASH,
     ) -> tuple[str, SessionRecord]:
         if kind != "browser":
@@ -70,6 +79,8 @@ class SessionStore:
                 kind=kind,
                 device=device,
                 now=now,
+                how=how,
+                address=address,
             )
         return token, record
 
@@ -79,6 +90,7 @@ class SessionStore:
         kind: Literal["browser"],
         device: str,
         *,
+        address: str,
         expected_password_hash: str | None,
     ) -> tuple[str, SessionRecord]:
         if kind != "browser":
@@ -118,6 +130,8 @@ class SessionStore:
                     kind=kind,
                     device=device,
                     now=now,
+                    how="password",
+                    address=address,
                 )
         if needs_code:
             raise TOTPRequired()
@@ -130,6 +144,8 @@ class SessionStore:
         new_sign_count: int,
         kind: Literal["browser"],
         device: str,
+        *,
+        address: str,
     ) -> tuple[str, SessionRecord]:
         if kind != "browser":
             raise ValueError("unsupported session kind")
@@ -171,6 +187,8 @@ class SessionStore:
                 kind=kind,
                 device=device,
                 now=now,
+                how="passkey",
+                address=address,
             )
         return token, record
 
@@ -180,6 +198,8 @@ class SessionStore:
         code: str,
         kind: Literal["browser"],
         device: str,
+        *,
+        address: str,
     ) -> tuple[str, SessionRecord] | None:
         if kind != "browser":
             raise ValueError("unsupported session kind")
@@ -236,6 +256,8 @@ class SessionStore:
                 kind=kind,
                 device=device,
                 now=now,
+                how="code",
+                address=address,
             )
         return token, record
 
@@ -269,6 +291,7 @@ class SessionStore:
             if passkey.user_id != current.user_id:
                 raise CredentialChanged()
             self.directory._insert_passkey(connection, current.user_id, passkey)
+            record_install(connection, "passkey_added", by_session=current.id)
 
     def start_totp(self, current: SessionRecord, secret: str) -> None:
         with self.directory.transaction() as connection:
@@ -302,31 +325,6 @@ class SessionStore:
                 current=totp.now(),
             )
 
-    def start_first_user(
-        self,
-        email: str,
-        display_name: str,
-        password: str,
-        device: str,
-    ) -> tuple[str, str, SessionRecord]:
-        token = secrets.token_urlsafe(32)
-        session_id = secrets.token_hex(8)
-        device = device.strip()[:100] or "Unknown browser"
-        now = datetime.now(UTC)
-        prepared = self.directory.prepare_first_user(email, display_name, password)
-        with self.directory.transaction() as connection:
-            user_id = self.directory._insert_first_user(connection, *prepared)
-            record = self._insert_session(
-                connection,
-                token=token,
-                session_id=session_id,
-                user_id=user_id,
-                kind="browser",
-                device=device,
-                now=now,
-            )
-        return token, user_id, record
-
     def _insert_session(
         self,
         connection: Connection,
@@ -337,7 +335,10 @@ class SessionStore:
         kind: Literal["browser"],
         device: str,
         now: datetime,
+        how: SignInMethod,
+        address: str,
     ) -> SessionRecord:
+        """Start a session and log it: the one place that does, so no way in goes unrecorded."""
         connection.exec_driver_sql(
             """
             INSERT INTO session
@@ -354,6 +355,7 @@ class SessionStore:
                 _stamp(now),
             ),
         )
+        record_install(connection, "signed_in", by_session=session_id, address=address, detail=how)
         return SessionRecord(
             session_id,
             user_id,
@@ -435,12 +437,36 @@ class SessionStore:
                 ),
             )
 
-    def end(self, session_id: str) -> None:
+    def end(self, session_id: str, *, by: str) -> None:
+        """End one session; `by` is the session that asked."""
         with self.directory.transaction() as connection:
+            user_id = connection.exec_driver_sql(
+                "SELECT user_id FROM session WHERE id = ?", (session_id,)
+            ).scalar_one_or_none()
+            if user_id is None:
+                return
+            if session_id == by:
+                record_install(connection, "signed_out", by_session=by)
+            else:
+                record_install(
+                    connection,
+                    "session_ended",
+                    by_session=by,
+                    subject_id=user_id,
+                    detail=session_id,
+                )
             connection.exec_driver_sql("DELETE FROM session WHERE id = ?", (session_id,))
 
-    def end_all(self, user_id: str, *, except_session: str | None = None) -> None:
+    def end_all(self, user_id: str, *, by: str, except_session: str | None = None) -> None:
+        """End a person's sessions; `by` is the session that asked."""
         with self.directory.transaction() as connection:
+            found = connection.exec_driver_sql(
+                "SELECT 1 FROM session WHERE user_id = ? AND id IS NOT ?",
+                (user_id, except_session),
+            ).first()
+            if found is None:
+                return
+            record_install(connection, "signed_out_everywhere", by_session=by, subject_id=user_id)
             if except_session is None:
                 connection.exec_driver_sql("DELETE FROM session WHERE user_id = ?", (user_id,))
                 return

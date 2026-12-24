@@ -90,6 +90,7 @@ class InvalidHouseholdId(Exception):
 
 _NO_EXPECTED_HASH = object()
 _PENDING_TOTP_LIFETIME = timedelta(minutes=10)
+_CAPPED_REFUSALS_A_DAY = 100
 
 
 @dataclass(frozen=True)
@@ -366,6 +367,7 @@ class UserDirectory:
                     "DELETE FROM session WHERE user_id = ? AND id != ?",
                     (user_id, except_session),
                 )
+            record_install(connection, "password_set", by_session=except_session, by_user=user_id)
 
     def verify_password_snapshot(
         self, user_id: str | None, password: str
@@ -471,6 +473,7 @@ class UserDirectory:
             )
             if result.rowcount == 1:
                 _revoke_other_sessions(connection, user_id, except_session)
+                record_install(connection, "passkey_removed", by_session=except_session)
             return result.rowcount == 1
 
     def mark_passkey_used(self, passkey: Passkey, new_sign_count: int) -> bool:
@@ -532,6 +535,7 @@ class UserDirectory:
                 (changed_at, user_id),
             )
             _revoke_other_sessions(connection, user_id, except_session)
+            record_install(connection, "password_removed", by_session=except_session)
 
     @staticmethod
     def _start_totp(
@@ -597,6 +601,7 @@ class UserDirectory:
             )
             connection.exec_driver_sql("DELETE FROM totp_pending WHERE user_id = ?", (user_id,))
             _revoke_other_sessions(connection, user_id, except_session)
+            record_install(connection, "code_turned_on", by_session=except_session)
             return True
 
     def totp_on(self, user_id: str) -> bool:
@@ -638,6 +643,7 @@ class UserDirectory:
             connection.exec_driver_sql("DELETE FROM totp_pending WHERE user_id = ?", (user_id,))
             if removed == 1:
                 _revoke_other_sessions(connection, user_id, except_session)
+                record_install(connection, "code_turned_off", by_session=except_session)
 
     @staticmethod
     def _discard_expired_totp_pending(
@@ -789,6 +795,51 @@ class UserDirectory:
                 (user_id,),
             ).all()
         return [row[0] for row in rows]
+
+    def log_refusal(
+        self,
+        action: str,
+        *,
+        user_id: str | None,
+        session_id: str | None,
+        device: str,
+        address: str,
+        detail: str,
+    ) -> None:
+        """Log a refused try at a sign-in; `user_id` is None when no account is behind it."""
+        with self._transaction() as connection:
+            # The sign-in limits hold down the rest: one address can use many made-up names,
+            # and a right password without its code isn't a wrong try.
+            if user_id is None or detail == "code_needed":
+                a_day_ago = datetime.now(UTC) - timedelta(hours=24)
+                logged = connection.exec_driver_sql(
+                    """
+                    SELECT COUNT(*)
+                    FROM security_event
+                    WHERE outcome = 'refused' AND action = ? AND at > ? AND actor_id IS ?
+                      AND (actor_id IS NULL OR detail = 'code_needed')
+                    """,
+                    (action, a_day_ago.isoformat(timespec="microseconds"), user_id),
+                ).scalar_one()
+                # shortcut: a flood of made-up names hides that day's other made-up names,
+                # count them instead of dropping them if that ever matters.
+                if logged >= _CAPPED_REFUSALS_A_DAY:
+                    return
+            if session_id is not None:
+                try:
+                    _require_session(connection, user_id, session_id)
+                except SignedOut:
+                    session_id = None  # Signing out meanwhile mustn't lose the row.
+            record_install(
+                connection,
+                action,
+                by_session=session_id,
+                by_user=user_id,
+                device=device,
+                address=address,
+                outcome="refused",
+                detail=detail,
+            )
 
     @contextmanager
     def transaction(self) -> Iterator[Connection]:
@@ -971,6 +1022,76 @@ def _usable_passkey_count(
             values,
         ).scalar_one()
     )
+
+
+def record_install(
+    connection: Connection,
+    action: str,
+    *,
+    by_session: str | None = None,
+    by_user: str | None = None,
+    maintenance: bool = False,
+    subject_id: str | None = None,
+    subject_email: str | None = None,
+    device: str | None = None,
+    address: str | None = None,
+    outcome: str = "ok",
+    detail: str | None = None,
+) -> None:
+    """Add one row to the install's security log, in the caller's transaction.
+
+    It reads the emails and the session's device here, so call it before deleting their rows.
+    """
+    actor_id, actor_email = by_user, None
+    if by_session is not None:
+        actor = connection.exec_driver_sql(
+            """
+            SELECT u.id, u.email, s.device
+            FROM session AS s
+            JOIN user AS u ON u.id = s.user_id
+            WHERE s.id = ?
+            """,
+            (by_session,),
+        ).first()
+        if actor is None:
+            raise SignedOut()
+        actor_id, actor_email, device = actor
+    elif by_user is not None:
+        actor_email = _email_of(connection, by_user)
+    elif outcome == "ok" and not maintenance:
+        raise ValueError("a security event needs an actor")
+    if subject_id is not None and subject_email is None:
+        subject_email = _email_of(connection, subject_id)
+    connection.exec_driver_sql(
+        """
+        INSERT INTO security_event
+            (
+                at, actor_kind, actor_id, actor_email, session_id, device, address,
+                action, outcome, subject_id, subject_email, detail
+            )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            _timestamp(),
+            "maintenance" if maintenance else "user",
+            actor_id,
+            actor_email,
+            by_session,
+            device,
+            address[:64] if address is not None else None,
+            action,
+            outcome,
+            subject_id,
+            subject_email,
+            detail,
+        ),
+    )
+
+
+def _email_of(connection: Connection, user_id: str) -> str | None:
+    return connection.exec_driver_sql(
+        "SELECT email FROM user WHERE id = ?", (user_id,)
+    ).scalar_one_or_none()
 
 
 def _require_session(

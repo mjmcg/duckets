@@ -13,6 +13,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from duckets.api.access import needs, requires_confirm, signed_in
@@ -33,9 +34,10 @@ from duckets.auth.directory import (
     SignedOut,
     UnknownUser,
     User,
+    UserDirectory,
     email_key,
 )
-from duckets.auth.limits import TooManyAttempts, passkey_options_limiter
+from duckets.auth.limits import SignInLimiter, TooManyAttempts, passkey_options_limiter
 from duckets.auth.passkeys import (
     CeremonyStoreFull,
     PasskeyRejected,
@@ -208,6 +210,7 @@ async def setup(request: Request, body: _Setup) -> JSONResponse:
             body.display_name,
             body.password,
             _device(request),
+            address=_address(request),
             passkey=passkey,
             user_id=passkey.user_handle.hex() if passkey is not None else None,
         )
@@ -282,9 +285,17 @@ async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
     except TimeoutError:
         return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
 
+    refused = partial(
+        _refused,
+        request,
+        limiter,
+        key,
+        "signed_in",
+        "password",
+        user_id=user.id if user is not None else None,
+    )
     if not verified:
-        limiter.failed(key, address, datetime.now(UTC))
-        return _sign_in_failed()
+        return refused(_sign_in_failed())
 
     try:
         token, _record = await run_in_threadpool(
@@ -292,6 +303,7 @@ async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
             user.id,
             kind="browser",
             device=_device(request),
+            address=address,
             expected_password_hash=expected_hash,
         )
     except TOTPRequired:
@@ -302,20 +314,22 @@ async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
                 expected_password_hash=expected_hash,
             )
         except CeremonyStoreFull:
-            return _busy()
-        return JSONResponse(
-            {
-                "error": {
-                    "code": "code_needed",
-                    "message": "Enter the six-digit authenticator code.",
+            response = _busy()
+        else:
+            response = JSONResponse(
+                {
+                    "error": {
+                        "code": "code_needed",
+                        "message": "Enter the six-digit authenticator code.",
+                    },
+                    "ticket": ticket,
                 },
-                "ticket": ticket,
-            },
-            status_code=401,
-        )
+                status_code=401,
+            )
+        # Not charged to the limiter: the password was right.
+        return _then_log(request, "signed_in", "code_needed", response, user_id=user.id)
     except CredentialChanged:
-        limiter.failed(key, address, datetime.now(UTC))
-        return _sign_in_failed()
+        return refused(_sign_in_failed())
     limiter.succeeded(key)
     response = respond({"id": user.id})
     _set_cookie(response, token)
@@ -338,6 +352,9 @@ async def sign_in_code(request: Request, body: _SignInCode) -> JSONResponse:
     admitted = ceremonies.admit_ticket(body.ticket)
     if admitted is None:
         return _sign_in_failed()
+    refused = partial(
+        _refused, request, limiter, key, "signed_in", "code", user_id=admitted.user_id
+    )
     started = None
     try:
         try:
@@ -351,14 +368,13 @@ async def sign_in_code(request: Request, body: _SignInCode) -> JSONResponse:
                 body.code,
                 kind="browser",
                 device=_device(request),
+                address=address,
             )
         except CredentialChanged:
-            limiter.failed(key, address, datetime.now(UTC))
-            return _sign_in_failed()
+            return refused(_sign_in_failed())
         if started is None:
-            limiter.failed(key, address, datetime.now(UTC))
             ceremonies.failed_ticket(body.ticket)
-            return _sign_in_failed()
+            return refused(_sign_in_failed())
         token, _record = started
         limiter.succeeded(key)
         response = respond({"id": admitted.user_id})
@@ -381,7 +397,7 @@ def sign_out(request: Request) -> Response:
     if current is None:
         return _sign_in_required()
     _token, record, _user = current
-    request.app.state.sessions.end(record.id)
+    request.app.state.sessions.end(record.id, by=record.id)
     response = Response(status_code=204)
     _clear_cookie(response)
     return response
@@ -419,26 +435,23 @@ async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse
         limiter.check(key, address, datetime.now(UTC))
     except TooManyAttempts as error:
         return _limited(error)
+    refused = partial(_refused, request, limiter, key, "signed_in", "passkey")
     challenge = ceremonies.take_challenge(body.challenge_id, purpose="sign-in")
     if challenge is None or not _challenge_matches_request(request, challenge):
-        limiter.failed(key, address, datetime.now(UTC))
-        return _passkey_sign_in_failed()
+        return refused(_passkey_sign_in_failed(), user_id=None)
     try:
         identifier = passkey_credential_id(body.passkey)
     except PasskeyRejected:
-        limiter.failed(key, address, datetime.now(UTC))
-        return _passkey_sign_in_failed()
+        return refused(_passkey_sign_in_failed(), user_id=None)
     passkey = await run_in_threadpool(
         request.app.state.directory.get_passkey,
         identifier,
     )
     if passkey is None:
-        limiter.failed(key, address, datetime.now(UTC))
-        return _passkey_sign_in_failed()
+        return refused(_passkey_sign_in_failed(), user_id=None)
     account = await run_in_threadpool(request.app.state.directory.get, passkey.user_id)
     if account is None:
-        limiter.failed(key, address, datetime.now(UTC))
-        return _passkey_sign_in_failed()
+        return refused(_passkey_sign_in_failed(), user_id=None)
     try:
         limiter.check(email_key(account.email), address, datetime.now(UTC))
     except TooManyAttempts as error:
@@ -451,8 +464,7 @@ async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse
             passkey,
         )
     except (PasskeyRejected, SignCountRegression):
-        limiter.failed(key, address, datetime.now(UTC))
-        return _passkey_sign_in_failed()
+        return refused(_passkey_sign_in_failed(), user_id=account.id)
     try:
         token, _record = await run_in_threadpool(
             request.app.state.sessions.start_passkey,
@@ -460,10 +472,10 @@ async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse
             new_sign_count,
             kind="browser",
             device=_device(request),
+            address=address,
         )
     except CredentialChanged:
-        limiter.failed(key, address, datetime.now(UTC))
-        return _passkey_sign_in_failed()
+        return refused(_passkey_sign_in_failed(), user_id=account.id)
     limiter.succeeded(key)
     response = respond({"id": passkey.user_id})
     _set_cookie(response, token)
@@ -502,6 +514,16 @@ async def password(request: Request, body: _Password) -> Response:
     limiter = request.app.state.sign_in_limiter
     address = _address(request)
     key = email_key(user.email)
+    refused = partial(
+        _refused,
+        request,
+        limiter,
+        key,
+        "confirm",
+        "password",
+        user_id=user.id,
+        session_id=record.id,
+    )
 
     if user.has_password:
         if body.current is None:
@@ -523,8 +545,7 @@ async def password(request: Request, body: _Password) -> Response:
         except TimeoutError:
             return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
         if not verified:
-            limiter.failed(key, address, datetime.now(UTC))
-            return _sign_in_failed()
+            return refused(_sign_in_failed())
         limiter.succeeded(key)
     else:
         expected_hash = None
@@ -541,8 +562,7 @@ async def password(request: Request, body: _Password) -> Response:
     except TimeoutError:
         return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
     except CredentialChanged:
-        limiter.failed(key, address, datetime.now(UTC))
-        return _sign_in_failed()
+        return refused(_sign_in_failed())
     except SignedOut:
         return _signed_out()
     except WeakPassword as error:
@@ -614,6 +634,16 @@ async def confirm(request: Request, body: _Confirm) -> Response:
     limiter = request.app.state.confirm_limiter
     address = _address(request)
     key = email_key(user.email)
+    refused = partial(
+        _refused,
+        request,
+        limiter,
+        key,
+        "confirm",
+        "password" if body.password is not None else "passkey",
+        user_id=user.id,
+        session_id=record.id,
+    )
     try:
         limiter.check(key, address, arrival)
     except TooManyAttempts as error:
@@ -632,11 +662,12 @@ async def confirm(request: Request, body: _Confirm) -> Response:
         except TimeoutError:
             return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
         if not verified:
-            limiter.failed(key, address, datetime.now(UTC))
-            return error_response(
-                401,
-                "confirm_failed",
-                "That password doesn't match.",
+            return refused(
+                error_response(
+                    401,
+                    "confirm_failed",
+                    "That password doesn't match.",
+                )
             )
     else:
         challenge = ceremonies.take_challenge(
@@ -645,13 +676,11 @@ async def confirm(request: Request, body: _Confirm) -> Response:
             user_id=user.id,
         )
         if challenge is None or not _challenge_matches_request(request, challenge):
-            limiter.failed(key, address, datetime.now(UTC))
-            return _passkey_failed()
+            return refused(_passkey_failed())
         try:
             identifier = passkey_credential_id(body.passkey)
         except PasskeyRejected:
-            limiter.failed(key, address, datetime.now(UTC))
-            return _passkey_failed()
+            return refused(_passkey_failed())
         passkey = await run_in_threadpool(
             request.app.state.directory.get_passkey,
             identifier,
@@ -662,8 +691,7 @@ async def confirm(request: Request, body: _Confirm) -> Response:
             else None
         )
         if passkey is None or account is None or account.id != user.id:
-            limiter.failed(key, address, datetime.now(UTC))
-            return _passkey_failed()
+            return refused(_passkey_failed())
         try:
             limiter.check(email_key(account.email), address, datetime.now(UTC))
         except TooManyAttempts as error:
@@ -677,15 +705,13 @@ async def confirm(request: Request, body: _Confirm) -> Response:
                 allow_missing_user_handle=True,
             )
         except (PasskeyRejected, SignCountRegression):
-            limiter.failed(key, address, datetime.now(UTC))
-            return _passkey_failed()
+            return refused(_passkey_failed())
         if not await run_in_threadpool(
             request.app.state.directory.mark_passkey_used,
             passkey,
             new_sign_count,
         ):
-            limiter.failed(key, address, datetime.now(UTC))
-            return _passkey_failed()
+            return refused(_passkey_failed())
     limiter.succeeded(key)
     await run_in_threadpool(
         request.app.state.sessions.confirm,
@@ -943,6 +969,8 @@ async def accept_invite(
     try:
         current = await run_in_threadpool(signed_in, request)
         signed_user_id = current[2].id if current is not None else None
+        session_id = current[1].id if current is not None else None
+        device = current[1].device if current is not None else _device(request)
         needs_signup = await run_in_threadpool(
             invite_signup_needed,
             request.app.state.households,
@@ -960,6 +988,8 @@ async def accept_invite(
                 request.app.state.directory,
                 token,
                 signed_user_id=signed_user_id,
+                session_id=session_id,
+                device=device,
                 display_name=body.display_name,
                 password_hash=password_hash,
             )
@@ -970,6 +1000,8 @@ async def accept_invite(
                 request.app.state.directory,
                 token,
                 signed_user_id=signed_user_id,
+                session_id=session_id,
+                device=device,
                 display_name=body.display_name,
                 password_hash=password_hash,
                 admit=partial(acquire_write_admission, request),
@@ -1014,6 +1046,8 @@ async def accept_invite(
             user_id,
             kind="browser",
             device=_device(request),
+            how="invite",
+            address=_address(request),
         )
         _set_cookie(response, session_token)
     return response
@@ -1106,6 +1140,7 @@ async def finish_reset(request: Request, token: str, body: _ResetPassword) -> JS
             token,
             password_hash,
             _device(request),
+            address=_address(request),
             passkey=passkey,
         )
     except TimeoutError:
@@ -1153,7 +1188,7 @@ def delete_session(request: Request, session_id: str) -> Response:
     _token, record, user = current
     if not any(item.id == session_id for item in request.app.state.sessions.list(user.id)):
         return error_response(404, "unknown_session", "No such session.")
-    request.app.state.sessions.end(session_id)
+    request.app.state.sessions.end(session_id, by=record.id)
     response = Response(status_code=204)
     if session_id == record.id:
         _clear_cookie(response)
@@ -1241,6 +1276,55 @@ def _limited(error: TooManyAttempts) -> JSONResponse:
 
 def _busy() -> JSONResponse:
     return error_response(503, "busy_try_again", "Duckets is busy. Try again.")
+
+
+def _refused(
+    request: Request,
+    limiter: SignInLimiter,
+    key: str,
+    action: str,
+    detail: str,
+    response: JSONResponse,
+    *,
+    user_id: str | None,
+    session_id: str | None = None,
+) -> JSONResponse:
+    """Charge a refused try to the limiter, and log it."""
+    limiter.failed(key, _address(request), datetime.now(UTC))
+    return _then_log(request, action, detail, response, user_id=user_id, session_id=session_id)
+
+
+def _then_log(
+    request: Request,
+    action: str,
+    detail: str,
+    response: JSONResponse,
+    *,
+    user_id: str | None,
+    session_id: str | None = None,
+) -> JSONResponse:
+    """Log a refused try once the answer has been sent.
+
+    Waiting for the log would hold up the answer, and could show whether the name exists.
+    """
+    response.background = BackgroundTask(
+        _log_refusal,
+        request.app.state.directory,
+        action,
+        user_id=user_id,
+        session_id=session_id,
+        device=_device(request),
+        address=_address(request),
+        detail=detail,
+    )
+    return response
+
+
+def _log_refusal(directory: UserDirectory, action: str, **event) -> None:
+    try:
+        directory.log_refusal(action, **event)
+    except Exception as error:
+        logger.warning("Skipped logging a refused try: %s", type(error).__name__)
 
 
 def _charge_passkey_registration(request: Request) -> None:

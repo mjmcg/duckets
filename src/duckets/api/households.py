@@ -14,10 +14,12 @@ from duckets.api.access import (
     requires_confirm,
 )
 from duckets.api.encode import respond
+from duckets.api.security_log import actor
 from duckets.auth.directory import SignedOut, _require_session
 from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
 from duckets.models.access import Need, NotAllowed
 from duckets.services import people_access
+from duckets.services.security_log import record_household
 from duckets.text import mask_numbers
 
 router = APIRouter()
@@ -81,5 +83,8 @@ def create_household(request: Request, body: _CreateHousehold) -> JSONResponse:
             raise
         except Exception as error:
             raise DirectoryUnavailable() from error
-        household_id = registry.create(body.name)
+        household_id = registry.create(
+            body.name,
+            lambda session: record_household(session, actor(request), "household_created"),
+        )
     return respond({"id": household_id}, status=201)

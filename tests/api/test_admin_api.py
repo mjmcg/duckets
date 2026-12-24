@@ -55,7 +55,10 @@ def _break_household(app, household_id):
 
 
 def _session_id(app, user_id):
-    return app.state.sessions.start(user_id, kind="browser", device="Approver")[1].id
+    _token, record = app.state.sessions.start(
+        user_id, kind="browser", device="Approver", how="password", address="127.0.0.1"
+    )
+    return record.id
 
 
 def _dump(engine):
@@ -2101,10 +2104,10 @@ def test_create_household_waits_for_admin_deletion(
 
     original_create = api_app.state.households.create
 
-    def observe_create(name):
+    def observe_create(name, fill):
         create_called.set()
         creation_progress.set()
-        return original_create(name)
+        return original_create(name, fill)
 
     event.listen(household.engine, "after_cursor_execute", pause_after_first_write)
     deleter = _signed_client(api_app, admin_user_id)
@@ -2197,10 +2200,10 @@ def test_admin_deletion_waits_for_household_creation(
     original_create = api_app.state.households.create
     original_delete = people_access_service._delete_account_from_household
 
-    def pause_before_create(name):
+    def pause_before_create(name, fill):
         create_reached.set()
         assert release_creation.wait(5)
-        return original_create(name)
+        return original_create(name, fill)
 
     def observe_delete(*args, **kwargs):
         deletion_started.set()
@@ -2291,10 +2294,10 @@ def test_promotion_waits_for_household_creation(
     original_create = api_app.state.households.create
     original_set = api_app.state.directory._set_admin
 
-    def pause_before_create(name):
+    def pause_before_create(name, fill):
         create_reached.set()
         assert release_creation.wait(5)
-        return original_create(name)
+        return original_create(name, fill)
 
     def observe_promotion(*args, **kwargs):
         promotion_started.set()
@@ -2617,9 +2620,9 @@ def test_create_household_refuses_admin_revoked_while_waiting(
 
     original_create = api_app.state.households.create
 
-    def observe_create(name):
+    def observe_create(name, fill):
         create_called.set()
-        return original_create(name)
+        return original_create(name, fill)
 
     monkeypatch.setattr(
         api_app.state.households,
@@ -2752,7 +2755,8 @@ def test_a_signed_out_admins_waiting_action_is_refused(
         try:
             waiting = pool.submit(send)
             assert lock.arrived.acquire(timeout=5)
-            api_app.state.sessions.end_all(admin_user_id)
+            sessions = api_app.state.sessions
+            sessions.end_all(admin_user_id, by=sessions.list(admin_user_id)[0].id)
             before = stored()
         finally:
             lock.release()

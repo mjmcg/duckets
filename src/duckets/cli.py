@@ -9,7 +9,8 @@ import re
 import ssl
 import sys
 import warnings
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from functools import partial
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -28,6 +29,7 @@ from duckets.households.settings import read_settings, set_finnhub_api_key, set_
 from duckets.households.store import HouseholdListError, valid_id
 from duckets.keys import ServerKeyError, load_server_key
 from duckets.models.household import OPENING_MODES
+from duckets.services.security_log import MAINTENANCE, record_household
 from duckets.settings import Settings
 from duckets.text import _LONG_NUMBER as _LONG_NUMBER
 from duckets.text import mask_numbers
@@ -198,6 +200,9 @@ def _run_command(args, settings: Settings) -> int:
         household = _open_household(registry, args.household)
         if household is None:
             return 2
+        with household.factory() as session:  # First: each one reads it without a sign-in.
+            record_household(session, MAINTENANCE, "command_run", detail=args.command)
+            session.commit()
         if args.command == "read-quicken":
             return _read_quicken(args, settings, household)
         if args.command == "import-snapshot":
@@ -225,7 +230,10 @@ def _list_households(settings: Settings) -> int:
 
 def _create_household(args, registry: HouseholdRegistry) -> int:
     try:
-        household_id = registry.create(args.name)
+        household_id = registry.create(
+            args.name,
+            lambda session: record_household(session, MAINTENANCE, "household_created"),
+        )
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 2
@@ -239,7 +247,9 @@ def _create_household(args, registry: HouseholdRegistry) -> int:
     return 0
 
 
-def _remove_household(args, registry: HouseholdRegistry) -> int:
+def _remove_household(args, settings: Settings, registry: HouseholdRegistry) -> int:
+    from duckets.auth.directory import UserDirectory, record_install
+
     household_id = _listed_id(registry, args.household_id)
     if household_id is None:
         return 2
@@ -250,7 +260,12 @@ def _remove_household(args, registry: HouseholdRegistry) -> int:
             file=sys.stderr,
         )
         return 2
-    registry.remove(household_id)
+    if settings.install_db_path.exists():
+        with closing(UserDirectory(settings)) as directory, directory.transaction() as connection:
+            record_install(connection, "household_removed", maintenance=True, detail=household_id)
+            registry.remove(household_id)
+    else:
+        registry.remove(household_id)
     print("Removed from the list; the file is kept.")
     return 0
 
@@ -286,6 +301,7 @@ def _set_household(args, registry: HouseholdRegistry) -> int:
 
     household = registry.open(household_id)
     output = []
+    changed = partial(record_household, actor=MAINTENANCE, action="setting_changed")
     with household.writing(), household.factory() as session:
         try:
             if args.time_zone is not None:
@@ -304,15 +320,19 @@ def _set_household(args, registry: HouseholdRegistry) -> int:
                 except RuntimeError:
                     print("The Quicken file path can't be used.", file=sys.stderr)
                     return 2
+                changed(session, detail="quicken_file_set")
                 output.append("Quicken file set.")
             elif args.no_quicken_file:
                 set_quicken_path(session, None)
+                changed(session, detail="quicken_file_cleared")
                 output.append("Quicken file cleared.")
             if args.price_key_stdin:
                 set_finnhub_api_key(session, price_key)
+                changed(session, detail="price_key_set")
                 output.append("Price key set.")
             elif args.no_price_key:
                 set_finnhub_api_key(session, None)
+                changed(session, detail="price_key_cleared")
                 output.append("Price key cleared.")
             session.commit()
         except ValueError as error:
@@ -328,7 +348,7 @@ def _write_households(args, settings: Settings) -> int:
         if args.household_command == "create":
             return _create_household(args, registry)
         if args.household_command == "remove":
-            return _remove_household(args, registry)
+            return _remove_household(args, settings, registry)
         return _set_household(args, registry)
     finally:
         registry.close()
@@ -355,7 +375,9 @@ def _reset_admin(args, settings: Settings) -> int:
         if user is None or not user.is_admin:
             print(NO_SUCH_ADMIN, file=sys.stderr)
             return 1
-        token = create_reset(directory, user.id, user.id).token
+        token = create_reset(
+            directory, approver=user.id, approver_session=None, user_id=user.id
+        ).token
     address = _page_address(settings) or _local_address(settings, "localhost")
     print(
         "Start Duckets, then open this link within 24 hours to choose a new password or passkey:\n"

@@ -14,6 +14,7 @@ from duckets.api.deps import get_session
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.api.inputs import DateText
+from duckets.api.security_log import actor
 from duckets.auth.directory import DatabaseBusy, UnknownUser
 from duckets.models.access import Need, NotAllowed, Principal
 from duckets.services.people_access import (
@@ -28,6 +29,7 @@ from duckets.services.people_access import (
     remove_invite,
     session_user_id,
 )
+from duckets.services.security_log import record_household
 
 router = APIRouter(prefix="/access")
 DbSession = Annotated[Session, Depends(get_session)]
@@ -84,6 +86,13 @@ def invite_user(
         return error_response(422, error.code, error.message)
     except NotAllowed:
         return error_response(403, "not_allowed", "You can't do that.")
+    record_household(
+        session,
+        actor(request),
+        "invite_created",
+        subject_id=grant.id,
+        detail=grant.role.value,
+    )
     session.commit()
     return respond(
         {
@@ -96,9 +105,10 @@ def invite_user(
 
 
 @router.delete("/invites/{invite_id}", dependencies=[needs(Need.OWNER)])
-def delete_invite(invite_id: str, session: DbSession) -> Response:
+def delete_invite(request: Request, invite_id: str, session: DbSession) -> Response:
     if not remove_invite(session, invite_id):
         return error_response(404, "unknown_invite", "No such invite.")
+    record_household(session, actor(request), "invite_removed", subject_id=invite_id)
     session.commit()
     return Response(status_code=204)
 
@@ -136,6 +146,15 @@ def change_household_user(
         household_id = request.path_params["household_id"]
         link_needed = False
         if role_supplied or viewer_until_supplied:
+            # Even the same role: sending it can add a missing link, and so let the person in.
+            record_household(
+                session,
+                actor(request),
+                "role_changed",
+                subject_id=user_id,
+                subject_name=existing_user.display_name,
+                detail=body.role if role_supplied else "viewer_until",
+            )
             try:
                 linked_households = request.app.state.directory.household_ids(user_id)
             except Exception as error:
@@ -212,6 +231,17 @@ def remove_user(
         return error_response(404, "unknown_user", "No such person.")
     except NotAllowed:
         return error_response(403, "not_allowed", "You can't do that.")
+    try:
+        removed = request.app.state.directory.get(user_id)
+    except Exception as error:
+        raise DirectoryUnavailable() from error
+    record_household(
+        session,
+        actor(request),
+        "user_removed",
+        subject_id=user_id,
+        subject_name=removed.display_name if removed is not None else None,
+    )
     session.commit()
     try:
         request.app.state.directory.remove_household(
@@ -268,7 +298,7 @@ def end_household_user_sessions(
             request.state.principal,
             user_id,
         )
-        request.app.state.sessions.end_all(user_id)
+        request.app.state.sessions.end_all(user_id, by=request.state.principal.session_id)
     except UnknownPerson:
         return error_response(404, "unknown_user", "No such person.")
     except (OSError, SQLAlchemyError) as error:
@@ -303,7 +333,7 @@ def end_household_user_session(
         )
     except UnknownPerson:
         return error_response(404, "unknown_session", "No such session.")
-    request.app.state.sessions.end(session_id)
+    request.app.state.sessions.end(session_id, by=request.state.principal.session_id)
     response = Response(status_code=204)
     if session_id == request.state.principal.session_id:
         response.delete_cookie(

@@ -51,7 +51,7 @@ def test_a_household_at_0010_opens_without_its_admin_list(settings):
     registry = HouseholdRegistry(settings)
     try:
         with registry.open(household_id).engine.connect() as conn:
-            assert conn.exec_driver_sql(_VERSION).scalar_one() == "0011"
+            assert conn.exec_driver_sql(_VERSION).scalar_one() == "0012"
             assert conn.exec_driver_sql(_TABLE).all() == []
             assert _kept(conn) == before
     finally:

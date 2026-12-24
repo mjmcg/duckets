@@ -687,6 +687,8 @@ def test_setup_add_and_reset_share_the_account_user_handle(settings, tmp_path, m
             second_admin_id,
             kind="browser",
             device="Reset admin",
+            how="password",
+            address="127.0.0.1",
         )
         app.state.sessions.confirm(admin_record.id, datetime.now(UTC))
         reset_admin = _client(app)
@@ -821,6 +823,8 @@ def test_reset_revocation_before_passkey_session_insert_refused(
             user.id,
             kind="browser",
             device="Revocation session",
+            how="password",
+            address="127.0.0.1",
         )
         original_atomic_start = getattr(
             app.state.sessions,
@@ -835,7 +839,7 @@ def test_reset_revocation_before_passkey_session_insert_refused(
                 rp_ids=frozenset({"localhost"}),
                 except_session=calling_session.id,
             )
-            app.state.sessions.end(calling_session.id)
+            app.state.sessions.end(calling_session.id, by=calling_session.id)
             return original_atomic_start(*args, **kwargs)
 
         monkeypatch.setattr(app.state.sessions, "start", revoke_then_start)
@@ -880,11 +884,11 @@ def test_reset_revocation_before_passkey_add_is_refused(
         original_atomic_add = getattr(app.state.sessions, "add_passkey", None)
 
         def revoke_then_add_directory(user_id, passkey):
-            app.state.sessions.end(current_record.id)
+            app.state.sessions.end(current_record.id, by=current_record.id)
             return original_directory_add(user_id, passkey)
 
         def revoke_then_add_atomic(record, passkey):
-            app.state.sessions.end(current_record.id)
+            app.state.sessions.end(current_record.id, by=current_record.id)
             assert original_atomic_add is not None
             return original_atomic_add(record, passkey)
 
@@ -1134,9 +1138,9 @@ def test_current_sign_count_can_advance_past_a_stale_snapshot(
         client.post("/api/auth/sign-out")
         original_start = app.state.sessions.start_passkey
 
-        def advance_then_start(passkey, new_sign_count, kind, device):
+        def advance_then_start(passkey, *args, **kwargs):
             assert app.state.directory.mark_passkey_used(passkey, 1)
-            return original_start(passkey, new_sign_count, kind, device)
+            return original_start(passkey, *args, **kwargs)
 
         monkeypatch.setattr(app.state.sessions, "start_passkey", advance_then_start)
         options = client.post("/api/auth/passkey/sign-in/options")
@@ -1212,6 +1216,8 @@ def test_removing_a_passkey_revokes_other_sessions(settings, tmp_path):
             user.id,
             kind="browser",
             device="Second browser",
+            how="password",
+            address="127.0.0.1",
         )
         second.cookies.set("duckets_session", token)
         passkey_id = first.get("/api/auth/passkeys").json()["passkeys"][0]["id"]
@@ -1357,6 +1363,8 @@ def test_removing_an_absent_password_keeps_other_sessions(settings, tmp_path):
             user.id,
             kind="browser",
             device="Second browser",
+            how="password",
+            address="127.0.0.1",
         )
         second.cookies.set("duckets_session", token)
 
@@ -1627,6 +1635,8 @@ def test_confirm_refuses_another_users_passkey(settings, tmp_path):
             other_id,
             kind="browser",
             device="Other browser",
+            how="password",
+            address="127.0.0.1",
         )
         app.state.sessions.confirm(record.id, datetime.now(UTC))
         other = _client(app)
@@ -1744,6 +1754,8 @@ def test_adding_and_renaming_a_passkey_keep_other_sessions(settings, tmp_path):
             user.id,
             kind="browser",
             device="Second browser",
+            how="password",
+            address="127.0.0.1",
         )
         second.cookies.set("duckets_session", token)
         authenticator = SoftwareAuthenticator()
