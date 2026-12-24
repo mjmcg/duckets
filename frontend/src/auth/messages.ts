@@ -42,8 +42,10 @@ export function authErrorMessage(error: unknown): string {
   if (!(error instanceof ApiError)) return genericMessage;
   if (error.code === "too_many_attempts") {
     if (error.retryAfter === null) return "Too many attempts. Try again later.";
-    const unit = error.retryAfter === 1 ? "second" : "seconds";
-    return `Too many attempts. Try again in ${error.retryAfter} ${unit}.`;
+    const inMinutes = error.retryAfter >= 60;
+    const wait = inMinutes ? Math.ceil(error.retryAfter / 60) : error.retryAfter;
+    const unit = inMinutes ? "minute" : "second";
+    return `Too many attempts. Try again in ${wait} ${unit}${wait === 1 ? "" : "s"}.`;
   }
   return messages[error.code] ?? genericMessage;
 }

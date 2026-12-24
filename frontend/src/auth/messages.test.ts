@@ -38,17 +38,20 @@ test.each([
   expect(authErrorMessage(error)).toBe(expected);
 });
 
-test("rate-limit text uses the parsed wait", () => {
+test.each([
+  [1, "1 second"],
+  [17, "17 seconds"],
+  [59, "59 seconds"],
+  [60, "1 minute"],
+  [61, "2 minutes"],
+  [299, "5 minutes"],
+  [300, "5 minutes"],
+])("rate-limit text uses the parsed wait: %i", (retryAfter, wait) => {
   expect(
     authErrorMessage(
-      new ApiError(429, "too_many_attempts", "ignored server text", 17),
+      new ApiError(429, "too_many_attempts", "ignored server text", retryAfter),
     ),
-  ).toBe("Too many attempts. Try again in 17 seconds.");
-  expect(
-    authErrorMessage(
-      new ApiError(429, "too_many_attempts", "ignored server text", 1),
-    ),
-  ).toBe("Too many attempts. Try again in 1 second.");
+  ).toBe(`Too many attempts. Try again in ${wait}.`);
 });
 
 test("non-API failures never expose a detail or field from the server", () => {

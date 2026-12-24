@@ -37,7 +37,7 @@ Never change or replace the file once Duckets has data. If you back up the whole
 
 ## If an Admin is locked out
 
-If a Duckets Admin can't sign in and no other Admin can help, stop Duckets. Then, on the computer that runs it and with the same settings, run:
+If a Duckets Admin can't sign in, or their password is locked after 10 wrong tries, and no other Admin can help, stop Duckets. Then, on the computer that runs it and with the same settings, run:
 
 ```bash
 duckets reset-admin you@example.com
