@@ -1,6 +1,7 @@
 """Household people, roles, invites and session controls."""
 
 import logging
+from functools import partial
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -16,7 +17,7 @@ from duckets.api.errors import error_response
 from duckets.api.inputs import DateText
 from duckets.api.security_log import actor
 from duckets.auth.directory import DatabaseBusy, UnknownUser
-from duckets.models.access import Need, NotAllowed, Principal
+from duckets.models.access import Need, NotAllowed, Principal, Role
 from duckets.services.people_access import (
     AlreadyInHousehold,
     InvalidAccessInput,
@@ -133,7 +134,7 @@ def change_household_user(
             return error_response(404, "unknown_user", "No such person.")
         role_supplied = "role" in body.model_fields_set
         viewer_until_supplied = "viewer_until" in body.model_fields_set
-        had_membership = change_user(
+        had_membership, end_date_changed = change_user(
             session,
             request.app.state.directory,
             request.state.principal,
@@ -147,14 +148,17 @@ def change_household_user(
         link_needed = False
         if role_supplied or viewer_until_supplied:
             # Even the same role: sending it can add a missing link, and so let the person in.
-            record_household(
+            changed = partial(
+                record_household,
                 session,
                 actor(request),
                 "role_changed",
                 subject_id=user_id,
                 subject_name=existing_user.display_name,
-                detail=body.role if role_supplied else "viewer_until",
             )
+            changed(detail=body.role if role_supplied else "viewer_until")
+            if role_supplied and body.role == Role.VIEW_ONLY and end_date_changed:
+                changed(detail="viewer_until")
             try:
                 linked_households = request.app.state.directory.household_ids(user_id)
             except Exception as error:
