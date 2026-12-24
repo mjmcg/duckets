@@ -9,6 +9,10 @@ import { getPasskey, passkeysNeedAName } from "./webauthn";
 type PasskeyOptions = Record<string, unknown> & { challenge_id: string };
 type CredentialKind = "password" | "code" | "passkey";
 
+// Shown for every name, from the first wrong try, so it doesn't tell whether an account exists.
+const lockWarning =
+  "After 10 wrong tries, an account is locked until a Duckets Admin resets it.";
+
 function passkeysAvailable(): boolean {
   return (
     typeof window.PublicKeyCredential !== "undefined" &&
@@ -56,10 +60,13 @@ export function SignIn() {
       await action(watchPage());
     } catch (caught) {
       if (caught instanceof ApiError && caught.code === "sign_in_failed") {
-        if (credential === "code") setError("That code isn't right.");
-        else if (credential === "passkey") {
+        if (credential === "passkey") {
           setError("That passkey didn't work. Try again or use your password.");
-        } else setError(authErrorMessage(caught));
+        } else {
+          const refused =
+            credential === "code" ? "That code isn't right." : authErrorMessage(caught);
+          setError(`${refused} ${lockWarning}`);
+        }
       } else {
         setError(authErrorMessage(caught));
       }

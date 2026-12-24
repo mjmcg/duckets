@@ -29,6 +29,8 @@ from duckets.settings import Settings
 
 INSTALL_MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations_install"
 MAX_EMAIL_LENGTH = 254
+_ABSOLUTE_LIFETIME = timedelta(days=30)
+_IDLE_LIFETIME = timedelta(hours=12)
 _USER_ID = re.compile(r"[0-9a-f]{16}")
 
 
@@ -334,12 +336,7 @@ class UserDirectory:
         password_hash = hash_password(password)
         with self._transaction() as connection:
             if except_session is not None:
-                exists = connection.exec_driver_sql(
-                    "SELECT 1 FROM session WHERE id = ? AND user_id = ?",
-                    (except_session, user_id),
-                ).scalar()
-                if exists is None:
-                    raise SignedOut()
+                _require_session(connection, user_id, except_session)
             row = connection.exec_driver_sql(
                 "SELECT password_hash FROM user WHERE id = ?", (user_id,)
             ).first()
@@ -806,20 +803,24 @@ class UserDirectory:
         address: str,
         detail: str,
     ) -> None:
-        """Log a refused try at a sign-in; `user_id` is None when no account is behind it."""
+        """Log a refused try at a sign-in, and count it towards the account's lock.
+
+        `user_id` is None when no account is behind it.
+        """
         with self._transaction() as connection:
             # The sign-in limits hold down the rest: one address can use many made-up names,
-            # and a right password without its code isn't a wrong try.
-            if user_id is None or detail == "code_needed":
+            # a right password without its code isn't a wrong try, and passkeys can be refused
+            # from many addresses.
+            if user_id is None or detail in ("code_needed", "passkey"):
                 a_day_ago = datetime.now(UTC) - timedelta(hours=24)
                 logged = connection.exec_driver_sql(
                     """
                     SELECT COUNT(*)
                     FROM security_event
                     WHERE outcome = 'refused' AND action = ? AND at > ? AND actor_id IS ?
-                      AND (actor_id IS NULL OR detail = 'code_needed')
+                      AND (actor_id IS NULL OR detail = ?)
                     """,
-                    (action, a_day_ago.isoformat(timespec="microseconds"), user_id),
+                    (action, a_day_ago.isoformat(timespec="microseconds"), user_id, detail),
                 ).scalar_one()
                 # shortcut: a flood of made-up names hides that day's other made-up names,
                 # count them instead of dropping them if that ever matters.
@@ -840,6 +841,15 @@ class UserDirectory:
                 outcome="refused",
                 detail=detail,
             )
+            if action == "signed_in" and detail in ("password", "code"):
+                connection.exec_driver_sql(
+                    """
+                    UPDATE user
+                    SET wrong_tries = wrong_tries + 1
+                    WHERE id = ? AND password_hash IS NOT NULL
+                    """,
+                    (user_id,),
+                )
 
     @contextmanager
     def transaction(self) -> Iterator[Connection]:
@@ -1099,11 +1109,22 @@ def _require_session(
     user_id: str,
     except_session: str,
 ) -> None:
-    exists = connection.exec_driver_sql(
-        "SELECT 1 FROM session WHERE id = ? AND user_id = ?",
-        (except_session, user_id),
+    """Refuse a session that has ended or run out, by the limits `SessionStore.lookup` uses."""
+    now = datetime.now(UTC)
+    live = connection.exec_driver_sql(
+        """
+        SELECT 1
+        FROM session
+        WHERE id = ? AND user_id = ? AND started_at > ? AND last_used_at > ?
+        """,
+        (
+            except_session,
+            user_id,
+            (now - _ABSOLUTE_LIFETIME).isoformat(timespec="microseconds"),
+            (now - _IDLE_LIFETIME).isoformat(timespec="microseconds"),
+        ),
     ).scalar()
-    if exists is None:
+    if live is None:
         raise SignedOut()
 
 

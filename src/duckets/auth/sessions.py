@@ -12,6 +12,8 @@ from sqlalchemy import Connection, RowMapping
 
 from duckets.auth import totp
 from duckets.auth.directory import (
+    _ABSOLUTE_LIFETIME,
+    _IDLE_LIFETIME,
     CredentialChanged,
     DatabaseBusy,
     SignedOut,
@@ -20,9 +22,8 @@ from duckets.auth.directory import (
 )
 from duckets.auth.passkeys import Passkey, SignInTicket
 
-_ABSOLUTE_LIFETIME = timedelta(days=30)
-_IDLE_LIFETIME = timedelta(hours=12)
 _LAST_USED_INTERVAL = timedelta(minutes=1)
+_WRONG_TRIES_TO_LOCK = 10  # Passwords and codes; only a reset link unlocks.
 _NO_EXPECTED_HASH = object()
 SignInMethod = Literal["password", "passkey", "code", "invite", "reset", "setup"]
 
@@ -111,13 +112,13 @@ class SessionStore:
                 """
                 SELECT password_hash, EXISTS (
                     SELECT 1 FROM totp_credential WHERE user_id = user.id
-                )
+                ), wrong_tries
                 FROM user
                 WHERE id = ?
                 """,
                 (user_id,),
             ).one_or_none()
-            if row is None or row[0] != expected_password_hash:
+            if row is None or row[0] != expected_password_hash or row[2] >= _WRONG_TRIES_TO_LOCK:
                 raise CredentialChanged()
             if bool(row[1]):
                 needs_code = True
@@ -217,7 +218,7 @@ class SessionStore:
             row = (
                 connection.exec_driver_sql(
                     """
-                    SELECT u.password_hash, t.secret, t.last_step
+                    SELECT u.password_hash, u.wrong_tries, t.secret, t.last_step
                     FROM user AS u
                     JOIN totp_credential AS t ON t.user_id = u.id
                     WHERE u.id = ?
@@ -227,7 +228,11 @@ class SessionStore:
                 .mappings()
                 .first()
             )
-            if row is None or row["password_hash"] != ticket.expected_password_hash:
+            if (
+                row is None
+                or row["password_hash"] != ticket.expected_password_hash
+                or row["wrong_tries"] >= _WRONG_TRIES_TO_LOCK
+            ):
                 raise CredentialChanged()
             step = totp.verify(
                 row["secret"],
@@ -356,6 +361,8 @@ class SessionStore:
             ),
         )
         record_install(connection, "signed_in", by_session=session_id, address=address, detail=how)
+        if how != "passkey":  # A passkey is a way in while the password is locked, not a key to it.
+            connection.exec_driver_sql("UPDATE user SET wrong_tries = 0 WHERE id = ?", (user_id,))
         return SessionRecord(
             session_id,
             user_id,

@@ -14,6 +14,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
 import pytest
 import uvicorn
@@ -22,6 +23,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from duckets.app import create_app
+from duckets.auth import directory as directory_module
 from duckets.auth.directory import DatabaseBusy, UserDirectory, record_install
 from duckets.auth.passkeys import CeremonyStore
 from duckets.cli import main
@@ -666,6 +668,66 @@ def test_code_prompts_for_one_account_stop_at_the_daily_limit(api_app):
     assert prompted(person) == [_refused(person, "code_needed")]
 
 
+def test_refused_passkeys_for_one_account_stop_at_the_daily_limit(api_app):
+    person = _person(api_app, password=PASSWORD)
+    other = _person(api_app, "other@example.test", password=PASSWORD)
+    passkeys = {}
+    for each in (person, other):
+        assert _turn_on_code(each)[1]().status_code == 204
+        passkeys[each], add = _add_passkey(each)
+        assert add().status_code == 201
+    directory = api_app.state.directory
+
+    def tried(who, address=ADDRESS, origin="https://elsewhere.example.test"):
+        def act():
+            browser = TestClient(
+                api_app,
+                base_url=ORIGIN,
+                client=(address, 50000),
+                headers={"X-Duckets-Request": "1"},
+            )
+            options = browser.post("/api/auth/passkey/sign-in/options").json()
+            body = {
+                "challenge_id": options["challenge_id"],
+                "passkey": passkeys[who].authenticate(options, origin=origin),
+            }
+            return browser.post("/api/auth/passkey/sign-in", json=body)
+
+        answer, rows = _new_rows(api_app, act)
+        return answer.status_code, rows
+
+    with directory.transaction() as connection:
+        for _try in range(5):  # Neither of these counts towards the limit.
+            for action, detail in (("signed_in", "password"), ("confirm", "passkey")):
+                record_install(
+                    connection, action, by_user=person.user_id, outcome="refused", detail=detail
+                )
+
+    # From many addresses, so no address is stopped at its twentieth.
+    for number in range(100):
+        address = f"127.0.1.{number // 10}"
+        due = {**_refused(person, "passkey"), "address": address}
+        assert tried(person, address) == (401, [due])
+    assert tried(person, "127.0.1.10") == (401, [])
+
+    assert _new_rows(api_app, lambda: _try_password(api_app, person.email))[1] == [
+        _refused(person, "password")
+    ]
+    assert _new_rows(api_app, lambda: _need_code(_browser(api_app), person.email))[1] == [
+        _refused(person, "code_needed")
+    ]
+    assert tried(other) == (401, [_refused(other, "passkey")])
+    status, [signed_in] = tried(person, origin=ORIGIN)
+    assert (status, signed_in["outcome"], signed_in["detail"]) == (200, "ok", "passkey")
+
+    a_day_ago = datetime.now(UTC) - timedelta(hours=24)
+    with directory.transaction() as connection:
+        connection.exec_driver_sql(
+            "UPDATE security_event SET at = ?", (a_day_ago.isoformat(timespec="microseconds"),)
+        )
+    assert tried(person) == (401, [_refused(person, "passkey")])
+
+
 def test_refusals_for_unknown_names_stop_at_the_daily_limit(api_app):
     person = _person(api_app, password=PASSWORD)
     directory = api_app.state.directory
@@ -1251,6 +1313,124 @@ def test_signed_out_while_accepting_an_invite_is_refused(api_app, monkeypatch, i
     else:
         assert directory.get(guest.user_id).is_admin is True
     assert again.post(path, json={}).status_code == 404
+
+
+class _LockThatRuns:
+    """A lock that first does something else, as if it happened while waiting."""
+
+    def __init__(self, lock, meanwhile):
+        self._lock, self._meanwhile = lock, meanwhile
+
+    def acquire(self, *args, **kwargs):
+        self._meanwhile()
+        return self._lock.acquire(*args, **kwargs)
+
+    def release(self):
+        self._lock.release()
+
+
+def _wait_while(app, monkeypatch, waiting, meanwhile):
+    """Return the answer to an action, and what's stored just after `meanwhile` ran in its wait."""
+    household_id, access, admin, owner, member = _household(app)
+    registry, directory = app.state.households, app.state.directory
+    household = registry.open(household_id)
+    guest = _person(app, "guest@example.test", password=PASSWORD)
+    before = []
+
+    def stored():
+        return _dump(directory._engine), _dump(household.engine)
+
+    def in_the_wait(session_id):
+        def act():
+            if not before:
+                meanwhile(session_id)
+                before.append(stored())
+
+        return act
+
+    who, act, place = {
+        "household-invite": lambda: (
+            guest,
+            partial(
+                guest.post, f"/api/auth{_invited(owner, access, guest.email)['link']}", json={}
+            ),
+            (household, "write_lock"),
+        ),
+        "admin-invite": lambda: (
+            guest,
+            partial(guest.post, f"/api/auth{_admin_invite(admin, guest.email)['link']}", json={}),
+            (registry, "_admin_changes_lock"),
+        ),
+        "making-an-admin": lambda: (
+            admin,
+            partial(admin.patch, f"/api/admin/users/{member.user_id}", json={"admin": True}),
+            (registry, "_admin_changes_lock"),
+        ),
+        "reset-link": lambda: (
+            admin,
+            partial(admin.post, f"/api/admin/users/{member.user_id}/reset"),
+            (directory, "transaction"),
+        ),
+        "new-password": lambda: (
+            guest,
+            partial(
+                guest.post, "/api/auth/password", json={"current": PASSWORD, "new": NEW_PASSWORD}
+            ),
+            (directory_module, "hash_password"),
+        ),
+    }[waiting]()
+    target, name = place
+    real, run = getattr(target, name), in_the_wait(who.session_id)
+
+    def after_the_wait(*args, **kwargs):
+        run()
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as held:
+        held.setattr(target, name, after_the_wait if callable(real) else _LockThatRuns(real, run))
+        answer = act()
+    assert len(before) == 1
+    return answer, before[0], stored()
+
+
+def _age_session(app, column, age):
+    def act(session_id):
+        # Not `directory.transaction`: one of the waits is for that.
+        with app.state.directory._transaction() as connection:
+            at = (datetime.now(UTC) - age).isoformat(timespec="microseconds")
+            connection.exec_driver_sql(
+                f"UPDATE session SET {column} = ? WHERE id = ?", (at, session_id)
+            )
+
+    return act
+
+
+WAITING = ("household-invite", "admin-invite", "making-an-admin", "reset-link", "new-password")
+SESSION_LIMITS = [("started_at", timedelta(days=30)), ("last_used_at", timedelta(hours=12))]
+
+
+@pytest.mark.parametrize("waiting", WAITING)
+@pytest.mark.parametrize(("column", "limit"), SESSION_LIMITS, ids=["30-days", "12-hours"])
+def test_a_sign_in_that_runs_out_during_the_wait_is_refused(
+    api_app, monkeypatch, waiting, column, limit
+):
+    answer, before, after = _wait_while(
+        api_app, monkeypatch, waiting, _age_session(api_app, column, limit)
+    )
+
+    assert answer.status_code == 401
+    assert answer.json()["error"]["code"] == "signed_out"
+    assert after == before
+
+
+@pytest.mark.parametrize("waiting", WAITING)
+@pytest.mark.parametrize(("column", "limit"), SESSION_LIMITS, ids=["30-days", "12-hours"])
+def test_a_sign_in_with_a_minute_left_still_finishes(api_app, monkeypatch, waiting, column, limit):
+    a_minute_left = _age_session(api_app, column, limit - timedelta(minutes=1))
+    answer, before, after = _wait_while(api_app, monkeypatch, waiting, a_minute_left)
+
+    assert answer.status_code == (201 if waiting == "reset-link" else 200)
+    assert after != before
 
 
 def test_household_log_holds_no_email(api_app):

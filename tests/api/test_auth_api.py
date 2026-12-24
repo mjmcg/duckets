@@ -18,6 +18,22 @@ from duckets.models.access import NotAllowed
 from duckets.services.people_access import create_reset, delete_account, set_admin
 from tests.api.conftest import _signed_client
 from tests.api.test_admin_api import _session_id
+from tests.api.test_security_log_api import (
+    NEW_PASSWORD,
+    ORIGIN,
+    _add_passkey,
+    _browser,
+    _code,
+    _need_code,
+    _new_rows,
+    _person,
+    _refused,
+    _reset_path,
+    _try_passkey,
+    _try_password,
+    _turn_on_code,
+)
+from tests.auth.software_authenticator import SoftwareAuthenticator
 
 REQUEST_HEADERS = {"X-Duckets-Request": "1"}
 PASSWORD = "A-very-uncommon-secret-57391!"
@@ -893,7 +909,8 @@ def test_user_cannot_delete_another_users_session(settings, tmp_path):
             assert second.get("/api/auth/me").status_code == 200
 
 
-def test_sign_in_rate_limit_response_has_retry_after(settings, tmp_path):
+@pytest.mark.parametrize("email", ["admin@example.test", "nobody@example.test"])
+def test_sign_in_rate_limit_response_has_retry_after(settings, tmp_path, email):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:
         assert _setup(client, app.state.setup_code).status_code == 201
@@ -901,16 +918,16 @@ def test_sign_in_rate_limit_response_has_retry_after(settings, tmp_path):
         for _attempt in range(5):
             response = client.post(
                 "/api/auth/sign-in",
-                json={"email": "admin@example.test", "password": "wrong-password"},
+                json={"email": email, "password": "wrong-password"},
             )
             assert response.status_code == 401
 
         limited = client.post(
             "/api/auth/sign-in",
-            json={"email": "admin@example.test", "password": "wrong-password"},
+            json={"email": email, "password": "wrong-password"},
         )
     assert limited.status_code == 429
-    assert limited.headers["retry-after"] == "1"
+    assert 295 <= int(limited.headers["retry-after"]) <= 300
     assert limited.json()["error"]["code"] == "too_many_attempts"
 
 
@@ -1724,3 +1741,229 @@ def test_admin_invite_waits_for_household_creation(
     assert acceptance_started.is_set()
     target = api_app.state.directory.find("invite-race-target@example.test")
     assert target is not None and target.is_admin
+
+
+@contextmanager
+def _started(settings, tmp_path):
+    """Duckets started on the same data: a restart forgets the waits, not the wrong tries."""
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with _client(app):
+        yield app
+
+
+def _wrong_tries(app, email="admin@example.test"):
+    with app.state.directory.read() as connection:
+        return connection.exec_driver_sql(
+            "SELECT wrong_tries FROM user WHERE email = ?", (email,)
+        ).scalar_one()
+
+
+def _set_wrong_tries(app, person, count):
+    with app.state.directory.transaction() as connection:
+        connection.exec_driver_sql(
+            "UPDATE user SET wrong_tries = ? WHERE id = ?", (count, person.user_id)
+        )
+
+
+def _try_code(app, ticket, code):
+    return _browser(app).post("/api/auth/sign-in/code", json={"ticket": ticket, "code": code})
+
+
+def _wrong_code(secret):
+    return f"{(int(_code(secret)) + 500_000) % 1_000_000:06d}"
+
+
+def _answer(response):
+    return response.status_code, response.json(), dict(response.headers)
+
+
+@pytest.mark.parametrize("with_code", [False, True])
+def test_ten_wrong_tries_lock_the_password(settings, tmp_path, with_code):
+    with _started(settings, tmp_path) as app:
+        person = _person(app, password=PASSWORD)
+        if with_code:
+            secret, finish = _turn_on_code(person)
+            assert finish().status_code == 204
+        for _try in range(5):
+            assert _try_password(app, person.email).status_code == 401
+        assert _try_password(app, person.email).status_code == 429
+        assert _wrong_tries(app) == 5
+
+    with _started(settings, tmp_path) as app:
+        for number in range(5):
+            if with_code and number % 2:
+                ticket = _need_code(_browser(app), person.email)
+                refused = _try_code(app, ticket, _wrong_code(secret))
+            else:
+                refused = _try_password(app, person.email)
+            assert refused.status_code == 401
+        assert _wrong_tries(app) == 10
+
+    with _started(settings, tmp_path) as app:
+        right, right_rows = _new_rows(app, lambda: _try_password(app, person.email, PASSWORD))
+        wrong, wrong_rows = _new_rows(app, lambda: _try_password(app, person.email))
+        unknown = _try_password(app, "nobody@example.test", PASSWORD)
+
+        assert _answer(right) == _answer(wrong) == _answer(unknown)
+        assert right.status_code == 401
+        assert right.json()["error"]["code"] == "sign_in_failed"
+        assert right_rows == wrong_rows == [_refused(person, "password")]
+        assert _wrong_tries(app) == 12
+
+        # The wait comes at the same try as for a name nobody has.
+        for name, left in ((person.email, 3), ("nobody@example.test", 4)):
+            for _try in range(left):
+                assert _try_password(app, name, PASSWORD).status_code == 401
+            stopped = _try_password(app, name, PASSWORD)
+            assert stopped.status_code == 429
+            assert 295 <= int(stopped.headers["Retry-After"]) <= 300
+        assert _wrong_tries(app) == 15
+
+
+def test_a_passkey_signs_in_while_the_password_is_locked(settings, tmp_path):
+    with _started(settings, tmp_path) as app:
+        person = _person(app, password=PASSWORD)
+        authenticator, add = _add_passkey(person)
+        assert add().status_code == 201
+        _set_wrong_tries(app, person, 10)
+
+        assert _try_passkey(app, authenticator, origin=ORIGIN).status_code == 200
+
+        assert _wrong_tries(app) == 10
+        assert _try_password(app, person.email, PASSWORD).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        "code_needed",
+        "passkey",
+        "current-password",
+        "confirm-password",
+        "confirm-passkey",
+        "unknown-name",
+        "no-password",
+    ],
+)
+def test_what_does_not_count(api_app, refused):
+    person = _person(api_app, password=PASSWORD)
+    without = _person(api_app, "without@example.test")
+    authenticator, add = _add_passkey(person)
+    assert add().status_code == 201
+    if refused == "code_needed":
+        assert _turn_on_code(person)[1]().status_code == 204
+
+    def confirm_with_passkey():
+        options = person.post("/api/auth/confirm/options").json()
+        passkey = authenticator.authenticate(options, origin="https://elsewhere.example.test")
+        body = {"challenge_id": options["challenge_id"], "passkey": passkey}
+        return person.post("/api/auth/confirm", json=body)
+
+    wrong = "Not-the-password-4821!"
+    act = {
+        "code_needed": lambda: _try_password(api_app, person.email, PASSWORD),
+        "passkey": lambda: _try_passkey(api_app, authenticator),
+        "current-password": lambda: person.post(
+            "/api/auth/password", json={"current": wrong, "new": NEW_PASSWORD}
+        ),
+        "confirm-password": lambda: person.post("/api/auth/confirm", json={"password": wrong}),
+        "confirm-passkey": confirm_with_passkey,
+        "unknown-name": lambda: _try_password(api_app, "nobody@example.test"),
+        "no-password": lambda: _try_password(api_app, without.email),
+    }[refused]
+    answer, rows = _new_rows(api_app, act)
+
+    assert answer.status_code == 401
+    assert [row["outcome"] for row in rows] == ["refused"]
+    assert _wrong_tries(api_app, person.email) == 0
+    assert _wrong_tries(api_app, without.email) == 0
+
+
+@pytest.mark.parametrize("how", ["password", "code", "passkey"])
+def test_a_right_sign_in_starts_the_count_again(api_app, how):
+    person = _person(api_app, password=PASSWORD)
+    authenticator, add = _add_passkey(person)
+    assert add().status_code == 201
+    if how == "code":
+        secret, finish = _turn_on_code(person)
+        assert finish().status_code == 204
+    _set_wrong_tries(api_app, person, 9)
+
+    if how == "password":
+        assert _try_password(api_app, person.email, PASSWORD).status_code == 200
+    elif how == "passkey":
+        assert _try_passkey(api_app, authenticator, origin=ORIGIN).status_code == 200
+    else:
+        ticket = _need_code(_browser(api_app), person.email)
+        assert _wrong_tries(api_app) == 9  # The password alone isn't a sign-in yet.
+        assert _try_code(api_app, ticket, _code(secret, later=30)).status_code == 200
+
+    assert _wrong_tries(api_app) == (9 if how == "passkey" else 0)
+
+
+def test_a_code_ticket_from_before_the_lock_is_refused(api_app):
+    person = _person(api_app, password=PASSWORD)
+    secret, finish = _turn_on_code(person)
+    assert finish().status_code == 204
+    _set_wrong_tries(api_app, person, 8)
+    ticket = _need_code(_browser(api_app), person.email)
+    wrong = _try_code(api_app, ticket, _wrong_code(secret))
+    assert _try_password(api_app, person.email).status_code == 401
+    assert _wrong_tries(api_app) == 10
+
+    right, rows = _new_rows(api_app, lambda: _try_code(api_app, ticket, _code(secret, later=30)))
+
+    assert _answer(right) == _answer(wrong)
+    assert right.status_code == 401
+    assert rows == [_refused(person, "code")]
+    assert _wrong_tries(api_app) == 11
+
+
+@pytest.mark.parametrize("method", ["password", "passkey"])
+def test_a_reset_link_unlocks(settings, tmp_path, method):
+    with _started(settings, tmp_path) as app:
+        admin = _person(app)
+        person = _person(app, "locked@example.test", password=PASSWORD)
+        _set_wrong_tries(app, person, 5)
+        for _try in range(5):
+            assert _try_password(app, person.email).status_code == 401
+        assert _wrong_tries(app, person.email) == 10
+        assert person.get("/api/auth/me").status_code == 200  # Signed in already, and still is.
+
+        path = _reset_path(admin, person)
+        assert _wrong_tries(app, person.email) == 10  # Only using the link unlocks.
+        if method == "password":
+            body = {"password": NEW_PASSWORD}
+        else:
+            options = _browser(app).post(f"{path}/passkey-options").json()
+            body = {
+                "challenge_id": options["challenge_id"],
+                "passkey": SoftwareAuthenticator().register(options, origin=ORIGIN),
+            }
+        chosen = _browser(app)
+        assert chosen.post(path, json=body).status_code == 200
+        assert _wrong_tries(app, person.email) == 0
+        if method == "passkey":
+            [session] = app.state.sessions.list(person.user_id)
+            app.state.sessions.confirm(session.id, datetime.now(UTC))
+            added = chosen.post("/api/auth/password", json={"new": NEW_PASSWORD})
+            assert added.status_code == 200
+
+    with _started(settings, tmp_path) as app:  # Without the wait for that name.
+        assert _try_password(app, person.email, NEW_PASSWORD).status_code == 200
+
+
+@pytest.mark.parametrize("change", ["changed", "removed-and-added"])
+def test_changing_the_password_does_not_unlock(api_app, change):
+    person = _person(api_app, password=PASSWORD)
+    assert _add_passkey(person)[1]().status_code == 201
+    _set_wrong_tries(api_app, person, 10)
+    if change == "changed":
+        body = {"current": PASSWORD, "new": NEW_PASSWORD}
+    else:
+        assert person.delete("/api/auth/password").status_code == 204
+        body = {"new": NEW_PASSWORD}
+    assert person.post("/api/auth/password", json=body).status_code == 200
+
+    assert _try_password(api_app, person.email, NEW_PASSWORD).status_code == 401
+    assert _wrong_tries(api_app) == 11

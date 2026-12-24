@@ -1,7 +1,9 @@
+import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import NullPool
 from sqlcipher3 import dbapi2 as sqlcipher
 
@@ -10,6 +12,66 @@ from duckets.auth.directory import INSTALL_MIGRATIONS
 from duckets.auth.passkeys import ceremonies, registration_options, verify_registration
 from tests.auth.software_authenticator import SoftwareAuthenticator
 from tests.conftest import connect_accounts
+
+
+def test_i0006_keeps_accounts(settings):
+    user_id, time = "0123456789abcdef", "2026-12-20T12:00:00.000000+00:00"
+    settings.install_db_path.parent.mkdir(parents=True)
+    engine = create_engine(
+        "sqlite+pysqlite://",
+        module=sqlcipher,
+        creator=lambda: connect_accounts(settings),
+        poolclass=NullPool,
+    )
+    config = Config()
+    config.set_main_option("script_location", str(INSTALL_MIGRATIONS))
+
+    def accounts(connection):
+        tables = set(inspect(connection).get_table_names()) - {"alembic_version"}
+        return {
+            name: connection.exec_driver_sql(f'SELECT * FROM "{name}"').all() for name in tables
+        }
+
+    try:
+        with engine.connect() as connection:
+            # On, as in use: rebuilding `user` would then delete the rows that point to it.
+            connection.connection.driver_connection.execute("PRAGMA foreign_keys=ON")
+            with connection.begin():
+                config.attributes["connection"] = connection
+                command.upgrade(config, "i0005")
+                connection.exec_driver_sql(
+                    "INSERT INTO user VALUES (?, 'kept@example.test', 'Kept', 'hash', 1, ?, ?)",
+                    (user_id, time, time),
+                )
+                connection.exec_driver_sql(
+                    "INSERT INTO session VALUES (?, ?, ?, 'browser', 'Kept browser', ?, ?, NULL)",
+                    ("a" * 16, "b" * 64, user_id, time, time),
+                )
+                connection.exec_driver_sql(
+                    "INSERT INTO user_household VALUES (?, ?)", (user_id, "c" * 16)
+                )
+                before = accounts(connection)
+                user = before["user"][0]
+
+                command.upgrade(config, "i0006")
+                assert accounts(connection) == {**before, "user": [(*user, 0)]}
+                [column] = [
+                    column
+                    for column in inspect(connection).get_columns("user")
+                    if column["name"] == "wrong_tries"
+                ]
+                assert column["nullable"] is False
+                for refused in ("NULL", "-1", "0.5", "'many'"):
+                    with pytest.raises(IntegrityError), connection.begin_nested():
+                        connection.exec_driver_sql(f"UPDATE user SET wrong_tries = {refused}")
+                connection.exec_driver_sql("UPDATE user SET wrong_tries = 10")
+
+                command.downgrade(config, "i0005")
+                assert accounts(connection) == before
+                command.upgrade(config, "i0006")
+                assert accounts(connection) == {**before, "user": [(*user, 0)]}
+    finally:
+        engine.dispose()
 
 
 def test_i0005_keeps_accounts(settings):

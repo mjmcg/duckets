@@ -430,12 +430,12 @@ def passkey_sign_in_options(request: Request) -> JSONResponse:
 async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse:
     address = _address(request)
     limiter = request.app.state.sign_in_limiter
-    key = f"passkey:{address}"
+    # Only the address: a passkey can't be guessed, and it's the way in while a password waits.
     try:
-        limiter.check(key, address, datetime.now(UTC))
+        limiter.check(None, address, datetime.now(UTC))
     except TooManyAttempts as error:
         return _limited(error)
-    refused = partial(_refused, request, limiter, key, "signed_in", "passkey")
+    refused = partial(_refused, request, limiter, None, "signed_in", "passkey")
     challenge = ceremonies.take_challenge(body.challenge_id, purpose="sign-in")
     if challenge is None or not _challenge_matches_request(request, challenge):
         return refused(_passkey_sign_in_failed(), user_id=None)
@@ -452,10 +452,6 @@ async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse
     account = await run_in_threadpool(request.app.state.directory.get, passkey.user_id)
     if account is None:
         return refused(_passkey_sign_in_failed(), user_id=None)
-    try:
-        limiter.check(email_key(account.email), address, datetime.now(UTC))
-    except TooManyAttempts as error:
-        return _limited(error)
     try:
         new_sign_count = await run_in_threadpool(
             verify_authentication,
@@ -476,7 +472,6 @@ async def passkey_sign_in(request: Request, body: _PasskeyInput) -> JSONResponse
         )
     except CredentialChanged:
         return refused(_passkey_sign_in_failed(), user_id=account.id)
-    limiter.succeeded(key)
     response = respond({"id": passkey.user_id})
     _set_cookie(response, token)
     return response
@@ -1281,7 +1276,7 @@ def _busy() -> JSONResponse:
 def _refused(
     request: Request,
     limiter: SignInLimiter,
-    key: str,
+    key: str | None,
     action: str,
     detail: str,
     response: JSONResponse,
@@ -1328,12 +1323,7 @@ def _log_refusal(directory: UserDirectory, action: str, **event) -> None:
 
 
 def _charge_passkey_registration(request: Request) -> None:
-    address = _address(request)
-    request.app.state.sign_in_limiter.failed(
-        f"passkey:{address}",
-        address,
-        datetime.now(UTC),
-    )
+    request.app.state.sign_in_limiter.failed(None, _address(request), datetime.now(UTC))
 
 
 def _address(request: Request) -> str:
