@@ -54,7 +54,11 @@ const installSentences = new Map<string, Sentence>([
   ["signed_in:passkey", (who) => `${who} signed in with a passkey.`],
   ["signed_in:code", (who) => `${who} signed in with a password and code.`],
   ["signed_in:invite", (who) => `${who} signed in with an invite.`],
-  ["signed_in:reset", (who) => `${who} signed in with a reset link.`],
+  [
+    "signed_in:reset",
+    (who) =>
+      `${who} signed in with a reset link. It replaced how they sign in, removed any authenticator codes and signed out their other devices.`,
+  ],
   ["signed_in:setup", (who) => `${who} set up Duckets.`],
   ["refused signed_in:password", (who) => `Sign-in refused for ${who}: password.`],
   [
