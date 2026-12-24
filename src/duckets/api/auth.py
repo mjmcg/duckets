@@ -314,17 +314,20 @@ async def sign_in(request: Request, body: _SignIn) -> JSONResponse:
                 expected_password_hash=expected_hash,
             )
         except CeremonyStoreFull:
-            return _busy()
-        return JSONResponse(
-            {
-                "error": {
-                    "code": "code_needed",
-                    "message": "Enter the six-digit authenticator code.",
+            response = _busy()
+        else:
+            response = JSONResponse(
+                {
+                    "error": {
+                        "code": "code_needed",
+                        "message": "Enter the six-digit authenticator code.",
+                    },
+                    "ticket": ticket,
                 },
-                "ticket": ticket,
-            },
-            status_code=401,
-        )
+                status_code=401,
+            )
+        # Not charged to the limiter: the password was right.
+        return _then_log(request, "signed_in", "code_needed", response, user_id=user.id)
     except CredentialChanged:
         return refused(_sign_in_failed())
     limiter.succeeded(key)
@@ -1286,12 +1289,24 @@ def _refused(
     user_id: str | None,
     session_id: str | None = None,
 ) -> JSONResponse:
-    """Charge a refused try to the limiter, and log it once the answer has been sent.
+    """Charge a refused try to the limiter, and log it."""
+    limiter.failed(key, _address(request), datetime.now(UTC))
+    return _then_log(request, action, detail, response, user_id=user_id, session_id=session_id)
+
+
+def _then_log(
+    request: Request,
+    action: str,
+    detail: str,
+    response: JSONResponse,
+    *,
+    user_id: str | None,
+    session_id: str | None = None,
+) -> JSONResponse:
+    """Log a refused try once the answer has been sent.
 
     Waiting for the log would hold up the answer, and could show whether the name exists.
     """
-    address = _address(request)
-    limiter.failed(key, address, datetime.now(UTC))
     response.background = BackgroundTask(
         _log_refusal,
         request.app.state.directory,
@@ -1299,7 +1314,7 @@ def _refused(
         user_id=user_id,
         session_id=session_id,
         device=_device(request),
-        address=address,
+        address=_address(request),
         detail=detail,
     )
     return response

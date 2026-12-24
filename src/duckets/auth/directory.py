@@ -90,7 +90,7 @@ class InvalidHouseholdId(Exception):
 
 _NO_EXPECTED_HASH = object()
 _PENDING_TOTP_LIFETIME = timedelta(minutes=10)
-_UNKNOWN_REFUSALS_A_DAY = 100
+_CAPPED_REFUSALS_A_DAY = 100
 
 
 @dataclass(frozen=True)
@@ -808,19 +808,22 @@ class UserDirectory:
     ) -> None:
         """Log a refused try at a sign-in; `user_id` is None when no account is behind it."""
         with self._transaction() as connection:
-            if user_id is None:
+            # The sign-in limits hold down the rest: one address can use many made-up names,
+            # and a right password without its code isn't a wrong try.
+            if user_id is None or detail == "code_needed":
                 a_day_ago = datetime.now(UTC) - timedelta(hours=24)
                 logged = connection.exec_driver_sql(
                     """
                     SELECT COUNT(*)
                     FROM security_event
-                    WHERE outcome = 'refused' AND action = ? AND at > ? AND actor_id IS NULL
+                    WHERE outcome = 'refused' AND action = ? AND at > ? AND actor_id IS ?
+                      AND (actor_id IS NULL OR detail = 'code_needed')
                     """,
-                    (action, a_day_ago.isoformat(timespec="microseconds")),
+                    (action, a_day_ago.isoformat(timespec="microseconds"), user_id),
                 ).scalar_one()
                 # shortcut: a flood of made-up names hides that day's other made-up names,
                 # count them instead of dropping them if that ever matters.
-                if logged >= _UNKNOWN_REFUSALS_A_DAY:
+                if logged >= _CAPPED_REFUSALS_A_DAY:
                     return
             if session_id is not None:
                 try:

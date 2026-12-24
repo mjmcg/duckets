@@ -121,15 +121,6 @@ class SessionStore:
                 raise CredentialChanged()
             if bool(row[1]):
                 needs_code = True
-                record_install(
-                    connection,
-                    "signed_in",
-                    by_user=user_id,
-                    device=device,
-                    address=address,
-                    outcome="refused",
-                    detail="code_needed",
-                )
             else:
                 record = self._insert_session(
                     connection,

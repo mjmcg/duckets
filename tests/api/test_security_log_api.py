@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 
 from duckets.app import create_app
 from duckets.auth.directory import DatabaseBusy, UserDirectory, record_install
+from duckets.auth.passkeys import CeremonyStore
 from duckets.cli import main
 from duckets.services.security_log import MAINTENANCE, record_household
 from tests.api.conftest import _signed_client
@@ -585,6 +586,86 @@ def test_right_password_without_the_code_logged(api_app):
     assert rows == [_signed_in(api_app, browser, person.email, "code")]
 
 
+def test_a_code_prompt_that_cannot_be_logged_still_works(api_app, caplog):
+    person = _person(api_app, password=PASSWORD)
+    secret, finish = _turn_on_code(person)
+    assert finish().status_code == 204
+    browser = _browser(api_app)
+    with api_app.state.directory.transaction() as connection:
+        connection.exec_driver_sql(REFUSE_ROWS)
+
+    ticket, rows = _new_rows(api_app, lambda: _need_code(browser, person.email))
+
+    assert rows == []
+    [warning] = [record for record in caplog.records if record.name == "duckets"]
+    assert warning.getMessage() == "Skipped logging a refused try: IntegrityError"
+    with api_app.state.directory.transaction() as connection:
+        connection.exec_driver_sql("DROP TRIGGER refuse_rows")
+    body = {"ticket": ticket, "code": _code(secret, later=30)}
+    assert browser.post("/api/auth/sign-in/code", json=body).status_code == 200
+
+
+def test_right_passwords_without_the_code_bring_on_no_wait(api_app):
+    person = _person(api_app, password=PASSWORD)
+    assert _turn_on_code(person)[1]().status_code == 204
+
+    for _try in range(8):  # Five wrong tries bring on a wait.
+        _need_code(_browser(api_app), person.email)
+
+    assert _try_password(api_app, person.email).status_code == 401
+
+
+def test_a_full_ticket_store_still_logs_the_try(api_app, monkeypatch):
+    person = _person(api_app, password=PASSWORD)
+    assert _turn_on_code(person)[1]().status_code == 204
+    store = CeremonyStore(limit=1)
+    in_use = store.create_ticket(
+        user_id="0" * 16, email="other@example.test", expected_password_hash="synthetic-hash"
+    )
+    assert store.admit_ticket(in_use) is not None
+    monkeypatch.setattr("duckets.api.auth.ceremonies", store)
+
+    answer, rows = _new_rows(api_app, lambda: _try_password(api_app, person.email, PASSWORD))
+
+    assert (answer.status_code, answer.json()["error"]["code"]) == (503, "busy_try_again")
+    assert rows == [_refused(person, "code_needed")]
+
+
+def test_code_prompts_for_one_account_stop_at_the_daily_limit(api_app):
+    person = _person(api_app, password=PASSWORD)
+    other = _person(api_app, "other@example.test", password=PASSWORD)
+    for each in (person, other):
+        assert _turn_on_code(each)[1]().status_code == 204
+    directory = api_app.state.directory
+    with directory.transaction() as connection:
+        for detail, count in {"code_needed": 99, "password": 5, "code": 5}.items():
+            for _try in range(count):  # Only the first kind counts towards the limit.
+                record_install(
+                    connection,
+                    "signed_in",
+                    by_user=person.user_id,
+                    outcome="refused",
+                    detail=detail,
+                )
+
+    def prompted(who):
+        return _new_rows(api_app, lambda: _need_code(_browser(api_app), who.email))[1]
+
+    assert prompted(person) == [_refused(person, "code_needed")]
+    assert prompted(person) == []
+    assert _new_rows(api_app, lambda: _try_password(api_app, person.email))[1] == [
+        _refused(person, "password")
+    ]
+    assert prompted(other) == [_refused(other, "code_needed")]
+
+    a_day_ago = datetime.now(UTC) - timedelta(hours=24)
+    with directory.transaction() as connection:
+        connection.exec_driver_sql(
+            "UPDATE security_event SET at = ?", (a_day_ago.isoformat(timespec="microseconds"),)
+        )
+    assert prompted(person) == [_refused(person, "code_needed")]
+
+
 def test_refusals_for_unknown_names_stop_at_the_daily_limit(api_app):
     person = _person(api_app, password=PASSWORD)
     directory = api_app.state.directory
@@ -618,7 +699,14 @@ def test_refusals_for_unknown_names_stop_at_the_daily_limit(api_app):
     assert tried("third@example.test") == [_refused(None, "password")]
 
 
-def test_a_refusal_is_written_after_the_answer_and_off_the_event_loop(api_app, monkeypatch):
+@pytest.mark.parametrize("detail", ["password", "code_needed"])
+def test_a_refusal_is_written_after_the_answer_and_off_the_event_loop(api_app, monkeypatch, detail):
+    person = None
+    email = "nobody@example.test"
+    if detail == "code_needed":
+        person = _person(api_app, password=PASSWORD)
+        assert _turn_on_code(person)[1]().status_code == 204
+        email = person.email
     seen = []
 
     async def watched(scope, receive, send):
@@ -634,13 +722,14 @@ def test_a_refusal_is_written_after_the_answer_and_off_the_event_loop(api_app, m
         return record_install(*args, **kwargs)
 
     monkeypatch.setattr("duckets.auth.directory.record_install", watched_record)
-    body = {"email": "nobody@example.test", "password": PASSWORD}
+    monkeypatch.setattr("duckets.auth.sessions.record_install", watched_record)
+    body = {"email": email, "password": PASSWORD}
     answer, rows = _new_rows(
         api_app, lambda: _browser(watched).post("/api/auth/sign-in", json=body)
     )
 
     assert answer.status_code == 401
-    assert rows == [_refused(None, "password")]
+    assert rows == [_refused(person, detail)]
     [(first, event_loop), (second, writer)] = seen
     assert (first, second) == ("answered", "logged")
     assert writer != event_loop
