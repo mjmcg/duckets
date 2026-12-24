@@ -1800,8 +1800,8 @@ def test_ten_wrong_tries_lock_the_password(settings, tmp_path, with_code):
         assert _wrong_tries(app) == 10
 
     with _started(settings, tmp_path) as app:
-        wrong, wrong_rows = _new_rows(app, lambda: _try_password(app, person.email))
         right, right_rows = _new_rows(app, lambda: _try_password(app, person.email, PASSWORD))
+        wrong, wrong_rows = _new_rows(app, lambda: _try_password(app, person.email))
         unknown = _try_password(app, "nobody@example.test", PASSWORD)
 
         assert _answer(right) == _answer(wrong) == _answer(unknown)
