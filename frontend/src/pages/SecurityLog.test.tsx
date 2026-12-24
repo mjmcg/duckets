@@ -151,7 +151,10 @@ test.each([
   [{ action: "signed_in", detail: "passkey" }, "alex@example.test signed in with a passkey."],
   [{ action: "signed_in", detail: "code" }, "alex@example.test signed in with a password and code."],
   [{ action: "signed_in", detail: "invite" }, "alex@example.test signed in with an invite."],
-  [{ action: "signed_in", detail: "reset" }, "alex@example.test signed in with a reset link."],
+  [
+    { action: "signed_in", detail: "reset" },
+    "alex@example.test signed in with a reset link. It replaced how they sign in, removed any authenticator codes and signed out their other devices.",
+  ],
   [{ action: "signed_in", detail: "setup" }, "alex@example.test set up Duckets."],
   [
     { action: "signed_in", outcome: "refused", detail: "password" },
