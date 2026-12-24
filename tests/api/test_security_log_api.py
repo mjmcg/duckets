@@ -1097,6 +1097,103 @@ def test_each_household_action_logged(api_app, action):
     assert installs == installs_due
 
 
+def _membership(app, household_id, user_id):
+    with app.state.households.open(household_id).factory() as session:
+        row = session.execute(
+            text("SELECT role, viewer_until FROM membership WHERE user_id = :user_id"),
+            {"user_id": user_id},
+        ).one()
+        return tuple(row)
+
+
+def _end_on(app, household_id, person, day):
+    with app.state.households.open(household_id).factory() as session:
+        session.execute(
+            text("UPDATE membership SET viewer_until = :day WHERE user_id = :user_id"),
+            {"day": day, "user_id": person.user_id},
+        )
+        session.commit()
+
+
+_VIEW_ONLY_TWO = ["view_only", "viewer_until"]
+
+
+# The bodies the People page sends.
+@pytest.mark.parametrize(
+    ("role", "day", "body", "details"),
+    [
+        (
+            "view_only",
+            "2999-01-01",
+            {"role": "view_only", "viewer_until": "2999-02-02"},
+            _VIEW_ONLY_TWO,
+        ),
+        ("view_only", "2999-01-01", {"role": "view_only", "viewer_until": None}, _VIEW_ONLY_TWO),
+        ("member", None, {"role": "view_only", "viewer_until": "2999-01-01"}, _VIEW_ONLY_TWO),
+        (
+            "view_only",
+            "2999-01-01",
+            {"role": "view_only", "viewer_until": "2999-01-01"},
+            ["view_only"],
+        ),
+        ("view_only", None, {"role": "view_only", "viewer_until": None}, ["view_only"]),
+        ("view_only", "2999-01-01", {"role": "member", "viewer_until": None}, ["member"]),
+    ],
+    ids=[
+        "new-date",
+        "date-cleared",
+        "member-to-view-only",
+        "same-date",
+        "still-no-date",
+        "view-only-to-member",
+    ],
+)
+def test_an_end_date_sent_with_a_role_is_logged(api_app, role, day, body, details):
+    household_id, access, _admin, owner, _member = _household(api_app)
+    person = _join(api_app, household_id, _person(api_app, "viewer@example.test"), role)
+    _end_on(api_app, household_id, person, day)
+
+    answer, rows, installs = _new_household_rows(
+        api_app,
+        household_id,
+        lambda: owner.patch(f"{access}/users/{person.user_id}", json=body),
+    )
+
+    assert answer.status_code == 200
+    assert rows == [
+        _in_household(owner, "role_changed", **_to(person), detail=detail) for detail in details
+    ]
+    assert installs == []
+
+
+def test_a_date_change_that_cannot_be_logged_is_not_saved(api_app):
+    household_id, access, _admin, owner, member = _household(api_app)
+    with api_app.state.households.open(household_id).factory() as session:
+        session.execute(
+            text(
+                """
+                CREATE TRIGGER refuse_date_rows BEFORE INSERT ON security_event
+                WHEN NEW.detail = 'viewer_until'
+                BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END
+                """
+            )
+        )
+        session.commit()
+    before = _membership(api_app, household_id, member.user_id)
+
+    try:
+        answer = owner.patch(
+            f"{access}/users/{member.user_id}",
+            json={"role": "view_only", "viewer_until": "2999-01-01"},
+        )
+        assert answer.status_code >= 500
+    except IntegrityError:
+        pass  # A 500 outside the tests.
+
+    assert _membership(api_app, household_id, member.user_id) == before == ("member", None)
+    assert _household_rows(api_app, household_id) == []
+
+
 def test_a_new_household_is_logged_in_itself(api_app):
     admin = _person(api_app)
 

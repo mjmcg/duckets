@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useParams } from "react-router";
 import { AcceptInvite } from "./auth/AcceptInvite";
 import { AuthGate, useAuth } from "./auth/AuthGate";
@@ -16,6 +16,7 @@ import { CreateHousehold } from "./pages/CreateHousehold";
 import { MySecurity } from "./pages/MySecurity";
 import { PeopleAccess } from "./pages/PeopleAccess";
 import { Placeholder } from "./pages/Placeholder";
+import { HouseholdLog, InstallLog } from "./pages/SecurityLog";
 
 type Props = {
   queryClient?: QueryClient;
@@ -55,13 +56,29 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
             <Route path="/households/new" element={<CreateHousehold />} />
             <Route element={<AppShell />}>
               <Route path="/me/security" element={<MySecurity />} />
-              <Route path="/admin/users" element={<AdminRoute />} />
+              <Route
+                path="/admin/users"
+                element={
+                  <AdminRoute>
+                    <AdminUsers />
+                  </AdminRoute>
+                }
+              />
+              <Route
+                path="/admin/log"
+                element={
+                  <AdminRoute>
+                    <InstallLog />
+                  </AdminRoute>
+                }
+              />
             </Route>
             <Route path="/h/:householdId" element={<HouseholdLayout />}>
               <Route index element={<Placeholder title="Where You Stand" />} />
               <Route path="accounts" element={<Placeholder title="Accounts & Imports" />} />
               <Route path="settings" element={<Placeholder title="Settings" />} />
               <Route path="settings/people" element={<PeopleAccess />} />
+              <Route path="settings/log" element={<HouseholdLog />} />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
@@ -77,7 +94,7 @@ function InviteRoute() {
   return <AcceptInvite key={token} />;
 }
 
-function AdminRoute() {
+function AdminRoute({ children }: { children: ReactNode }) {
   const { user } = useAuth();
 
   useEffect(() => {
@@ -85,5 +102,5 @@ function AdminRoute() {
   }, [user]);
 
   if (!user?.is_admin) return null;
-  return <AdminUsers />;
+  return children;
 }

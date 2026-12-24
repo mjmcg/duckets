@@ -866,7 +866,8 @@ def change_user(
     role_supplied: bool,
     viewer_until: date | None,
     viewer_until_supplied: bool,
-) -> bool:
+) -> tuple[bool, bool]:
+    """Return whether they were already in the household, and whether the end date changed."""
     membership = (
         session.execute(
             text(
@@ -941,7 +942,7 @@ def change_user(
             "created_at": _stamp(datetime.now(UTC)),
         },
     )
-    return membership is not None
+    return membership is not None, _day(next_date) != _day(current_date)
 
 
 def remove_household_user(

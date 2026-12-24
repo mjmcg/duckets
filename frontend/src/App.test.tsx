@@ -1,7 +1,8 @@
 import { QueryClient } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { pageNavigation } from "./api/client";
 import { App } from "./App";
 
 type Household = { id: string; name: string };
@@ -148,7 +149,9 @@ test("routes a signed-out person to sign in instead of loading households", asyn
 test.each([
   ["/me/security", "My security"],
   ["/admin/users", "Duckets Admin"],
+  ["/admin/log", "Sign-in log"],
   ["/h/known/settings/people", "People & roles"],
+  ["/h/known/settings/log", "Security log"],
 ])("routes %s through the signed-in shell", async (path, heading) => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const request = String(input);
@@ -183,6 +186,12 @@ test.each([
         ],
       });
     }
+    if (request === "/api/households/known/security-log") {
+      return Response.json({ events: [], next: null });
+    }
+    if (request === "/api/admin/security-log") {
+      return Response.json({ events: [], next: null });
+    }
     if (request === "/api/households/known/access/users") {
       return Response.json({
         users: [
@@ -203,6 +212,34 @@ test.each([
 
   expect(await screen.findByRole("heading", { name: heading })).not.toBeNull();
   expect(screen.getByRole("navigation")).not.toBeNull();
+});
+
+test("/admin/log sends a person who isn't an Admin away without asking for the log", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const fetch = stubHouseholds([]);
+  fetch.mockImplementation(async (input: RequestInfo | URL) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: "user-1",
+        email: "alex@example.test",
+        display_name: "Alex",
+        is_admin: false,
+      });
+    }
+    if (input === "/api/households") return Response.json({ households: [] });
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  });
+  window.history.replaceState({}, "", "/admin/log");
+
+  render(<App />);
+
+  await waitFor(() => expect(assign).toHaveBeenCalledWith("/me/security"));
+  expect(fetch.mock.calls.map(([input]) => String(input))).not.toContain(
+    "/api/admin/security-log",
+  );
 });
 
 test.each([401, 403])(

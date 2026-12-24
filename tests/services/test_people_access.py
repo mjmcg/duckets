@@ -138,6 +138,39 @@ def test_past_viewer_date_is_refused(session, directory):
         )
 
 
+def test_change_user_says_whether_the_end_date_changed(session, directory):
+    session.execute(
+        text(
+            """
+            INSERT INTO membership (user_id, role, viewer_until, created_at)
+            VALUES (:member, 'member', NULL, '2026-12-20')
+            """
+        ),
+        {"member": MEMBER_ID},
+    )
+
+    def change(role, until, *, sends_date=True):
+        return change_user(
+            session,
+            directory,
+            Principal(OWNER_ID, "cccccccccccccccc", False, Role.OWNER),
+            MEMBER_ID,
+            role_value=role,
+            role_supplied=role is not None,
+            viewer_until=until,
+            viewer_until_supplied=sends_date,
+        )
+
+    assert change("view_only", date(2999, 1, 1)) == (True, True)
+    assert change("view_only", date(2999, 1, 1)) == (True, False)
+    assert change(None, date(2999, 2, 2)) == (True, True)
+    assert change("view_only", None, sends_date=False) == (True, False)
+    assert change("view_only", None) == (True, True)
+    assert change("view_only", None) == (True, False)
+    assert change("view_only", date(2999, 1, 1)) == (True, True)
+    assert change("member", None, sends_date=False) == (True, True)
+
+
 @pytest.mark.parametrize("loss", ["signed-out", "demoted"])
 @pytest.mark.parametrize("action", ["invite", "revoke", "reset"])
 def test_admin_links_are_refused_after_the_wait(directory, monkeypatch, action, loss):
