@@ -11,7 +11,7 @@ type CredentialKind = "password" | "code" | "passkey";
 
 // Shown for every name, from the first wrong try, so it doesn't tell whether an account exists.
 const lockWarning =
-  "After 10 wrong tries, an account is locked until a Duckets Admin resets it.";
+  "After 10 wrong tries, the password is locked until a Duckets Admin resets it. Passkeys still work.";
 
 function passkeysAvailable(): boolean {
   return (
