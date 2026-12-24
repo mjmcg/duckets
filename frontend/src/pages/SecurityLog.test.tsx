@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, expect, test, vi } from "vitest";
@@ -58,7 +58,7 @@ function refusal(status: number, code: string): Response {
   return Response.json({ error: { code, message: "ignored" } }, { status });
 }
 
-function serve(...responses: Response[]) {
+function serve(...responses: (Response | Promise<Response>)[]) {
   const requests: string[] = [];
   vi.stubGlobal(
     "fetch",
@@ -70,6 +70,23 @@ function serve(...responses: Response[]) {
     }),
   );
   return requests;
+}
+
+function held() {
+  let release!: (response: Response) => void;
+  const response = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  return { response, release };
+}
+
+// Both clicks in one act(), so the button can't disable itself between them.
+async function clickTwice(name: string) {
+  const button = screen.getByRole("button", { name });
+  await act(async () => {
+    fireEvent.click(button);
+    fireEvent.click(button);
+  });
 }
 
 function mount(
@@ -314,6 +331,81 @@ test("a failed show more keeps the entries", async () => {
     "/api/admin/security-log?before=102",
   ]);
 });
+
+test("two clicks on show more ask once", async () => {
+  const next = held();
+  const requests = serve(answer([{ ...householdEvent, id: 102 }], 102), next.response);
+  mount("household");
+  await entries();
+
+  await clickTwice("Show more");
+
+  expect(requests.slice(1)).toEqual(["/api/households/known/security-log?before=102"]);
+  next.release(answer([{ ...householdEvent, id: 101, action: "invite_removed" }]));
+  await waitFor(async () =>
+    expect(await entries()).toEqual(["Alex created this household.", "Alex removed an invite."]),
+  );
+});
+
+test("two clicks on try again after a failed show more ask once", async () => {
+  const next = held();
+  const requests = serve(
+    answer([{ ...installEvent, id: 102 }], 102),
+    refusal(503, "household_busy"),
+    refusal(503, "household_busy"),
+    next.response,
+  );
+  mount("install", retrying());
+  await userEvent.setup().click(await screen.findByRole("button", { name: "Show more" }));
+  await screen.findByRole("alert");
+
+  await clickTwice("Try again");
+
+  expect(requests.slice(3)).toEqual(["/api/admin/security-log?before=102"]);
+  next.release(answer([{ ...installEvent, id: 101, action: "password_set" }]));
+  await waitFor(async () =>
+    expect(await entries()).toEqual([
+      "alex@example.test signed out.",
+      "alex@example.test set a password.",
+    ]),
+  );
+});
+
+test("two clicks on try again after a failed re-read ask once", async () => {
+  const next = held();
+  const requests = serve(
+    answer([householdEvent]),
+    refusal(503, "household_busy"),
+    refusal(503, "household_busy"),
+    next.response,
+  );
+  const queryClient = retrying();
+  mount("household", queryClient);
+  await entries();
+  await act(() => queryClient.invalidateQueries());
+  await screen.findByRole("alert");
+
+  await clickTwice("Try again");
+
+  expect(requests.slice(3)).toEqual(["/api/households/known/security-log"]);
+  next.release(answer([{ ...householdEvent, action: "invite_removed" }]));
+  await waitFor(async () => expect(await entries()).toEqual(["Alex removed an invite."]));
+});
+
+test.each([
+  ["household", {}, "Alex: session ended"],
+  ["install", { outcome: "refused" }, "alex@example.test: session ended (refused)"],
+] as const)(
+  "the fallback line leaves out a session's ID: %s %o",
+  async (kind, event, sentence) => {
+    const base = kind === "household" ? householdEvent : installEvent;
+    serve(answer([{ ...base, ...event, action: "session_ended", detail: "made-up-session-id" }]));
+    mount(kind);
+
+    expect(await entries()).toEqual([sentence]);
+    expect(document.body.textContent).not.toContain("made-up-session-id");
+  },
+);
 
 test("a failed first read can be tried again", async () => {
   serve(refusal(503, "household_busy"), refusal(503, "household_busy"), answer([householdEvent]));

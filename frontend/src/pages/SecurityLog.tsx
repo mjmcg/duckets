@@ -128,7 +128,8 @@ function describe(
   if (sentence) return sentence(who, whom, event);
   return [
     `${who}: ${action.replaceAll("_", " ")}`,
-    detail === null ? null : `(${detail})`,
+    // A session's ID is never shown.
+    detail === null || action === "session_ended" ? null : `(${detail})`,
     refused ? "(refused)" : null,
   ]
     .filter(Boolean)
@@ -206,7 +207,9 @@ function SecurityLog({
             disabled={log.isFetching}
             type="button"
             onClick={() =>
-              void (log.isFetchNextPageError ? log.fetchNextPage() : log.refetch())
+              void (log.isFetchNextPageError
+                ? log.fetchNextPage({ cancelRefetch: false })
+                : log.refetch({ cancelRefetch: false }))
             }
           >
             Try again
@@ -218,7 +221,8 @@ function SecurityLog({
           className={button}
           disabled={log.isFetching}
           type="button"
-          onClick={() => void log.fetchNextPage()}
+          // A second click joins the request already running; here and in "Try again".
+          onClick={() => void log.fetchNextPage({ cancelRefetch: false })}
         >
           Show more
         </button>
