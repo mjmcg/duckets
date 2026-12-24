@@ -162,7 +162,6 @@ function SecurityLog({
       api.get<LogPage>(pageParam === null ? address : `${address}?before=${pageParam}`),
     initialPageParam: null as number | null,
     getNextPageParam: (page) => page.next,
-    refetchOnWindowFocus: false,
     retry: (failureCount, error) => awayTo(error) === undefined && failureCount < 1,
   });
   const destination = awayTo(log.error);

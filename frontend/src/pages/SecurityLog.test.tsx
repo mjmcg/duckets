@@ -407,6 +407,55 @@ test.each([
   },
 );
 
+// Coming back to the tab, as React Query hears it.
+async function returnToTab() {
+  await act(async () => {
+    window.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+
+test.each([
+  ["household", householdEvent, "/h/known"],
+  ["install", installEvent, "/me/security"],
+] as const)(
+  "returning to the tab after access ended takes the entries off: %s",
+  async (kind, event, destination) => {
+    const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+    const second = held();
+    const requests = serve(answer([event]), second.response);
+    mount(kind);
+    const shown = await entries();
+
+    await returnToTab();
+
+    expect(requests).toHaveLength(2);
+    expect(await entries()).toEqual(shown);
+    second.release(refusal(403, "not_allowed"));
+    await waitFor(() => expect(assign).toHaveBeenCalledWith(destination));
+    expect(screen.queryByRole("listitem")).toBeNull();
+  },
+);
+
+test.each([
+  ["household", householdEvent, { action: "invite_removed" }, "Alex removed an invite."],
+  ["install", installEvent, { action: "password_set" }, "alex@example.test set a password."],
+] as const)(
+  "returning to the tab reads the log again and keeps the entries: %s",
+  async (kind, event, newer, sentence) => {
+    const second = held();
+    const requests = serve(answer([event]), second.response);
+    mount(kind);
+    const shown = await entries();
+
+    await returnToTab();
+
+    expect(requests).toHaveLength(2);
+    expect(await entries()).toEqual(shown);
+    second.release(answer([{ ...event, ...newer, id: 2 }, event]));
+    await waitFor(async () => expect(await entries()).toEqual([sentence, ...shown]));
+  },
+);
+
 test("a failed first read can be tried again", async () => {
   serve(refusal(503, "household_busy"), refusal(503, "household_busy"), answer([householdEvent]));
   mount("household", retrying());
