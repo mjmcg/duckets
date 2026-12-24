@@ -7,6 +7,7 @@ import {
   type FormEvent,
   type RefObject,
 } from "react";
+import { Link } from "react-router";
 import { useAuth } from "../auth/AuthGate";
 import { confirmAction } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
@@ -274,6 +275,11 @@ export function AdminUsers() {
           <h1 className="text-2xl font-semibold tracking-tight">Duckets Admin</h1>
           <p className="mt-2 text-sm text-muted">
             Manage accounts and install-wide Duckets Admin access.
+          </p>
+          <p className="mt-2 text-sm">
+            <Link className="font-medium underline" to="/admin/log">
+              Sign-in log
+            </Link>
           </p>
           {actionError ? <p role="alert">{actionError}</p> : null}
         </div>

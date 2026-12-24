@@ -125,6 +125,42 @@ afterEach(() => {
   sessionStorage.clear();
 });
 
+test.each(["admin", "owner", "member"] as const)(
+  "the security log link shows for a person whose role is %s",
+  async (role) => {
+    installFetch({
+      people: [{ id: "user-1", display_name: "Alex", role, viewer_until: null }],
+    });
+    mountPeople();
+
+    const link = await screen.findByRole("link", { name: "Security log" });
+    expect(link.getAttribute("href")).toBe("/h/known/settings/log");
+  },
+);
+
+test("View Only gets no security log link", async () => {
+  installFetch({
+    people: [{ id: "user-1", display_name: "Alex", role: "view_only", viewer_until: null }],
+  });
+  mountPeople();
+
+  expect(await screen.findByRole("listitem")).not.toBeNull();
+  expect(screen.queryByRole("link", { name: "Security log" })).toBeNull();
+});
+
+test("there is no security log link while the people load", async () => {
+  installFetch({
+    handle: (request) =>
+      request.path === "/api/households/known/access/users"
+        ? new Promise<Response>(() => undefined)
+        : undefined,
+  });
+  mountPeople();
+
+  expect(await screen.findByRole("heading", { name: "People & roles" })).not.toBeNull();
+  expect(screen.queryByRole("link", { name: "Security log" })).toBeNull();
+});
+
 test("an Owner gets actions only for Members and View Only people", async () => {
   installFetch();
   mountPeople();

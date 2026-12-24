@@ -110,6 +110,14 @@ afterEach(() => {
   sessionStorage.clear();
 });
 
+test("links to the sign-in log", async () => {
+  installFetch();
+  mountAdmin();
+
+  const link = await screen.findByRole("link", { name: "Sign-in log" });
+  expect(link.getAttribute("href")).toBe("/admin/log");
+});
+
 test("lists emails and households but never offers account deletion for self", async () => {
   installFetch();
   mountAdmin();

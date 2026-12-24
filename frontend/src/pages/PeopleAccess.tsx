@@ -6,6 +6,7 @@ import {
   useState,
   type FormEvent,
 } from "react";
+import { Link } from "react-router";
 import { useAuth } from "../auth/AuthGate";
 import { confirmAction } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
@@ -411,6 +412,16 @@ export function PeopleAccess() {
           <p className="mt-2 text-sm text-muted">
             Household roles control what each person can open and change.
           </p>
+          {current && current.role !== "view_only" ? (
+            <p className="mt-2 text-sm">
+              <Link
+                className="font-medium underline"
+                to={householdPath(householdId, "/settings/log")}
+              >
+                Security log
+              </Link>
+            </p>
+          ) : null}
           {actionError ? <p role="alert">{actionError}</p> : null}
           <div role="status">
             {signedOut ? <p>{signedOut} is signed out everywhere.</p> : null}
