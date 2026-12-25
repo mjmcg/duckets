@@ -1,4 +1,7 @@
+import { render } from "@testing-library/react";
+import { createElement, Fragment } from "react";
 import { expect, it } from "vitest";
+import { ListField, TextField } from "../components/ui/field";
 
 // Tailwind drops a class it doesn't know without a word, so a name the theme no longer defines
 // would leave plain text, or a field with no edge.
@@ -46,18 +49,62 @@ it("uses only the theme's class names in every screen", () => {
 // A border class that sets anything but a width above 0 or a line style: no edge, or another color.
 const OTHER_EDGE = /(?<![\w-])border-(?!(?:[a-z]{1,2}-)?[1-9]|(?:solid|dashed|dotted|double)\b)/;
 
+// The shared field's edge also changes color while it's typed in, and while it's wrong.
+const EDGES = ["border-field-line", "focus:border-focus-ring", "aria-invalid:border-danger"];
+
 const hasEdge = (names: string[]) =>
   ["border", "border-field-line", "bg-card"].every((name) => names.includes(name)) &&
-  !names.some((name) => name !== "border-field-line" && OTHER_EDGE.test(name));
+  !names.some((name) => !EDGES.includes(name) && OTHER_EDGE.test(name));
+
+it("knows a field with an edge from one without", () => {
+  const edge = ["border", "bg-card", ...EDGES];
+  expect(hasEdge(edge)).toBe(true);
+  for (const name of ["border", "border-field-line", "bg-card"]) {
+    expect(hasEdge(edge.filter((other) => other !== name)), `without ${name}`).toBe(false);
+  }
+  for (const name of [
+    "border-0",
+    "border-none",
+    "border-transparent",
+    "border-line",
+    "focus:border-transparent",
+    "focus:border-line",
+    "aria-invalid:border-line",
+    "hover:border-danger",
+  ]) {
+    expect(hasEdge([...edge, name]), `with ${name}`).toBe(false);
+  }
+});
+
+const SHARED = "../components/ui/field.tsx";
+const rawFields = (source: string) => [
+  ...source.matchAll(/<(?:input|select|textarea)\b(?:[^<]*?\sclassName="([^"]*)")?/g),
+];
 
 it("gives every field an edge that shows", () => {
   // Every field is read, and only its own tag: one without plain-text classes has none here.
-  const fields = screens.flatMap(([file, source]) =>
-    [
-      ...source.matchAll(/<(?:input|select|textarea)\b(?:[^<]*?\sclassName="([^"]*)")?/g),
-    ].map(([, classes = ""]) => ({ file, classes })),
-  );
+  const fields = screens
+    .filter(([file]) => file !== SHARED)
+    .flatMap(([file, source]) =>
+      rawFields(source).map(([, classes = ""]) => ({ file, classes })),
+    );
   expect(fields.length).toBeGreaterThan(0);
   const faint = fields.filter(({ classes }) => !hasEdge(classes.split(/\s+/)));
   expect(faint, `${faint.length} of ${fields.length} fields`).toEqual([]);
+});
+
+it("gives the shared fields the same edge", () => {
+  const { container } = render(
+    createElement(
+      Fragment,
+      null,
+      createElement(TextField, { id: "text", label: "Text", error: "Wrong" }),
+      createElement(ListField, { id: "list", label: "List" }),
+    ),
+  );
+  const fields = [...container.querySelectorAll("input, select, textarea")];
+  // One for every tag in the file, so a new kind of field can't be missed.
+  const source = screens.find(([file]) => file === SHARED)![1];
+  expect(fields).toHaveLength(rawFields(source).length);
+  expect(fields.filter((field) => !hasEdge([...field.classList]))).toEqual([]);
 });
