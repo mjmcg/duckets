@@ -1,11 +1,11 @@
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import page from "../../index.html?raw";
 import script from "../../public/appearance.js?raw";
 
 const root = document.documentElement;
 
 // Runs the script as the page does, and returns a way to switch the computer between light and dark.
-function open(computer: "light" | "dark", storage: () => Pick<Storage, "getItem">) {
+function open(computer: "light" | "dark", storage: () => ReturnType<typeof reading>) {
   const query = Object.assign(new EventTarget(), { matches: computer === "dark" });
   vi.stubGlobal("matchMedia", (text: string) => {
     expect(text).toBe("(prefers-color-scheme: dark)");
@@ -19,14 +19,25 @@ function open(computer: "light" | "dark", storage: () => Pick<Storage, "getItem"
   };
 }
 
-// No setItem: a script that wrote anything would throw.
-const stored = (mode: string | null) => () => ({
-  getItem: (key: string) => (key === "duckets.appearance.mode" ? mode : null),
+// The script only reads. Every write is recorded, as its own try could hide one that threw.
+const write = vi.fn();
+const reading = (getItem: Storage["getItem"]) => ({
+  getItem,
+  setItem: write,
+  removeItem: write,
+  clear: write,
 });
+const stored = (mode: string | null) => () =>
+  reading((key) => (key === "duckets.appearance.mode" ? mode : null));
 
 beforeEach(() => {
   delete root.dataset.theme;
   delete root.dataset.mode;
+  write.mockClear();
+});
+
+afterEach(() => {
+  expect(write).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -48,7 +59,7 @@ const blocked = () => {
 };
 
 it.each([
-  ["reading it throws", () => ({ getItem: blocked })],
+  ["reading it throws", () => reading(blocked)],
   ["the browser blocks it", blocked],
 ])("follows the computer when storage fails: %s", (_, storage) => {
   open("dark", storage);
