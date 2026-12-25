@@ -1251,6 +1251,34 @@ test.each([
   expect(await neededTo()).toBe(line);
 });
 
+test("the confirmation names the role as it is now, not as it was when the form opened", async () => {
+  const browserUser = userEvent.setup();
+  let people = basePeople;
+  const calls = installFetch({
+    me: { ...adminViewer, id: "admin-1" },
+    handle: (request) => {
+      if (request.path === peoplePath) return Response.json({ users: people });
+      if (request.method === "PATCH") return new Response(null, { status: 204 });
+      return undefined;
+    },
+  });
+  const { queryClient } = mountPeople();
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Change role for Member One" }),
+  );
+  await browserUser.selectOptions(screen.getByLabelText("Role for Member One"), "view_only");
+
+  people = withRole(basePeople, "member-1", "owner");
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: peopleKey });
+  });
+  await browserUser.click(button("Save role for Member One"));
+  expect(await neededTo()).toBe("This is needed to change Member One from Owner to View only.");
+
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
+});
+
 test("a role that changed since the confirmation named it sends nothing", async () => {
   const browserUser = userEvent.setup();
   let people = basePeople;
