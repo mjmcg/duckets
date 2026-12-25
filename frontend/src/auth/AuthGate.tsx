@@ -26,6 +26,7 @@ import {
   publishAuthChange,
   subscribeToPageLeaving,
 } from "../api/client";
+import { Button } from "../components/ui/button";
 import { ConfirmationProvider } from "./ConfirmDialog";
 import { isPublicAuthPath, signInPath } from "./navigation";
 
@@ -271,9 +272,9 @@ export function AuthGate({ children }: Props) {
       <div>
         <h1>Can't check sign-in</h1>
         <p>Duckets couldn't check sign-in. Try again.</p>
-        <button type="button" onClick={() => void refresh().catch(() => undefined)}>
+        <Button className="mt-2" onClick={() => void refresh().catch(() => undefined)}>
           Try again
-        </button>
+        </Button>
       </div>
     );
   }
@@ -285,9 +286,9 @@ export function AuthGate({ children }: Props) {
       <div>
         <h1>Can't read your account</h1>
         <p>Duckets couldn't read your account. Try again.</p>
-        <button type="button" onClick={() => void refresh().catch(() => undefined)}>
+        <Button className="mt-2" onClick={() => void refresh().catch(() => undefined)}>
           Try again
-        </button>
+        </Button>
       </div>
     );
   }
@@ -317,13 +318,9 @@ export function AuthGate({ children }: Props) {
             <p className="text-small font-medium">
               Can't check sign-in. Duckets will keep trying.
             </p>
-            <button
-              className="rounded-lg border border-line bg-card px-4 py-2 text-small font-medium"
-              type="button"
-              onClick={() => void refresh().catch(() => undefined)}
-            >
+            <Button size="small" onClick={() => void refresh().catch(() => undefined)}>
               Try again
-            </button>
+            </Button>
           </div>
         ) : null}
       </div>

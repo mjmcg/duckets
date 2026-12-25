@@ -69,7 +69,7 @@ export function ErrorMessage({ id, children }: { id?: string; children: ReactNod
   return (
     <p className="flex gap-1.5 text-small font-semibold text-danger" id={id} role="alert">
       <CircleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-      <span className="min-w-0">{children}</span>
+      <span className="min-w-0 wrap-anywhere">{children}</span>
     </p>
   );
 }

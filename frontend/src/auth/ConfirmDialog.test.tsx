@@ -309,8 +309,31 @@ test("confirm_failed stays local and the protected request is not replayed", asy
   expect((await screen.findByRole("alert")).textContent).toBe(
     "That password doesn't match.",
   );
+  const password = screen.getByLabelText<HTMLInputElement>("Current password");
+  expect(password.getAttribute("aria-invalid")).toBe("true");
+  expect(password.getAttribute("aria-describedby")).toBe(screen.getByRole("alert").id);
+  expect(password.value).toBe("wrong-password");
   expect(calls.filter(({ path }) => path === "/api/protected")).toHaveLength(1);
   expect(window.location.pathname).toBe("/h/known");
+});
+
+test("a confirmation that failed for another reason doesn't mark the password", async () => {
+  const user = userEvent.setup();
+  installConfirmFetch({
+    confirm: () =>
+      Response.json({ error: { code: "busy_try_again", message: "ignored" } }, { status: 503 }),
+  });
+  window.history.replaceState({}, "", "/h/known");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Where You Stand" });
+
+  confirmAction("save the change", async () => "saved").catch(() => undefined);
+  await user.type(await screen.findByLabelText("Current password"), "a-made-up-password{Enter}");
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Duckets is busy. Try again later.",
+  );
+  expect(screen.getByLabelText("Current password").getAttribute("aria-invalid")).toBeNull();
 });
 
 test("cancelling an intercepted confirmation does not replay the protected request", async () => {

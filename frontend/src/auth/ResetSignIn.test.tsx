@@ -114,6 +114,51 @@ test("resets a password with an empty 2xx and makes one full page load", async (
   ]);
 });
 
+test.each([
+  ["too_short", "Use at least 12 characters.", true],
+  ["too_long", "Use no more than 1024 characters.", true],
+  ["too_common", "Choose a less common password.", true],
+  ["reset_invalid", "That reset link is no longer valid.", false],
+])("a refused reset (%s) marks the new password only when it's about it", async (code, message, marked) => {
+  const user = userEvent.setup();
+  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+    init?.method === "POST"
+      ? Response.json({ error: { code, message: "server text" } }, { status: 422 })
+      : validReset(),
+  ));
+  renderReset();
+
+  await user.type(await screen.findByLabelText("New password"), "made-up{Enter}");
+
+  expect((await screen.findByRole("alert")).textContent).toBe(message);
+  const password = screen.getByLabelText<HTMLInputElement>("New password");
+  expect(password.getAttribute("aria-invalid")).toBe(marked ? "true" : null);
+  expect(password.getAttribute("aria-describedby")).toBe(
+    marked ? screen.getByRole("alert").id : null,
+  );
+  expect(password.value).toBe("made-up");
+});
+
+test("a link that can't be opened still says why after a refused password", async () => {
+  const user = userEvent.setup();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const { path } = call(input, init);
+    if (init?.method === "POST" || path.endsWith("next-reset-token")) {
+      const code = path.endsWith("next-reset-token") ? "reset_invalid" : "too_short";
+      return Response.json({ error: { code, message: "server text" } }, { status: 422 });
+    }
+    return validReset();
+  }));
+  renderReset();
+  await user.type(await screen.findByLabelText("New password"), "made-up{Enter}");
+  await screen.findByText("Use at least 12 characters.");
+
+  await user.click(screen.getByRole("button", { name: "Open another reset" }));
+
+  expect(await screen.findByText("That reset link is no longer valid.")).not.toBeNull();
+  expect(screen.queryByLabelText("New password")).toBeNull();
+});
+
 test("resets with a passkey separately from the password path", async () => {
   const user = userEvent.setup();
   const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);

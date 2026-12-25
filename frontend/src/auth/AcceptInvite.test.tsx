@@ -338,6 +338,32 @@ test("signs up through a household invite without persisting its token", async (
   expect(JSON.stringify(window.history.state)).not.toContain(token);
 });
 
+test.each([
+  ["too_short", "Use at least 12 characters.", true],
+  ["too_long", "Use no more than 1024 characters.", true],
+  ["too_common", "Choose a less common password.", true],
+  ["household_busy", "Duckets is busy. Try again later.", false],
+])("a refused signup (%s) marks the password only when it's about it", async (code, message, marked) => {
+  const user = userEvent.setup();
+  installInviteFetch({
+    invite: memberInvite,
+    accept: () => Response.json({ error: { code, message: "server text" } }, { status: 422 }),
+  });
+  window.history.replaceState({}, "", invitePath("household-token"));
+  render(<App />);
+
+  await user.type(await screen.findByLabelText("Display name"), "Invited person");
+  await user.type(screen.getByLabelText("Password"), "made-up{Enter}");
+
+  expect((await screen.findByRole("alert")).textContent).toBe(message);
+  const password = screen.getByLabelText<HTMLInputElement>("Password");
+  expect(password.getAttribute("aria-invalid")).toBe(marked ? "true" : null);
+  expect(password.getAttribute("aria-describedby")).toBe(
+    marked ? screen.getByRole("alert").id : null,
+  );
+  expect(password.value).toBe("made-up");
+});
+
 test("accepts an Admin invite and creates the first Admin membership", async () => {
   const user = userEvent.setup();
   const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);

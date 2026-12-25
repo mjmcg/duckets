@@ -460,12 +460,45 @@ test("a wrong authenticator code keeps the active ticket in the form", async () 
   expect((await screen.findByRole("alert")).textContent).toBe(
     "That code isn't right. After 10 wrong tries, the password is locked until a Duckets Admin resets it. Passkeys still work.",
   );
-  expect(screen.getByLabelText("Authenticator code")).not.toBeNull();
+  const code = screen.getByLabelText<HTMLInputElement>("Authenticator code");
+  // Said about the code, which stays as typed.
+  expect(code.getAttribute("aria-invalid")).toBe("true");
+  expect(code.getAttribute("aria-describedby")).toBe(screen.getByRole("alert").id);
+  expect(code.value).toBe("000000");
   expect(calls.filter(({ path }) => path.endsWith("/sign-in/code"))[0]?.body).toEqual({
     ticket: "active-ticket",
     code: "000000",
   });
   expect(window.location.href).not.toContain("active-ticket");
+
+  // Going back to the password doesn't take the warning away.
+  await user.click(screen.getByRole("button", { name: "Use password again" }));
+  expect(screen.getByRole("alert").textContent).toMatch(/^That code isn't right\./);
+  expect(screen.getByLabelText("Password").getAttribute("aria-invalid")).toBeNull();
+});
+
+test("a code that couldn't be checked isn't called wrong", async () => {
+  const user = userEvent.setup();
+  installSignInFetch((call) =>
+    call.path.endsWith("/sign-in/code")
+      ? Response.json({ error: { code: "busy_try_again", message: "ignored" } }, { status: 503 })
+      : Response.json(
+          { error: { code: "code_needed", message: "ignored" }, ticket: "active-ticket" },
+          { status: 401 },
+        ),
+  );
+  window.history.replaceState({}, "", "/sign-in");
+
+  render(<App />);
+  await user.type(await screen.findByLabelText("Email"), "alex@example.test");
+  await user.type(screen.getByLabelText("Password"), "a-made-up-password");
+  await user.click(screen.getByRole("button", { name: "Sign in" }));
+  await user.type(await screen.findByLabelText("Authenticator code"), "123456{Enter}");
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Duckets is busy. Try again later.",
+  );
+  expect(screen.getByLabelText("Authenticator code").getAttribute("aria-invalid")).toBeNull();
 });
 
 test("a successful code sign-in loads the destination and drops the ticket", async () => {
@@ -616,6 +649,10 @@ test("shows a fixed sign-in error and never renders server text", async () => {
   );
   expect(screen.queryByText("<img src=x onerror=alert(1)>")).toBeNull();
   expect(window.location.pathname).toBe("/sign-in");
+  // Either could be wrong, so neither field is marked.
+  for (const label of ["Email", "Password"]) {
+    expect(screen.getByLabelText(label).getAttribute("aria-invalid")).toBeNull();
+  }
 });
 
 test("explains a rate limit with Retry-After instead of server text", async () => {

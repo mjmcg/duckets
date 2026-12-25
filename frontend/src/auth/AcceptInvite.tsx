@@ -2,6 +2,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { api, ApiError, watchPage } from "../api/client";
+import { Button, linkClasses } from "../components/ui/button";
+import { ErrorMessage, isNewPasswordError, TextField } from "../components/ui/field";
 import { type SignInAnswer, useAuth } from "./AuthGate";
 import { authErrorMessage } from "./messages";
 import { SignOutButton } from "./SignOutButton";
@@ -33,6 +35,7 @@ export function AcceptInvite() {
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [passwordRefused, setPasswordRefused] = useState(false);
   const [writeComplete, setWriteComplete] = useState(false);
   const [signInFirst, setSignInFirst] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -110,6 +113,7 @@ export function AcceptInvite() {
       if (state.signed_in) await continueAfterWrite(stillThere);
       else await finishSignIn(answer?.id, "/", stillThere);
     } catch (caught) {
+      setPasswordRefused(isNewPasswordError(caught));
       setError(authErrorMessage(caught));
       setSignInFirst(caught instanceof ApiError && caught.code === "sign_in_first");
     } finally {
@@ -138,19 +142,17 @@ export function AcceptInvite() {
             Duckets is refreshing your sign-in before it opens.
           </p>
           {error ? (
-            <>
-              <p className="mt-4 text-small font-medium" role="alert">
-                {error}
-              </p>
-              <button
-                className="mt-4 w-full rounded-lg border border-line bg-card px-4 py-2 font-medium disabled:opacity-60"
+            <div className="mt-4 space-y-4">
+              <ErrorMessage>{error}</ErrorMessage>
+              <Button
+                className="w-full"
                 disabled={pending}
-                type="button"
+                working={pending}
                 onClick={() => void retryRefresh()}
               >
                 {pending ? "Refreshing…" : "Try again"}
-              </button>
-            </>
+              </Button>
+            </div>
           ) : null}
         </section>
       </main>
@@ -159,6 +161,7 @@ export function AcceptInvite() {
 
   // Signed in, so `sign_in_first` means signed in as someone else.
   const wrongAccount = signInFirst && state.signed_in;
+  const passwordError = passwordRefused && invite && !state.signed_in ? error : null;
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
@@ -184,77 +187,63 @@ export function AcceptInvite() {
 
             {wrongAccount ? (
               <div className="mt-6 space-y-4">
-                <p className="text-small font-medium" role="alert">
+                <ErrorMessage>
                   This invite is for {invite.email}. You're signed in as {user?.email}.
-                </p>
+                </ErrorMessage>
                 <SignOutButton
-                  className="w-full rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
+                  main
                   destination={pathname}
                   label="Sign out to accept this invite"
                   onPendingChange={setSigningOut}
                 />
-                <button
-                  className="w-full rounded-lg border border-line bg-card px-4 py-2 font-medium disabled:opacity-60"
-                  disabled={signingOut}
-                  type="button"
-                  onClick={cancel}
-                >
+                <Button className="w-full" disabled={signingOut} onClick={cancel}>
                   Cancel
-                </button>
+                </Button>
               </div>
             ) : (
               <form className="mt-6 space-y-4" onSubmit={accept}>
                 {!state.signed_in ? (
                   <>
-                    <div>
-                      <label className="block text-small font-medium" htmlFor="invite-name">
-                        Display name
-                      </label>
-                      <input
-                        id="invite-name"
-                        className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
-                        autoComplete="name"
-                        required
-                        value={displayName}
-                        onChange={(event) => setDisplayName(event.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-small font-medium" htmlFor="invite-password">
-                        Password
-                      </label>
-                      <input
-                        id="invite-password"
-                        className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
-                        type="password"
-                        autoComplete="new-password"
-                        required
-                        value={password}
-                        onChange={(event) => setPassword(event.target.value)}
-                      />
-                    </div>
+                    <TextField
+                      id="invite-name"
+                      label="Display name"
+                      autoComplete="name"
+                      required
+                      value={displayName}
+                      onChange={(event) => setDisplayName(event.target.value)}
+                    />
+                    <TextField
+                      id="invite-password"
+                      label="Password"
+                      error={passwordError}
+                      type="password"
+                      autoComplete="new-password"
+                      required
+                      value={password}
+                      onChange={(event) => setPassword(event.target.value)}
+                    />
                   </>
                 ) : null}
 
-                <button
-                  className="w-full rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
+                <Button
+                  className="w-full"
                   disabled={pending}
+                  kind="main"
                   type="submit"
+                  working={pending}
                 >
                   {pending ? "Accepting invite…" : "Accept invite"}
-                </button>
+                </Button>
               </form>
             )}
           </>
         ) : null}
 
-        {error && !wrongAccount ? (
+        {error && !wrongAccount && !passwordError ? (
           <div className="mt-4">
-            <p className="text-small font-medium" role="alert">
-              {error}
-            </p>
+            <ErrorMessage>{error}</ErrorMessage>
             {signInFirst && invite ? (
-              <Link className="mt-3 inline-block text-small font-medium underline" to="/sign-in">
+              <Link className={`mt-3 wrap-anywhere ${linkClasses}`} to="/sign-in">
                 Sign in as {invite.email}
               </Link>
             ) : null}

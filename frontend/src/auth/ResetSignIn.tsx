@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useParams } from "react-router";
 import { api, watchPage } from "../api/client";
+import { Button } from "../components/ui/button";
+import { ErrorMessage, isNewPasswordError, TextField } from "../components/ui/field";
 import { type SignInAnswer, useAuth } from "./AuthGate";
 import { authErrorMessage } from "./messages";
 import { createPasskey } from "./webauthn";
@@ -22,12 +24,14 @@ export function ResetSignIn() {
   const [reset, setReset] = useState<Reset | null>(null);
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [passwordRefused, setPasswordRefused] = useState(false);
   const [pending, setPending] = useState(false);
   const inFlight = useRef<symbol | null>(null);
   const grantRef = useRef(0);
   const activeRef = useRef(true);
   const resetPath = `/api/auth/reset/${encodeURIComponent(token)}`;
   const canUsePasskeys = passkeysAvailable();
+  const passwordError = passwordRefused && reset?.path === resetPath ? error : null;
 
   useEffect(() => {
     activeRef.current = true;
@@ -77,6 +81,7 @@ export function ResetSignIn() {
       await action(grant, watchPage());
     } catch (caught) {
       if (activeRef.current && grantRef.current === grant) {
+        setPasswordRefused(isNewPasswordError(caught));
         setError(authErrorMessage(caught));
       }
     } finally {
@@ -129,48 +134,43 @@ export function ResetSignIn() {
           <>
             <p className="mt-3 text-small text-ink-muted">Choose a new way to sign in.</p>
             <form className="mt-6 space-y-4" onSubmit={resetPassword}>
-              <div>
-                <label
-                  className="block text-small font-medium"
-                  htmlFor="reset-new-password"
-                >
-                  New password
-                </label>
-                <input
-                  id="reset-new-password"
-                  className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
-                  type="password"
-                  autoComplete="new-password"
-                  disabled={pending}
-                  required
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                />
-              </div>
-              <button
-                className="w-full rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
+              <TextField
+                id="reset-new-password"
+                label="New password"
+                error={passwordError}
+                type="password"
+                autoComplete="new-password"
                 disabled={pending}
+                required
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+              />
+              <Button
+                className="w-full"
+                disabled={pending}
+                kind="main"
                 type="submit"
+                working={pending}
               >
                 {pending ? "Resetting…" : "Reset with password"}
-              </button>
+              </Button>
             </form>
             {canUsePasskeys ? (
-              <button
-                className="mt-3 w-full rounded-lg border border-line bg-card px-4 py-2 font-medium disabled:opacity-60"
+              <Button
+                className="mt-3 w-full"
                 disabled={pending}
-                type="button"
+                working={pending}
                 onClick={() => void resetWithPasskey()}
               >
                 {pending ? "Resetting…" : "Reset with a passkey"}
-              </button>
+              </Button>
             ) : null}
           </>
         ) : null}
-        {error ? (
-          <p className="mt-4 text-small font-medium" role="alert">
-            {error}
-          </p>
+        {error && !passwordError ? (
+          <div className="mt-4">
+            <ErrorMessage>{error}</ErrorMessage>
+          </div>
         ) : null}
       </section>
     </main>
