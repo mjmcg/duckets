@@ -272,11 +272,11 @@ export function AdminUsers() {
     <div className="mx-auto w-full max-w-5xl space-y-8">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">Duckets Admin</h1>
-          <p className="mt-2 text-sm text-muted">
+          <h1 className="text-headline font-semibold tracking-tight">Duckets Admin</h1>
+          <p className="mt-2 text-small text-ink-muted">
             Manage accounts and install-wide Duckets Admin access.
           </p>
-          <p className="mt-2 text-sm">
+          <p className="mt-2 text-small">
             <Link className="font-medium underline" to="/admin/log">
               Sign-in log
             </Link>
@@ -285,7 +285,7 @@ export function AdminUsers() {
         </div>
         {users.data ? (
           <button
-            className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+            className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink aria-disabled:opacity-60"
             aria-disabled={!directoryCurrent}
             ref={inviteButtonRef}
             type="button"
@@ -299,13 +299,13 @@ export function AdminUsers() {
       </div>
 
       {users.isPending ? (
-        <p className="text-sm text-muted">Loading accounts…</p>
+        <p className="text-small text-ink-muted">Loading accounts…</p>
       ) : null}
       {users.isError ? (
         <p role="alert">{authErrorMessage(users.error)}</p>
       ) : null}
 
-      <ul className="divide-y divide-border rounded-xl border border-border bg-surface">
+      <ul className="divide-y divide-line rounded-card border border-line bg-card">
         {listedUsers.map((account) => (
           <li key={account.id} className="space-y-3 p-5">
             <div className="flex items-start justify-between gap-5">
@@ -313,13 +313,13 @@ export function AdminUsers() {
                 <div className="flex flex-wrap items-baseline gap-2">
                   <p className="font-medium">{account.display_name}</p>
                   {account.is_admin ? (
-                    <span className="rounded-full bg-subtle px-2 py-1 text-xs font-medium">
+                    <span className="rounded-full bg-sunk px-2 py-1 text-micro font-medium">
                       Duckets Admin
                     </span>
                   ) : null}
                 </div>
-                <p className="break-all text-sm text-muted">{account.email}</p>
-                <p className="mt-1 text-sm text-muted">
+                <p className="break-all text-small text-ink-muted">{account.email}</p>
+                <p className="mt-1 text-small text-ink-muted">
                   {account.households.length > 0
                     ? account.households.join(", ")
                     : "No households"}
@@ -329,7 +329,7 @@ export function AdminUsers() {
               {account.id !== user.id ? (
                 <div className="flex flex-wrap justify-end gap-3">
                   <button
-                    className="text-sm font-medium underline aria-disabled:opacity-60"
+                    className="text-small font-medium underline aria-disabled:opacity-60"
                     aria-disabled={rowOff}
                     type="button"
                     onClick={() => void changeAdmin(account)}
@@ -341,7 +341,7 @@ export function AdminUsers() {
                         : `Make ${account.display_name} a Duckets Admin`}
                   </button>
                   <button
-                    className="text-sm font-medium underline aria-disabled:opacity-60"
+                    className="text-small font-medium underline aria-disabled:opacity-60"
                     aria-disabled={rowOff}
                     type="button"
                     onClick={(event) => void resetSignIn(account, event.currentTarget)}
@@ -351,7 +351,7 @@ export function AdminUsers() {
                       : `Reset sign-in for ${account.display_name}`}
                   </button>
                   <button
-                    className="text-sm font-medium underline aria-disabled:opacity-60"
+                    className="text-small font-medium underline aria-disabled:opacity-60"
                     aria-disabled={rowOff}
                     type="button"
                     onClick={() => {
@@ -371,16 +371,16 @@ export function AdminUsers() {
       </ul>
 
       {inviteOpen ? (
-        <section className="rounded-xl border border-border bg-surface p-5">
-          <h2 className="text-lg font-semibold">Invite a Duckets Admin</h2>
+        <section className="rounded-card border border-line bg-card p-5">
+          <h2 className="text-title font-semibold">Invite a Duckets Admin</h2>
           <form className="mt-4 space-y-4" onSubmit={createAdminInvite}>
             <div>
-              <label className="block text-sm font-medium" htmlFor="admin-invite-email">
+              <label className="block text-small font-medium" htmlFor="admin-invite-email">
                 Admin email
               </label>
               <input
                 id="admin-invite-email"
-                className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                 type="email"
                 autoComplete="email"
                 readOnly={inviting}
@@ -391,14 +391,14 @@ export function AdminUsers() {
             </div>
             <div className="flex gap-3">
               <button
-                className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+                className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink aria-disabled:opacity-60"
                 aria-disabled={rowOff}
                 type="submit"
               >
                 {inviting ? "Creating…" : "Create Admin invite"}
               </button>
               <button
-                className="text-sm font-medium underline disabled:opacity-60"
+                className="text-small font-medium underline disabled:opacity-60"
                 disabled={inviting}
                 type="button"
                 onClick={() => setInviteOpen(false)}
@@ -479,32 +479,32 @@ function DeleteAccountDialog({
   const dialogRef = useDialogFocus({ pending: deleting, onClose });
 
   return (
-    <div className="fixed inset-0 z-40 grid place-items-center bg-ink/40 p-6">
+    <div className="fixed inset-0 z-40 grid place-items-center bg-[rgb(var(--tint)/0.35)] p-6">
       <section
         aria-labelledby="delete-account-title"
         aria-modal="true"
-        className="w-full max-w-lg rounded-2xl border border-border bg-surface p-6 shadow-xl"
+        className="w-full max-w-lg rounded-card border border-line bg-card p-6 shadow-popover"
         ref={dialogRef}
         role="dialog"
         tabIndex={-1}
       >
-        <h2 className="text-xl font-semibold" id="delete-account-title">
+        <h2 className="text-heading font-semibold" id="delete-account-title">
           Delete account
         </h2>
-        <p className="mt-2 text-sm text-muted">
+        <p className="mt-2 text-small text-ink-muted">
           Type {target.email} to continue. Deleting an account can't be undone.
         </p>
         <form className="mt-5 space-y-4" onSubmit={onSubmit}>
           <div>
             <label
-              className="block text-sm font-medium"
+              className="block text-small font-medium"
               htmlFor="delete-account-email"
             >
               Type the account email
             </label>
             <input
               id="delete-account-email"
-              className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+              className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
               autoComplete="off"
               data-dialog-initial-focus
               disabled={deleting}
@@ -514,14 +514,14 @@ function DeleteAccountDialog({
           </div>
           <div className="flex gap-3">
             <button
-              className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
+              className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
               disabled={deleting || email !== target.email}
               type="submit"
             >
               {deleting ? "Deleting…" : "Confirm deletion"}
             </button>
             <button
-              className="text-sm font-medium underline disabled:opacity-60"
+              className="text-small font-medium underline disabled:opacity-60"
               disabled={deleting}
               type="button"
               onClick={onClose}
@@ -559,30 +559,30 @@ function OneTimeDialog({
   const dialogRef = useDialogFocus({ onClose, returnFocusRef });
 
   return (
-    <div className="fixed inset-0 z-40 grid place-items-center bg-ink/40 p-6">
+    <div className="fixed inset-0 z-40 grid place-items-center bg-[rgb(var(--tint)/0.35)] p-6">
       <section
         aria-label={title}
         aria-modal="true"
-        className="w-full max-w-lg rounded-2xl border border-border bg-surface p-6 shadow-xl"
+        className="w-full max-w-lg rounded-card border border-line bg-card p-6 shadow-popover"
         ref={dialogRef}
         role="dialog"
         tabIndex={-1}
       >
-        <h2 className="text-xl font-semibold" id={`${label}-title`}>
+        <h2 className="text-heading font-semibold" id={`${label}-title`}>
           {title}
         </h2>
-        <p className="mt-2 text-sm text-muted">
+        <p className="mt-2 text-small text-ink-muted">
           This link is shown here once. Copy it before closing.
         </p>
         <label
-          className="mt-5 block text-sm font-medium"
+          className="mt-5 block text-small font-medium"
           htmlFor={`${label}-input`}
         >
           {label}
         </label>
         <input
           id={`${label}-input`}
-          className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2 font-mono text-sm"
+          className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2 font-mono text-small"
           data-dialog-initial-focus
           readOnly
           value={link}
@@ -590,7 +590,7 @@ function OneTimeDialog({
         />
         <div className="mt-4 flex gap-3">
           <button
-            className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
+            className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
             disabled={copying}
             type="button"
             onClick={onCopy}
@@ -598,14 +598,14 @@ function OneTimeDialog({
             {copying ? "Copying…" : "Copy"}
           </button>
           <button
-            className="text-sm font-medium underline"
+            className="text-small font-medium underline"
             type="button"
             onClick={onClose}
           >
             {closeLabel}
           </button>
         </div>
-        {copyMessage ? <p className="mt-3 text-sm">{copyMessage}</p> : null}
+        {copyMessage ? <p className="mt-3 text-small">{copyMessage}</p> : null}
       </section>
     </div>
   );

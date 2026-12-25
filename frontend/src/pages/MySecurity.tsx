@@ -445,31 +445,31 @@ export function MySecurity() {
         {saved ? (
           <p
             ref={savedMessage}
-            className="pointer-events-auto rounded-lg border border-border bg-surface px-4 py-2 text-sm font-medium shadow-xl"
+            className="pointer-events-auto rounded-lg border border-line bg-card px-4 py-2 text-small font-medium shadow-popover"
           >
             Save successful
           </p>
         ) : null}
       </div>
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight">My security</h1>
-        <p className="mt-2 text-sm text-muted">
+        <h1 className="text-headline font-semibold tracking-tight">My security</h1>
+        <p className="mt-2 text-small text-ink-muted">
           Manage the ways you sign in and the devices with access.
         </p>
         {actionError ? <p role="alert">{actionError}</p> : null}
       </div>
 
-      <section className="space-y-4 rounded-xl border border-border bg-surface p-5">
+      <section className="space-y-4 rounded-card border border-line bg-card p-5">
         <div>
-          <h2 className="text-lg font-semibold">Password and authenticator code</h2>
+          <h2 className="text-title font-semibold">Password and authenticator code</h2>
           {user.has_password ? (
-            <p className="mt-1 text-sm text-muted">A password is set for your account.</p>
+            <p className="mt-1 text-small text-ink-muted">A password is set for your account.</p>
           ) : (
-            <p className="mt-1 text-sm text-muted">No password is set for your account.</p>
+            <p className="mt-1 text-small text-ink-muted">No password is set for your account.</p>
           )}
         </div>
         {user.has_password && !user.totp_on ? (
-          <p className="rounded-lg bg-subtle p-3 text-sm">
+          <p className="rounded-lg bg-sunk p-3 text-small">
             With only a password, anyone who learns it can get in. Add an authenticator
             code on your security page to stop that.
           </p>
@@ -478,14 +478,14 @@ export function MySecurity() {
           {user.has_password ? (
             <div>
               <label
-                className="block text-sm font-medium"
+                className="block text-small font-medium"
                 htmlFor="security-current-password"
               >
                 Current password for this change
               </label>
               <input
                 id="security-current-password"
-                className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                 type="password"
                 autoComplete="current-password"
                 readOnly={savingPassword}
@@ -497,14 +497,14 @@ export function MySecurity() {
           ) : null}
           <div>
             <label
-              className="block text-sm font-medium"
+              className="block text-small font-medium"
               htmlFor="security-new-password"
             >
               New password
             </label>
             <input
               id="security-new-password"
-              className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+              className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
               type="password"
               autoComplete="new-password"
               readOnly={savingPassword}
@@ -514,7 +514,7 @@ export function MySecurity() {
             />
           </div>
           <button
-            className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+            className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink aria-disabled:opacity-60"
             aria-disabled={changing}
             type="submit"
           >
@@ -528,12 +528,12 @@ export function MySecurity() {
         {user.has_password ? (
           <div className="space-y-2">
             {user.totp_on ? (
-                <p className="text-sm text-muted">
+                <p className="text-small text-ink-muted">
                   Removing your password also turns off authenticator codes.
                 </p>
             ) : null}
             <button
-                className="text-sm font-medium underline aria-disabled:opacity-60"
+                className="text-small font-medium underline aria-disabled:opacity-60"
                 aria-disabled={changing}
                 type="button"
                 onClick={() => void removePassword()}
@@ -544,9 +544,9 @@ export function MySecurity() {
         ) : null}
         {user.totp_on ? (
           <div className="space-y-2">
-            <p className="text-sm text-muted">Authenticator codes are on.</p>
+            <p className="text-small text-ink-muted">Authenticator codes are on.</p>
             <button
-              className="text-sm font-medium underline aria-disabled:opacity-60"
+              className="text-small font-medium underline aria-disabled:opacity-60"
               aria-disabled={changing}
               type="button"
               onClick={() => void turnOffTotp()}
@@ -557,25 +557,25 @@ export function MySecurity() {
             </button>
           </div>
         ) : enrollment ? (
-          <div className="space-y-3 rounded-lg bg-subtle p-4">
-            <p className="text-sm font-medium">
+          <div className="space-y-3 rounded-lg bg-sunk p-4">
+            <p className="text-small font-medium">
               Add this secret to your authenticator app, then verify a code.
             </p>
-            <p className="break-all font-mono text-sm">{enrollment.secret}</p>
-            <a className="inline-block text-sm font-medium underline" href={enrollment.otpauth_uri}>
+            <p className="break-all font-mono text-small">{enrollment.secret}</p>
+            <a className="inline-block text-small font-medium underline" href={enrollment.otpauth_uri}>
               Open authenticator app
             </a>
             <form className="space-y-3" onSubmit={verifyTotp}>
               <div>
                 <label
-                  className="block text-sm font-medium"
+                  className="block text-small font-medium"
                   htmlFor="totp-verification-code"
                 >
                   Authenticator code
                 </label>
                 <input
                   id="totp-verification-code"
-                  className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                  className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                   autoComplete="one-time-code"
                   inputMode="numeric"
                   readOnly={verifyingTotp}
@@ -585,7 +585,7 @@ export function MySecurity() {
                 />
               </div>
               <button
-                className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+                className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink aria-disabled:opacity-60"
                 aria-disabled={changing}
                 type="submit"
               >
@@ -593,7 +593,7 @@ export function MySecurity() {
               </button>
             </form>
             <button
-              className="block text-sm font-medium underline disabled:opacity-60"
+              className="block text-small font-medium underline disabled:opacity-60"
               disabled={startingTotp}
               type="button"
               onClick={() => {
@@ -606,7 +606,7 @@ export function MySecurity() {
           </div>
         ) : (
           <button
-            className="rounded-lg border border-border bg-surface px-4 py-2 font-medium aria-disabled:opacity-60"
+            className="rounded-lg border border-line bg-card px-4 py-2 font-medium aria-disabled:opacity-60"
             aria-disabled={changing}
             type="button"
             onClick={() => void startTotp()}
@@ -616,16 +616,16 @@ export function MySecurity() {
         )}
       </section>
 
-      <section className="space-y-4 rounded-xl border border-border bg-surface p-5">
-        <h2 className="text-lg font-semibold">Passkeys</h2>
-        {passkeys.isPending ? <p className="text-sm text-muted">Loading passkeys…</p> : null}
+      <section className="space-y-4 rounded-card border border-line bg-card p-5">
+        <h2 className="text-title font-semibold">Passkeys</h2>
+        {passkeys.isPending ? <p className="text-small text-ink-muted">Loading passkeys…</p> : null}
         {passkeys.isError ? (
           <p role="alert">{listMessage(passkeys)}</p>
         ) : null}
         {passkeys.data?.passkeys.length === 0 ? (
-          <p className="text-sm text-muted">No passkeys are registered.</p>
+          <p className="text-small text-ink-muted">No passkeys are registered.</p>
         ) : null}
-        <ul className="divide-y divide-border">
+        <ul className="divide-y divide-line">
           {passkeys.data?.passkeys.map((passkey) => (
             <li
               key={passkey.id}
@@ -635,14 +635,14 @@ export function MySecurity() {
                 <form className="flex w-full items-end gap-3" onSubmit={renamePasskey}>
                   <div className="min-w-0 flex-1">
                     <label
-                      className="block text-sm font-medium"
+                      className="block text-small font-medium"
                       htmlFor={`passkey-rename-${passkey.id}`}
                     >
                       New name for {passkey.name}
                     </label>
                     <input
                       id={`passkey-rename-${passkey.id}`}
-                      className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                      className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                       readOnly={savingRename}
                       required
                       value={renameName}
@@ -650,14 +650,14 @@ export function MySecurity() {
                     />
                   </div>
                   <button
-                    className="rounded-lg bg-ink px-3 py-2 text-sm font-medium text-surface aria-disabled:opacity-60"
+                    className="rounded-lg bg-accent px-3 py-2 text-small font-medium text-accent-ink aria-disabled:opacity-60"
                     aria-disabled={changing}
                     type="submit"
                   >
                     {savingRename ? "Saving…" : "Save name"}
                   </button>
                   <button
-                    className="text-sm font-medium underline disabled:opacity-60"
+                    className="text-small font-medium underline disabled:opacity-60"
                     disabled={savingRename}
                     type="button"
                     onClick={() => setRenamingPasskey(null)}
@@ -670,7 +670,7 @@ export function MySecurity() {
                   <p className="font-medium">{passkey.name}</p>
                   <div className="flex gap-3">
                     <button
-                      className="text-sm font-medium underline aria-disabled:opacity-60"
+                      className="text-small font-medium underline aria-disabled:opacity-60"
                       aria-disabled={changing}
                       type="button"
                       onClick={() => {
@@ -682,7 +682,7 @@ export function MySecurity() {
                       Rename {passkey.name}
                     </button>
                     <button
-                      className="text-sm font-medium underline aria-disabled:opacity-60"
+                      className="text-small font-medium underline aria-disabled:opacity-60"
                       aria-disabled={changing}
                       type="button"
                       onClick={() => void removePasskey(passkey)}
@@ -698,14 +698,14 @@ export function MySecurity() {
           ))}
         </ul>
         {addingPasskey ? (
-          <form className="space-y-3 rounded-lg bg-subtle p-4" onSubmit={addPasskey}>
+          <form className="space-y-3 rounded-lg bg-sunk p-4" onSubmit={addPasskey}>
             <div>
-              <label className="block text-sm font-medium" htmlFor="new-passkey-name">
+              <label className="block text-small font-medium" htmlFor="new-passkey-name">
                 Passkey name
               </label>
               <input
                 id="new-passkey-name"
-                className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                 readOnly={savingPasskey}
                 required
                 value={passkeyName}
@@ -714,14 +714,14 @@ export function MySecurity() {
             </div>
             <div className="flex gap-3">
               <button
-                className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+                className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink aria-disabled:opacity-60"
                 aria-disabled={changing}
                 type="submit"
               >
                 {savingPasskey ? "Adding…" : "Save passkey"}
               </button>
               <button
-                className="text-sm font-medium underline disabled:opacity-60"
+                className="text-small font-medium underline disabled:opacity-60"
                 disabled={savingPasskey}
                 type="button"
                 onClick={() => {
@@ -735,7 +735,7 @@ export function MySecurity() {
           </form>
         ) : supportsPasskeys ? (
           <button
-            className="rounded-lg border border-border bg-surface px-4 py-2 font-medium aria-disabled:opacity-60"
+            className="rounded-lg border border-line bg-card px-4 py-2 font-medium aria-disabled:opacity-60"
             aria-disabled={changing}
             type="button"
             onClick={() => {
@@ -745,34 +745,34 @@ export function MySecurity() {
             Add passkey
           </button>
         ) : (
-          <p className="text-sm text-muted">
+          <p className="text-small text-ink-muted">
             This browser can't create passkeys on this page.
           </p>
         )}
       </section>
 
-      <section className="space-y-4 rounded-xl border border-border bg-surface p-5">
+      <section className="space-y-4 rounded-card border border-line bg-card p-5">
         <div>
-          <h2 className="text-lg font-semibold">Signed-in sessions</h2>
-          <p className="mt-1 text-sm text-muted">
+          <h2 className="text-title font-semibold">Signed-in sessions</h2>
+          <p className="mt-1 text-small text-ink-muted">
             Signing out a session ends access for that device in every household.
           </p>
         </div>
-        {sessions.isPending ? <p className="text-sm text-muted">Loading sessions…</p> : null}
+        {sessions.isPending ? <p className="text-small text-ink-muted">Loading sessions…</p> : null}
         {sessions.isError ? (
           <p role="alert">{listMessage(sessions)}</p>
         ) : null}
-        <ul className="divide-y divide-border">
+        <ul className="divide-y divide-line">
           {sessions.data?.sessions.map((session) => (
             <li key={session.id} className="flex items-center justify-between gap-4 py-3">
               <div>
                 <p className="font-medium">{session.device}</p>
                 {session.current ? (
-                  <p className="text-sm text-muted">This device</p>
+                  <p className="text-small text-ink-muted">This device</p>
                 ) : (
-                  <p className="text-sm text-muted">{session.kind}</p>
+                  <p className="text-small text-ink-muted">{session.kind}</p>
                 )}
-                <p className="text-sm text-muted">
+                <p className="text-small text-ink-muted">
                   Started {formatDateTime(session.started_at)} · Last used{" "}
                   {formatDateTime(session.last_used_at)}
                 </p>
@@ -784,7 +784,7 @@ export function MySecurity() {
                       ? undefined
                       : `Sign out ${session.device}, started ${formatDateTime(session.started_at)}`
                   }
-                  className="text-sm font-medium underline aria-disabled:opacity-60"
+                  className="text-small font-medium underline aria-disabled:opacity-60"
                   aria-disabled={changing}
                   type="button"
                   onClick={() => void endSession(session)}
@@ -798,8 +798,8 @@ export function MySecurity() {
       </section>
 
       {loneAdmin ? (
-        <section className="rounded-xl border border-border bg-surface p-5">
-          <p className="text-sm">
+        <section className="rounded-card border border-line bg-card p-5">
+          <p className="text-small">
             You're the only Duckets Admin. If you lose your way in, you can only reset it on the
             computer that runs Duckets, with the command duckets reset-admin.{" "}
             <Link className="font-medium underline" to="/admin/users">

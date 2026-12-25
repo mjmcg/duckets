@@ -124,9 +124,9 @@ export function SignIn() {
   if (state.setup_needed) {
     return (
       <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
-        <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
-          <h1 className="text-2xl font-semibold">Duckets isn't set up yet.</h1>
-          <p className="mt-2 text-sm text-muted">Set up the first Duckets Admin to continue.</p>
+        <section className="w-full rounded-card border border-line bg-card p-6 shadow-card">
+          <h1 className="text-headline font-semibold">Duckets isn't set up yet.</h1>
+          <p className="mt-2 text-small text-ink-muted">Set up the first Duckets Admin to continue.</p>
           <Link className="mt-5 inline-block font-medium underline" to="/setup">
             Set up Duckets
           </Link>
@@ -141,9 +141,9 @@ export function SignIn() {
   if (writeComplete) {
     return (
       <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
-        <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
-          <h1 className="text-2xl font-semibold">Sign-in complete</h1>
-          <p className="mt-2 text-sm text-muted">
+        <section className="w-full rounded-card border border-line bg-card p-6 shadow-card">
+          <h1 className="text-headline font-semibold">Sign-in complete</h1>
+          <p className="mt-2 text-small text-ink-muted">
             Duckets is refreshing your sign-in before it opens.
           </p>
         </section>
@@ -153,19 +153,19 @@ export function SignIn() {
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
-      <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
-        <h1 className="text-2xl font-semibold">Sign in</h1>
-        <p className="mt-2 text-sm text-muted">Sign in to open Duckets.</p>
+      <section className="w-full rounded-card border border-line bg-card p-6 shadow-card">
+        <h1 className="text-headline font-semibold">Sign in</h1>
+        <p className="mt-2 text-small text-ink-muted">Sign in to open Duckets.</p>
 
         {ticket ? (
           <form className="mt-6 space-y-4" onSubmit={submitCode}>
             <div>
-              <label className="block text-sm font-medium" htmlFor="auth-code">
+              <label className="block text-small font-medium" htmlFor="auth-code">
                 Authenticator code
               </label>
               <input
                 id="auth-code"
-                className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                 autoComplete="one-time-code"
                 inputMode="numeric"
                 autoFocus
@@ -175,14 +175,14 @@ export function SignIn() {
               />
             </div>
             <button
-              className="w-full rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
+              className="w-full rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
               disabled={pending}
               type="submit"
             >
               {pending ? "Submitting…" : "Submit code"}
             </button>
             <button
-              className="text-sm font-medium text-muted underline disabled:opacity-60"
+              className="text-small font-medium text-ink-muted underline disabled:opacity-60"
               disabled={pending}
               type="button"
               onClick={() => {
@@ -196,12 +196,12 @@ export function SignIn() {
         ) : (
           <form className="mt-6 space-y-4" onSubmit={submitPassword}>
             <div>
-              <label className="block text-sm font-medium" htmlFor="sign-in-email">
+              <label className="block text-small font-medium" htmlFor="sign-in-email">
                 Email
               </label>
               <input
                 id="sign-in-email"
-                className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                 type="email"
                 autoComplete="username"
                 required
@@ -210,12 +210,12 @@ export function SignIn() {
               />
             </div>
             <div>
-              <label className="block text-sm font-medium" htmlFor="sign-in-password">
+              <label className="block text-small font-medium" htmlFor="sign-in-password">
                 Password
               </label>
               <input
                 id="sign-in-password"
-                className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                 type="password"
                 autoComplete="current-password"
                 required
@@ -224,7 +224,7 @@ export function SignIn() {
               />
             </div>
             <button
-              className="w-full rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
+              className="w-full rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
               disabled={pending}
               type="submit"
             >
@@ -234,15 +234,15 @@ export function SignIn() {
         )}
 
         {passkeysNeedAName(window.location.hostname) ? (
-          <p className="mt-4 text-sm text-muted">
+          <p className="mt-4 text-small text-ink-muted">
             Passkeys need a supported name and port. You can still use a password.
           </p>
         ) : null}
 
         {canUsePasskeys && !ticket ? (
-          <div className="mt-4 border-t border-border pt-4">
+          <div className="mt-4 border-t border-line pt-4">
             <button
-              className="w-full rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
+              className="w-full rounded-lg border border-line bg-card px-4 py-2 font-medium disabled:opacity-60"
               disabled={pending}
               type="button"
               onClick={() => void signInWithPasskey()}
@@ -253,7 +253,7 @@ export function SignIn() {
         ) : null}
 
         {error ? (
-          <p className="mt-4 text-sm font-medium" role="alert">
+          <p className="mt-4 text-small font-medium" role="alert">
             {error}
           </p>
         ) : null}

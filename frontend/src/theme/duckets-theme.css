@@ -1,0 +1,407 @@
+/*
+ * The Duckets theme, light and dark, in four colors: blue (the default), green, purple and teal.
+ * Matt approved blue on 2026-12-24 ("Yes, this is final") and the others on 2026-12-25 ("The new
+ * themes look great!").
+ * Source of truth for colours, type, radii, shadows and motion. DESIGN.md explains them.
+ *
+ * Mechanism:
+ *   <html data-theme="duckets" data-color="blue|green|purple|teal" data-mode="light|dark" data-text-size="sm|md|lg|xl">
+ *   - data-mode is set before first paint from localStorage "duckets.appearance.mode"
+ *     ("light" | "dark" | "auto"; auto follows prefers-color-scheme and updates live).
+ *   - data-color is set the same way, from "duckets.appearance.color". Blue has no block of its own.
+ *   - Every component reads these roles; no component contains a hex value.
+ *   - A new color is two blocks, [data-theme="duckets"][data-color="<id>"] and the same with
+ *     [data-mode="dark"]; make-theme.js prints them. A role it changes goes in both blocks: a
+ *     light-only value would also show in dark mode. A later theme is the same with its own data-theme.
+ *
+ * Fonts: Hanken Grotesk (SIL OFL 1.1), bundled with the app from @fontsource/hanken-grotesk,
+ * weights 400, 500, 600, 700. Never loaded from a font service.
+ *
+ * In frontend/src/styles.css: `@import "tailwindcss";`, then this file, then tailwind-mapping.css,
+ * which maps the roles to Tailwind utilities (bg-card, text-ink, border-line, rounded-card, ...).
+ */
+
+/* ---------- Light (default) ---------- */
+:root,
+[data-theme="duckets"] {
+  color-scheme: light;
+
+  /* Surfaces */
+  --ground: #ffffff; /* the page: background, top bar, status bar, sidebars */
+  --card: #ffffff; /* cards, floating windows, fields */
+  --sunk: #eff4fb; /* inset areas, hover, a control that is off */
+  --line: #dbe4f1; /* every thin line */
+  --field-line: #7b8aa6; /* field borders (3:1 against card) */
+
+  /* Text */
+  --ink: #0d1b33; /* all main text */
+  --ink-muted: #42506b; /* quieter text: help, notes, captions */
+  --ink-faint: #4b5972; /* not-counted values, counts (4.5:1 on sunk) */
+  --ink-disabled: #9aa5b8; /* disabled controls only, never information */
+
+  /* Buttons */
+  --accent: #1a52a8; /* main buttons, switches, the outline on a chosen control. Also the chart Cobalt */
+  --accent-ink: #ffffff; /* words on them */
+  --accent-subtle: #ddebff; /* a tint of the button color */
+  --focus-ring: #1a52a8;
+
+  /* Links: semibold, underlined only on hover and keyboard focus */
+  --link: #1a52a8;
+
+  /* Selected: where you are. The current page, chosen dates, the open sidebar tab, the button
+     that opened it, and the logo's background. Open row: the open transaction, tags, a picked
+     option. Two colors, so Selected can be dark while the row stays light (Matt, 2026-12-24). */
+  --nav-current: #112a72; /* Selected */
+  --on-ink: #ffffff; /* words on Selected */
+  --mark: #ffffff; /* the current page's icon */
+  --row-on: #ddebff; /* Open row */
+  --row-ink: #0d1b33; /* words on Open row */
+
+  /* Status */
+  --warn: #8a5206;
+  --warn-subtle: #fbf1df;
+  --warn-line: #ebcf9b;
+  --info: #1e5d8a;
+  --info-subtle: #e3edf6;
+  --info-line: #b9d0e6;
+  --danger: #a1353a; /* errors and destructive actions */
+  --danger-subtle: #fbeae8;
+  --danger-line: #efc1bd;
+  --danger-ink: #ffffff; /* words on a red button */
+
+  /* Change since (quiet: soft tints, sign carries the meaning) */
+  --change-up: #1c7541; /* not a button color, so an amount never looks like a control */
+  --change-up-subtle: #e1f0e7;
+  --change-down: #a1353a;
+  --change-down-subtle: #f8e5e4;
+
+  /* Gains and losses: the same soft green and rose as change, used as text colour.
+     Always with the sign written out (+ / −), so colour is never the only cue. */
+  --gain: var(--change-up);
+  --loss: var(--change-down);
+
+  /* Money in and money out (deposits, payments and credits in; withdrawals and charges out).
+     Same pair as gains and losses: green is toward the household, rose is away from it.
+     Separate roles so a theme can tell them apart. Negative amounts always carry a minus sign
+     or parentheses (Settings › Appearance › Negative numbers). */
+  --flow-in: var(--change-up);
+  --flow-out: var(--change-down);
+
+  /* Buckets: identity colours for the share bar, group swatches, charts and bucket pages.
+     Validated as a categorical palette in this order (dataviz validator, light on --card). */
+  --bucket-taxable: #2f8f6b;
+  --bucket-tax-deferred: #3b6fd0;
+  --bucket-tax-free: #c9742a;
+  --bucket-employer: #8a5bd6;
+  --bucket-real-estate: #7c8a3a;
+  --bucket-liabilities: #7a857f; /* neutral: never in the share bar */
+
+  /* Charts (Matt, 2026-12-23; charts/README.md) */
+  --chart-grid: #e3e9f2;
+  --chart-axis: #4b5972;
+  --chart-main: #1a52a8; /* Cobalt: the one line, or bars that aren't income or spending */
+  --chart-compare: #6f7a8c; /* last year, an average */
+  /* A chart that shows money in and money out together */
+  --chart-in: var(--chart-main);
+  --chart-out: #8da8cc;
+  --chart-out-edge: #7a94b7; /* a thin edge: chart-out alone is under 3:1 on a card */
+  /* A chart of only income, or only spending. Never both colors in one chart */
+  --chart-income: #00683e;
+  --chart-spending: #992728;
+  /* Telling groups apart: in this order, six at most, and a color stays with its name */
+  --chart-1: #2e75cb;
+  --chart-2: #c77b2e;
+  --chart-3: #6f3aa0;
+  --chart-4: #129da3;
+  --chart-5: #93286e;
+  --chart-6: #817200;
+
+  /* Elevation. A theme changes only the two shadow colors */
+  --tint: 13 27 51;
+  --glow: 12 60 150;
+  --btn-edge: var(--line); /* second buttons */
+  --btn-lift: 0 1px 2px rgb(var(--tint) / 0.07);
+  --pri-lift: inset 0 1px 0 rgb(255 255 255 / 0.24), 0 1px 2px rgb(var(--glow) / 0.35); /* main buttons */
+  --card-shadow: 0 1px 2px rgb(var(--tint) / 0.05), 0 14px 34px -20px rgb(var(--glow) / 0.32); /* soft and wide */
+  --popover-shadow: 0 8px 28px rgb(var(--tint) / 0.12), 0 2px 6px rgb(var(--tint) / 0.06);
+}
+
+/* ---------- Dark ---------- */
+[data-mode="dark"],
+[data-theme="duckets"][data-mode="dark"] {
+  color-scheme: dark;
+
+  --ground: #0a0d14;
+  --card: #161b25;
+  --sunk: #222937;
+  --line: #2c3546;
+  --field-line: #66738c;
+
+  --ink: #e8edf6;
+  --ink-muted: #a5b1c6;
+  --ink-faint: #8996ad;
+  --ink-disabled: #566176;
+
+  --accent: #3a72cb;
+  --accent-ink: #ffffff;
+  --accent-subtle: #1d355b;
+  --focus-ring: #83b2fd;
+  --link: #83b2fd;
+  --nav-current: #1d355b;
+  --on-ink: #e8edf6;
+  --mark: #83b2fd;
+  --row-on: #1d355b;
+  --row-ink: #e8edf6;
+
+  --warn: #e7b15c;
+  --warn-subtle: #2a2416;
+  --warn-line: #5a4720;
+  --info: #9fc3ee;
+  --info-subtle: #1c2a3a;
+  --info-line: #34506e;
+  --danger: #f2a3a0;
+  --danger-subtle: #341e1e;
+  --danger-line: #6a3533;
+  --danger-ink: #2b0f0e;
+
+  --change-up: #8fddb4;
+  --change-up-subtle: #1f3a2c;
+  --change-down: #f2a3a0;
+  --change-down-subtle: #3a2324;
+
+  --bucket-taxable: #3aa07b;
+  --bucket-tax-deferred: #5a86e0;
+  --bucket-tax-free: #d9853b;
+  --bucket-employer: #a27ae3;
+  --bucket-real-estate: #94a548;
+  --bucket-liabilities: #7f8a84;
+
+  --chart-grid: #222a38;
+  --chart-axis: #a5b1c6;
+  --chart-main: #619eea;
+  --chart-compare: #929db0;
+  --chart-in: var(--chart-main);
+  --chart-out: #b6cdeb;
+  --chart-out-edge: #b6cdeb;
+  --chart-income: #47b37c;
+  --chart-spending: #e07972;
+  --chart-1: #549cf4;
+  --chart-2: #ac6203;
+  --chart-3: #8f5bc2;
+  --chart-4: #33afb5;
+  --chart-5: #b94c90;
+  --chart-6: #ab9b3d;
+
+  --btn-lift: none;
+  --pri-lift: none;
+  --card-shadow: none; /* dark mode separates with borders, not shadows */
+  --popover-shadow: 0 10px 30px rgb(0 0 0 / 0.45);
+}
+
+/* ---------- The other colors: only what each changes. Blue is the default, above ---------- */
+/* Charts keep blue's colors, except the compare line and the axes. Gains, losses, warnings and errors are the same */
+
+/* Green: by hand. The logo's lens: #2f8f68 */
+[data-theme="duckets"][data-color="green"] {
+  --ground: #ffffff;
+  --card: #ffffff;
+  --sunk: #eef4f1;
+  --line: #dce7e1;
+  --field-line: #7f9186;
+  --ink: #10291e;
+  --ink-muted: #364d42;
+  --ink-faint: #40554b;
+  --ink-disabled: #9aa89f;
+  --accent: #0a6541;
+  --accent-subtle: #e1f0e7;
+  --focus-ring: #0a6541;
+  --link: #0a6541;
+  --nav-current: #0a3d27;
+  --on-ink: #ffffff;
+  --mark: #ffffff;
+  --row-on: #d9f0e4;
+  --row-ink: #10291e;
+  --chart-grid: #e3e8e2;
+  --chart-axis: #4b6155;
+  --chart-compare: #6f7d75;
+  --tint: 16 41 30;
+  --glow: 8 80 52;
+}
+[data-theme="duckets"][data-color="green"][data-mode="dark"] {
+  --ground: #0b0f0d;
+  --card: #181e1b;
+  --sunk: #242c28;
+  --line: #2e3833;
+  --field-line: #647469;
+  --ink: #e8efea;
+  --ink-muted: #a6b6ad;
+  --ink-faint: #8a9a91;
+  --ink-disabled: #56645c;
+  --accent: #107a51;
+  --accent-subtle: #1f3a2c;
+  --focus-ring: #5cc49a;
+  --link: #5cc49a;
+  --nav-current: #1c3f30;
+  --on-ink: #e8efea;
+  --mark: #5cc49a;
+  --row-on: #1c3f30;
+  --row-ink: #e8efea;
+  --chart-grid: #24302a;
+  --chart-axis: #a6b6ad;
+  --chart-compare: #93a29a;
+}
+
+/* Purple: node make-theme.js purple 302. The logo's lens: #a786f1 */
+[data-theme="duckets"][data-color="purple"] {
+  --ground: #ffffff;
+  --card: #ffffff;
+  --sunk: #f5f3fa;
+  --line: #e6e1f0;
+  --field-line: #9284a2;
+  --ink: #211630;
+  --ink-muted: #584b67;
+  --ink-faint: #5f546e;
+  --ink-disabled: #a9a1b5;
+  --accent: #6a3f9e;
+  --accent-ink: #ffffff;
+  --accent-subtle: #ede7fd;
+  --focus-ring: #6a3f9e;
+  --link: #6a3f9e;
+  --nav-current: #461a66;
+  --on-ink: #ffffff;
+  --mark: #ffffff;
+  --row-on: #ede7fd;
+  --row-ink: #211630;
+  --chart-grid: #ebe7f1;
+  --chart-axis: #5f546e;
+  --chart-compare: #7e7689;
+  --tint: 33 22 48;
+  --glow: 91 40 138;
+}
+[data-theme="duckets"][data-color="purple"][data-mode="dark"] {
+  --ground: #0f0c12;
+  --card: #1e1923;
+  --sunk: #2e2635;
+  --line: #3a3243;
+  --field-line: #7a6e88;
+  --ink: #efecf5;
+  --ink-muted: #b6adc3;
+  --ink-faint: #9c91aa;
+  --ink-disabled: #675d72;
+  --accent: #895fc1;
+  --accent-ink: #ffffff;
+  --accent-subtle: #3e2d56;
+  --focus-ring: #c3a2f4;
+  --link: #c3a2f4;
+  --nav-current: #3e2d56;
+  --on-ink: #efecf5;
+  --mark: #c3a2f4;
+  --row-on: #3e2d56;
+  --row-ink: #efecf5;
+  --chart-grid: #2e2736;
+  --chart-axis: #b6adc3;
+  --chart-compare: #a199ad;
+}
+
+/* Teal: node make-theme.js teal 212. The logo's lens: #00a9b8 */
+[data-theme="duckets"][data-color="teal"] {
+  --ground: #ffffff;
+  --card: #ffffff;
+  --sunk: #ecf6f7;
+  --line: #d4e7ea;
+  --field-line: #68909a;
+  --ink: #001f25;
+  --ink-muted: #2d5660;
+  --ink-faint: #3a5e67;
+  --ink-disabled: #8fa9af;
+  --accent: #005e6c;
+  --accent-ink: #ffffff;
+  --accent-subtle: #d2eff5;
+  --focus-ring: #005e6c;
+  --link: #005e6c;
+  --nav-current: #003641;
+  --on-ink: #ffffff;
+  --mark: #ffffff;
+  --row-on: #d2eff5;
+  --row-ink: #001f25;
+  --chart-grid: #deebed;
+  --chart-axis: #3a5e67;
+  --chart-compare: #647e83;
+  --tint: 0 31 37;
+  --glow: 0 74 86;
+}
+[data-theme="duckets"][data-color="teal"][data-mode="dark"] {
+  --ground: #060f11;
+  --card: #0f1d21;
+  --sunk: #172c31;
+  --line: #20393f;
+  --field-line: #567882;
+  --ink: #e3eff2;
+  --ink-muted: #99b6bd;
+  --ink-faint: #7b9ba2;
+  --ink-disabled: #48666d;
+  --accent: #007f92;
+  --accent-ink: #ffffff;
+  --accent-subtle: #003c45;
+  --focus-ring: #31c1d9;
+  --link: #31c1d9;
+  --nav-current: #003c45;
+  --on-ink: #e3eff2;
+  --mark: #31c1d9;
+  --row-on: #003c45;
+  --row-ink: #e3eff2;
+  --chart-grid: #182d31;
+  --chart-axis: #99b6bd;
+  --chart-compare: #87a1a7;
+}
+
+/* ---------- Shape, type and motion (all themes and modes) ---------- */
+:root {
+  --ui-font: "Hanken Grotesk", ui-sans-serif, system-ui, sans-serif;
+
+  --card-radius: 14px;
+  --control-radius: 10px;
+  --thumb-radius: 8px; /* segmented-control thumb, nav item */
+  --tag-radius: 5px;
+  --swatch-radius: 3px;
+  --pill-radius: 999px;
+
+  /* Control sizes. All three are at least 44px on a phone or tablet, below */
+  --control-height: 2.25rem; /* 36px: buttons, choices */
+  --control-height-sm: 2rem; /* 32px: a button inside a row */
+  --field-height: 2.375rem; /* 38px */
+
+  /* Motion (Matt, 2026-12-23: "Quick"; motion/README.md) */
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-sheet: cubic-bezier(0.32, 0.72, 0, 1); /* the phone's menu and sheets */
+  --duration-leave: 100ms; /* a window or question closing */
+  --duration-fast: 150ms; /* a window opening, a press, a switch */
+  --duration-panel: 200ms; /* the right sidebar, a question opening */
+  --duration-sheet: 300ms; /* a phone sheet or menu opening; it closes in 210ms */
+  --duration-chart: 500ms; /* charts on the first page, once each time Duckets opens */
+}
+
+/* Touch: nothing tapped is under 44px, at any text size */
+@media (width < 45rem), (pointer: coarse) {
+  :root {
+    --control-height: max(44px, 2.75rem);
+    --control-height-sm: max(44px, 2.75rem);
+    --field-height: max(44px, 2.75rem);
+  }
+}
+
+/* Text size setting (per device): everything is rem, so this scales the whole app */
+html { font-size: 16px; }
+html[data-text-size="sm"] { font-size: 15px; }
+html[data-text-size="lg"] { font-size: 17px; }
+html[data-text-size="xl"] { font-size: 18px; }
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-leave: 0ms;
+    --duration-fast: 0ms;
+    --duration-panel: 0ms;
+    --duration-sheet: 0ms;
+    --duration-chart: 0ms;
+  }
+}

@@ -14,7 +14,7 @@ type Props = {
 };
 
 export function SignOutButton({
-  className = "mt-2 text-sm font-medium text-muted underline disabled:opacity-60",
+  className = "mt-2 text-small font-medium text-ink-muted underline disabled:opacity-60",
   label = "Sign out",
   destination,
   onPendingChange,
@@ -64,7 +64,7 @@ export function SignOutButton({
         {pending ? "Signing out…" : label}
       </button>
       {error ? (
-        <p className="mt-2 text-xs font-medium" role="alert">
+        <p className="mt-2 text-micro font-medium" role="alert">
           {error}
         </p>
       ) : null}

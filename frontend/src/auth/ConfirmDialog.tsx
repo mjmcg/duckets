@@ -192,31 +192,31 @@ export function ConfirmationProvider({ user }: Props) {
   return (
     <>
       {request ? (
-        <div className="fixed inset-0 z-50 grid place-items-center bg-ink/40 p-6">
+        <div className="fixed inset-0 z-50 grid place-items-center bg-[rgb(var(--tint)/0.35)] p-6">
           <section
             aria-labelledby="confirm-title"
             aria-modal="true"
-            className="w-full max-w-sm rounded-2xl border border-border bg-surface p-6 shadow-xl"
+            className="w-full max-w-sm rounded-card border border-line bg-card p-6 shadow-popover"
             ref={dialogRef}
             role="dialog"
             tabIndex={-1}
           >
-            <h2 className="text-xl font-semibold" id="confirm-title">
+            <h2 className="text-heading font-semibold" id="confirm-title">
               Confirm it's you
             </h2>
-            <p className="mt-2 text-sm text-muted">
+            <p className="mt-2 text-small text-ink-muted">
               Confirm before Duckets continues this action.
             </p>
 
             {user.has_password ? (
               <form className="mt-5 space-y-4" onSubmit={submitPassword}>
                 <div>
-                  <label className="block text-sm font-medium" htmlFor="confirm-password">
+                  <label className="block text-small font-medium" htmlFor="confirm-password">
                     Current password
                   </label>
                   <input
                     id="confirm-password"
-                    className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                    className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                     type="password"
                     autoComplete="current-password"
                     data-confirm-initial-focus
@@ -226,7 +226,7 @@ export function ConfirmationProvider({ user }: Props) {
                   />
                 </div>
                 <button
-                  className="w-full rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
+                  className="w-full rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
                   disabled={pending}
                   type="submit"
                 >
@@ -234,14 +234,14 @@ export function ConfirmationProvider({ user }: Props) {
                 </button>
               </form>
             ) : (
-              <p className="mt-5 text-sm text-muted">
+              <p className="mt-5 text-small text-ink-muted">
                 Confirm with a passkey for {user.email}.
               </p>
             )}
 
             {canUsePasskey ? (
               <button
-                className="mt-3 w-full rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
+                className="mt-3 w-full rounded-lg border border-line bg-card px-4 py-2 font-medium disabled:opacity-60"
                 disabled={pending}
                 data-confirm-initial-focus
                 type="button"
@@ -252,12 +252,12 @@ export function ConfirmationProvider({ user }: Props) {
             ) : null}
 
             {error ? (
-              <p className="mt-4 text-sm font-medium" role="alert">
+              <p className="mt-4 text-small font-medium" role="alert">
                 {error}
               </p>
             ) : null}
             <button
-              className="mt-4 text-sm font-medium text-muted underline disabled:opacity-60"
+              className="mt-4 text-small font-medium text-ink-muted underline disabled:opacity-60"
               disabled={pending}
               type="button"
               onClick={cancel}

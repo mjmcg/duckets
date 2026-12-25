@@ -313,12 +313,12 @@ export function AuthGate({ children }: Props) {
       {/* Its height is room at the end of the page, so the notice hides nothing. */}
       <div className={showNotice ? "h-48" : undefined} role="status">
         {showNotice ? (
-          <div className="fixed inset-x-0 bottom-0 z-30 flex flex-wrap items-center justify-center gap-3 border-t border-border bg-surface p-4 shadow-xl">
-            <p className="text-sm font-medium">
+          <div className="fixed inset-x-0 bottom-0 z-30 flex flex-wrap items-center justify-center gap-3 border-t border-line bg-card p-4 shadow-popover">
+            <p className="text-small font-medium">
               Can't check sign-in. Duckets will keep trying.
             </p>
             <button
-              className="rounded-lg border border-border bg-surface px-4 py-2 text-sm font-medium"
+              className="rounded-lg border border-line bg-card px-4 py-2 text-small font-medium"
               type="button"
               onClick={() => void refresh().catch(() => undefined)}
             >

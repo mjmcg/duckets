@@ -77,9 +77,9 @@ export function Setup() {
   if (writeComplete) {
     return (
       <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
-        <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
-          <h1 className="text-2xl font-semibold">Setup complete</h1>
-          <p className="mt-2 text-sm text-muted">
+        <section className="w-full rounded-card border border-line bg-card p-6 shadow-card">
+          <h1 className="text-headline font-semibold">Setup complete</h1>
+          <p className="mt-2 text-small text-ink-muted">
             Duckets is refreshing your sign-in before it opens.
           </p>
         </section>
@@ -90,9 +90,9 @@ export function Setup() {
   if (!state.setup_needed) {
     return (
       <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
-        <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
-          <h1 className="text-2xl font-semibold">Duckets is already set up.</h1>
-          <p className="mt-2 text-sm text-muted">Use your Duckets sign-in to continue.</p>
+        <section className="w-full rounded-card border border-line bg-card p-6 shadow-card">
+          <h1 className="text-headline font-semibold">Duckets is already set up.</h1>
+          <p className="mt-2 text-small text-ink-muted">Use your Duckets sign-in to continue.</p>
           <Link className="mt-5 inline-block font-medium underline" to="/sign-in">
             Sign in
           </Link>
@@ -103,42 +103,42 @@ export function Setup() {
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
-      <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
-        <h1 className="text-2xl font-semibold">Set up Duckets</h1>
-        <p className="mt-2 text-sm text-muted">
+      <section className="w-full rounded-card border border-line bg-card p-6 shadow-card">
+        <h1 className="text-headline font-semibold">Set up Duckets</h1>
+        <p className="mt-2 text-small text-ink-muted">
           Create the first Duckets Admin. A passkey is recommended; a password is available too.
         </p>
         {passkeysNeedAName(window.location.hostname) ? (
-          <p className="mt-2 text-sm text-muted">
+          <p className="mt-2 text-small text-ink-muted">
             Passkeys need a supported name and port. You can still use a password.
           </p>
         ) : null}
 
         <form className="mt-6 space-y-4" onSubmit={submit}>
           <div>
-            <label className="block text-sm font-medium" htmlFor="setup-code">
+            <label className="block text-small font-medium" htmlFor="setup-code">
               Setup code
             </label>
             <input
               id="setup-code"
-              className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+              className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
               autoCapitalize="characters"
               autoComplete="off"
               required
               value={code}
               onChange={(event) => setCode(event.target.value)}
             />
-            <p className="mt-1 text-xs text-muted">
+            <p className="mt-1 text-micro text-ink-muted">
               Use the printed code shown when Duckets started.
             </p>
           </div>
           <div>
-            <label className="block text-sm font-medium" htmlFor="setup-email">
+            <label className="block text-small font-medium" htmlFor="setup-email">
               Email
             </label>
             <input
               id="setup-email"
-              className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+              className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
               type="email"
               autoComplete="email"
               required
@@ -147,12 +147,12 @@ export function Setup() {
             />
           </div>
           <div>
-            <label className="block text-sm font-medium" htmlFor="setup-name">
+            <label className="block text-small font-medium" htmlFor="setup-name">
               Display name
             </label>
             <input
               id="setup-name"
-              className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+              className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
               autoComplete="name"
               required
               value={displayName}
@@ -163,12 +163,12 @@ export function Setup() {
           {method === "password" ? (
             <>
               <div>
-                <label className="block text-sm font-medium" htmlFor="setup-password">
+                <label className="block text-small font-medium" htmlFor="setup-password">
                   Password
                 </label>
                 <input
                   id="setup-password"
-                  className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                  className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                   type="password"
                   autoComplete="new-password"
                   required
@@ -176,19 +176,19 @@ export function Setup() {
                   onChange={(event) => setPassword(event.target.value)}
                 />
               </div>
-              <p className="text-sm text-muted">
+              <p className="text-small text-ink-muted">
                 With only a password, anyone who learns it can get in. Add an authenticator code
                 on your security page to stop that.
               </p>
             </>
           ) : (
-            <div className="rounded-lg bg-subtle p-3 text-sm text-muted">
+            <div className="rounded-lg bg-sunk p-3 text-small text-ink-muted">
               <p>This browser will ask you to create a passkey for this Duckets install.</p>
             </div>
           )}
 
           <button
-            className="w-full rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
+            className="w-full rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
             disabled={pending}
             type="submit"
           >
@@ -202,7 +202,7 @@ export function Setup() {
 
         {available ? (
           <button
-            className="mt-4 text-sm font-medium text-muted underline disabled:opacity-60"
+            className="mt-4 text-small font-medium text-ink-muted underline disabled:opacity-60"
             disabled={pending}
             type="button"
             onClick={() => setMethod((current) =>
@@ -214,7 +214,7 @@ export function Setup() {
         ) : null}
 
         {error ? (
-          <p className="mt-4 text-sm font-medium" role="alert">
+          <p className="mt-4 text-small font-medium" role="alert">
             {error}
           </p>
         ) : null}

@@ -132,18 +132,18 @@ export function AcceptInvite() {
   if (writeComplete) {
     return (
       <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
-        <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
-          <h1 className="text-2xl font-semibold">Invite accepted</h1>
-          <p className="mt-2 text-sm text-muted">
+        <section className="w-full rounded-card border border-line bg-card p-6 shadow-card">
+          <h1 className="text-headline font-semibold">Invite accepted</h1>
+          <p className="mt-2 text-small text-ink-muted">
             Duckets is refreshing your sign-in before it opens.
           </p>
           {error ? (
             <>
-              <p className="mt-4 text-sm font-medium" role="alert">
+              <p className="mt-4 text-small font-medium" role="alert">
                 {error}
               </p>
               <button
-                className="mt-4 w-full rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
+                className="mt-4 w-full rounded-lg border border-line bg-card px-4 py-2 font-medium disabled:opacity-60"
                 disabled={pending}
                 type="button"
                 onClick={() => void retryRefresh()}
@@ -162,8 +162,8 @@ export function AcceptInvite() {
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
-      <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
-        <h1 className="text-2xl font-semibold">
+      <section className="w-full rounded-card border border-line bg-card p-6 shadow-card">
+        <h1 className="text-headline font-semibold">
           {invite?.role === "admin"
             ? "Join Duckets as an Admin"
             : `Join ${invite?.household_name ?? "this household"}`}
@@ -171,30 +171,30 @@ export function AcceptInvite() {
 
         {invite ? (
           <>
-            <dl className="mt-5 space-y-2 rounded-lg bg-subtle p-4 text-sm">
+            <dl className="mt-5 space-y-2 rounded-lg bg-sunk p-4 text-small">
               <div>
                 <dt className="font-medium">Invited email</dt>
-                <dd className="text-muted">{invite.email}</dd>
+                <dd className="text-ink-muted">{invite.email}</dd>
               </div>
               <div>
                 <dt className="font-medium">Role</dt>
-                <dd className="text-muted">{roleName(invite.role)}</dd>
+                <dd className="text-ink-muted">{roleName(invite.role)}</dd>
               </div>
             </dl>
 
             {wrongAccount ? (
               <div className="mt-6 space-y-4">
-                <p className="text-sm font-medium" role="alert">
+                <p className="text-small font-medium" role="alert">
                   This invite is for {invite.email}. You're signed in as {user?.email}.
                 </p>
                 <SignOutButton
-                  className="w-full rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
+                  className="w-full rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
                   destination={pathname}
                   label="Sign out to accept this invite"
                   onPendingChange={setSigningOut}
                 />
                 <button
-                  className="w-full rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
+                  className="w-full rounded-lg border border-line bg-card px-4 py-2 font-medium disabled:opacity-60"
                   disabled={signingOut}
                   type="button"
                   onClick={cancel}
@@ -207,12 +207,12 @@ export function AcceptInvite() {
                 {!state.signed_in ? (
                   <>
                     <div>
-                      <label className="block text-sm font-medium" htmlFor="invite-name">
+                      <label className="block text-small font-medium" htmlFor="invite-name">
                         Display name
                       </label>
                       <input
                         id="invite-name"
-                        className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                        className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                         autoComplete="name"
                         required
                         value={displayName}
@@ -220,12 +220,12 @@ export function AcceptInvite() {
                       />
                     </div>
                     <div>
-                      <label className="block text-sm font-medium" htmlFor="invite-password">
+                      <label className="block text-small font-medium" htmlFor="invite-password">
                         Password
                       </label>
                       <input
                         id="invite-password"
-                        className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                        className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                         type="password"
                         autoComplete="new-password"
                         required
@@ -237,7 +237,7 @@ export function AcceptInvite() {
                 ) : null}
 
                 <button
-                  className="w-full rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
+                  className="w-full rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
                   disabled={pending}
                   type="submit"
                 >
@@ -250,11 +250,11 @@ export function AcceptInvite() {
 
         {error && !wrongAccount ? (
           <div className="mt-4">
-            <p className="text-sm font-medium" role="alert">
+            <p className="text-small font-medium" role="alert">
               {error}
             </p>
             {signInFirst && invite ? (
-              <Link className="mt-3 inline-block text-sm font-medium underline" to="/sign-in">
+              <Link className="mt-3 inline-block text-small font-medium underline" to="/sign-in">
                 Sign in as {invite.email}
               </Link>
             ) : null}

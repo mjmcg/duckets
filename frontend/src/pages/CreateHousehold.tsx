@@ -148,10 +148,10 @@ export function CreateHousehold() {
 
   return (
     <main className="mx-auto w-full max-w-lg p-6 lg:p-8">
-      <h1 className="text-2xl font-semibold tracking-tight">Create a household</h1>
+      <h1 className="text-headline font-semibold tracking-tight">Create a household</h1>
       <form className="mt-6 space-y-4" onSubmit={createHousehold}>
         <div className="space-y-1">
-          <label htmlFor="household-name" className="block text-sm font-semibold">
+          <label htmlFor="household-name" className="block text-small font-semibold">
             Name
           </label>
           <input
@@ -159,14 +159,14 @@ export function CreateHousehold() {
             type="text"
             value={name}
             onChange={(event) => setName(event.target.value)}
-            className="w-full rounded-md border border-border bg-surface px-3 py-2"
+            className="w-full rounded-md border border-field-line bg-card px-3 py-2"
           />
         </div>
         {error && <p role="alert">{error}</p>}
         <button
           type="submit"
           disabled={sending}
-          className="rounded-md bg-ink px-4 py-2 font-semibold text-surface disabled:opacity-60"
+          className="rounded-md bg-accent px-4 py-2 font-semibold text-accent-ink disabled:opacity-60"
         >
           Create
         </button>

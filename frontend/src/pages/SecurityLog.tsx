@@ -178,22 +178,22 @@ function SecurityLog({
 
   const events = log.data?.pages.flatMap((page) => page.events) ?? [];
   const button =
-    "rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60";
+    "rounded-lg border border-line bg-card px-4 py-2 font-medium disabled:opacity-60";
 
   return (
     <div className="mx-auto w-full max-w-4xl space-y-6">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight">{heading}</h1>
-        <p className="mt-2 text-sm text-muted">{subtitle}</p>
+        <h1 className="text-headline font-semibold tracking-tight">{heading}</h1>
+        <p className="mt-2 text-small text-ink-muted">{subtitle}</p>
       </div>
-      {log.isPending ? <p className="text-sm text-muted">Loading…</p> : null}
+      {log.isPending ? <p className="text-small text-ink-muted">Loading…</p> : null}
       {log.isSuccess && events.length === 0 ? <p>Nothing recorded yet.</p> : null}
       {events.length > 0 ? (
-        <ul className="divide-y divide-border rounded-xl border border-border bg-surface">
+        <ul className="divide-y divide-line rounded-card border border-line bg-card">
           {events.map((event) => (
             <li key={event.id} className="break-words p-4">
               <p>{describe(event, sentences, unnamed)}</p>
-              <p className="mt-1 text-sm text-muted">
+              <p className="mt-1 text-small text-ink-muted">
                 {[formatDateTime(event.at), event.device, event.address]
                   .filter(Boolean)
                   .join(" · ")}
