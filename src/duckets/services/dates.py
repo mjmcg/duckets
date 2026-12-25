@@ -43,6 +43,8 @@ def _penalty_free_detail(session: Session, person_id: int) -> str:
     )
     parts = []
     for account in session.scalars(accounts):
+        if account.plan_type == "409a":
+            continue  # Paid on its own schedule: 59½ changes nothing.
         name = mask_numbers(account.name)
         if any(source.bucket.key == "tax_deferred" for source in account.sources):
             parts.append(name)
@@ -57,6 +59,8 @@ def key_dates(session: Session, today: date) -> list[KeyDateItem]:
     items: list[KeyDateItem] = []
     people = {person.id: person for person in session.scalars(select(Person))}
     for person in people.values():
+        if person.is_dependent:
+            continue  # No retirement ages, and a dependent can't have a retirement date.
         birth = person.birth_date
         rmd, rmd_day = _rmd_milestone(birth)
         items.extend(

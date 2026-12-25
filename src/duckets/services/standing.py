@@ -373,11 +373,15 @@ def _group_note(
             return f"Unrealized loss {whole_money_text(unrealized_gain.copy_abs())}"
         return f"Unrealized gain {whole_money_text(unrealized_gain)}"
     if key == "tax_deferred":
+        held = [accounts[item.account_id] for item in items if item.account_id is not None]
+        # A 409A has no 59½ rule and no required withdrawals.
+        ruled = [account for account in held if account.plan_type != "409a"]
+        if held and not ruled:
+            return ""
         ages = {
             rmd_age(owner.person.birth_date)
-            for item in items
-            if item.account_id is not None
-            for owner in accounts[item.account_id].owners
+            for account in ruled
+            for owner in account.owners
             if person_id is None or owner.person_id == person_id
         }
         if len(ages) == 1:

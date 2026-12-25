@@ -9,7 +9,7 @@ from sqlalchemy import Select, select
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.sql import ColumnElement
 
-from duckets.account_kinds import ADULT_529
+from duckets.account_kinds import ADULT_529, KINDS, WRONG_PART
 from duckets.db.base import Base, Provenance
 from duckets.models import (
     Account,
@@ -969,6 +969,12 @@ def replace_sources(
             bucket = session.scalar(select(Bucket).where(Bucket.key == source.bucket_key))
             if bucket is None:
                 raise ValueError("Unknown bucket.")
+            if (
+                account.kind is not None
+                and (source.bucket_key, source.kind)
+                not in KINDS[account.kind].parts[account.plan_type]
+            ):
+                raise ValueError(WRONG_PART)
             row = AccountSource(kind=source.kind, bucket=bucket, balance=source.balance)
             _set_provenance(row, provenance, today, creating=True)
             replacement.append(row)

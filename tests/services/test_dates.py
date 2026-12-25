@@ -278,3 +278,34 @@ def test_fifty_nine_and_a_half_detail(session, demo):
 
     brokerage.sources[0].kind = "roth"
     assert details()[alex_key] == "Penalty-free: Alex 401(k), IRA …3456 earnings"
+
+
+def test_409a_not_in_penalty_free(session, demo):
+    from duckets.models import Account
+
+    def detail():
+        return next(
+            item.detail
+            for item in key_dates(session, TODAY)
+            if (item.person_id, item.label) == (demo.alex, "Turns 59½")
+        )
+
+    account = session.get_one(Account, demo.alex_401k)
+    # An account with no kind or plan type still counts.
+    account.kind, account.plan_type = None, None
+    assert detail() == "Penalty-free: Alex 401(k)"
+    account.kind, account.plan_type = "retirement", "409a"
+    assert detail() == ""
+
+
+def test_dependents_get_no_age_dates(session, records):
+    _, sam, *_ = records
+    kit = Person(household_id=1, name="Kit", birth_date=date(2015, 1, 2), is_dependent=True)
+    session.add(kit)
+    session.flush()
+    session.add(KeyDate(date=date(2033, 1, 2), label="Turns 18", kind="entered", person_id=kit.id))
+    items = key_dates(session, TODAY)
+    assert [item.label for item in items if item.person_id == kit.id] == ["Turns 18"]
+    assert {"Turns 55", "Turns 59½", "Turns 65", "RMDs begin (age 75)"} <= {
+        item.label for item in items if item.person_id == sam.id
+    }

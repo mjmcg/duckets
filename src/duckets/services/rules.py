@@ -4,6 +4,7 @@ from calendar import monthrange
 from datetime import date
 from decimal import Decimal
 
+from duckets.account_kinds import WORKPLACE_PLANS
 from duckets.models import Account
 
 
@@ -32,7 +33,13 @@ def _rmd_milestone(birth: date) -> tuple[str, date]:
     return str(years), age_date(birth, years)
 
 
-def access_rule(account_type: str, bucket_key: str, source_kind: str, birth: date | None) -> str:
+def access_rule(
+    kind: str | None,
+    plan_type: str | None,
+    bucket_key: str,
+    source_kind: str,
+    birth: date | None,
+) -> str:
     def at_age(label: str, years: int, months: int = 0) -> str:
         if birth is None:
             return label
@@ -41,8 +48,10 @@ def access_rule(account_type: str, bucket_key: str, source_kind: str, birth: dat
     if bucket_key == "taxable":
         return "Available any time."
 
-    is_workplace_plan = "401K" in account_type or "403B" in account_type
+    is_workplace_plan = plan_type in WORKPLACE_PLANS
     if bucket_key == "tax_deferred":
+        if plan_type == "409a":
+            return "Paid on the schedule set with the employer"
         access = f"Penalty-free from {at_age('59½', 59, 6)}"
         if is_workplace_plan and source_kind in ("pre_tax", "after_tax"):
             access += (
@@ -62,7 +71,17 @@ def access_rule(account_type: str, bucket_key: str, source_kind: str, birth: dat
         return f"{access} {at_age('59½', 59, 6)} once the account is 5 years old · no RMDs"
 
     if bucket_key == "tax_free" and source_kind == "whole":
-        return f"Medical expenses any time; anything from {at_age('65', 65)}, taxed if not medical"
+        if kind == "hsa":
+            return (
+                f"Medical expenses any time; anything from {at_age('65', 65)}, taxed if not medical"
+            )
+        if kind == "education_529":
+            return (
+                "Qualified education costs any time; "
+                "earnings spent on anything else are usually taxed, plus 10%"
+            )
+        if kind == "fsa":
+            return "Eligible expenses only; money left at the end of the plan year may be lost"
 
     return ""
 
@@ -72,4 +91,4 @@ def account_access_rule(account: Account, bucket_key: str, source_kind: str) -> 
     if override is not None and override.strip():
         return override
     birth = account.owners[0].person.birth_date if len(account.owners) == 1 else None
-    return access_rule(account.account_type, bucket_key, source_kind, birth)
+    return access_rule(account.kind, account.plan_type, bucket_key, source_kind, birth)

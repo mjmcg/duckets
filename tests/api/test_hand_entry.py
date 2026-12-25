@@ -651,6 +651,44 @@ def test_negative_source_balance_refused(api_client, api_db, demo_ids, hh):
     _refuse_sources(api_client, api_db, demo_ids.alex_401k, body, hh)
 
 
+def test_sources_must_fit_kind(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.alex_401k
+    url = f"{hh}/accounts/{account_id}/sources"
+
+    def set_type(kind, plan_type):
+        account = api_db.get_one(Account, account_id)
+        account.kind, account.plan_type = kind, plan_type
+        api_db.commit()
+
+    def body(*parts):
+        return PROVENANCE | {
+            "sources": [
+                {"kind": kind, "bucket_key": bucket, "balance": "100"} for bucket, kind in parts
+            ]
+        }
+
+    pre_tax, roth = ("tax_deferred", "pre_tax"), ("tax_free", "roth")
+    for kind, plan_type, parts in (
+        ("retirement", "401k", [pre_tax, ("tax_free", "whole")]),
+        ("retirement", "401k", [("taxable", "pre_tax")]),
+        ("retirement", "traditional_ira", [pre_tax, roth]),
+        ("retirement", "409a", [("tax_deferred", "after_tax")]),
+        ("bank", None, [pre_tax]),
+        ("hsa", None, [roth]),
+    ):
+        set_type(kind, plan_type)
+        assert _refuse_sources(api_client, api_db, account_id, body(*parts), hh) == {
+            "code": "invalid",
+            "message": "This kind of account can't have that tax type.",
+        }
+    mix = [pre_tax, roth, ("tax_deferred", "after_tax")]
+    set_type("retirement", "401k")
+    assert len(_json(api_client.put(url, json=body(*mix)), 200)["sources"]) == 3
+    # With no kind, any part.
+    set_type(None, None)
+    _json(api_client.put(url, json=body(("taxable", "pre_tax"), ("employer", "whole"))), 200)
+
+
 def test_money_as_string_kept_exact(api_client, api_db, demo_ids, hh):
     body = _income(demo_ids) | {"monthly_amount": "1234.10"}
     response = _json(api_client.post(f"{hh}/income-streams", json=body), 201)
