@@ -104,14 +104,18 @@ def seed_demo(session: Session, today: date = DEMO_TODAY) -> DemoIds:
     def add_account(
         name: str,
         account_type: str,
+        kind: str,
         owners: tuple[tuple[Person, Decimal], ...],
         sources: list[AccountSource],
         cash: Decimal,
         holding: tuple[Security, Decimal, Decimal] | None = None,
+        plan_type: str | None = None,
     ) -> Account:
         account = Account(
             name=name,
             account_type=account_type,
+            kind=kind,
+            plan_type=plan_type,
             tracking_mode="holdings",
             mapping_confirmed=True,
             is_included=True,
@@ -145,17 +149,19 @@ def seed_demo(session: Session, today: date = DEMO_TODAY) -> DemoIds:
     joint_brokerage = add_account(
         "Joint brokerage",
         "BROKERAGENORMAL",
+        "brokerage",
         joint,
         [source("whole", "taxable")],
         Decimal("5000"),
         (vti, Decimal("100"), Decimal("20000")),
     )
     checking = add_account(
-        "Checking", "CHECKING", joint, [source("whole", "taxable")], Decimal("10000")
+        "Checking", "CHECKING", "bank", joint, [source("whole", "taxable")], Decimal("10000")
     )
     alex_401k = add_account(
         "Alex 401(k)",
         "DEFERREDCOMPRETIREMENT401K",
+        "retirement",
         alex_only,
         [
             source("pre_tax", "tax_deferred", Decimal("70000"), as_of=balance_date),
@@ -163,28 +169,37 @@ def seed_demo(session: Session, today: date = DEMO_TODAY) -> DemoIds:
         ],
         Decimal("0"),
         (fund, Decimal("1000"), Decimal("40000")),
+        plan_type="401k",
     )
     sam_roth = add_account(
         "Sam Roth IRA",
         "RETIREMENTROTHIRA",
+        "retirement",
         sam_only,
         [source("roth", "tax_free")],
         Decimal("0"),
         (abc, Decimal("200"), Decimal("10000")),
+        plan_type="roth_ira",
     )
     alex_brokerage = add_account(
         "Alex brokerage",
         "BROKERAGENORMAL",
+        "brokerage",
         alex_only,
         [source("whole", "taxable")],
         Decimal("0"),
         (acme_stock, Decimal("100"), Decimal("5000")),
     )
     credit_card = add_account(
-        "Credit card", "CREDITCARD", joint, [source("whole", "liabilities")], Decimal("-2000")
+        "Credit card",
+        "CREDITCARD",
+        "credit_card",
+        joint,
+        [source("whole", "liabilities")],
+        Decimal("-2000"),
     )
     mortgage = add_account(
-        "Mortgage", "MORTGAGE", (), [source("whole", "liabilities")], Decimal("-300000")
+        "Mortgage", "MORTGAGE", "mortgage", (), [source("whole", "liabilities")], Decimal("-300000")
     )
     home = RealEstate(
         name="Home",

@@ -115,6 +115,28 @@ def test_seed_demo_401k_source_balances_and_dates(session):
     assert session.scalars(select(EngineRun)).one().as_of == today
 
 
+def test_demo_accounts_have_kinds(session, demo_ids):
+    from duckets.account_kinds import KINDS
+    from duckets.services.accounts import list_accounts
+
+    rows = {row.id: row for row in list_accounts(session, date(2026, 6, 15))}
+    assert {id_: (row.kind, row.plan_type) for id_, row in rows.items()} == {
+        demo_ids.joint_brokerage: ("brokerage", None),
+        demo_ids.checking: ("bank", None),
+        demo_ids.alex_401k: ("retirement", "401k"),
+        demo_ids.sam_roth: ("retirement", "roth_ira"),
+        demo_ids.alex_brokerage: ("brokerage", None),
+        demo_ids.credit_card: ("credit_card", None),
+        demo_ids.mortgage: ("mortgage", None),
+    }
+    for row in rows.values():
+        parts = {(source.bucket_key, source.kind) for source in row.sources}
+        assert parts <= set(KINDS[row.kind].parts[row.plan_type])
+    # Nobody owns the mortgage.
+    assert [id_ for id_, row in rows.items() if row.to_check] == [demo_ids.mortgage]
+    assert set(session.scalars(select(Person.is_dependent))) == {False}
+
+
 def test_seed_demo_award_tranches(session, demo_ids):
     rsu = session.get(EquityAward, demo_ids.rsu)
     sar = session.get(EquityAward, demo_ids.sar)

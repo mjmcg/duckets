@@ -146,11 +146,11 @@ def test_accounts_list_shape(api_client, api_db, demo_ids, hh):
         "id": account.id,
         "name": "Joint brokerage",
         "account_type": "BROKERAGENORMAL",
-        "kind": None,
+        "kind": "brokerage",
         "plan_type": None,
         "beneficiary_id": None,
         "one_owner": False,
-        "to_check": True,
+        "to_check": False,
         "institution": None,
         "tracking_mode": "holdings",
         "opening_mode": "full_history",
@@ -358,6 +358,7 @@ def test_plan_type_must_fit_kind(api_client, api_db, demo_ids, hh):
 
 def test_split_kept_when_allowed(api_client, api_db, demo_ids, hh):
     account_id = demo_ids.alex_401k
+    _store(api_db, account_id, None)
     _patch(api_client, hh, account_id, kind="retirement", plan_type="401k")
     before = _saved(api_db, account_id)["parts"]
     assert [part[1:4] for part in before] == [
@@ -409,6 +410,7 @@ def test_type_change_clears_joint_owners(api_client, api_db, demo_ids, before, f
 def test_tax_part(api_client, api_db, demo_ids, hh):
     account_id = demo_ids.alex_401k
     # With no kind, no tax type fits yet.
+    _store(api_db, account_id, None)
     _refuse(api_client, api_db, hh, account_id, PICK_KIND, tax_part="roth")
     _patch(api_client, hh, account_id, tax_part="roth", kind="retirement", plan_type="401k")
     roth = _saved(api_db, account_id)["parts"]
