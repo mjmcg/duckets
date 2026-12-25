@@ -9,6 +9,7 @@ from decimal import Decimal
 from sqlalchemy import CheckConstraint, ForeignKey, String, UniqueConstraint, false, select, text
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
+from duckets.account_kinds import KINDS, PLAN_TYPES
 from duckets.db.base import Base, Provenance, Timestamps
 from duckets.db.types import Money, Quantity
 
@@ -47,6 +48,7 @@ class Person(Base):
     name: Mapped[str] = mapped_column(String(200))
     birth_date: Mapped[date]
     planned_retirement: Mapped[date | None]
+    is_dependent: Mapped[bool] = mapped_column(default=False, server_default=false())
 
 
 class Institution(Provenance, Base):
@@ -72,6 +74,8 @@ class Account(Provenance, Timestamps, Base):
         UniqueConstraint("source", "source_ref"),
         CheckConstraint(_in("tracking_mode", TRACKING_MODES), name="tracking_mode"),
         CheckConstraint(_in("opening_mode", OPENING_MODES), name="opening_mode"),
+        CheckConstraint(_in("kind", tuple(KINDS)), name="kind"),
+        CheckConstraint(_in("plan_type", PLAN_TYPES), name="plan_type"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -82,7 +86,12 @@ class Account(Provenance, Timestamps, Base):
         String(200), default=lambda context: context.get_current_parameters()["name"]
     )
     name_set_by_user: Mapped[bool] = mapped_column(default=False, server_default=false())
+    # Quicken's own word, refreshed on every read; only the engine goes by it.
     account_type: Mapped[str] = mapped_column(String(32))
+    # Duckets' kind (account_kinds.py), which a person can change. None: nobody knows yet.
+    kind: Mapped[str | None] = mapped_column(String(16))
+    plan_type: Mapped[str | None] = mapped_column(String(16))
+    beneficiary_id: Mapped[int | None] = mapped_column(ForeignKey("person.id"))
     cost_basis_method: Mapped[str | None] = mapped_column(String(32))
     is_closed: Mapped[bool] = mapped_column(default=False)
     is_included: Mapped[bool] = mapped_column(default=True)
