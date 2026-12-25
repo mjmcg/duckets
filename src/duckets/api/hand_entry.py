@@ -37,6 +37,7 @@ class _Person(_Input):
     name: str
     birth_date: DateText
     planned_retirement: DateText | None
+    is_dependent: bool
 
 
 class _Employer(_Input):
@@ -206,6 +207,7 @@ def create_person(body: _Person, session: DbSession) -> JSONResponse:
             body.name,
             body.birth_date,
             body.planned_retirement,
+            body.is_dependent,
         ),
         status=201,
     )
@@ -221,6 +223,7 @@ def update_person(person_id: int, body: _Person, session: DbSession) -> JSONResp
             body.name,
             body.birth_date,
             body.planned_retirement,
+            body.is_dependent,
         ),
     )
 

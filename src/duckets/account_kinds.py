@@ -17,6 +17,8 @@ _OTHER = ("real_estate", "whole")
 
 WORKPLACE_PLANS = ("401k", "403b")
 
+ADULT_529 = "A 529 belongs to an adult."
+
 
 @dataclass(frozen=True)
 class Kind:

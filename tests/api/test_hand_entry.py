@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from duckets.models import (
     Account,
+    AccountOwner,
     AccountSource,
     AwardTranche,
     DeferredCompPayout,
@@ -33,7 +34,12 @@ EDITED_PROVENANCE = {
     "last_checked": "2026-04-01",
 }
 MANUAL = {"source": "manual", "source_ref": None}
-PERSON = {"name": "  Robin  ", "birth_date": "1980-01-02", "planned_retirement": None}
+PERSON = {
+    "name": "  Robin  ",
+    "birth_date": "1980-01-02",
+    "planned_retirement": None,
+    "is_dependent": False,
+}
 EMPLOYER = {"name": "Example Studio", "symbol": None}
 KEY_DATE = {"person_id": None, "date": "2026-05-01", "label": "Check the plan"}
 
@@ -165,7 +171,12 @@ def test_people_round_trip(api_client, api_db, demo_ids, hh):
         "people",
         Person,
         PERSON,
-        {"name": "Robin Doe", "birth_date": "1981-01-01", "planned_retirement": "2045-01-01"},
+        {
+            "name": "Robin Doe",
+            "birth_date": "1981-01-01",
+            "planned_retirement": "2045-01-01",
+            "is_dependent": False,
+        },
         extra={"household_id": 1},
         hh=hh,
     )
@@ -743,7 +754,7 @@ def test_mutations_need_header(api_app, api_db, hh):
 def test_service_writes_stay_uncommitted(api_db):
     from duckets.services.hand_entry import create_person
 
-    person = create_person(api_db, PERSON["name"], date(1980, 1, 2), None)
+    person = create_person(api_db, PERSON["name"], date(1980, 1, 2), None, False)
     assert api_db.get(Person, person.id).name == PERSON["name"]
     api_db.rollback()
     assert api_db.get(Person, person.id) is None
@@ -825,3 +836,138 @@ def test_person_name_limit(api_client, method, hh):
     response = api_client.request(method, url, json=PERSON | {"name": boundary})
     status = 201 if method == "POST" else 200
     assert _json(response, status)["name"] == boundary
+
+
+CHILD = PERSON | {"name": "Kit", "birth_date": "2015-01-02", "is_dependent": True}
+
+
+def _add(client, hh, path, body):
+    return _json(client.post(f"{hh}/{path}", json=body), 201)
+
+
+def _refused(client, method, url, body, message):
+    assert _json(client.request(method, url, json=body), 422) == {
+        "error": {"code": "invalid", "message": message}
+    }
+
+
+def _own(db, account_id, kind, *person_ids):
+    """Give an account a kind and owners behind the API's back."""
+    account = db.get(Account, account_id)
+    account.kind = kind
+    for owner in list(account.owners):
+        db.delete(owner)
+    db.flush()
+    db.expire(account, ["owners"])
+    share = Decimal(1) / len(person_ids)
+    account.owners = [AccountOwner(person_id=person, share=share) for person in person_ids]
+    db.commit()
+
+
+def test_dependent_rules(api_client, api_db, demo_ids, hh):
+    people = f"{hh}/people"
+    without = {key: value for key, value in PERSON.items() if key != "is_dependent"}
+    _json(api_client.post(people, json=without), 422)
+    _json(api_client.post(people, json=PERSON | {"is_dependent": None}), 422)
+    before = _json(api_client.get(people), 200)["people"]
+    assert [row["is_dependent"] for row in before] == [False, False]
+
+    retiring = "A dependent can't have a retirement date."
+    dated = CHILD | {"planned_retirement": "2080-01-01"}
+    _refused(api_client, "POST", people, dated, retiring)
+    assert _json(api_client.get(people), 200)["people"] == before
+    child = _add(api_client, hh, "people", CHILD)
+    assert child["is_dependent"] is True
+    url = f"{people}/{child['id']}"
+    assert _json(api_client.get(url), 200) == child
+    _refused(api_client, "PUT", url, dated, retiring)
+
+    # An adult with a date becomes a dependent when the same request clears it.
+    adult = CHILD | {"is_dependent": False, "planned_retirement": "2080-01-01"}
+    assert _json(api_client.put(url, json=adult), 200)["planned_retirement"] == "2080-01-01"
+    assert _json(api_client.put(url, json=CHILD), 200) == child
+
+    # None of these can be created for, or moved to, a dependent; any of them keeps an adult one.
+    adult = _add(api_client, hh, "people", PERSON | {"name": "Jo"})
+    adult_url = f"{people}/{adult['id']}"
+    dependent = PERSON | {"name": "Jo", "is_dependent": True}
+    for path, body in (
+        ("income-streams", _income(demo_ids)),
+        ("awards", _award(demo_ids)),
+        ("deferred-comp", _deferred_comp(demo_ids)),
+    ):
+        theirs = body | {"person_id": child["id"]}
+        message = "A dependent can't have income streams, grants or deferred comp."
+        count = _json(api_client.get(f"{hh}/{path}"), 200)
+        _refused(api_client, "POST", f"{hh}/{path}", theirs, message)
+        assert _json(api_client.get(f"{hh}/{path}"), 200) == count
+        row = _add(api_client, hh, path, body | {"person_id": adult["id"]})
+        row_url = f"{hh}/{path}/{row['id']}"
+        _refused(api_client, "PUT", row_url, theirs, message)
+        assert _json(api_client.get(row_url), 200) == row
+        _refused(
+            api_client,
+            "PUT",
+            adult_url,
+            dependent,
+            "This person has income streams, grants or deferred comp, "
+            "so they can't be a dependent.",
+        )
+        assert _json(api_client.get(adult_url), 200) == adult
+        _json(api_client.delete(row_url), 200)
+
+    # Owning a 529, even with another adult, keeps an adult one too.
+    _own(api_db, demo_ids.checking, "education_529", demo_ids.sam, adult["id"])
+    _refused(api_client, "PUT", adult_url, dependent, "A 529 belongs to an adult.")
+    assert _json(api_client.get(adult_url), 200) == adult
+
+    # Sharing any other account doesn't.
+    _own(api_db, demo_ids.checking, "bank", demo_ids.sam, adult["id"])
+    assert _json(api_client.put(adult_url, json=dependent), 200)["is_dependent"] is True
+
+
+def test_duplicate_names(api_client, demo_ids, hh):
+    people = f"{hh}/people"
+    message = "Someone in this household already has that name."
+    robin = _add(api_client, hh, "people", PERSON)
+    before = _json(api_client.get(people), 200)
+    url = f"{people}/{robin['id']}"
+    for name in ("Alex", " aLEX ", "SAM"):
+        _refused(api_client, "POST", people, PERSON | {"name": name}, message)
+        _refused(api_client, "PUT", url, PERSON | {"name": name}, message)
+    _refused(api_client, "POST", people, PERSON | {"name": "robin"}, message)
+    assert _json(api_client.get(people), 200) == before
+    # A person's own name never counts against them.
+    assert _json(api_client.put(url, json=PERSON | {"name": "ROBIN"}), 200)["name"] == "ROBIN"
+
+
+def test_old_duplicate_can_still_be_saved(api_client, api_db, demo_ids, hh):
+    api_db.get(Person, demo_ids.sam).name = "alex"
+    api_db.commit()
+    url = f"{hh}/people/{demo_ids.sam}"
+    body = PERSON | {"name": "alex", "birth_date": "1973-01-01"}
+    assert _json(api_client.put(url, json=body), 200)["birth_date"] == "1973-01-01"
+    _refused(
+        api_client,
+        "PUT",
+        url,
+        body | {"name": "ALEX"},
+        "Someone in this household already has that name.",
+    )
+    assert _json(api_client.put(url, json=body | {"name": "Sam"}), 200)["name"] == "Sam"
+
+
+def test_beneficiary_cannot_be_deleted(api_client, api_db, demo_ids, hh):
+    child = _add(api_client, hh, "people", CHILD)
+    account = api_db.get(Account, demo_ids.sam_roth)
+    account.kind, account.plan_type = "education_529", None
+    account.beneficiary_id = child["id"]
+    api_db.commit()
+    url = f"{hh}/people/{child['id']}"
+    assert _json(api_client.delete(url), 409) == {
+        "error": {"code": "in_use", "message": "This person is used by other records."}
+    }
+    assert _record(api_db, Person, child["id"]) is not None
+    api_db.get(Account, demo_ids.sam_roth).beneficiary_id = None
+    api_db.commit()
+    assert _json(api_client.delete(url), 200) == {"deleted": child["id"]}
