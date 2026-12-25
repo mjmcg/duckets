@@ -347,6 +347,8 @@ def test_reread_leaves_an_unknown_kind_unknown(session, tmp_path):
     # An account from before kinds, whose type and tax part disagree.
     _summary(_import(session, tmp_path / "first"))
     _by_ref(session, Account)["acct"].kind = None
+    tax_free = session.scalars(select(Bucket).filter_by(key="tax_free")).one()
+    _by_ref(session, AccountSource)["acct"].bucket = tax_free
     before = _settings(session)
     _summary(_import(session, tmp_path / "second"))
     assert _settings(session) == before
