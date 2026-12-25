@@ -1,7 +1,7 @@
 """What each kind of account allows, and the kind a new account is guessed to be."""
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 # A part of an account with one tax treatment: (bucket_key, source_kind).
@@ -18,6 +18,7 @@ _OTHER = ("real_estate", "whole")
 WORKPLACE_PLANS = ("401k", "403b")
 
 ADULT_529 = "A 529 belongs to an adult."
+WRONG_PART = "This kind of account can't have that tax type."
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,17 @@ KINDS: dict[str, Kind] = {
     "asset": Kind(False, False, {None: (_OTHER,)}),
 }
 PLAN_TYPES = tuple(plan for kind in KINDS.values() for plan in kind.parts if plan is not None)
+
+
+def owner_problem(kind: str | None, owners_are_dependents: Sequence[bool]) -> str | None:
+    """Why these owners can't own this kind of account; None when they can."""
+    if kind is None:
+        return None
+    if KINDS[kind].one_owner and len(owners_are_dependents) > 1:
+        return "This kind of account can have only one owner."
+    if kind == "education_529" and any(owners_are_dependents):
+        return ADULT_529
+    return None
 
 
 @dataclass(frozen=True)

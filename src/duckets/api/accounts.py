@@ -41,15 +41,15 @@ class _AccountPatch(_Input):
     opening_mode: str | None = None
     access_rule: str | None = None
     notes: str | None = None
-    bucket_key: str | None = None
+    kind: str | None = None
+    plan_type: str | None = None
+    tax_part: str | None = None
+    beneficiary_id: int | None = None
+    confirmed: bool | None = None
 
 
 class _SecurityPatch(_Input):
     name: str | None
-
-
-class _Confirm(_Input):
-    account_ids: list[int]
 
 
 class _BucketOrder(_Input):
@@ -121,13 +121,6 @@ def update_security(security_id: int, patch: _SecurityPatch, session: DbSession)
         raise HTTPException(404, "Security not found.") from error
     session.commit()
     return respond(row)
-
-
-@router.post("/accounts/confirm", dependencies=[needs(Need.WRITE)])
-def confirm_accounts(confirm: _Confirm, session: DbSession) -> JSONResponse:
-    count = accounts.confirm_accounts(session, confirm.account_ids)
-    session.commit()
-    return respond({"confirmed": count})
 
 
 @router.put("/buckets/order", dependencies=[needs(Need.WRITE)])

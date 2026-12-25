@@ -1,21 +1,118 @@
+from datetime import date
 from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
+from duckets.account_kinds import KINDS
 from duckets.dev.demo import DEMO_TODAY
-from duckets.models.household import Account, Bucket, Household, Institution
-from duckets.models.portfolio import HoldingSnapshot
+from duckets.models.household import (
+    Account,
+    AccountOwner,
+    AccountSource,
+    Bucket,
+    Household,
+    Institution,
+    Person,
+)
+from duckets.models.portfolio import Activity, HoldingSnapshot, Lot, Security
 from duckets.models.results import EngineRun
 from duckets.services import accounts
 
 BUCKETS = ["taxable", "tax_deferred", "tax_free", "employer", "real_estate"]
 HOUSEHOLD_PATH = "/settings/household"
+ONE_OWNER = "This kind of account can have only one owner."
+ADULT_529 = "A 529 belongs to an adult."
+PICK_OWNER = "Pick an owner first."
+PICK_KIND = "Pick the kind of account first."
+WRONG_PART = "This kind of account can't have that tax type."
 
 
 def _owner_pairs(account):
     return sorted((owner.person_id, owner.share) for owner in account.owners)
+
+
+def _store(db, account_id, kind, plan_type=None, *, owners=(), part=None, confirmed=True):
+    """Put an account in this state behind the API's back, as an older version could have."""
+    db.expire_all()
+    account = db.get_one(Account, account_id)
+    account.kind, account.plan_type, account.beneficiary_id = kind, plan_type, None
+    account.mapping_confirmed = confirmed
+    db.execute(delete(AccountOwner).where(AccountOwner.account_id == account_id))
+    db.expire(account, ["owners"])
+    for person_id in owners:
+        db.add(
+            AccountOwner(account_id=account_id, person_id=person_id, share=Decimal(1) / len(owners))
+        )
+    if part is None and kind is not None:
+        part = KINDS[kind].parts[plan_type][0]
+    if part is not None:
+        bucket_key, source_kind = part
+        db.execute(delete(AccountSource).where(AccountSource.account_id == account_id))
+        db.expire(account, ["sources"])
+        bucket_id = db.scalars(select(Bucket.id).where(Bucket.key == bucket_key)).one()
+        db.add(
+            AccountSource(
+                account_id=account_id, bucket_id=bucket_id, kind=source_kind, source="quicken"
+            )
+        )
+    db.commit()
+
+
+def _saved(db, account_id):
+    """What the database holds for an account, read again."""
+    db.expire_all()
+    account = db.get_one(Account, account_id)
+    saved = {
+        "name": account.name,
+        "notes": account.notes,
+        "type": (account.kind, account.plan_type),
+        "beneficiary": account.beneficiary_id,
+        "confirmed": account.mapping_confirmed,
+        "owners": _owner_pairs(account),
+        "parts": sorted(
+            (row.id, row.bucket.key, row.kind, row.balance, row.source) for row in account.sources
+        ),
+    }
+    db.rollback()
+    return saved
+
+
+def _parts(saved):
+    return [(bucket_key, kind) for _, bucket_key, kind, _, _ in saved["parts"]]
+
+
+def _child(db, name="Kit"):
+    person = Person(household_id=1, name=name, birth_date=date(2015, 1, 2), is_dependent=True)
+    db.add(person)
+    db.commit()
+    person_id = person.id
+    db.rollback()
+    return person_id
+
+
+def _owners(*person_ids):
+    share = str(Decimal(1) / len(person_ids))
+    return [{"person_id": person_id, "share": share} for person_id in person_ids]
+
+
+def _patch(client, hh, account_id, **fields):
+    response = client.patch(f"{hh}/accounts/{account_id}", json=fields)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _refuse(client, db, hh, account_id, message, **fields):
+    """The PATCH is refused with this message and saves nothing."""
+    before = _saved(db, account_id)
+    response = client.patch(f"{hh}/accounts/{account_id}", json={"notes": "Not saved"} | fields)
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == "invalid"
+    if message is not None:
+        assert error["message"] == message
+    assert _saved(db, account_id) == before
 
 
 def test_accounts_list_masks_numbers(api_client, api_db, demo_ids, hh):
@@ -49,6 +146,11 @@ def test_accounts_list_shape(api_client, api_db, demo_ids, hh):
         "id": account.id,
         "name": "Joint brokerage",
         "account_type": "BROKERAGENORMAL",
+        "kind": None,
+        "plan_type": None,
+        "beneficiary_id": None,
+        "one_owner": False,
+        "to_check": True,
         "institution": None,
         "tracking_mode": "holdings",
         "opening_mode": "full_history",
@@ -162,31 +264,408 @@ def test_patch_refuses_non_ownership_shares(api_client, api_db, demo_ids, shares
     ]
 
 
-def test_patch_bucket_single_source_only(api_client, api_db, demo_ids, hh):
-    checking_url = f"{hh}/accounts/{demo_ids.checking}"
-    response = api_client.patch(checking_url, json={"bucket_key": "tax_free"})
-    assert response.status_code == 200
-    assert response.json()["sources"][0]["bucket_key"] == "tax_free"
+def test_patch_refuses_bucket_key(api_client, api_db, demo_ids, hh):
+    # The kind decides the bucket.
+    _refuse(api_client, api_db, hh, demo_ids.checking, None, bucket_key="tax_free")
+    with pytest.raises(ValueError, match=r"^Unknown account field\.$"):
+        accounts.update_account(api_db, demo_ids.checking, {"bucket_key": "tax_free"}, DEMO_TODAY)
 
-    response = api_client.patch(
-        f"{hh}/accounts/{demo_ids.alex_401k}", json={"bucket_key": "tax_free"}
+
+def test_check_off_in_one_request(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.checking
+    _store(api_db, account_id, "bank", confirmed=False)
+    row = _patch(
+        api_client, hh, account_id, owners=_owners(demo_ids.alex, demo_ids.sam), confirmed=True
     )
-    assert response.status_code == 422
-    assert response.json() == {
-        "error": {
-            "code": "invalid",
-            "message": "Only an account with one source can change bucket. "
-            "Edit its sources instead.",
-        }
-    }
-    response = api_client.patch(checking_url, json={"bucket_key": "unknown"})
-    assert response.status_code == 422
+    assert (row["mapping_confirmed"], row["to_check"], row["one_owner"]) == (True, False, False)
+    saved = _saved(api_db, account_id)
+    assert saved["confirmed"] is True
+    assert saved["owners"] == [(demo_ids.alex, Decimal("0.5")), (demo_ids.sam, Decimal("0.5"))]
+
+    # Everything at once, for an account nobody knew anything about.
+    child = _child(api_db)
+    _store(api_db, account_id, None, part=("real_estate", "whole"), confirmed=False)
+    row = _patch(
+        api_client,
+        hh,
+        account_id,
+        confirmed=True,
+        beneficiary_id=child,
+        owners=_owners(demo_ids.sam),
+        kind="education_529",
+        name="College",
+    )
+    assert (row["kind"], row["plan_type"], row["beneficiary_id"]) == ("education_529", None, child)
+    assert (row["mapping_confirmed"], row["to_check"], row["one_owner"]) == (True, False, True)
+    saved = _saved(api_db, account_id)
+    assert (saved["name"], saved["type"]) == ("College", ("education_529", None))
+    assert (saved["beneficiary"], saved["confirmed"]) == (child, True)
+    assert saved["owners"] == [(demo_ids.sam, Decimal(1))]
+    assert _parts(saved) == [("tax_free", "whole")]
+
+
+@pytest.mark.parametrize(
+    ("kind", "plan_type", "part"),
+    [
+        (kind, plan_type, parts[0])
+        for kind, rule in KINDS.items()
+        for plan_type, parts in rule.parts.items()
+    ],
+)
+def test_kind_sets_tax_part(api_client, api_db, demo_ids, kind, plan_type, part, hh):
+    account_id = demo_ids.checking
+    _store(api_db, account_id, None, owners=[demo_ids.alex], part=("employer", "whole"))
+    row = _patch(api_client, hh, account_id, kind=kind, plan_type=plan_type)
+    assert (row["kind"], row["plan_type"]) == (kind, plan_type)
+    assert [(s["bucket_key"], s["kind"], s["balance"]) for s in row["sources"]] == [(*part, None)]
+    saved = _saved(api_db, account_id)
+    assert saved["type"] == (kind, plan_type)
+    assert [part[1:] for part in saved["parts"]] == [(*part, None, "manual")]
+    # Its one owner and its confirmation stay.
+    assert (saved["owners"], saved["confirmed"]) == ([(demo_ids.alex, Decimal(1))], True)
+
+
+def test_account_without_a_part_gets_one_with_its_kind(api_client, api_db, demo_ids, hh):
+    _store(api_db, demo_ids.checking, None, owners=[demo_ids.alex])
+    api_db.execute(delete(AccountSource).where(AccountSource.account_id == demo_ids.checking))
+    api_db.commit()
+    _patch(api_client, hh, demo_ids.checking, kind="bank")
+    assert _parts(_saved(api_db, demo_ids.checking)) == [("taxable", "whole")]
+
+
+def test_plan_type_must_fit_kind(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.checking
+    message = "That plan type doesn't fit this kind of account."
+    _store(api_db, account_id, None, owners=[demo_ids.alex], part=("taxable", "whole"))
+    _refuse(api_client, api_db, hh, account_id, message, plan_type="401k")
+    _store(api_db, account_id, "bank", owners=[demo_ids.alex])
+    for fields in (
+        {"plan_type": "401k"},
+        {"kind": "hsa", "plan_type": "health_care"},
+        {"kind": "fsa", "plan_type": "roth_ira"},
+        {"kind": "retirement", "plan_type": "made_up"},
+    ):
+        _refuse(api_client, api_db, hh, account_id, message, **fields)
+    for kind in ("made_up", None):
+        _refuse(api_client, api_db, hh, account_id, "Unknown kind of account.", kind=kind)
+    _patch(api_client, hh, account_id, kind="fsa", plan_type="health_care")
+    # A new kind without a plan type has none, and null clears one.
+    assert _patch(api_client, hh, account_id, kind="retirement")["plan_type"] is None
+    assert _patch(api_client, hh, account_id, plan_type="sep")["plan_type"] == "sep"
+    assert _patch(api_client, hh, account_id, plan_type=None)["plan_type"] is None
+    assert _saved(api_db, account_id)["type"] == ("retirement", None)
+
+
+def test_split_kept_when_allowed(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.alex_401k
+    _patch(api_client, hh, account_id, kind="retirement", plan_type="401k")
+    before = _saved(api_db, account_id)["parts"]
+    assert [part[1:4] for part in before] == [
+        ("tax_deferred", "pre_tax", Decimal("70000")),
+        ("tax_free", "roth", Decimal("30000")),
+    ]
+    _patch(api_client, hh, account_id, plan_type="403b")
+    assert _saved(api_db, account_id)["parts"] == before
+    _patch(api_client, hh, account_id, plan_type="roth_ira")
+    assert [part[1:] for part in _saved(api_db, account_id)["parts"]] == [
+        ("tax_free", "roth", None, "manual")
+    ]
+
+
+@pytest.mark.parametrize("kind", [kind for kind, rule in KINDS.items() if rule.one_owner])
+def test_joint_owner_refused(api_client, api_db, demo_ids, kind, hh):
+    account_id = demo_ids.checking
+    joint = _owners(demo_ids.alex, demo_ids.sam)
+    _store(api_db, account_id, kind, owners=[demo_ids.alex])
+    _refuse(api_client, api_db, hh, account_id, ONE_OWNER, owners=joint)
+    _refuse(api_client, api_db, hh, account_id, ONE_OWNER, owners=joint, confirmed=True)
+    # The same when the request that sends them also makes it this kind.
+    _store(api_db, account_id, "bank", owners=[demo_ids.alex])
+    _refuse(api_client, api_db, hh, account_id, ONE_OWNER, owners=joint, kind=kind)
+    # Making it a kind that allows two is fine.
+    _store(api_db, account_id, kind, owners=[demo_ids.alex])
+    _patch(api_client, hh, account_id, owners=joint, kind="bank")
+    assert len(_saved(api_db, account_id)["owners"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("before", "fields"),
+    [
+        (("bank", None), {"kind": "hsa"}),
+        (("retirement", "traditional_ira"), {"plan_type": "roth_ira"}),
+    ],
+)
+def test_type_change_clears_joint_owners(api_client, api_db, demo_ids, before, fields, hh):
+    account_id = demo_ids.checking
+    _store(api_db, account_id, *before, owners=[demo_ids.alex, demo_ids.sam])
+    row = _patch(api_client, hh, account_id, **fields)
+    assert (row["owners"], row["mapping_confirmed"], row["to_check"]) == ([], False, True)
     api_db.expire_all()
-    assert api_db.get(Account, demo_ids.checking).sources[0].bucket.key == "tax_free"
-    assert {s.bucket.key for s in api_db.get(Account, demo_ids.alex_401k).sources} == {
-        "tax_deferred",
-        "tax_free",
-    }
+    query = select(AccountOwner.person_id).where(AccountOwner.account_id == account_id)
+    assert api_db.scalars(query).all() == []
+    assert api_db.get_one(Account, account_id).mapping_confirmed is False
+
+
+def test_tax_part(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.alex_401k
+    # With no kind, no tax type fits yet.
+    _refuse(api_client, api_db, hh, account_id, PICK_KIND, tax_part="roth")
+    _patch(api_client, hh, account_id, tax_part="roth", kind="retirement", plan_type="401k")
+    roth = _saved(api_db, account_id)["parts"]
+    assert [part[1:] for part in roth] == [("tax_free", "roth", None, "manual")]
+    _patch(api_client, hh, account_id, tax_part="roth")
+    assert _saved(api_db, account_id)["parts"] == roth
+    _patch(api_client, hh, account_id, tax_part="after_tax")
+    assert _parts(_saved(api_db, account_id)) == [("tax_deferred", "after_tax")]
+    for tax_part in ("whole", "made_up", None):
+        _refuse(api_client, api_db, hh, account_id, WRONG_PART, tax_part=tax_part)
+    _refuse(
+        api_client,
+        api_db,
+        hh,
+        account_id,
+        WRONG_PART,
+        plan_type="traditional_ira",
+        tax_part="roth",
+    )
+    _patch(api_client, hh, account_id, kind="brokerage", tax_part="whole")
+    assert _parts(_saved(api_db, account_id)) == [("taxable", "whole")]
+
+
+def test_same_type_sent_again_changes_nothing(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.alex_401k
+    _patch(api_client, hh, account_id, kind="retirement", plan_type="401k")
+    before = _saved(api_db, account_id)
+    for fields in (
+        {"kind": "retirement", "plan_type": "401k"},
+        {"kind": "retirement"},
+        {"plan_type": "401k"},
+    ):
+        _patch(api_client, hh, account_id, **fields)
+        assert _saved(api_db, account_id) == before
+    # Not even what the type wouldn't allow today.
+    joint = [demo_ids.alex, demo_ids.sam]
+    _store(
+        api_db,
+        demo_ids.checking,
+        "retirement",
+        "roth_ira",
+        owners=joint,
+        part=("taxable", "whole"),
+    )
+    before = _saved(api_db, demo_ids.checking)
+    _patch(api_client, hh, demo_ids.checking, kind="retirement", plan_type="roth_ira")
+    assert _saved(api_db, demo_ids.checking) == before
+
+
+def test_confirm_refused(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.checking
+    joint = [demo_ids.alex, demo_ids.sam]
+
+    def refuse(message, **fields):
+        _refuse(api_client, api_db, hh, account_id, message, confirmed=True, **fields)
+
+    _store(api_db, account_id, "bank", confirmed=False)
+    refuse(PICK_OWNER)
+    _store(api_db, account_id, "bank", owners=joint, confirmed=False)
+    refuse(PICK_OWNER, owners=[])
+    # This request's kind change clears the owners.
+    refuse(PICK_OWNER, kind="hsa")
+    _store(api_db, account_id, None, owners=joint, part=("taxable", "whole"), confirmed=False)
+    refuse(PICK_KIND)
+    _store(api_db, account_id, "retirement", "traditional_ira", owners=joint, confirmed=False)
+    refuse(ONE_OWNER)
+    _store(api_db, account_id, "education_529", owners=[_child(api_db)], confirmed=False)
+    refuse(ADULT_529)
+    _store(api_db, account_id, "bank", owners=joint)
+    for value in (False, None, "true", 1):
+        _refuse(api_client, api_db, hh, account_id, None, confirmed=value)
+    # The only route that could confirm an account nobody owns is gone.
+    response = api_client.post(f"{hh}/accounts/confirm", json={"account_ids": [account_id]})
+    assert response.status_code in (404, 405)
+
+
+def test_dependent_cannot_own_529(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.checking
+    child = _child(api_db)
+    _store(api_db, account_id, "education_529", owners=[demo_ids.alex])
+    _refuse(api_client, api_db, hh, account_id, ADULT_529, owners=_owners(child))
+    # A dependent may share or own other kinds; becoming a 529 clears them.
+    for owners in ([child], [demo_ids.alex, child]):
+        _store(api_db, account_id, "bank", owners=[demo_ids.alex])
+        _patch(api_client, hh, account_id, owners=_owners(*owners))
+        _refuse(
+            api_client,
+            api_db,
+            hh,
+            account_id,
+            None,
+            owners=_owners(*owners),
+            kind="education_529",
+        )
+        row = _patch(api_client, hh, account_id, kind="education_529")
+        assert (row["owners"], row["mapping_confirmed"]) == ([], False)
+        saved = _saved(api_db, account_id)
+        assert (saved["owners"], saved["confirmed"]) == ([], False)
+
+
+def test_beneficiary_rules(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.checking
+    child, other = _child(api_db), _child(api_db, "Lee")
+    not_dependent = "A 529's beneficiary must be a dependent."
+    not_529 = "Only a 529 has a beneficiary."
+
+    def refuse(message, **fields):
+        _refuse(api_client, api_db, hh, account_id, message, **fields)
+
+    _store(api_db, account_id, "education_529", owners=[demo_ids.alex])
+    for value in (demo_ids.sam, 404):
+        refuse(not_dependent, beneficiary_id=value)
+    refuse(None, beneficiary_id=True)
+    assert _patch(api_client, hh, account_id, beneficiary_id=child)["beneficiary_id"] == child
+    # Leaving it out keeps it.
+    assert _patch(api_client, hh, account_id, notes="x")["beneficiary_id"] == child
+
+    # Someone who has become an adult can be sent again, but not chosen anew.
+    api_db.get_one(Person, child).is_dependent = False
+    api_db.commit()
+    _patch(api_client, hh, account_id, beneficiary_id=child)
+    assert _saved(api_db, account_id)["beneficiary"] == child
+    _patch(api_client, hh, account_id, beneficiary_id=other)
+    refuse(not_dependent, beneficiary_id=child)
+    _patch(api_client, hh, account_id, beneficiary_id=None)
+    assert _saved(api_db, account_id)["beneficiary"] is None
+
+    # It goes when the account stops being a 529, and no other kind can have one.
+    _patch(api_client, hh, account_id, beneficiary_id=other)
+    refuse(not_529, kind="bank", beneficiary_id=other)
+    assert _patch(api_client, hh, account_id, kind="bank")["beneficiary_id"] is None
+    assert _saved(api_db, account_id)["beneficiary"] is None
+    refuse(not_529, beneficiary_id=other)
+    _patch(api_client, hh, account_id, beneficiary_id=None)
+    _store(api_db, account_id, None, owners=[demo_ids.alex], part=("taxable", "whole"))
+    refuse(not_529, beneficiary_id=other)
+
+
+@pytest.mark.parametrize("record", ["lot", "holding", "activity"])
+def test_securities_block_kind(api_client, api_db, demo_ids, record, hh):
+    account_id = demo_ids.checking
+    message = "This account holds investments, so it can't be that kind."
+    _store(api_db, account_id, "brokerage", owners=[demo_ids.alex])
+    security_id = api_db.scalars(select(Security.id).order_by(Security.id)).first()
+    ids = {"account_id": account_id, "security_id": security_id}
+    ten = Decimal("10")
+    api_db.add(
+        {
+            "lot": lambda: Lot(
+                origin="quicken",
+                acquired=DEMO_TODAY,
+                quantity=ten,
+                cost_basis=ten,
+                open_quantity=ten,
+                source="manual",
+                **ids,
+            ),
+            "holding": lambda: HoldingSnapshot(
+                date=DEMO_TODAY, origin="snapshot", quantity=ten, **ids
+            ),
+            "activity": lambda: Activity(
+                date=DEMO_TODAY, activity_type="buy", quantity=ten, source="manual", **ids
+            ),
+        }[record]()
+    )
+    api_db.commit()
+    for kind, rule in KINDS.items():
+        if not rule.securities:
+            _refuse(api_client, api_db, hh, account_id, message, kind=kind)
+    _patch(api_client, hh, account_id, kind="hsa")
+    # An account that's already such a kind can still be saved with it.
+    _store(api_db, account_id, "bank", owners=[demo_ids.alex])
+    _patch(api_client, hh, account_id, kind="bank", notes="Saved")
+    assert _saved(api_db, account_id)["notes"] == "Saved"
+
+
+def test_cash_does_not_block_kind(api_client, api_db, demo_ids, hh):
+    _store(api_db, demo_ids.checking, "brokerage", owners=[demo_ids.alex])
+    api_db.add(
+        Activity(
+            account_id=demo_ids.checking,
+            date=DEMO_TODAY,
+            activity_type="deposit",
+            amount=Decimal("10"),
+            source="manual",
+        )
+    )
+    api_db.commit()
+    assert _patch(api_client, hh, demo_ids.checking, kind="bank")["kind"] == "bank"
+
+
+def test_old_joint_ira_can_be_renamed(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.checking
+    joint = [demo_ids.alex, demo_ids.sam]
+    _store(api_db, account_id, "retirement", "traditional_ira", owners=joint)
+    before = _saved(api_db, account_id)
+    row = _patch(api_client, hh, account_id, name="Old IRA")
+    assert (row["name"], row["to_check"]) == ("Old IRA", True)
+    assert _saved(api_db, account_id) == before | {"name": "Old IRA"}
+
+
+def test_refused_patch_changes_nothing(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.checking
+    joint = [demo_ids.alex, demo_ids.sam]
+    child = _child(api_db)
+    _store(api_db, account_id, "education_529", owners=[demo_ids.alex])
+    _patch(api_client, hh, account_id, beneficiary_id=child)
+    before = _saved(api_db, account_id)
+    good = {"name": "Good name", "notes": "Good note"}
+    for bad in (
+        {"owners": [(demo_ids.alex, Decimal("0.5")), (demo_ids.sam, Decimal("0.5"))]},
+        {"owners": [(404, Decimal(1))]},
+        {"owners": [(child, Decimal(1))]},
+        {"kind": "bank", "beneficiary_id": child},
+        {"kind": "bank", "tax_part": "roth"},
+        {"kind": "retirement", "owners": [], "confirmed": True},
+    ):
+        for changes in (good | bad, bad | good, dict(reversed((good | bad).items()))):
+            with pytest.raises(ValueError):
+                accounts.update_account(api_db, account_id, changes, DEMO_TODAY)
+            # A caller that commits after a refusal still saves none of it.
+            api_db.commit()
+            assert _saved(api_db, account_id) == before
+    for fields in (
+        {"name": "Good name", "owners": _owners(*joint)},
+        {"owners": _owners(*joint), "name": "Good name"},
+    ):
+        _refuse(api_client, api_db, hh, account_id, ONE_OWNER, **fields)
+
+
+def test_to_check(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.checking
+    alex, joint = [demo_ids.alex], [demo_ids.alex, demo_ids.sam]
+    child = _child(api_db)
+
+    def listed():
+        rows = api_client.get(f"{hh}/accounts").json()["accounts"]
+        row = next(row for row in rows if row["id"] == account_id)
+        return row["to_check"], row["one_owner"]
+
+    for kind, plan_type, owners, confirmed, expected in (
+        ("bank", None, joint, True, (False, False)),
+        ("bank", None, joint, False, (True, False)),
+        ("bank", None, [], True, (True, False)),
+        (None, None, alex, True, (True, False)),
+        ("retirement", "roth_ira", alex, True, (False, True)),
+        ("retirement", "roth_ira", joint, True, (True, True)),
+        ("education_529", None, alex, True, (False, True)),
+        ("education_529", None, [child], True, (True, True)),
+    ):
+        part = ("taxable", "whole") if kind is None else None
+        _store(api_db, account_id, kind, plan_type, owners=owners, part=part, confirmed=confirmed)
+        assert listed() == expected
+        assert _patch(api_client, hh, account_id, notes="x")["to_check"] is expected[0]
+    api_db.get_one(Account, account_id).is_closed = True
+    api_db.commit()
+    assert listed() == (False, True)
 
 
 def test_holdings_account_refuses_quicken_lots(api_client, api_db, demo_ids, hh):
@@ -281,27 +760,6 @@ def test_patch_mapping_fields(api_client, api_db, demo_ids, hh):
     assert account.access_rule is None
     assert response.json()["access_rule"] is None
     assert account.notes is None
-
-
-def test_confirm_sets_flag(api_client, api_db, demo_ids, hh):
-    accounts = [api_db.get(Account, id_) for id_ in (demo_ids.checking, demo_ids.joint_brokerage)]
-    for account in accounts:
-        account.mapping_confirmed = False
-    ids = [account.id for account in accounts]
-    api_db.commit()
-
-    refused = api_client.post(f"{hh}/accounts/confirm", json={"account_ids": [*ids, 404]})
-    assert refused.status_code == 422
-    assert refused.json()["error"]["code"] == "invalid"
-    api_db.expire_all()
-    assert all(not account.mapping_confirmed for account in accounts)
-    api_db.rollback()
-
-    response = api_client.post(f"{hh}/accounts/confirm", json={"account_ids": ids})
-    assert response.status_code == 200
-    assert response.json() == {"confirmed": 2}
-    api_db.expire_all()
-    assert all(account.mapping_confirmed for account in accounts)
 
 
 def test_bucket_order(api_client, api_db, hh):
