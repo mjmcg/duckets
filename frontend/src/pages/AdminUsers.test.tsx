@@ -927,6 +927,138 @@ test.each([
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+async function neededTo() {
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  return within(dialog).getByText(/^This is needed to/).textContent;
+}
+
+async function askToInvite(browserUser: ReturnType<typeof userEvent.setup>, email: string) {
+  await browserUser.click(button("Invite Duckets Admin"));
+  await browserUser.type(screen.getByLabelText("Admin email"), email);
+  await browserUser.click(button("Create Admin invite"));
+}
+
+async function askToDelete(
+  browserUser: ReturnType<typeof userEvent.setup>,
+  name: string,
+  email: string,
+) {
+  await browserUser.click(button(`Delete account for ${name}`));
+  const deletion = screen.getByRole("dialog");
+  await browserUser.type(within(deletion).getByLabelText("Type the account email"), email);
+  await browserUser.keyboard("{Enter}");
+}
+
+test.each([
+  {
+    action: "making an Admin",
+    ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
+      browserUser.click(button("Make Target Person a Duckets Admin")),
+    line: "This is needed to make Target Person (target@example.test) an Admin, who can open every household on this server.",
+  },
+  {
+    action: "stopping an Admin",
+    ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
+      browserUser.click(button("Stop Admin Two being a Duckets Admin")),
+    line: "This is needed to stop Admin Two (admin-two@example.test) being an Admin.",
+  },
+  {
+    action: "inviting an Admin",
+    ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
+      askToInvite(browserUser, "new@example.test"),
+    line: "This is needed to invite new@example.test as an Admin, who can open every household on this server.",
+  },
+  {
+    action: "resetting a sign-in",
+    ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
+      browserUser.click(button("Reset sign-in for Target Person")),
+    line: "This is needed to make a link that resets sign-in for Target Person (target@example.test).",
+  },
+  {
+    action: "deleting an account",
+    ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
+      askToDelete(browserUser, "Target Person", "target@example.test"),
+    line: "This is needed to delete the account for Target Person (target@example.test).",
+  },
+])("the confirmation says what it's for ($action)", async ({ ask, line }) => {
+  const browserUser = userEvent.setup();
+  installFetch();
+  mountAdmin();
+  await screen.findByText("Target Person");
+
+  await ask(browserUser);
+
+  expect(await neededTo()).toBe(line);
+});
+
+test("two people with the same name show their own emails", async () => {
+  const browserUser = userEvent.setup();
+  const pats = ["pat@example.test", "pat-two@example.test"];
+  installFetch((request) =>
+    request.path === "/api/admin/users"
+      ? Response.json({
+          users: [
+            users[0],
+            ...pats.map((email) => ({
+              id: email,
+              email,
+              display_name: "Pat",
+              is_admin: false,
+              households: [],
+            })),
+          ],
+        })
+      : undefined,
+  );
+  mountAdmin();
+
+  for (const [row, email] of pats.entries()) {
+    const makes = await screen.findAllByRole("button", { name: "Make Pat a Duckets Admin" });
+    await browserUser.click(makes[row]);
+    expect(await neededTo()).toBe(
+      `This is needed to make Pat (${email}) an Admin, who can open every household on this server.`,
+    );
+    await browserUser.click(button("Cancel"));
+    await settle();
+  }
+});
+
+// The words are read once: what's sent is what they said, whatever happens on the page behind.
+test("the confirmation still names what it sends after a list refresh and a second click", async () => {
+  const browserUser = userEvent.setup();
+  let directory = users;
+  const calls = installFetch((request) => {
+    if (request.path === "/api/admin/users") return Response.json({ users: directory });
+    if (request.method === "PATCH") return new Response(null, { status: 204 });
+    return undefined;
+  });
+  const { queryClient } = mountAdmin();
+  await screen.findByText("Target Person");
+  const other = button("Stop Admin Two being a Duckets Admin");
+  await browserUser.click(button("Make Target Person a Duckets Admin"));
+  const line =
+    "This is needed to make Target Person (target@example.test) an Admin, who can open every household on this server.";
+  expect(await neededTo()).toBe(line);
+
+  // Someone else makes them an Admin meanwhile, under another name.
+  directory = users.map((each) =>
+    each.id === "target-1" ? { ...each, display_name: "Renamed", is_admin: true } : each,
+  );
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: ["admin", "users"] });
+  });
+  await screen.findByText("Renamed");
+  fireEvent.click(other);
+  expect(await neededTo()).toBe(line);
+
+  await confirmCurrent(browserUser);
+  await waitFor(() =>
+    expect(writes(calls)).toEqual([
+      { path: "/api/admin/users/target-1", method: "PATCH", body: { admin: true } },
+    ]),
+  );
+});
+
 test("an uncertain delete reports a refresh failure instead of calling it current", async () => {
   const browserUser = userEvent.setup();
   let directoryReads = 0;

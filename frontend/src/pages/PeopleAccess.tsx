@@ -15,6 +15,7 @@ import {
   householdPath,
   refetchAfterWrite,
   useHouseholdId,
+  type Household,
 } from "../households/HouseholdContext";
 
 type Person = {
@@ -202,6 +203,12 @@ export function PeopleAccess() {
   if (!user) return null;
   const currentUserId = user.id;
 
+  // HouseholdLayout shows this page only once it has read the list.
+  function householdName(): string {
+    const list = queryClient.getQueryData<{ households: Household[] }>(["households"]);
+    return list?.households.find(({ id }) => id === householdId)?.name ?? "this household";
+  }
+
   async function createInvite(event: FormEvent) {
     event.preventDefault();
     if (inFlight.current || !managementCurrent) return;
@@ -209,9 +216,11 @@ export function PeopleAccess() {
     setInvitePending(true);
     setActionError(null);
     setSignedOut(null);
+    const as = { owner: "an Owner", member: "a Member", view_only: "View only" }[inviteRole];
+    const what = `invite ${inviteEmail} to ${householdName()} as ${as}`;
     let confirmed = false;
     try {
-      const response = await confirmAction(() => {
+      const response = await confirmAction(what, () => {
         confirmed = true;
         return api.send<Invite>("POST", `${basePath}/invites`, {
           email: inviteEmail,
@@ -287,8 +296,13 @@ export function PeopleAccess() {
     let confirmed = false;
     let sent = false;
     let accessChanged = false;
+    const name = latestTarget.display_name;
+    const what =
+      latestTarget.role === "view_only" && roleValue === "view_only"
+        ? `change when ${name}'s View only access ends`
+        : `change ${name} from ${roleName(latestTarget.role)} to ${roleName(roleValue)}`;
     try {
-      await confirmAction(async () => {
+      await confirmAction(what, async () => {
         confirmed = true;
         const refreshed = await people.refetch({ cancelRefetch: true });
         const freshUsers = refreshed.data?.users;
@@ -300,6 +314,7 @@ export function PeopleAccess() {
         const freshOptions = roleOptionsFor(freshViewer?.role);
         if (
           !mayActOn(freshViewer, currentUserId, freshTarget) ||
+          freshTarget.role !== latestTarget.role || // no longer what the box said
           !freshOptions.includes(roleValue)
         ) {
           accessChanged = true;
@@ -346,8 +361,9 @@ export function PeopleAccess() {
     let confirmed = false;
     let sent = false;
     let accessChanged = false;
+    const what = `remove ${person.display_name} from ${householdName()}`;
     try {
-      await confirmAction(async () => {
+      await confirmAction(what, async () => {
         confirmed = true;
         const refreshed = await people.refetch({ cancelRefetch: true });
         const freshUsers = refreshed.data?.users;

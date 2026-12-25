@@ -1922,6 +1922,7 @@ async function enterIn(browserUser: BrowserUser, field: HTMLElement) {
 // Every click or Enter that asks "Confirm it's you". Each returns where the cursor should come back to.
 type Asking = {
   asked: string;
+  needed: string;
   totpOn?: boolean;
   ask: (browserUser: BrowserUser) => Promise<HTMLElement>;
 };
@@ -1944,6 +1945,7 @@ async function newPasskeyForm(browserUser: BrowserUser) {
 const askings: Asking[] = [
   {
     asked: "Change password",
+    needed: "change your password",
     ask: async (browserUser) => {
       await fillPasswords(browserUser);
       return click(browserUser, button("Change password"));
@@ -1951,6 +1953,7 @@ const askings: Asking[] = [
   },
   {
     asked: "Enter in New password",
+    needed: "change your password",
     ask: async (browserUser) => {
       await fillPasswords(browserUser);
       return enterIn(browserUser, screen.getByLabelText("New password"));
@@ -1958,6 +1961,7 @@ const askings: Asking[] = [
   },
   {
     asked: "Enter in Current password",
+    needed: "change your password",
     ask: async (browserUser) => {
       await fillPasswords(browserUser);
       return enterIn(browserUser, screen.getByLabelText("Current password for this change"));
@@ -1965,14 +1969,17 @@ const askings: Asking[] = [
   },
   {
     asked: "Remove password",
+    needed: "remove your password",
     ask: (browserUser) => click(browserUser, button("Remove password")),
   },
   {
     asked: "Turn on authenticator code",
+    needed: "turn on authenticator codes",
     ask: (browserUser) => click(browserUser, button("Turn on authenticator code")),
   },
   {
     asked: "Verify code",
+    needed: "turn on authenticator codes",
     ask: async (browserUser) => {
       await enrollment(browserUser);
       return click(browserUser, button("Verify code"));
@@ -1980,15 +1987,18 @@ const askings: Asking[] = [
   },
   {
     asked: "Enter in Authenticator code",
+    needed: "turn on authenticator codes",
     ask: async (browserUser) => enterIn(browserUser, await enrollment(browserUser)),
   },
   {
     asked: "Turn off authenticator code",
+    needed: "turn off authenticator codes",
     totpOn: true,
     ask: (browserUser) => click(browserUser, button("Turn off authenticator code")),
   },
   {
     asked: "Save passkey",
+    needed: "add a passkey",
     ask: async (browserUser) => {
       await newPasskeyForm(browserUser);
       return click(browserUser, button("Save passkey"));
@@ -1996,10 +2006,12 @@ const askings: Asking[] = [
   },
   {
     asked: "Enter in Passkey name",
+    needed: "add a passkey",
     ask: async (browserUser) => enterIn(browserUser, await newPasskeyForm(browserUser)),
   },
   {
     asked: "Remove Desk key",
+    needed: 'remove the passkey "Desk key"',
     ask: (browserUser) => click(browserUser, button("Remove Desk key")),
   },
 ];
@@ -2020,21 +2032,45 @@ async function askAndCancel({ totpOn = false, ask }: Asking, way: string) {
   const back = await ask(browserUser);
   const sent = writes(calls).length;
   const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  const line = within(confirmation).getByText(/^This is needed to/).textContent;
   if (way === "Escape") await browserUser.keyboard("{Escape}");
   else await browserUser.click(within(confirmation).getByRole("button", { name: "Cancel" }));
   await settle();
 
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(writes(calls)).toHaveLength(sent);
-  return back;
+  return { back, line };
 }
+
+test.each(askings)("the confirmation says what it's for ($asked)", async (asking) => {
+  const { line } = await askAndCancel(asking, "Cancel");
+
+  expect(line).toBe(`This is needed to ${asking.needed}.`);
+});
+
+test("the confirmation says when it sets a first password", async () => {
+  const browserUser = userEvent.setup();
+  installFetch((request) =>
+    request.path === "/api/auth/me"
+      ? Response.json({ ...user, has_password: false })
+      : undefined,
+  );
+  renderSecurity();
+  await browserUser.type(await screen.findByLabelText("New password"), "a-made-up-new-password");
+  await browserUser.click(button("Set password"));
+
+  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  expect(screen.getByText(/^This is needed to/).textContent).toBe(
+    "This is needed to set a password.",
+  );
+});
 
 test.each(
   askings.flatMap((asking) => ["Cancel", "Escape"].map((way) => ({ ...asking, way }))),
 )(
   "cancelling the confirmation returns the cursor to the button that asked ($asked, $way)",
   async (asking) => {
-    const back = await askAndCancel(asking, asking.way);
+    const { back } = await askAndCancel(asking, asking.way);
 
     expect(document.activeElement).toBe(back);
   },

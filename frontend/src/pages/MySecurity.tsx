@@ -169,7 +169,7 @@ export function MySecurity() {
     let completed = false;
     let failure: unknown = null;
     try {
-      await confirmAction(async () => {
+      await confirmAction(hasPassword ? "change your password" : "set a password", async () => {
         sent = true;
         await api.send("POST", "/api/auth/password", {
           ...(hasPassword ? { current: currentPassword } : {}),
@@ -202,7 +202,7 @@ export function MySecurity() {
     setStartingTotp(true);
     let sent = false;
     try {
-      const next = await confirmAction(() => {
+      const next = await confirmAction("turn on authenticator codes", () => {
         sent = true;
         return api.send<TotpEnrollment>("POST", "/api/auth/totp/start");
       });
@@ -224,7 +224,7 @@ export function MySecurity() {
     let completed = false;
     let failure: unknown = null;
     try {
-      await confirmAction(async () => {
+      await confirmAction("turn on authenticator codes", async () => {
         sent = true;
         await api.send("POST", "/api/auth/totp/finish", { code: totpCode });
       });
@@ -256,7 +256,7 @@ export function MySecurity() {
     let completed = false;
     let failure: unknown = null;
     try {
-      await confirmAction(async () => {
+      await confirmAction("turn off authenticator codes", async () => {
         sent = true;
         await api.send("DELETE", "/api/auth/totp");
       });
@@ -288,7 +288,7 @@ export function MySecurity() {
     let completed = false;
     let failure: unknown = null;
     try {
-      await confirmAction(async () => {
+      await confirmAction("remove your password", async () => {
         sent = true;
         await api.send("DELETE", "/api/auth/password");
       });
@@ -320,7 +320,7 @@ export function MySecurity() {
     let sent = false;
     let failure: unknown = null;
     try {
-      await confirmAction(async () => {
+      await confirmAction(`remove the passkey "${passkey.name}"`, async () => {
         sent = true;
         await api.send(
           "DELETE",
@@ -353,7 +353,7 @@ export function MySecurity() {
     let confirmed = false;
     let sent = false;
     try {
-      await confirmAction(async () => {
+      await confirmAction("add a passkey", async () => {
         confirmed = true;
         const options = await api.send<PasskeyOptions>(
           "POST",

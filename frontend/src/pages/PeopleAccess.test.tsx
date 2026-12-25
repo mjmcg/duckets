@@ -1183,6 +1183,97 @@ function refreshablePeople() {
   };
 }
 
+async function neededTo() {
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  return within(dialog).getByText(/^This is needed to/).textContent;
+}
+
+async function askToInvite(browserUser: BrowserUser, role: string) {
+  await browserUser.click(button("Invite person"));
+  await browserUser.type(screen.getByLabelText("Email"), "sam@example.test");
+  await browserUser.selectOptions(screen.getByLabelText("Role"), role);
+  await browserUser.click(button("Create invite"));
+}
+
+async function askToChange(browserUser: BrowserUser, name: string, role?: string) {
+  await browserUser.click(button(`Change role for ${name}`));
+  if (role) await browserUser.selectOptions(screen.getByLabelText(`Role for ${name}`), role);
+  else await browserUser.type(screen.getByLabelText("View only until"), "2031-05-06");
+  await browserUser.click(button(`Save role for ${name}`));
+}
+
+test.each([
+  {
+    action: "inviting a Member",
+    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "member"),
+    line: "This is needed to invite sam@example.test to Known as a Member.",
+  },
+  {
+    action: "inviting an Owner",
+    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "owner"),
+    line: "This is needed to invite sam@example.test to Known as an Owner.",
+  },
+  {
+    action: "inviting someone to view",
+    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "view_only"),
+    line: "This is needed to invite sam@example.test to Known as View only.",
+  },
+  {
+    action: "changing a role",
+    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Member One", "view_only"),
+    line: "This is needed to change Member One from Member to View only.",
+  },
+  {
+    action: "changing only when a role ends",
+    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Viewer One"),
+    line: "This is needed to change when Viewer One's View only access ends.",
+  },
+  {
+    action: "removing someone",
+    ask: (browserUser: BrowserUser) => browserUser.click(button("Remove Member One")),
+    line: "This is needed to remove Member One from Known.",
+  },
+])("the confirmation says what it's for ($action)", async ({ ask, line }) => {
+  const browserUser = userEvent.setup();
+  // Only an Admin may invite an Owner.
+  installFetch({
+    me: { ...adminViewer, id: "admin-1" },
+  });
+  mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
+
+  await ask(browserUser);
+
+  expect(await neededTo()).toBe(line);
+});
+
+test("a role that changed since the confirmation named it sends nothing", async () => {
+  const browserUser = userEvent.setup();
+  let people = basePeople;
+  const calls = installFetch({
+    me: { ...adminViewer, id: "admin-1" },
+    handle: (request) => {
+      if (request.path === peoplePath) return Response.json({ users: people });
+      if (request.method === "PATCH") return new Response(null, { status: 204 });
+      return undefined;
+    },
+  });
+  mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
+  await askToChange(browserUser, "Member One", "view_only");
+  expect(await neededTo()).toBe(
+    "This is needed to change Member One from Member to View only.",
+  );
+
+  people = withRole(basePeople, "member-1", "owner");
+  await confirmCurrent(browserUser);
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "This person's access changed. Nothing was sent.",
+  );
+  expect(writes(calls)).toEqual([]);
+});
+
 test("a list refresh keeps a half-filled invite form, its text and the cursor", async () => {
   const browserUser = userEvent.setup();
   const read = refreshablePeople();

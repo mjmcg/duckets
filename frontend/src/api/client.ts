@@ -19,6 +19,7 @@ export class ApiError extends Error {
 
 export type ConfirmationRequest = {
   handled: boolean;
+  what?: string; // completes "This is needed to …"
   resolve: () => void;
   reject: (error: unknown) => void;
 };
@@ -184,7 +185,7 @@ function requireActiveRequest(request: PendingRequest): void {
   if (request.cancelled) throw new Error("Page load started");
 }
 
-export function requestConfirmation(): Promise<void> {
+export function requestConfirmation(what?: string): Promise<void> {
   if (leaving) return Promise.reject(new Error("Page is leaving"));
   // One confirmation, one action: another while it's open is answered as if cancelled.
   if (pendingConfirmation) return Promise.reject(new Error("Confirmation cancelled"));
@@ -209,6 +210,7 @@ export function requestConfirmation(): Promise<void> {
 
   const detail: ConfirmationRequest = {
     handled: false,
+    what,
     resolve: settleResolve,
     reject: settleReject,
   };
@@ -236,6 +238,7 @@ async function request<T>(
   path: string,
   init?: RequestInit,
   allowConfirmation = true,
+  what?: string,
 ): Promise<T> {
   requireOpenPage();
   const stillThere = watchPage();
@@ -263,7 +266,7 @@ async function request<T>(
         stillThere()
       ) {
         try {
-          await requestConfirmation();
+          await requestConfirmation(what);
         } catch (confirmationError) {
           if (confirmationError instanceof ApiError) throw confirmationError;
           throw error;
@@ -318,12 +321,14 @@ export const api = {
     return request<T>(path);
   },
 
-  send<T>(method: MutationMethod, path: string, body?: unknown): Promise<T> {
-    return request<T>(path, {
+  // `what` completes "This is needed to …", for a request the server may ask to confirm.
+  send<T>(method: MutationMethod, path: string, body?: unknown, what?: string): Promise<T> {
+    const init = {
       method,
       headers: { "X-Duckets-Request": "1", "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    };
+    return request<T>(path, init, true, what);
   },
 
   household(id: string) {

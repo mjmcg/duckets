@@ -93,6 +93,7 @@ export function CreateHousehold() {
         "POST",
         "/api/households",
         { name: trimmedName },
+        `create the household "${trimmedName}"`,
       );
       createdId = createdHouseholdId(result);
     } catch (caught) {

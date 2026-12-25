@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { App } from "../App";
 import { HouseholdLayout } from "../households/HouseholdContext";
 import { CreateHousehold } from "./CreateHousehold";
 
@@ -145,6 +146,46 @@ test("the name is trimmed before sending", async () => {
 
   expect(await screen.findByRole("heading", { name: "/h/2222222222222222" })).not.toBeNull();
   expect(postCalls(fetch)[0]?.[1]?.body).toBe(JSON.stringify({ name: "Everyday" }));
+});
+
+test("the confirmation says which household it creates", async () => {
+  const user = userEvent.setup();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/auth/state") {
+        return Response.json({ setup_needed: false, signed_in: true });
+      }
+      if (path === "/api/auth/me") {
+        return Response.json({
+          id: "user-1",
+          email: "alex@example.test",
+          display_name: "Alex",
+          is_admin: false,
+          has_password: true,
+          totp_on: false,
+        });
+      }
+      if (init?.method === "POST") {
+        return Response.json(
+          { error: { code: "confirm_required", message: "ignored" } },
+          { status: 403 },
+        );
+      }
+      return householdResponse([]);
+    }),
+  );
+  window.history.replaceState({}, "", "/households/new");
+  render(<App />);
+
+  await user.type(await screen.findByLabelText("Name"), " Maple Street ");
+  await user.click(screen.getByRole("button", { name: "Create" }));
+
+  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  expect(screen.getByText(/^This is needed to/).textContent).toBe(
+    'This is needed to create the household "Maple Street".',
+  );
 });
 
 test("create still navigates after StrictMode replays its effect", async () => {

@@ -24,8 +24,9 @@ function passkeysAvailable(): boolean {
   );
 }
 
-export async function confirmAction<T>(action: () => Promise<T>): Promise<T> {
-  await requestConfirmation();
+// `what` completes "This is needed to …". Read it once, from what `action` will send.
+export async function confirmAction<T>(what: string, action: () => Promise<T>): Promise<T> {
+  await requestConfirmation(what);
   return action();
 }
 
@@ -194,6 +195,7 @@ export function ConfirmationProvider({ user }: Props) {
       {request ? (
         <div className="fixed inset-0 z-50 grid place-items-center bg-[rgb(var(--tint)/0.35)] p-6">
           <section
+            aria-describedby="confirm-what"
             aria-labelledby="confirm-title"
             aria-modal="true"
             className="w-full max-w-sm rounded-card border border-line bg-card p-6 shadow-popover"
@@ -204,8 +206,8 @@ export function ConfirmationProvider({ user }: Props) {
             <h2 className="text-heading font-semibold" id="confirm-title">
               Confirm it's you
             </h2>
-            <p className="mt-2 text-small text-ink-muted">
-              Confirm before Duckets continues this action.
+            <p className="mt-2" id="confirm-what">
+              {`This is needed to ${request.what ?? "finish what you just started"}.`}
             </p>
 
             {user.has_password ? (

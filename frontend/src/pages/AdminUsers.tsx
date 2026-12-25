@@ -33,6 +33,13 @@ function absoluteOneTimeLink(path: string, prefix: string): string {
   return new URL(path, window.location.origin).href;
 }
 
+const anAdmin = "an Admin, who can open every household on this server";
+
+// Two people can share a name.
+function nameAndEmail({ display_name, email }: AdminUser): string {
+  return `${display_name} (${email})`;
+}
+
 const definiteDeleteRefusalCodes = new Set([
   "not_allowed",
   "unknown_user",
@@ -94,12 +101,16 @@ export function AdminUsers() {
     inFlight.current = true;
     setChangingAdmin(target.id);
     setActionError(null);
+    const admin = !target.is_admin;
+    const what = admin
+      ? `make ${nameAndEmail(target)} ${anAdmin}`
+      : `stop ${nameAndEmail(target)} being an Admin`;
     let sent = false;
     try {
-      await confirmAction(() => {
+      await confirmAction(what, () => {
         sent = true;
         return api.send("PATCH", `/api/admin/users/${encodeURIComponent(target.id)}`, {
-          admin: !target.is_admin,
+          admin,
         });
       });
     } catch (caught) {
@@ -122,7 +133,7 @@ export function AdminUsers() {
     let confirmed = false;
     let created = false;
     try {
-      const response = await confirmAction(() => {
+      const response = await confirmAction(`invite ${inviteEmail} as ${anAdmin}`, () => {
         confirmed = true;
         return api.send<OneTimeLink>("POST", "/api/admin/invites", {
           email: inviteEmail,
@@ -154,10 +165,11 @@ export function AdminUsers() {
     oneTimeReturnFocusRef.current = returnFocus;
     setResetting(target.id);
     setActionError(null);
+    const what = `make a link that resets sign-in for ${nameAndEmail(target)}`;
     let confirmed = false;
     let created = false;
     try {
-      const response = await confirmAction(() => {
+      const response = await confirmAction(what, () => {
         confirmed = true;
         return api.send<OneTimeLink>(
           "POST",
@@ -198,7 +210,7 @@ export function AdminUsers() {
     let accessChanged = false;
     let failure: unknown = null;
     try {
-      await confirmAction(async () => {
+      await confirmAction(`delete the account for ${nameAndEmail(target)}`, async () => {
         revalidated = true;
         const refreshed = await users.refetch({ cancelRefetch: true });
         const freshUsers = refreshed.data?.users;
