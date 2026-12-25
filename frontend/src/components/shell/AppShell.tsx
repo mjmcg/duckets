@@ -22,11 +22,11 @@ export function AppShell() {
   return (
     <PanelProvider>
       <div className="min-h-dvh lg:grid lg:grid-cols-[auto_minmax(0,1fr)_auto]">
-        <div className="border-b border-border bg-surface lg:w-56 lg:border-r lg:border-b-0">
-          <header className="border-b border-border px-4 py-3">
+        <div className="border-b border-line bg-card lg:w-56 lg:border-r lg:border-b-0">
+          <header className="border-b border-line px-4 py-3">
             <p className="font-medium">{user?.display_name ?? "Duckets"}</p>
             {user?.email ? (
-              <p className="mt-1 break-all text-xs text-muted">{user.email}</p>
+              <p className="mt-1 break-all text-micro text-ink-muted">{user.email}</p>
             ) : null}
             <SignOutButton />
           </header>

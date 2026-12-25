@@ -22,7 +22,7 @@ const later = [
   { label: "Reports", icon: FileChartColumn },
 ];
 
-const item = "flex items-center gap-3 rounded-md px-3 py-2 text-left text-sm";
+const item = "flex items-center gap-3 rounded-md px-3 py-2 text-left text-small";
 
 export function Nav() {
   const householdId = useOptionalHouseholdId();
@@ -65,7 +65,7 @@ export function Nav() {
 
   return (
     <nav aria-label="Main">
-      <p className="px-5 py-5 text-lg font-semibold">Duckets</p>
+      <p className="px-5 py-5 text-title font-semibold">Duckets</p>
       <Separator />
       <div className="flex flex-wrap gap-1 p-3 lg:flex-col">
         {links.map(({ label, to, icon: Icon }) => (
@@ -74,7 +74,7 @@ export function Nav() {
             to={to}
             end
             className={({ isActive }) =>
-              `${item} ${isActive ? "bg-subtle font-semibold text-ink" : "text-muted hover:bg-subtle"}`
+              `${item} ${isActive ? "bg-sunk font-semibold text-ink" : "text-ink-muted hover:bg-sunk"}`
             }
           >
             <Icon aria-hidden="true" size={18} />
@@ -88,7 +88,7 @@ export function Nav() {
                 type="button"
                 disabled
                 title="Coming later"
-                className={`${item} text-muted opacity-60`}
+                className={`${item} text-ink-muted opacity-60`}
               >
                 <Icon aria-hidden="true" size={18} />
                 {label}

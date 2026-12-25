@@ -122,23 +122,23 @@ export function ResetSignIn() {
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
-      <section className="w-full rounded-2xl border border-border bg-surface p-6 shadow-sm">
-        <h1 className="text-2xl font-semibold">Reset sign-in</h1>
-        {loading ? <p className="mt-3 text-sm text-muted">Checking reset link…</p> : null}
+      <section className="w-full rounded-card border border-line bg-card p-6 shadow-card">
+        <h1 className="text-headline font-semibold">Reset sign-in</h1>
+        {loading ? <p className="mt-3 text-small text-ink-muted">Checking reset link…</p> : null}
         {reset?.path === resetPath ? (
           <>
-            <p className="mt-3 text-sm text-muted">Choose a new way to sign in.</p>
+            <p className="mt-3 text-small text-ink-muted">Choose a new way to sign in.</p>
             <form className="mt-6 space-y-4" onSubmit={resetPassword}>
               <div>
                 <label
-                  className="block text-sm font-medium"
+                  className="block text-small font-medium"
                   htmlFor="reset-new-password"
                 >
                   New password
                 </label>
                 <input
                   id="reset-new-password"
-                  className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                  className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                   type="password"
                   autoComplete="new-password"
                   disabled={pending}
@@ -148,7 +148,7 @@ export function ResetSignIn() {
                 />
               </div>
               <button
-                className="w-full rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
+                className="w-full rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
                 disabled={pending}
                 type="submit"
               >
@@ -157,7 +157,7 @@ export function ResetSignIn() {
             </form>
             {canUsePasskeys ? (
               <button
-                className="mt-3 w-full rounded-lg border border-border bg-surface px-4 py-2 font-medium disabled:opacity-60"
+                className="mt-3 w-full rounded-lg border border-line bg-card px-4 py-2 font-medium disabled:opacity-60"
                 disabled={pending}
                 type="button"
                 onClick={() => void resetWithPasskey()}
@@ -168,7 +168,7 @@ export function ResetSignIn() {
           </>
         ) : null}
         {error ? (
-          <p className="mt-4 text-sm font-medium" role="alert">
+          <p className="mt-4 text-small font-medium" role="alert">
             {error}
           </p>
         ) : null}

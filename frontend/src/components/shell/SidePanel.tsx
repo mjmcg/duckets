@@ -36,10 +36,10 @@ export function SidePanel({ sections }: { sections: PanelSection[] }) {
   return (
     <aside
       aria-label="Details"
-      className={`border-t border-border bg-surface lg:border-t-0 lg:border-l ${collapsed ? "" : "lg:w-72"}`}
+      className={`border-t border-line bg-card lg:border-t-0 lg:border-l ${collapsed ? "" : "lg:w-72"}`}
     >
       <div className="flex items-center justify-between gap-3 p-3">
-        {!collapsed && <span className="text-sm font-semibold">Details</span>}
+        {!collapsed && <span className="text-small font-semibold">Details</span>}
         <button
           type="button"
           aria-label={toggleLabel}
@@ -47,7 +47,7 @@ export function SidePanel({ sections }: { sections: PanelSection[] }) {
           aria-controls={contentId}
           title={toggleLabel}
           onClick={toggle}
-          className="rounded-md p-2 text-muted hover:bg-subtle hover:text-ink"
+          className="rounded-md p-2 text-ink-muted hover:bg-sunk hover:text-ink"
         >
           <ToggleIcon aria-hidden="true" size={18} />
         </button>
@@ -55,9 +55,9 @@ export function SidePanel({ sections }: { sections: PanelSection[] }) {
       <div id={contentId} hidden={collapsed}>
         <Separator />
         {sections.map(({ title, content }) => (
-          <section key={title} className="space-y-2 border-b border-border p-4">
-            <h2 className="text-sm font-semibold">{title}</h2>
-            <div className="text-sm">{content}</div>
+          <section key={title} className="space-y-2 border-b border-line p-4">
+            <h2 className="text-small font-semibold">{title}</h2>
+            <div className="text-small">{content}</div>
           </section>
         ))}
       </div>

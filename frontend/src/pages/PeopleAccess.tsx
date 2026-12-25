@@ -408,12 +408,12 @@ export function PeopleAccess() {
     <div className="mx-auto w-full max-w-4xl space-y-8">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">People &amp; roles</h1>
-          <p className="mt-2 text-sm text-muted">
+          <h1 className="text-headline font-semibold tracking-tight">People &amp; roles</h1>
+          <p className="mt-2 text-small text-ink-muted">
             Household roles control what each person can open and change.
           </p>
           {current && current.role !== "view_only" ? (
-            <p className="mt-2 text-sm">
+            <p className="mt-2 text-small">
               <Link
                 className="font-medium underline"
                 to={householdPath(householdId, "/settings/log")}
@@ -429,7 +429,7 @@ export function PeopleAccess() {
         </div>
         {canManage ? (
           <button
-            className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+            className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink aria-disabled:opacity-60"
             aria-disabled={!managementCurrent}
             ref={inviteButtonRef}
             type="button"
@@ -443,29 +443,29 @@ export function PeopleAccess() {
       </div>
 
       {canManage ? (
-        <p className="text-sm text-muted">
+        <p className="text-small text-ink-muted">
           This signs them out of every household.
         </p>
       ) : null}
 
       {people.isPending ? (
-        <p className="text-sm text-muted">Loading people…</p>
+        <p className="text-small text-ink-muted">Loading people…</p>
       ) : null}
       {people.isError ? (
         <p role="alert">{authErrorMessage(people.error)}</p>
       ) : null}
-      <ul className="divide-y divide-border rounded-xl border border-border bg-surface">
+      <ul className="divide-y divide-line rounded-card border border-line bg-card">
         {listedPeople.map((person) => (
           <li key={person.id} className="space-y-4 p-5">
             <div className="flex items-start justify-between gap-4">
               <div>
                 <p className="font-medium">{person.display_name}</p>
-                <p className="text-sm text-muted">
+                <p className="text-small text-ink-muted">
                   {roleName(person.role)}
                   {person.viewer_until ? ` until ${person.viewer_until}` : ""}
                 </p>
                 {person.role === "admin" ? (
-                  <p className="text-sm text-muted">
+                  <p className="text-small text-ink-muted">
                     Duckets Admins have full access. Change this on the Admin page.
                   </p>
                 ) : null}
@@ -475,7 +475,7 @@ export function PeopleAccess() {
                   {mayActOn(current, currentUserId, person) ? (
                     <>
                       <button
-                        className="text-sm font-medium underline aria-disabled:opacity-60"
+                        className="text-small font-medium underline aria-disabled:opacity-60"
                         aria-disabled={rowOff}
                         type="button"
                         onClick={() => startRoleChange(person)}
@@ -483,7 +483,7 @@ export function PeopleAccess() {
                         Change role for {person.display_name}
                       </button>
                       <button
-                        className="text-sm font-medium underline aria-disabled:opacity-60"
+                        className="text-small font-medium underline aria-disabled:opacity-60"
                         aria-disabled={rowOff}
                         type="button"
                         onClick={() => void removePerson(person)}
@@ -495,7 +495,7 @@ export function PeopleAccess() {
                     </>
                   ) : null}
                   <button
-                    className="text-sm font-medium underline aria-disabled:opacity-60"
+                    className="text-small font-medium underline aria-disabled:opacity-60"
                     aria-disabled={rowOff}
                     type="button"
                     onClick={() => void signOutEverywhere(person)}
@@ -509,17 +509,17 @@ export function PeopleAccess() {
             </div>
 
             {canManage && roleTarget?.id === person.id ? (
-              <form className="space-y-3 rounded-lg bg-subtle p-4" onSubmit={changeRole}>
+              <form className="space-y-3 rounded-lg bg-sunk p-4" onSubmit={changeRole}>
                 <div>
                   <label
-                    className="block text-sm font-medium"
+                    className="block text-small font-medium"
                     htmlFor={`person-role-${person.id}`}
                   >
                     Role for {person.display_name}
                   </label>
                   <select
                     id={`person-role-${person.id}`}
-                    className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2 aria-disabled:opacity-60"
+                    className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2 aria-disabled:opacity-60"
                     aria-disabled={rolePending}
                     value={roleValue}
                     onChange={(event) => {
@@ -536,14 +536,14 @@ export function PeopleAccess() {
                 {roleValue === "view_only" ? (
                   <div>
                     <label
-                      className="block text-sm font-medium"
+                      className="block text-small font-medium"
                       htmlFor={`person-until-${person.id}`}
                     >
                       View only until
                     </label>
                     <input
                       id={`person-until-${person.id}`}
-                      className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                      className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                       type="date"
                       readOnly={rolePending}
                       value={roleUntil}
@@ -553,14 +553,14 @@ export function PeopleAccess() {
                 ) : null}
                 <div className="flex gap-3">
                   <button
-                    className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+                    className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink aria-disabled:opacity-60"
                     aria-disabled={rowOff}
                     type="submit"
                   >
                     {rolePending ? "Saving…" : `Save role for ${person.display_name}`}
                   </button>
                   <button
-                    className="text-sm font-medium underline disabled:opacity-60"
+                    className="text-small font-medium underline disabled:opacity-60"
                     disabled={rolePending}
                     type="button"
                     onClick={() => setRoleTarget(null)}
@@ -575,16 +575,16 @@ export function PeopleAccess() {
       </ul>
 
       {canManage && inviteOpen ? (
-        <section className="rounded-xl border border-border bg-surface p-5">
-          <h2 className="text-lg font-semibold">Invite someone to this household</h2>
+        <section className="rounded-card border border-line bg-card p-5">
+          <h2 className="text-title font-semibold">Invite someone to this household</h2>
           <form className="mt-4 space-y-4" onSubmit={createInvite}>
             <div>
-              <label className="block text-sm font-medium" htmlFor="household-invite-email">
+              <label className="block text-small font-medium" htmlFor="household-invite-email">
                 Email
               </label>
               <input
                 id="household-invite-email"
-                className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                 type="email"
                 autoComplete="email"
                 readOnly={invitePending}
@@ -594,12 +594,12 @@ export function PeopleAccess() {
               />
             </div>
             <div>
-              <label className="block text-sm font-medium" htmlFor="household-invite-role">
+              <label className="block text-small font-medium" htmlFor="household-invite-role">
                 Role
               </label>
               <select
                 id="household-invite-role"
-                className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2 aria-disabled:opacity-60"
+                className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2 aria-disabled:opacity-60"
                 aria-disabled={invitePending}
                 value={inviteRole}
                 onChange={(event) => {
@@ -616,14 +616,14 @@ export function PeopleAccess() {
             {inviteRole === "view_only" ? (
               <div>
                 <label
-                  className="block text-sm font-medium"
+                  className="block text-small font-medium"
                   htmlFor="household-invite-until"
                 >
                   View only until
                 </label>
                 <input
                   id="household-invite-until"
-                  className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2"
+                  className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
                   type="date"
                   readOnly={invitePending}
                   value={inviteUntil}
@@ -633,14 +633,14 @@ export function PeopleAccess() {
             ) : null}
             <div className="flex gap-3">
               <button
-                className="rounded-lg bg-ink px-4 py-2 font-medium text-surface aria-disabled:opacity-60"
+                className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink aria-disabled:opacity-60"
                 aria-disabled={rowOff}
                 type="submit"
               >
                 {invitePending ? "Creating…" : "Create invite"}
               </button>
               <button
-                className="text-sm font-medium underline disabled:opacity-60"
+                className="text-small font-medium underline disabled:opacity-60"
                 disabled={invitePending}
                 type="button"
                 onClick={() => setInviteOpen(false)}
@@ -687,30 +687,30 @@ function InviteLinkDialog({
   const dialogRef = useDialogFocus({ onClose, returnFocus });
 
   return (
-    <div className="fixed inset-0 z-40 grid place-items-center bg-ink/40 p-6">
+    <div className="fixed inset-0 z-40 grid place-items-center bg-[rgb(var(--tint)/0.35)] p-6">
       <section
         aria-labelledby="invite-ready-title"
         aria-modal="true"
-        className="w-full max-w-lg rounded-2xl border border-border bg-surface p-6 shadow-xl"
+        className="w-full max-w-lg rounded-card border border-line bg-card p-6 shadow-popover"
         ref={dialogRef}
         role="dialog"
         tabIndex={-1}
       >
-        <h2 className="text-xl font-semibold" id="invite-ready-title">
+        <h2 className="text-heading font-semibold" id="invite-ready-title">
           Invite ready
         </h2>
-        <p className="mt-2 text-sm text-muted">
+        <p className="mt-2 text-small text-ink-muted">
           This link is shown here once. Copy it before closing.
         </p>
         <label
-          className="mt-5 block text-sm font-medium"
+          className="mt-5 block text-small font-medium"
           htmlFor="one-time-invite-link"
         >
           Invite link
         </label>
         <input
           id="one-time-invite-link"
-          className="mt-1 w-full rounded-lg border border-border bg-canvas px-3 py-2 font-mono text-sm"
+          className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2 font-mono text-small"
           data-dialog-initial-focus
           readOnly
           value={link}
@@ -718,7 +718,7 @@ function InviteLinkDialog({
         />
         <div className="mt-4 flex gap-3">
           <button
-            className="rounded-lg bg-ink px-4 py-2 font-medium text-surface disabled:opacity-60"
+            className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
             disabled={copying}
             type="button"
             onClick={onCopy}
@@ -726,14 +726,14 @@ function InviteLinkDialog({
             {copying ? "Copying…" : "Copy"}
           </button>
           <button
-            className="text-sm font-medium underline"
+            className="text-small font-medium underline"
             type="button"
             onClick={onClose}
           >
             Close invite
           </button>
         </div>
-        {copyMessage ? <p className="mt-3 text-sm">{copyMessage}</p> : null}
+        {copyMessage ? <p className="mt-3 text-small">{copyMessage}</p> : null}
       </section>
     </div>
   );

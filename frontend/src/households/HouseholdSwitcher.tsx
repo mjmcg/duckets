@@ -47,8 +47,8 @@ export function HouseholdSwitcher() {
   }
 
   return (
-    <div className="space-y-2 border-b border-border p-3">
-      <label htmlFor={controlId} className="block text-sm font-semibold">
+    <div className="space-y-2 border-b border-line p-3">
+      <label htmlFor={controlId} className="block text-small font-semibold">
         Household
       </label>
       <select
@@ -56,7 +56,7 @@ export function HouseholdSwitcher() {
         id={controlId}
         value={householdId}
         onChange={(event) => switchHousehold(event.target.value)}
-        className="w-full rounded-md border border-border bg-surface px-2 py-2 text-sm text-ink"
+        className="w-full rounded-md border border-field-line bg-card px-2 py-2 text-small text-ink"
       >
         {households.map(({ id, name }) => (
           <option key={id} value={id}>
@@ -64,7 +64,7 @@ export function HouseholdSwitcher() {
           </option>
         ))}
       </select>
-      <Link to="/households/new" className="block text-sm text-muted hover:text-ink">
+      <Link to="/households/new" className="block text-small text-ink-muted hover:text-ink">
         New household
       </Link>
     </div>
