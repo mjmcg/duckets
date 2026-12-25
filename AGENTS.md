@@ -8,10 +8,10 @@ brief and these rules disagree, these rules win: stop and say so.
 
 Duckets is a self-hosted app for one household's investments, retirement and tax planning.
 Design, plans and task briefs live outside the repo, in the owner's Notebook
-(`~/Code/Notebook/Duckets/`). How the work moves between roles is in
-`~/Code/Notebook/Duckets/WORKFLOW.md`. Agent tasks are in `~/Code/Notebook/Duckets/tasks/`; read
+(`~/Code/Gitea/matt/notebook/Duckets/`). How the work moves between roles is in
+`~/Code/Gitea/matt/notebook/Duckets/WORKFLOW.md`. Agent tasks are in `~/Code/Gitea/matt/notebook/Duckets/tasks/`; read
 that folder's `README.md` before starting one. Releases, epics, sprints and tasks are defined in
-`WORKFLOW.md` and recorded in `~/Code/Notebook/Duckets/ROADMAP.md`; older files say phase for
+`WORKFLOW.md` and recorded in `~/Code/Gitea/matt/notebook/Duckets/ROADMAP.md`; older files say phase for
 release, plan for epic and wave for sprint.
 
 ## Your role
@@ -63,7 +63,7 @@ rather a task wait than run without them.
 | Role | Required skills |
 |---|---|
 | Planner | superpowers: `brainstorming`, `writing-plans` |
-| Designer | superpowers: `brainstorming`, `verification-before-completion`; plus the skills `~/Code/Notebook/Duckets/WORKFLOW.md` requires for each kind of assignment the owner gives |
+| Designer | superpowers: `brainstorming`, `verification-before-completion`; plus the skills `~/Code/Gitea/matt/notebook/Duckets/WORKFLOW.md` requires for each kind of assignment the owner gives |
 | Builder | superpowers: `executing-plans` (or `subagent-driven-development`), `test-driven-development`, `verification-before-completion`, `systematic-debugging` |
 | Reviewer | superpowers: `requesting-code-review`, `verification-before-completion` |
 | Integrator | superpowers: `verification-before-completion` |
@@ -72,7 +72,7 @@ rather a task wait than run without them.
 | Data steward | superpowers: `verification-before-completion`, `systematic-debugging` |
 
 superpowers is <https://github.com/obra/superpowers>. Design and frontend work adds the design
-skills its brief names; `~/Code/Notebook/Duckets/WORKFLOW.md` lists them with their
+skills its brief names; `~/Code/Gitea/matt/notebook/Duckets/WORKFLOW.md` lists them with their
 repositories.
 
 ## Privacy: the hard rules (every role)
@@ -334,7 +334,7 @@ Data steward (below).
 
 ### Issue tracker
 
-Work is tracked as task briefs in the Notebook (`~/Code/Notebook/Duckets/tasks/`), not GitHub
+Work is tracked as task briefs in the Notebook (`~/Code/Gitea/matt/notebook/Duckets/tasks/`), not GitHub
 Issues. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
@@ -343,7 +343,7 @@ The five default triage roles, each string equal to its name. See `docs/agents/t
 
 ### Domain docs
 
-Single-context, kept in the Notebook (`~/Code/Notebook/Duckets/`). See `docs/agents/domain.md`.
+Single-context, kept in the Notebook (`~/Code/Gitea/matt/notebook/Duckets/`). See `docs/agents/domain.md`.
 
 ## Where things are
 
