@@ -569,8 +569,11 @@ test("a 503 on the people list keeps an issued invite link", async () => {
   expect(JSON.stringify(sessionStorage)).not.toContain(token);
   expect(JSON.stringify(window.history.state)).not.toContain(token);
 
+  const copied = within(dialog).getByRole("status");
+  expect(copied.textContent).toBe("");
   await browserUser.click(within(dialog).getByRole("button", { name: "Copy" }));
   expect(writeText).toHaveBeenCalledWith(link.value);
+  await waitFor(() => expect(copied.textContent).toBe("Link copied."));
 
   await act(async () => {
     await queryClient.refetchQueries({ queryKey: ["auth", "snapshot"] });
@@ -981,12 +984,13 @@ test("signing out everywhere sends one request", async () => {
   });
   mountPeople();
 
-  expect(
-    await screen.findByText("This signs them out of every household."),
-  ).not.toBeNull();
-  await browserUser.click(
-    screen.getByRole("button", { name: "Sign out Member One everywhere" }),
+  const signOut = await screen.findByRole("button", { name: "Sign out Member One everywhere" });
+  // Beside the button it explains, and read out with it.
+  const explains = within(signOut.closest("li")!).getByText(
+    "This signs them out of every household.",
   );
+  expect(signOut.getAttribute("aria-describedby")).toBe(explains.id);
+  await browserUser.click(signOut);
 
   await waitFor(() => expect(peopleReads(calls)).toHaveLength(2));
   expect(

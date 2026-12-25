@@ -1,17 +1,13 @@
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type FormEvent,
-  type RefObject,
-} from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react";
 import { Link } from "react-router";
 import { useAuth } from "../auth/AuthGate";
 import { confirmAction } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
 import { api, ApiError } from "../api/client";
+import { Button, linkClasses } from "../components/ui/button";
+import { ErrorMessage, TextField } from "../components/ui/field";
+import { Question } from "../components/ui/question";
 import {
   adminDirectoryQueryKey,
   refetchAfterWrite,
@@ -282,31 +278,30 @@ export function AdminUsers() {
 
   return (
     <div className="mx-auto w-full max-w-5xl space-y-8">
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-headline font-semibold tracking-tight">Duckets Admin</h1>
           <p className="mt-2 text-small text-ink-muted">
             Manage accounts and install-wide Duckets Admin access.
           </p>
-          <p className="mt-2 text-small">
-            <Link className="font-medium underline" to="/admin/log">
+          <p className="mt-1">
+            <Link className={linkClasses} to="/admin/log">
               Sign-in log
             </Link>
           </p>
-          {actionError ? <p role="alert">{actionError}</p> : null}
+          {actionError && !deleteTarget ? <ErrorMessage>{actionError}</ErrorMessage> : null}
         </div>
         {users.data ? (
-          <button
-            className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink aria-disabled:opacity-60"
+          <Button
             aria-disabled={!directoryCurrent}
+            kind="main"
             ref={inviteButtonRef}
-            type="button"
             onClick={() => {
               if (directoryCurrent) setInviteOpen(true);
             }}
           >
             Invite Duckets Admin
-          </button>
+          </Button>
         ) : null}
       </div>
 
@@ -314,13 +309,13 @@ export function AdminUsers() {
         <p className="text-small text-ink-muted">Loading accounts…</p>
       ) : null}
       {users.isError ? (
-        <p role="alert">{authErrorMessage(users.error)}</p>
+        <ErrorMessage>{authErrorMessage(users.error)}</ErrorMessage>
       ) : null}
 
       <ul className="divide-y divide-line rounded-card border border-line bg-card">
         {listedUsers.map((account) => (
           <li key={account.id} className="space-y-3 p-5">
-            <div className="flex items-start justify-between gap-5">
+            <div className="flex flex-wrap items-start justify-between gap-x-5 gap-y-3">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-baseline gap-2">
                   <p className="font-medium">{account.display_name}</p>
@@ -339,11 +334,11 @@ export function AdminUsers() {
               </div>
 
               {account.id !== user.id ? (
-                <div className="flex flex-wrap justify-end gap-3">
-                  <button
-                    className="text-small font-medium underline aria-disabled:opacity-60"
+                <div className="flex flex-wrap gap-2">
+                  <Button
                     aria-disabled={rowOff}
-                    type="button"
+                    size="small"
+                    working={changingAdmin === account.id}
                     onClick={() => void changeAdmin(account)}
                   >
                     {changingAdmin === account.id
@@ -351,21 +346,21 @@ export function AdminUsers() {
                       : account.is_admin
                         ? `Stop ${account.display_name} being a Duckets Admin`
                         : `Make ${account.display_name} a Duckets Admin`}
-                  </button>
-                  <button
-                    className="text-small font-medium underline aria-disabled:opacity-60"
+                  </Button>
+                  <Button
                     aria-disabled={rowOff}
-                    type="button"
+                    size="small"
+                    working={resetting === account.id}
                     onClick={(event) => void resetSignIn(account, event.currentTarget)}
                   >
                     {resetting === account.id
                       ? "Creating…"
                       : `Reset sign-in for ${account.display_name}`}
-                  </button>
-                  <button
-                    className="text-small font-medium underline aria-disabled:opacity-60"
+                  </Button>
+                  <Button
                     aria-disabled={rowOff}
-                    type="button"
+                    kind="remove"
+                    size="small"
                     onClick={() => {
                       if (inFlight.current || !directoryCurrent) return;
                       setDeleteTarget(account);
@@ -374,7 +369,7 @@ export function AdminUsers() {
                     }}
                   >
                     Delete account for {account.display_name}
-                  </button>
+                  </Button>
                 </div>
               ) : null}
             </div>
@@ -386,37 +381,23 @@ export function AdminUsers() {
         <section className="rounded-card border border-line bg-card p-5">
           <h2 className="text-title font-semibold">Invite a Duckets Admin</h2>
           <form className="mt-4 space-y-4" onSubmit={createAdminInvite}>
-            <div>
-              <label className="block text-small font-medium" htmlFor="admin-invite-email">
-                Admin email
-              </label>
-              <input
-                id="admin-invite-email"
-                className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
-                type="email"
-                autoComplete="email"
-                readOnly={inviting}
-                required
-                value={inviteEmail}
-                onChange={(event) => setInviteEmail(event.target.value)}
-              />
-            </div>
-            <div className="flex gap-3">
-              <button
-                className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink aria-disabled:opacity-60"
-                aria-disabled={rowOff}
-                type="submit"
-              >
+            <TextField
+              id="admin-invite-email"
+              label="Admin email"
+              type="email"
+              autoComplete="email"
+              readOnly={inviting}
+              required
+              value={inviteEmail}
+              onChange={(event) => setInviteEmail(event.target.value)}
+            />
+            <div className="flex flex-wrap gap-3">
+              <Button aria-disabled={rowOff} kind="main" type="submit" working={inviting}>
                 {inviting ? "Creating…" : "Create Admin invite"}
-              </button>
-              <button
-                className="text-small font-medium underline disabled:opacity-60"
-                disabled={inviting}
-                type="button"
-                onClick={() => setInviteOpen(false)}
-              >
+              </Button>
+              <Button disabled={inviting} onClick={() => setInviteOpen(false)}>
                 Cancel
-              </button>
+              </Button>
             </div>
           </form>
         </section>
@@ -426,10 +407,12 @@ export function AdminUsers() {
         <DeleteAccountDialog
           deleting={deleting}
           email={deleteEmail}
+          error={actionError}
           target={deleteTarget}
           onClose={() => {
             setDeleteTarget(null);
             setDeleteEmail("");
+            setActionError(null);
           }}
           onEmailChange={setDeleteEmail}
           onSubmit={deleteAccount}
@@ -476,6 +459,7 @@ export function AdminUsers() {
 function DeleteAccountDialog({
   target,
   email,
+  error,
   deleting,
   onEmailChange,
   onSubmit,
@@ -483,71 +467,51 @@ function DeleteAccountDialog({
 }: {
   target: AdminUser;
   email: string;
+  error: string | null;
   deleting: boolean;
   onEmailChange: (email: string) => void;
   onSubmit: (event: FormEvent) => void;
   onClose: () => void;
 }) {
-  const dialogRef = useDialogFocus({ pending: deleting, onClose });
-
   return (
-    <div className="fixed inset-0 z-40 grid place-items-center bg-[rgb(var(--tint)/0.35)] p-6">
-      <section
-        aria-labelledby="delete-account-title"
-        aria-modal="true"
-        className="w-full max-w-lg rounded-card border border-line bg-card p-6 shadow-popover"
-        ref={dialogRef}
-        role="dialog"
-        tabIndex={-1}
-      >
-        <h2 className="text-heading font-semibold" id="delete-account-title">
-          Delete account
-        </h2>
-        <p className="mt-2 text-small text-ink-muted">
-          Type {target.email} to continue. Deleting an account can't be undone.
-        </p>
-        <form className="mt-5 space-y-4" onSubmit={onSubmit}>
-          <div>
-            <label
-              className="block text-small font-medium"
-              htmlFor="delete-account-email"
-            >
-              Type the account email
-            </label>
-            <input
-              id="delete-account-email"
-              className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
-              autoComplete="off"
-              data-dialog-initial-focus
-              disabled={deleting}
-              value={email}
-              onChange={(event) => onEmailChange(event.target.value)}
-            />
-          </div>
-          <div className="flex gap-3">
-            <button
-              className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
-              disabled={deleting || email !== target.email}
-              type="submit"
-            >
-              {deleting ? "Deleting…" : "Confirm deletion"}
-            </button>
-            <button
-              className="text-small font-medium underline disabled:opacity-60"
-              disabled={deleting}
-              type="button"
-              onClick={onClose}
-            >
-              Cancel
-            </button>
-          </div>
-        </form>
-      </section>
-    </div>
+    <Question
+      pending={deleting}
+      title={`Delete account for ${target.display_name}?`}
+      onClose={onClose}
+    >
+      <p className="mt-2 text-small text-ink-muted">
+        Type {target.email} to continue. Deleting an account can't be undone.
+      </p>
+      <form className="mt-5 space-y-4" onSubmit={onSubmit}>
+        <TextField
+          id="delete-account-email"
+          label="Type the account email"
+          autoComplete="off"
+          data-dialog-initial-focus
+          disabled={deleting}
+          value={email}
+          onChange={(event) => onEmailChange(event.target.value)}
+        />
+        {error ? <ErrorMessage>{error}</ErrorMessage> : null}
+        <div className="flex flex-wrap gap-3">
+          <Button disabled={deleting} onClick={onClose}>
+            Keep account
+          </Button>
+          <Button
+            disabled={deleting || email !== target.email}
+            kind="danger"
+            type="submit"
+            working={deleting}
+          >
+            {deleting ? "Deleting…" : "Delete account"}
+          </Button>
+        </div>
+      </form>
+    </Question>
   );
 }
 
-function OneTimeDialog({
+export function OneTimeDialog({
   title,
   label,
   link,
@@ -568,146 +532,29 @@ function OneTimeDialog({
   onCopy: () => void;
   onClose: () => void;
 }) {
-  const dialogRef = useDialogFocus({ onClose, returnFocusRef });
-
   return (
-    <div className="fixed inset-0 z-40 grid place-items-center bg-[rgb(var(--tint)/0.35)] p-6">
-      <section
-        aria-label={title}
-        aria-modal="true"
-        className="w-full max-w-lg rounded-card border border-line bg-card p-6 shadow-popover"
-        ref={dialogRef}
-        role="dialog"
-        tabIndex={-1}
-      >
-        <h2 className="text-heading font-semibold" id={`${label}-title`}>
-          {title}
-        </h2>
-        <p className="mt-2 text-small text-ink-muted">
-          This link is shown here once. Copy it before closing.
-        </p>
-        <label
-          className="mt-5 block text-small font-medium"
-          htmlFor={`${label}-input`}
-        >
-          {label}
-        </label>
-        <input
-          id={`${label}-input`}
-          className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2 font-mono text-small"
-          data-dialog-initial-focus
-          readOnly
-          value={link}
-          onFocus={(event) => event.currentTarget.select()}
-        />
-        <div className="mt-4 flex gap-3">
-          <button
-            className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
-            disabled={copying}
-            type="button"
-            onClick={onCopy}
-          >
-            {copying ? "Copying…" : "Copy"}
-          </button>
-          <button
-            className="text-small font-medium underline"
-            type="button"
-            onClick={onClose}
-          >
-            {closeLabel}
-          </button>
-        </div>
-        {copyMessage ? <p className="mt-3 text-small">{copyMessage}</p> : null}
-      </section>
-    </div>
+    <Question returnFocusRef={returnFocusRef} title={title} onClose={onClose}>
+      <p className="mt-2 mb-5 text-small text-ink-muted">
+        This link is shown here once. Copy it before closing.
+      </p>
+      <TextField
+        id={useId()}
+        label={label}
+        data-dialog-initial-focus
+        readOnly
+        value={link}
+        onFocus={(event) => event.currentTarget.select()}
+      />
+      <div className="mt-4 flex flex-wrap gap-3">
+        <Button disabled={copying} kind="main" working={copying} onClick={onCopy}>
+          {copying ? "Copying…" : "Copy"}
+        </Button>
+        <Button onClick={onClose}>{closeLabel}</Button>
+      </div>
+      {/* Always here, so what it says is read out. */}
+      <p className="mt-3 text-small" role="status">
+        {copyMessage}
+      </p>
+    </Question>
   );
-}
-
-function useDialogFocus({
-  pending = false,
-  returnFocusRef,
-  onClose,
-}: {
-  pending?: boolean;
-  returnFocusRef?: RefObject<HTMLElement | null>;
-  onClose: () => void;
-}) {
-  const dialogRef = useRef<HTMLElement | null>(null);
-  const onCloseRef = useRef(onClose);
-  const pendingRef = useRef(pending);
-  onCloseRef.current = onClose;
-  pendingRef.current = pending;
-
-  useLayoutEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    const restoreFocus =
-      returnFocusRef?.current ??
-      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
-    const controls = focusableControls(dialog);
-    const initial =
-      dialog.querySelector<HTMLElement>("[data-dialog-initial-focus]") ?? controls[0];
-    initial?.focus();
-
-    const containFocus = (event: globalThis.KeyboardEvent) => {
-      if (!isTopmostDialog(dialog)) return;
-      if (event.key === "Escape" && !pendingRef.current) {
-        event.preventDefault();
-        onCloseRef.current();
-        return;
-      }
-      if (event.key !== "Tab") return;
-      event.preventDefault();
-      const currentControls = focusableControls(dialog);
-      if (currentControls.length === 0) {
-        dialog.focus();
-        return;
-      }
-      const activeIndex = currentControls.indexOf(
-        document.activeElement as HTMLElement,
-      );
-      const nextIndex = event.shiftKey
-        ? activeIndex <= 0
-          ? currentControls.length - 1
-          : activeIndex - 1
-        : activeIndex < 0 || activeIndex === currentControls.length - 1
-          ? 0
-          : activeIndex + 1;
-      currentControls[nextIndex]?.focus();
-    };
-    document.addEventListener("keydown", containFocus, true);
-
-    return () => {
-      document.removeEventListener("keydown", containFocus, true);
-      if (restoreFocus?.isConnected) restoreFocus.focus();
-    };
-  }, [returnFocusRef]);
-
-  // Takes the focus back when none of the topmost dialog's controls has it. It must stay after
-  // the effect above, which would otherwise record a control inside the dialog to return to.
-  useLayoutEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog || !isTopmostDialog(dialog)) return;
-    if (focusableControls(dialog).includes(document.activeElement as HTMLElement)) return;
-    const initial = dialog.querySelector<HTMLElement>("[data-dialog-initial-focus]");
-    if (initial && !initial.matches(":disabled")) initial.focus();
-    else dialog.focus();
-  });
-
-  return dialogRef;
-}
-
-function focusableControls(dialog: HTMLElement): HTMLElement[] {
-  return Array.from(
-    dialog.querySelectorAll<HTMLElement>(
-      "button:not(:disabled), input:not(:disabled), select:not(:disabled), a[href]",
-    ),
-  );
-}
-
-function isTopmostDialog(dialog: HTMLElement): boolean {
-  const dialogs = document.querySelectorAll<HTMLElement>(
-    '[role="dialog"][aria-modal="true"]',
-  );
-  return dialogs.item(dialogs.length - 1) === dialog;
 }

@@ -2,6 +2,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
 import { api, ApiError } from "../api/client";
+import { Button, linkClasses } from "../components/ui/button";
+import { ErrorMessage, TextField } from "../components/ui/field";
 import {
   householdPath,
   type Household,
@@ -151,27 +153,24 @@ export function CreateHousehold() {
     <main className="mx-auto w-full max-w-lg p-6 lg:p-8">
       <h1 className="text-headline font-semibold tracking-tight">Create a household</h1>
       <form className="mt-6 space-y-4" onSubmit={createHousehold}>
-        <div className="space-y-1">
-          <label htmlFor="household-name" className="block text-small font-semibold">
-            Name
-          </label>
-          <input
-            id="household-name"
-            type="text"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            className="w-full rounded-md border border-field-line bg-card px-3 py-2"
-          />
+        <TextField
+          id="household-name"
+          label="Name"
+          type="text"
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+        />
+        {error && <ErrorMessage>{error}</ErrorMessage>}
+        <div className="flex flex-wrap items-center gap-5">
+          <Button disabled={sending} kind="main" type="submit" working={sending}>
+            Create
+          </Button>
+          {households && households.length > 0 && (
+            <Link className={linkClasses} to="/">
+              Cancel
+            </Link>
+          )}
         </div>
-        {error && <p role="alert">{error}</p>}
-        <button
-          type="submit"
-          disabled={sending}
-          className="rounded-md bg-accent px-4 py-2 font-semibold text-accent-ink disabled:opacity-60"
-        >
-          Create
-        </button>
-        {households && households.length > 0 && <Link to="/">Cancel</Link>}
       </form>
     </main>
   );

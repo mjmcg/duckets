@@ -183,16 +183,16 @@ test.each([
         name: "Delete account for Target Person",
       }),
     );
-    const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+    const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
     expect(
-      within(deletion).getByRole("button", { name: "Confirm deletion" }),
+      within(deletion).getByRole("button", { name: "Delete account" }),
     ).toHaveProperty("disabled", true);
     await browserUser.type(
       within(deletion).getByLabelText("Type the account email"),
       "target@example.test",
     );
     await browserUser.click(
-      within(deletion).getByRole("button", { name: "Confirm deletion" }),
+      within(deletion).getByRole("button", { name: "Delete account" }),
     );
     expect(
       calls.filter(
@@ -244,13 +244,13 @@ test.each([
         name: "Delete account for Target Person",
       }),
     );
-    const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+    const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
     await browserUser.type(
       within(deletion).getByLabelText("Type the account email"),
       "target@example.test",
     );
     await browserUser.click(
-      within(deletion).getByRole("button", { name: "Confirm deletion" }),
+      within(deletion).getByRole("button", { name: "Delete account" }),
     );
     await confirmCurrent(browserUser);
 
@@ -359,13 +359,13 @@ test("a confirmation for an account that changed sends nothing", async () => {
       name: "Delete account for Target Person",
     }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   const confirmation = await screen.findByRole("dialog", {
     name: "Confirm it's you",
@@ -412,13 +412,13 @@ test("leaving during the check before a delete sends nothing", async () => {
       name: "Delete account for Target Person",
     }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   await confirmCurrent(browserUser);
   await waitFor(() => expect(directoryReads).toBe(2));
@@ -491,18 +491,23 @@ test("the delete dialog contains focus, closes on Escape and restores it", async
   trigger.focus();
 
   await browserUser.click(trigger);
-  const dialog = await screen.findByRole("dialog", { name: "Delete account" });
+  const dialog = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   const input = within(dialog).getByLabelText("Type the account email");
   expect(document.activeElement).toBe(input);
+  // The safe answer comes first.
+  expect(within(dialog).getAllByRole("button").map(({ textContent }) => textContent)).toEqual([
+    "Keep account",
+    "Delete account",
+  ]);
   await browserUser.tab({ shift: true });
   expect(document.activeElement).toBe(
-    within(dialog).getByRole("button", { name: "Cancel" }),
+    within(dialog).getByRole("button", { name: "Keep account" }),
   );
   await browserUser.tab();
   expect(document.activeElement).toBe(input);
   await browserUser.keyboard("{Escape}");
 
-  expect(screen.queryByRole("dialog", { name: "Delete account" })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "Delete account for Target Person?" })).toBeNull();
   expect(document.activeElement).toBe(trigger);
 });
 
@@ -523,10 +528,10 @@ test.each([
     await browserUser.click(
       await screen.findByRole("button", { name: "Delete account for Target Person" }),
     );
-    const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+    const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
     const input = within(deletion).getByLabelText("Type the account email");
     await browserUser.type(input, "target@example.test");
-    const confirmDeletion = within(deletion).getByRole("button", { name: "Confirm deletion" });
+    const confirmDeletion = within(deletion).getByRole("button", { name: "Delete account" });
     if (submit === "Enter") {
       await browserUser.keyboard("{Enter}");
     } else if (submit === "a click") {
@@ -555,13 +560,13 @@ test("with the confirmation over the delete dialog, Tab cycles password, Confirm
       name: "Delete account for Target Person",
     }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   const confirmation = await screen.findByRole("dialog", {
     name: "Confirm it's you",
@@ -606,12 +611,12 @@ test("a directory refresh leaves the cursor in the confirmation", async () => {
   await browserUser.click(
     await screen.findByRole("button", { name: "Delete account for Target Person" }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
-  await browserUser.click(within(deletion).getByRole("button", { name: "Confirm deletion" }));
+  await browserUser.click(within(deletion).getByRole("button", { name: "Delete account" }));
   const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
   const password = within(confirmation).getByLabelText("Current password");
 
@@ -628,14 +633,46 @@ test("a directory refresh leaves the cursor where it was put in the delete dialo
   await browserUser.click(
     await screen.findByRole("button", { name: "Delete account for Target Person" }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.tab({ shift: true });
-  const cancel = within(deletion).getByRole("button", { name: "Cancel" });
-  expect(document.activeElement).toBe(cancel);
+  const keep = within(deletion).getByRole("button", { name: "Keep account" });
+  expect(document.activeElement).toBe(keep);
 
   await renderDirectoryRefresh(queryClient);
 
-  expect(document.activeElement).toBe(cancel);
+  expect(document.activeElement).toBe(keep);
+});
+
+test("a delete that couldn't be checked says so in its question, which stays open", async () => {
+  const browserUser = userEvent.setup();
+  let reads = 0;
+  const calls = installFetch((request) => {
+    if (request.path !== "/api/admin/users") return undefined;
+    reads += 1;
+    return reads === 1
+      ? undefined
+      : Response.json({ error: { code: "household_busy", message: "ignored" } }, { status: 503 });
+  });
+  mountAdmin();
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Delete account for Target Person" }),
+  );
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
+  const input = within(deletion).getByLabelText<HTMLInputElement>("Type the account email");
+  await browserUser.type(input, "target@example.test");
+  await browserUser.click(within(deletion).getByRole("button", { name: "Delete account" }));
+  await confirmCurrent(browserUser);
+
+  // The list is read twice, a second apart, before it counts as failed.
+  const alert = await within(deletion).findByRole("alert", {}, { timeout: 3_000 });
+  expect(alert.textContent).toBe("Duckets is busy. Try again later.");
+  expect(input.value).toBe("target@example.test");
+  expect(calls.some(({ method }) => method === "DELETE")).toBe(false);
+
+  // Only the list's own message is left once the question is answered.
+  await browserUser.click(within(deletion).getByRole("button", { name: "Keep account" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
 });
 
 test("the refresh after a delete is a new read", async () => {
@@ -668,7 +705,7 @@ test("the refresh after a delete is a new read", async () => {
   await browserUser.click(
     screen.getByRole("button", { name: "Delete account for Target Person" }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
@@ -679,7 +716,7 @@ test("the refresh after a delete is a new read", async () => {
   });
   await waitFor(() => expect(directoryReads).toBe(2));
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   await confirmCurrent(browserUser);
 
@@ -1091,13 +1128,13 @@ test("an uncertain delete reports a refresh failure instead of calling it curren
       name: "Delete account for Target Person",
     }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   await confirmCurrent(browserUser);
 
@@ -1129,13 +1166,13 @@ test("offline after a lost delete response, the page doesn't call the list curre
       name: "Delete account for Target Person",
     }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   await confirmCurrent(browserUser);
 
@@ -1168,13 +1205,13 @@ test("a pending delete keeps focus in its dialog", async () => {
       name: "Delete account for Target Person",
     }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   await confirmCurrent(browserUser);
   await waitFor(() =>
@@ -1278,9 +1315,13 @@ test("a reset link survives a same-account recheck and copies only on request", 
   expect(document.activeElement).toBe(input);
   expect(input.value).toContain(token);
   expect(writeText).not.toHaveBeenCalled();
+  // On the page before it says anything, so a screen reader reads out what it then says.
+  const copied = within(dialog).getByRole("status");
+  expect(copied.textContent).toBe("");
 
   await browserUser.click(within(dialog).getByRole("button", { name: "Copy" }));
   expect(writeText).toHaveBeenCalledWith(input.value);
+  await waitFor(() => expect(copied.textContent).toBe("Link copied."));
 
   await act(async () => {
     await queryClient.refetchQueries({ queryKey: ["auth", "snapshot"] });

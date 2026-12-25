@@ -137,7 +137,7 @@ test("shows the password warning, passkeys, sessions and lone-Admin guidance", a
   expect(await screen.findByRole("heading", { name: "My security" })).not.toBeNull();
   expect(
     screen.getByText(
-      "With only a password, anyone who learns it can get in. Add an authenticator code on your security page to stop that.",
+      "With only a password, anyone who learns it can get in. Add an authenticator code below to stop that.",
     ),
   ).not.toBeNull();
   expect(await screen.findByText("Desk key")).not.toBeNull();
@@ -1263,6 +1263,7 @@ test("keeps an enrollment secret across a same-account recheck and clears it on 
   await browserUser.click(within(dialog).getByRole("button", { name: "Confirm" }));
 
   expect(await screen.findByText(secret)).not.toBeNull();
+  expect(document.activeElement).toBe(screen.getByLabelText("Authenticator code"));
   expect(screen.getByRole("link", { name: "Open authenticator app" })).not.toBeNull();
   const cache = JSON.stringify(
     queryClient.getQueryCache().getAll().map(({ queryKey, state }) => ({
@@ -1581,10 +1582,55 @@ test("keeps code_failed local and never retries authenticator verification", asy
   expect((await screen.findByRole("alert")).textContent).toBe(
     "That authenticator code isn't correct.",
   );
+  const code = screen.getByLabelText<HTMLInputElement>("Authenticator code");
+  expect(code.getAttribute("aria-invalid")).toBe("true");
+  expect(code.getAttribute("aria-describedby")).toBe(screen.getByRole("alert").id);
+  expect(code.value).toBe("123456");
   expect(
     calls.filter(({ path }) => path === "/api/auth/totp/finish"),
   ).toHaveLength(1);
   expect(screen.getByText("VERIFY-SYNTHETIC-SECRET")).not.toBeNull();
+});
+
+test.each([
+  ["too_short", "Use at least 12 characters.", true],
+  ["too_long", "Use no more than 1024 characters.", true],
+  ["too_common", "Choose a less common password.", true],
+  ["password_wrong", null, false],
+])("a refused password change (%s) marks the new password only when it's about it", async (code, message, marked) => {
+  const browserUser = userEvent.setup();
+  installFetch((request) => {
+    if (request.path === "/api/auth/password") {
+      return Response.json({ error: { code, message: "ignored" } }, { status: 422 });
+    }
+    if (request.path === "/api/auth/sessions/session-phone") return refused("busy_try_again");
+    return undefined;
+  });
+  renderSecurity();
+  await browserUser.type(
+    await screen.findByLabelText("Current password for this change"),
+    "a-made-up-current-password",
+  );
+  const password = screen.getByLabelText<HTMLInputElement>("New password");
+  await browserUser.type(password, "made-up{Enter}");
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.type(
+    within(dialog).getByLabelText("Current password"),
+    "a-made-up-confirm-password{Enter}",
+  );
+
+  const alert = await screen.findByRole("alert");
+  if (message) expect(alert.textContent).toBe(message);
+  expect(password.getAttribute("aria-invalid")).toBe(marked ? "true" : null);
+  expect(password.getAttribute("aria-describedby")).toBe(marked ? alert.id : null);
+  expect(password.value).toBe("made-up");
+
+  // Another change's failure isn't about the password.
+  const signOut = await screen.findByRole("button", { name: /^Sign out Phone/ });
+  await waitFor(() => expect(signOut.getAttribute("aria-disabled")).toBe("false"));
+  await browserUser.click(signOut);
+  expect(await screen.findByText("Duckets is busy. Try again later.")).not.toBeNull();
+  expect(password.getAttribute("aria-invalid")).toBeNull();
 });
 
 test("removing a password explains that authenticator codes turn off", async () => {

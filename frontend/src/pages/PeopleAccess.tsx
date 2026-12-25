@@ -1,22 +1,19 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type FormEvent,
-} from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { useAuth } from "../auth/AuthGate";
 import { confirmAction } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
 import { api, ApiError, pageNavigation } from "../api/client";
+import { Button, linkClasses } from "../components/ui/button";
+import { ErrorMessage, ListField, TextField } from "../components/ui/field";
 import {
   householdPath,
   refetchAfterWrite,
   useHouseholdId,
   type Household,
 } from "../households/HouseholdContext";
+import { OneTimeDialog } from "./AdminUsers";
 
 type Person = {
   id: string;
@@ -422,60 +419,50 @@ export function PeopleAccess() {
 
   return (
     <div className="mx-auto w-full max-w-4xl space-y-8">
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-headline font-semibold tracking-tight">People &amp; roles</h1>
           <p className="mt-2 text-small text-ink-muted">
             Household roles control what each person can open and change.
           </p>
           {current && current.role !== "view_only" ? (
-            <p className="mt-2 text-small">
-              <Link
-                className="font-medium underline"
-                to={householdPath(householdId, "/settings/log")}
-              >
+            <p className="mt-1">
+              <Link className={linkClasses} to={householdPath(householdId, "/settings/log")}>
                 Security log
               </Link>
             </p>
           ) : null}
-          {actionError ? <p role="alert">{actionError}</p> : null}
+          {actionError ? <ErrorMessage>{actionError}</ErrorMessage> : null}
           <div role="status">
             {signedOut ? <p>{signedOut} is signed out everywhere.</p> : null}
           </div>
         </div>
         {canManage ? (
-          <button
-            className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink aria-disabled:opacity-60"
+          <Button
             aria-disabled={!managementCurrent}
+            kind="main"
             ref={inviteButtonRef}
-            type="button"
             onClick={() => {
               if (managementCurrent) setInviteOpen(true);
             }}
           >
             Invite person
-          </button>
+          </Button>
         ) : null}
       </div>
-
-      {canManage ? (
-        <p className="text-small text-ink-muted">
-          This signs them out of every household.
-        </p>
-      ) : null}
 
       {people.isPending ? (
         <p className="text-small text-ink-muted">Loading people…</p>
       ) : null}
       {people.isError ? (
-        <p role="alert">{authErrorMessage(people.error)}</p>
+        <ErrorMessage>{authErrorMessage(people.error)}</ErrorMessage>
       ) : null}
       <ul className="divide-y divide-line rounded-card border border-line bg-card">
         {listedPeople.map((person) => (
           <li key={person.id} className="space-y-4 p-5">
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <p className="font-medium">{person.display_name}</p>
+            <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
+              <div className="min-w-0">
+                <p className="font-medium wrap-anywhere">{person.display_name}</p>
                 <p className="text-small text-ink-muted">
                   {roleName(person.role)}
                   {person.viewer_until ? ` until ${person.viewer_until}` : ""}
@@ -487,102 +474,83 @@ export function PeopleAccess() {
                 ) : null}
               </div>
               {maySignOut(current, currentUserId, person) ? (
-                <div className="flex flex-wrap gap-3">
+                <div className="flex flex-wrap items-start gap-2">
                   {mayActOn(current, currentUserId, person) ? (
                     <>
-                      <button
-                        className="text-small font-medium underline aria-disabled:opacity-60"
+                      <Button
                         aria-disabled={rowOff}
-                        type="button"
+                        size="small"
                         onClick={() => startRoleChange(person)}
                       >
                         Change role for {person.display_name}
-                      </button>
-                      <button
-                        className="text-small font-medium underline aria-disabled:opacity-60"
+                      </Button>
+                      <Button
                         aria-disabled={rowOff}
-                        type="button"
+                        kind="remove"
+                        size="small"
+                        working={removingPerson === person.id}
                         onClick={() => void removePerson(person)}
                       >
                         {removingPerson === person.id
                           ? "Removing…"
                           : `Remove ${person.display_name}`}
-                      </button>
+                      </Button>
                     </>
                   ) : null}
-                  <button
-                    className="text-small font-medium underline aria-disabled:opacity-60"
-                    aria-disabled={rowOff}
-                    type="button"
-                    onClick={() => void signOutEverywhere(person)}
-                  >
-                    {signingOutPerson === person.id
-                      ? "Signing out…"
-                      : `Sign out ${person.display_name} everywhere`}
-                  </button>
+                  <div className="space-y-1">
+                    <Button
+                      aria-describedby={`sign-out-${person.id}`}
+                      aria-disabled={rowOff}
+                      size="small"
+                      working={signingOutPerson === person.id}
+                      onClick={() => void signOutEverywhere(person)}
+                    >
+                      {signingOutPerson === person.id
+                        ? "Signing out…"
+                        : `Sign out ${person.display_name} everywhere`}
+                    </Button>
+                    <p className="text-small text-ink-muted" id={`sign-out-${person.id}`}>
+                      This signs them out of every household.
+                    </p>
+                  </div>
                 </div>
               ) : null}
             </div>
 
             {canManage && roleTarget?.id === person.id ? (
               <form className="space-y-3 rounded-lg bg-sunk p-4" onSubmit={changeRole}>
-                <div>
-                  <label
-                    className="block text-small font-medium"
-                    htmlFor={`person-role-${person.id}`}
-                  >
-                    Role for {person.display_name}
-                  </label>
-                  <select
-                    id={`person-role-${person.id}`}
-                    className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2 aria-disabled:opacity-60"
-                    aria-disabled={rolePending}
-                    value={roleValue}
-                    onChange={(event) => {
-                      if (!rolePending) setRoleValue(event.target.value as HouseholdRole);
-                    }}
-                  >
-                    {roleOptions.map((role) => (
-                      <option key={role} value={role}>
-                        {roleName(role)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <ListField
+                  id={`person-role-${person.id}`}
+                  label={`Role for ${person.display_name}`}
+                  aria-disabled={rolePending}
+                  value={roleValue}
+                  onChange={(event) => {
+                    if (!rolePending) setRoleValue(event.target.value as HouseholdRole);
+                  }}
+                >
+                  {roleOptions.map((role) => (
+                    <option key={role} value={role}>
+                      {roleName(role)}
+                    </option>
+                  ))}
+                </ListField>
                 {roleValue === "view_only" ? (
-                  <div>
-                    <label
-                      className="block text-small font-medium"
-                      htmlFor={`person-until-${person.id}`}
-                    >
-                      View only until
-                    </label>
-                    <input
-                      id={`person-until-${person.id}`}
-                      className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
-                      type="date"
-                      readOnly={rolePending}
-                      value={roleUntil}
-                      onChange={(event) => setRoleUntil(event.target.value)}
-                    />
-                  </div>
+                  <TextField
+                    id={`person-until-${person.id}`}
+                    label="View only until"
+                    type="date"
+                    readOnly={rolePending}
+                    value={roleUntil}
+                    onChange={(event) => setRoleUntil(event.target.value)}
+                  />
                 ) : null}
-                <div className="flex gap-3">
-                  <button
-                    className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink aria-disabled:opacity-60"
-                    aria-disabled={rowOff}
-                    type="submit"
-                  >
+                <div className="flex flex-wrap gap-3">
+                  <Button aria-disabled={rowOff} kind="main" type="submit" working={rolePending}>
                     {rolePending ? "Saving…" : `Save role for ${person.display_name}`}
-                  </button>
-                  <button
-                    className="text-small font-medium underline disabled:opacity-60"
-                    disabled={rolePending}
-                    type="button"
-                    onClick={() => setRoleTarget(null)}
-                  >
+                  </Button>
+                  <Button disabled={rolePending} onClick={() => setRoleTarget(null)}>
                     Cancel
-                  </button>
+                  </Button>
                 </div>
               </form>
             ) : null}
@@ -594,86 +562,62 @@ export function PeopleAccess() {
         <section className="rounded-card border border-line bg-card p-5">
           <h2 className="text-title font-semibold">Invite someone to this household</h2>
           <form className="mt-4 space-y-4" onSubmit={createInvite}>
-            <div>
-              <label className="block text-small font-medium" htmlFor="household-invite-email">
-                Email
-              </label>
-              <input
-                id="household-invite-email"
-                className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
-                type="email"
-                autoComplete="email"
-                readOnly={invitePending}
-                required
-                value={inviteEmail}
-                onChange={(event) => setInviteEmail(event.target.value)}
-              />
-            </div>
-            <div>
-              <label className="block text-small font-medium" htmlFor="household-invite-role">
-                Role
-              </label>
-              <select
-                id="household-invite-role"
-                className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2 aria-disabled:opacity-60"
-                aria-disabled={invitePending}
-                value={inviteRole}
-                onChange={(event) => {
-                  if (!invitePending) setInviteRole(event.target.value as HouseholdRole);
-                }}
-              >
-                {roleOptions.map((role) => (
-                  <option key={role} value={role}>
-                    {roleName(role)}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <TextField
+              id="household-invite-email"
+              label="Email"
+              type="email"
+              autoComplete="email"
+              readOnly={invitePending}
+              required
+              value={inviteEmail}
+              onChange={(event) => setInviteEmail(event.target.value)}
+            />
+            <ListField
+              id="household-invite-role"
+              label="Role"
+              aria-disabled={invitePending}
+              value={inviteRole}
+              onChange={(event) => {
+                if (!invitePending) setInviteRole(event.target.value as HouseholdRole);
+              }}
+            >
+              {roleOptions.map((role) => (
+                <option key={role} value={role}>
+                  {roleName(role)}
+                </option>
+              ))}
+            </ListField>
             {inviteRole === "view_only" ? (
-              <div>
-                <label
-                  className="block text-small font-medium"
-                  htmlFor="household-invite-until"
-                >
-                  View only until
-                </label>
-                <input
-                  id="household-invite-until"
-                  className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
-                  type="date"
-                  readOnly={invitePending}
-                  value={inviteUntil}
-                  onChange={(event) => setInviteUntil(event.target.value)}
-                />
-              </div>
+              <TextField
+                id="household-invite-until"
+                label="View only until"
+                type="date"
+                readOnly={invitePending}
+                value={inviteUntil}
+                onChange={(event) => setInviteUntil(event.target.value)}
+              />
             ) : null}
-            <div className="flex gap-3">
-              <button
-                className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink aria-disabled:opacity-60"
-                aria-disabled={rowOff}
-                type="submit"
-              >
+            <div className="flex flex-wrap gap-3">
+              <Button aria-disabled={rowOff} kind="main" type="submit" working={invitePending}>
                 {invitePending ? "Creating…" : "Create invite"}
-              </button>
-              <button
-                className="text-small font-medium underline disabled:opacity-60"
-                disabled={invitePending}
-                type="button"
-                onClick={() => setInviteOpen(false)}
-              >
+              </Button>
+              <Button disabled={invitePending} onClick={() => setInviteOpen(false)}>
                 Cancel
-              </button>
+              </Button>
             </div>
           </form>
         </section>
       ) : null}
 
       {inviteLink ? (
-        <InviteLinkDialog
+        <OneTimeDialog
+          title="Invite ready"
+          label="Invite link"
+          link={inviteLink}
+          closeLabel="Close invite"
           copying={copying}
           copyMessage={copyMessage}
-          link={inviteLink}
-          returnFocus={inviteButtonRef.current}
+          returnFocusRef={inviteButtonRef}
           onCopy={() => void copyInvite()}
           onClose={() => {
             setInviteLink(null);
@@ -682,141 +626,5 @@ export function PeopleAccess() {
         />
       ) : null}
     </div>
-  );
-}
-
-function InviteLinkDialog({
-  link,
-  copying,
-  copyMessage,
-  returnFocus,
-  onCopy,
-  onClose,
-}: {
-  link: string;
-  copying: boolean;
-  copyMessage: string | null;
-  returnFocus: HTMLElement | null;
-  onCopy: () => void;
-  onClose: () => void;
-}) {
-  const dialogRef = useDialogFocus({ onClose, returnFocus });
-
-  return (
-    <div className="fixed inset-0 z-40 grid place-items-center bg-[rgb(var(--tint)/0.35)] p-6">
-      <section
-        aria-labelledby="invite-ready-title"
-        aria-modal="true"
-        className="w-full max-w-lg rounded-card border border-line bg-card p-6 shadow-popover"
-        ref={dialogRef}
-        role="dialog"
-        tabIndex={-1}
-      >
-        <h2 className="text-heading font-semibold" id="invite-ready-title">
-          Invite ready
-        </h2>
-        <p className="mt-2 text-small text-ink-muted">
-          This link is shown here once. Copy it before closing.
-        </p>
-        <label
-          className="mt-5 block text-small font-medium"
-          htmlFor="one-time-invite-link"
-        >
-          Invite link
-        </label>
-        <input
-          id="one-time-invite-link"
-          className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2 font-mono text-small"
-          data-dialog-initial-focus
-          readOnly
-          value={link}
-          onFocus={(event) => event.currentTarget.select()}
-        />
-        <div className="mt-4 flex gap-3">
-          <button
-            className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
-            disabled={copying}
-            type="button"
-            onClick={onCopy}
-          >
-            {copying ? "Copying…" : "Copy"}
-          </button>
-          <button
-            className="text-small font-medium underline"
-            type="button"
-            onClick={onClose}
-          >
-            Close invite
-          </button>
-        </div>
-        {copyMessage ? <p className="mt-3 text-small">{copyMessage}</p> : null}
-      </section>
-    </div>
-  );
-}
-
-function useDialogFocus({
-  returnFocus,
-  onClose,
-}: {
-  returnFocus: HTMLElement | null;
-  onClose: () => void;
-}) {
-  const dialogRef = useRef<HTMLElement | null>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useLayoutEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    const restoreFocus =
-      returnFocus ??
-      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
-    const controls = focusableControls(dialog);
-    const initial =
-      dialog.querySelector<HTMLElement>("[data-dialog-initial-focus]") ?? controls[0];
-    initial?.focus();
-
-    const containFocus = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onCloseRef.current();
-        return;
-      }
-      if (event.key !== "Tab") return;
-      event.preventDefault();
-      const currentControls = focusableControls(dialog);
-      if (currentControls.length === 0) {
-        dialog.focus();
-        return;
-      }
-      const activeIndex = currentControls.indexOf(
-        document.activeElement as HTMLElement,
-      );
-      const nextIndex = event.shiftKey
-        ? activeIndex <= 0
-          ? currentControls.length - 1
-          : activeIndex - 1
-        : activeIndex < 0 || activeIndex === currentControls.length - 1
-          ? 0
-          : activeIndex + 1;
-      currentControls[nextIndex]?.focus();
-    };
-    dialog.addEventListener("keydown", containFocus, true);
-
-    return () => {
-      dialog.removeEventListener("keydown", containFocus, true);
-      if (restoreFocus?.isConnected) restoreFocus.focus();
-    };
-  }, [returnFocus]);
-
-  return dialogRef;
-}
-
-function focusableControls(dialog: HTMLElement): HTMLElement[] {
-  return Array.from(
-    dialog.querySelectorAll<HTMLElement>(
-      "button:not(:disabled), input:not(:disabled), select:not(:disabled), a[href]",
-    ),
   );
 }
