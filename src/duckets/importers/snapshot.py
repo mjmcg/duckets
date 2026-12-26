@@ -476,8 +476,11 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
         )
         if new_accounts:
             buckets = {bucket.key: bucket.id for bucket in session.scalars(select(Bucket))}
+            with_securities = {change.account for change in changes if change.security is not None}
             for account in new_accounts:
-                guess = propose(account.account_type, account.name)
+                guess = propose(
+                    account.account_type, account.name, cash_only=account not in with_securities
+                )
                 account.kind, account.plan_type = guess.kind, guess.plan_type
                 bucket_key, source_kind = guess.part
                 account.sources.append(

@@ -1030,6 +1030,41 @@ def test_new_account_gets_kind(session):
     assert _kind_and_parts(session) == expected
 
 
+@pytest.mark.parametrize(
+    ("lines", "kind"),
+    [
+        (["CASH,1"], "fsa"),
+        # The last line of each is a second holding: another day's cash, or a security.
+        (["CASH,1", "CASH,2"], "fsa"),
+        (["CASH,1", "abc,2"], "brokerage"),
+        (["abc,1", "CASH,2"], "brokerage"),
+    ],
+)
+def test_cash_only_fsa_is_guessed_as_an_fsa(session, lines, kind):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, commit_snapshot, parse_snapshot
+    from duckets.services.accounts import list_accounts
+
+    text = "\n".join(
+        f"Example FSA,{line},,,2026-06-{day},,," for day, line in enumerate(lines, start=10)
+    )
+    # Another account's security doesn't count against this one.
+    file, errors = parse_snapshot(f"{TEMPLATE_HEADER}\nExample Plan,abc,1,,,2026-06-30,,,\n{text}")
+    assert not errors
+    commit_snapshot(session, file, file_label="fsa.csv")
+
+    part = ("tax_free" if kind == "fsa" else "taxable", "whole", "snapshot")
+    before = _kind_and_parts(session)
+    assert before == {
+        "Example Plan": ("brokerage", None, [("taxable", "whole", "snapshot")]),
+        "Example FSA": (kind, None, [part]),
+    }
+    assert all(row.to_check for row in list_accounts(session, AS_OF))
+
+    # It's a guess for a new account only: a later file with a security doesn't change it.
+    _commit_named_holding(session, "Example FSA", "def", 1)
+    assert _kind_and_parts(session) == before
+
+
 def test_reread_keeps_what_the_user_set(session):
     from duckets.models import Person
     from duckets.services.accounts import update_account
