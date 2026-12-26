@@ -1193,17 +1193,22 @@ async function neededTo() {
   return line?.replace(/[\u2068\u2069]/g, ""); // the invisible marks around each name
 }
 
-async function askToInvite(browserUser: BrowserUser, role: string) {
+async function askToInvite(browserUser: BrowserUser, role: string, until?: string) {
   await browserUser.click(button("Invite person"));
   await browserUser.type(screen.getByLabelText("Email"), "sam@example.test");
   await browserUser.selectOptions(screen.getByLabelText("Role"), role);
+  if (until) await browserUser.type(screen.getByLabelText("View only until"), until);
   await browserUser.click(button("Create invite"));
 }
 
-async function askToChange(browserUser: BrowserUser, name: string, role?: string) {
+async function askToChange(browserUser: BrowserUser, name: string, role: string, until?: string) {
   await browserUser.click(button(`Change role for ${name}`));
-  if (role) await browserUser.selectOptions(screen.getByLabelText(`Role for ${name}`), role);
-  else await browserUser.type(screen.getByLabelText("View only until"), "2031-05-06");
+  await browserUser.selectOptions(screen.getByLabelText(`Role for ${name}`), role);
+  if (until !== undefined) {
+    const field = screen.getByLabelText("View only until");
+    await browserUser.clear(field);
+    if (until) await browserUser.type(field, until);
+  }
   await browserUser.click(button(`Save role for ${name}`));
 }
 
@@ -1229,9 +1234,31 @@ test.each([
     line: "This is needed to change Member One from Member to View only.",
   },
   {
+    action: "inviting someone to view until a date",
+    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "view_only", "2031-05-06"),
+    line: "This is needed to invite sam@example.test to Known as View only until 2031-05-06.",
+  },
+  {
+    action: "changing a role until a date",
+    ask: (browserUser: BrowserUser) =>
+      askToChange(browserUser, "Member One", "view_only", "2031-05-06"),
+    line: "This is needed to change Member One from Member to View only until 2031-05-06.",
+  },
+  {
+    action: "ending a role that had an end date",
+    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Viewer One", "member"),
+    line: "This is needed to change Viewer One from View only to Member.",
+  },
+  {
     action: "changing only when a role ends",
-    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Viewer One"),
-    line: "This is needed to change when Viewer One's View only access ends.",
+    ask: (browserUser: BrowserUser) =>
+      askToChange(browserUser, "Viewer One", "view_only", "2031-05-06"),
+    line: "This is needed to change Viewer One's View only access to end on 2031-05-06.",
+  },
+  {
+    action: "taking away an end date",
+    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Viewer One", "view_only", ""),
+    line: "This is needed to change Viewer One's View only access to have no end date.",
   },
   {
     action: "removing someone",
@@ -1306,6 +1333,67 @@ test("a role that changed since the confirmation named it sends nothing", async 
   );
   expect(writes(calls)).toEqual([]);
 });
+
+function withEnd(viewer_until: string | null): Person[] {
+  return basePeople.map((person) =>
+    person.id === "viewer-1" ? { ...person, viewer_until } : person,
+  );
+}
+
+test.each(
+  [
+    { change: "added", before: null, after: "2029-06-01" },
+    { change: "removed", before: "2030-01-01", after: null },
+    { change: "moved", before: "2030-01-01", after: "2029-06-01" },
+  ].flatMap((each) => [
+    { ...each, when: "before Save" },
+    { ...each, when: "while confirming" },
+  ]),
+)(
+  "an end date someone else $change $when sends nothing, and the form then shows it",
+  async ({ before, after, when }) => {
+    const browserUser = userEvent.setup();
+    let people = withEnd(before);
+    const calls = installFetch({
+      handle: (request) => {
+        if (request.path === peoplePath) return Response.json({ users: people });
+        if (request.method === "PATCH") return new Response(null, { status: 204 });
+        return undefined;
+      },
+    });
+    const { queryClient } = mountPeople();
+    await browserUser.click(
+      await screen.findByRole("button", { name: "Change role for Viewer One" }),
+    );
+    if (when === "before Save") {
+      people = withEnd(after);
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: peopleKey });
+      });
+    }
+    await browserUser.click(button("Save role for Viewer One"));
+    await screen.findByRole("dialog", { name: "Confirm it's you" });
+    people = withEnd(after);
+    await confirmCurrent(browserUser);
+
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "This person's access changed. Nothing was sent.",
+    );
+    expect(writes(calls)).toEqual([]);
+    expect(screen.queryByLabelText("Role for Viewer One")).toBeNull();
+
+    // Opened again, the form starts from the new date, and that can be saved.
+    await browserUser.click(button("Change role for Viewer One"));
+    expect(screen.getByLabelText<HTMLInputElement>("View only until").value).toBe(after ?? "");
+    await browserUser.click(button("Save role for Viewer One"));
+    await confirmCurrent(browserUser);
+    await waitFor(() =>
+      expect(writes(calls).map(({ body }) => body)).toEqual([
+        { role: "view_only", viewer_until: after },
+      ]),
+    );
+  },
+);
 
 test("a list refresh keeps a half-filled invite form, its text and the cursor", async () => {
   const browserUser = userEvent.setup();

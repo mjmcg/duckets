@@ -214,7 +214,10 @@ export function PeopleAccess() {
     setActionError(null);
     setSignedOut(null);
     const as = { owner: "an Owner", member: "a Member", view_only: "View only" }[inviteRole];
-    const what = needed`invite ${inviteEmail} to ${householdName()} as ${as}`;
+    const what =
+      inviteRole === "view_only" && inviteUntil
+        ? needed`invite ${inviteEmail} to ${householdName()} as ${as} until ${inviteUntil}`
+        : needed`invite ${inviteEmail} to ${householdName()} as ${as}`;
     let confirmed = false;
     try {
       const response = await confirmAction(what, () => {
@@ -294,10 +297,16 @@ export function PeopleAccess() {
     let sent = false;
     let accessChanged = false;
     const name = latestTarget.display_name;
-    const what =
-      latestTarget.role === "view_only" && roleValue === "view_only"
-        ? needed`change when ${name}'s View only access ends`
-        : needed`change ${name} from ${roleName(latestTarget.role)} to ${roleName(roleValue)}`;
+    const from = roleName(latestTarget.role);
+    const until = roleValue === "view_only" ? roleUntil : "";
+    let what = until
+      ? needed`change ${name} from ${from} to ${roleName(roleValue)} until ${until}`
+      : needed`change ${name} from ${from} to ${roleName(roleValue)}`;
+    if (latestTarget.role === "view_only" && roleValue === "view_only") {
+      what = until
+        ? needed`change ${name}'s View only access to end on ${until}`
+        : needed`change ${name}'s View only access to have no end date`;
+    }
     try {
       await confirmAction(what, async () => {
         confirmed = true;
@@ -312,6 +321,7 @@ export function PeopleAccess() {
         if (
           !mayActOn(freshViewer, currentUserId, freshTarget) ||
           freshTarget.role !== latestTarget.role || // no longer what the box said
+          freshTarget.viewer_until !== roleTarget.viewer_until || // or what the form started from
           !freshOptions.includes(roleValue)
         ) {
           accessChanged = true;
