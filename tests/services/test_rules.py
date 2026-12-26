@@ -138,13 +138,17 @@ def test_access_rule_no_rule_buckets(bucket):
             "pre_tax",
             "Penalty-free from 59½ (Sep 2029) · RMDs from 75 (Mar 2045)",
         ),
-        (
-            None,
-            None,
-            "tax_free",
-            "roth",
-            "Contributions any time; earnings from 59½ (Sep 2029) "
-            "once the account is 5 years old · no RMDs",
+        # Only a Roth IRA's contributions are known to be free to take.
+        *(
+            (
+                kind,
+                plan_type,
+                "tax_free",
+                "roth",
+                "Earnings penalty-free from 59½ (Sep 2029) "
+                "once the account is 5 years old · no RMDs",
+            )
+            for kind, plan_type in ((None, None), ("retirement", None), ("retirement", "keogh"))
         ),
         (None, None, "tax_free", "whole", ""),
         (None, None, "taxable", "whole", "Available any time."),

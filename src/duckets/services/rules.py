@@ -64,9 +64,9 @@ def access_rule(
 
     if bucket_key == "tax_free" and source_kind == "roth":
         access = (
-            "Earnings penalty-free from"
-            if is_workplace_plan
-            else "Contributions any time; earnings from"
+            "Contributions any time; earnings from"
+            if plan_type == "roth_ira"
+            else "Earnings penalty-free from"
         )
         return f"{access} {at_age('59½', 59, 6)} once the account is 5 years old · no RMDs"
 
