@@ -12,6 +12,7 @@ import {
 import { useLocation } from "react-router";
 import {
   api,
+  authChangeStorageKey,
   isPageLeaving,
   pageNavigation,
   publishAuthChange,
@@ -88,14 +89,23 @@ export function SignOutProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  // AuthGate does this for the pages, and isn't there now.
+  // AuthGate does both for the pages, and isn't there now.
   useEffect(() => {
     if (!shown) return;
+    const onAuthChange = ({ key, newValue, storageArea }: StorageEvent) => {
+      if (key !== authChangeStorageKey || newValue === null) return;
+      if (storageArea !== null && storageArea !== window.localStorage) return;
+      pageNavigation.load();
+    };
     const onPageShow = (event: PageTransitionEvent) => {
       if (event.persisted) pageNavigation.reload();
     };
+    window.addEventListener("storage", onAuthChange);
     window.addEventListener("pageshow", onPageShow);
-    return () => window.removeEventListener("pageshow", onPageShow);
+    return () => {
+      window.removeEventListener("storage", onAuthChange);
+      window.removeEventListener("pageshow", onPageShow);
+    };
   }, [shown]);
 
   if (card && leaving) return null;

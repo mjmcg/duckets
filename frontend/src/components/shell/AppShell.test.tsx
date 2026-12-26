@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "../../App";
-import { api, pageNavigation } from "../../api/client";
+import { api, authChangeStorageKey, pageNavigation } from "../../api/client";
 
 type Household = { id: string; name: string; role?: string };
 
@@ -1056,6 +1056,62 @@ describe("signing out", () => {
     expectWorking();
     await act(async () => answers[1].release(signedOut()));
     expect(loaded).toEqual([next]);
+  });
+
+  const fromAnotherTab = (change: StorageEventInit = {}) =>
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: authChangeStorageKey,
+          newValue: "another-tab",
+          storageArea: localStorage,
+          ...change,
+        }),
+      );
+    });
+
+  test.each(["while it works", "after it failed"])(
+    "a sign-in change in another tab %s loads the page again, and nothing else does",
+    async (when) => {
+      const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+      const answer = held<Response>();
+      stubServer({ signOut: () => answer.promise });
+      await open("/h/maple");
+      await signOut();
+      if (when === "after it failed") await act(async () => answer.release(busy()));
+
+      fromAnotherTab({ key: "duckets.menu" });
+      fromAnotherTab({ newValue: null });
+      fromAnotherTab({ storageArea: sessionStorage });
+      expect(reload).not.toHaveBeenCalled();
+      if (when === "after it failed") expectFailed(busyWords);
+      else expectWorking();
+
+      fromAnotherTab();
+      expect(reload).toHaveBeenCalledTimes(1);
+      expect(document.body.textContent).toBe("");
+    },
+  );
+
+  test.each([
+    ["worked", signedOut],
+    ["failed", busy],
+  ])("after that, an answer that it %s changes nothing", async (_name, late) => {
+    const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+    const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+    const answer = held<Response>();
+    stubServer({ signOut: () => answer.promise });
+    await open("/h/maple");
+    await signOut();
+    fromAnotherTab();
+
+    await act(async () => answer.release(late()));
+    await settle();
+
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(assign).not.toHaveBeenCalled();
+    expect(localStorage.getItem(authChangeStorageKey)).toBeNull(); // no signal of its own
+    expect(document.body.textContent).toBe("");
   });
 
   test("a card the browser kept is loaded afresh when they come back to it", async () => {
