@@ -183,6 +183,7 @@ _NOBODY = "0" * 16
 # household, and whether it asks them to confirm it's them.
 _ADMIN_ROUTES = {
     ("GET", "/access/users"): (None, 200, False),
+    ("GET", "/access/invites"): (None, 200, False),
     ("POST", "/access/invites"): ({"email": "new@example.test", "role": "viewer"}, 201, True),
     ("DELETE", "/access/invites/{invite_id}"): (None, 404, False),
     ("PATCH", "/access/users/{user_id}"): ({"role": "viewer"}, 200, True),

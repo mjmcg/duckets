@@ -271,6 +271,20 @@ def create_admin_invite(
     return AdminInviteGrant(invite_id, f"admin.{code}", expires_at)
 
 
+def list_admin_invites(directory: UserDirectory) -> list[dict[str, object]]:
+    with directory.read() as connection:
+        rows = connection.exec_driver_sql(
+            """
+            SELECT id, email_key AS email, expires_at
+            FROM admin_invite
+            WHERE used_at IS NULL AND expires_at > ?
+            ORDER BY expires_at, id
+            """,
+            (_stamp(datetime.now(UTC)),),
+        )
+        return [dict(row) for row in rows.mappings()]
+
+
 def revoke_admin_invite(
     directory: UserDirectory,
     *,
@@ -833,10 +847,25 @@ def accept_household_invite(
     return user_id, created
 
 
+def list_invites(session: Session) -> list[dict[str, object]]:
+    rows = session.execute(
+        text(
+            """
+            SELECT id, email_key AS email, role, viewer_until, expires_at
+            FROM invite
+            WHERE used_at IS NULL AND expires_at > :now
+            ORDER BY expires_at, id
+            """
+        ),
+        {"now": _stamp(datetime.now(UTC))},
+    )
+    return [dict(row) for row in rows.mappings()]
+
+
 def remove_invite(session: Session, invite_id: str) -> bool:
     result = session.execute(
-        text("DELETE FROM invite WHERE id = :id"),
-        {"id": invite_id},
+        text("DELETE FROM invite WHERE id = :id AND used_at IS NULL AND expires_at > :now"),
+        {"id": invite_id, "now": _stamp(datetime.now(UTC))},
     )
     return result.rowcount == 1
 

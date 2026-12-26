@@ -18,6 +18,7 @@ from duckets.services.people_access import (
     create_admin_invite,
     create_reset,
     delete_account,
+    list_admin_invites,
     revoke_admin_invite,
     set_admin,
 )
@@ -63,6 +64,11 @@ def list_users(request: Request) -> JSONResponse:
             ]
         }
     )
+
+
+@router.get("/invites", dependencies=[needs(Need.ADMIN)])
+def list_invites(request: Request) -> JSONResponse:
+    return respond({"invites": list_admin_invites(request.app.state.directory)})
 
 
 @router.post(

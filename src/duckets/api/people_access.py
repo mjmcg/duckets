@@ -25,6 +25,7 @@ from duckets.services.people_access import (
     change_user,
     create_invite,
     ensure_household_user,
+    list_invites,
     list_people,
     remove_household_user,
     remove_invite,
@@ -55,6 +56,11 @@ class _UserChange(_Input):
 @router.get("/users", dependencies=[needs(Need.ADMIN)])
 def get_users(request: Request, session: DbSession) -> JSONResponse:
     return respond({"users": list_people(session, request.app.state.directory)})
+
+
+@router.get("/invites", dependencies=[needs(Need.ADMIN)])
+def get_invites(session: DbSession) -> JSONResponse:
+    return respond({"invites": list_invites(session)})
 
 
 @router.post(

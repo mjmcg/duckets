@@ -15,7 +15,7 @@ from duckets.auth.directory import DatabaseBusy, UnknownUser
 from duckets.households.errors import HouseholdBusy, UnknownHousehold
 from duckets.services.people_access import set_admin
 from tests.api.conftest import _signed_client
-from tests.api.test_admin_api import _session_id
+from tests.api.test_admin_api import _dump, _session_id
 from tests.conftest import connect_accounts
 
 
@@ -281,6 +281,141 @@ def test_invite_id_revokes_the_created_grant(anon_client, client_as, hh):
 
     assert response.status_code == 204
     assert anon_client.get(f"/api/auth/invite/{token}").status_code == 404
+
+
+def _change_invite(app, household_id, invite_id, **columns):
+    """Change a stored invite: a household's, or an Admin's when there's no household ID."""
+    table = "invite" if household_id else "admin_invite"
+    engine = app.state.households.open(household_id).engine if household_id else None
+    changes = ", ".join(f"{column} = :{column}" for column in columns)
+    with engine.begin() if engine else app.state.directory.transaction() as connection:
+        changed = connection.execute(
+            text(f"UPDATE {table} SET {changes} WHERE id = :invite_id"),
+            {**columns, "invite_id": invite_id},
+        )
+        assert changed.rowcount == 1
+
+
+@pytest.mark.parametrize("kind", ["household", "admin"])
+def test_waiting_invites_are_listed(
+    api_app, api_client, anon_client, client_as, household_id, hh, kind
+):
+    admin_path, path = "/api/admin/invites", f"{hh}/access/invites"
+    other_id = api_app.state.households.create("Other household")
+    to_household = kind == "household"
+    mine = path if to_household else admin_path
+    stored_in = household_id if to_household else None
+    assert api_client.get(mine).json() == {"invites": []}
+
+    def invite(email, where=mine, **fields):
+        fields = {"admin": True} if where == admin_path else {"role": "editor", **fields}
+        answer = api_client.post(where, json={"email": email, **fields})
+        assert answer.status_code == 201
+        return answer.json()
+
+    made = {
+        "last": invite("last@example.test"),
+        "tied": invite("tied@example.test", role="viewer", viewer_until="2999-01-01"),
+        "first": invite("first@example.test", role="viewer"),
+        "used": invite("used@example.test"),
+        "expired": invite("expired@example.test"),
+        "revoked": invite("revoked@example.test"),
+    }
+    # Neither kind shows the other's, or another household's.
+    invite("elsewhere@example.test", admin_path if to_household else path)
+    invite("elsewhere@example.test", f"/api/households/{other_id}/access/invites")
+    assert api_client.delete(f"{mine}/{made['revoked']['id']}").status_code == 204
+    used = anon_client.post(
+        f"/api/auth{made['used']['link']}",
+        json={"display_name": "Used", "password": "Invite-uncommon-secret-57391!"},
+    )
+    assert used.status_code == 201
+
+    now = datetime.now(UTC)
+    soon, late, past = (
+        (now + timedelta(hours=hours)).isoformat(timespec="microseconds") for hours in (1, 3, -1)
+    )
+    ids = {"last": "b" * 16, "tied": "a" * 16, "first": "c" * 16}
+    for name, expires_at in (("last", late), ("tied", late), ("first", soon)):
+        _change_invite(api_app, stored_in, made[name]["id"], id=ids[name], expires_at=expires_at)
+    _change_invite(api_app, stored_in, made["expired"]["id"], expires_at=past)
+
+    listed = api_client.get(mine)
+
+    due = [
+        {"id": ids["first"], "email": "first@example.test", "role": "viewer", "viewer_until": None},
+        {
+            "id": ids["tied"],
+            "email": "tied@example.test",
+            "role": "viewer",
+            "viewer_until": "2999-01-01",
+        },
+        {"id": ids["last"], "email": "last@example.test", "role": "editor", "viewer_until": None},
+    ]
+    keys = ("id", "email", "role", "viewer_until") if to_household else ("id", "email")
+    assert listed.status_code == 200
+    assert listed.json() == {
+        "invites": [
+            {**{key: item[key] for key in keys}, "expires_at": expires_at}
+            for item, expires_at in zip(due, (soon, late, late), strict=True)
+        ]
+    }
+    for role in ("editor", "viewer"):
+        assert client_as(role).get(mine).status_code == 403
+    anon_client.cookies.clear()
+    assert anon_client.get(mine).status_code == 401
+
+
+def test_a_former_admins_household_invite_is_listed_until_revoked(
+    api_app, api_client, household_id, hh
+):
+    maker_id = _admin_with_role(api_app, household_id, None)
+    with closing(_signed_client(api_app, maker_id)) as maker:
+        made = maker.post(
+            f"{hh}/access/invites", json={"email": "new@example.test", "role": "editor"}
+        )
+        body = {"email": "new-admin@example.test", "admin": True}
+        assert maker.post("/api/admin/invites", json=body).status_code == 201
+    api_app.state.directory.set_admin(maker_id, False)
+
+    [listed] = api_client.get(f"{hh}/access/invites").json()["invites"]
+
+    assert listed["id"] == made.json()["id"]
+    assert api_client.delete(f"{hh}/access/invites/{listed['id']}").status_code == 204
+    assert api_client.get(f"{hh}/access/invites").json() == {"invites": []}
+    # Someone who stops being an Admin loses their Admin invites at once, so none is waiting.
+    assert api_client.get("/api/admin/invites").json() == {"invites": []}
+
+
+def test_a_listed_invite_expires_when_its_link_said(api_client, hh):
+    made = api_client.post(
+        f"{hh}/access/invites", json={"email": "new@example.test", "role": "editor"}
+    ).json()
+
+    [listed] = api_client.get(f"{hh}/access/invites").json()["invites"]
+
+    assert (listed["id"], listed["expires_at"]) == (made["id"], made["expires_at"])
+
+
+@pytest.mark.parametrize("state", ["used", "expired"])
+def test_revoking_a_used_invite_is_404(api_app, api_client, anon_client, household_id, hh, state):
+    made = api_client.post(
+        f"{hh}/access/invites", json={"email": "new@example.test", "role": "editor"}
+    ).json()
+    if state == "used":
+        body = {"display_name": "New", "password": "Invite-uncommon-secret-57391!"}
+        assert anon_client.post(f"/api/auth{made['link']}", json=body).status_code == 201
+    else:
+        past = (datetime.now(UTC) - timedelta(seconds=1)).isoformat(timespec="microseconds")
+        _change_invite(api_app, household_id, made["id"], expires_at=past)
+    household = api_app.state.households.open(household_id)
+    before = _dump(household.engine)
+
+    refused = api_client.delete(f"{hh}/access/invites/{made['id']}")
+
+    assert refused.status_code == 404
+    assert refused.json() == {"error": {"code": "unknown_invite", "message": "No such invite."}}
+    assert _dump(household.engine) == before  # The invite stays, and nothing is logged.
 
 
 @pytest.mark.parametrize("kind", ["household", "admin"])
