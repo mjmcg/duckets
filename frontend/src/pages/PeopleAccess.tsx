@@ -93,8 +93,6 @@ export function PeopleAccess() {
   const [inviteUntil, setInviteUntil] = useState("");
   const [inviteLink, setInviteLink] = useState<string | null>(null);
   const [invitePending, setInvitePending] = useState(false);
-  const [copying, setCopying] = useState(false);
-  const [copyMessage, setCopyMessage] = useState<string | null>(null);
   const [roleTarget, setRoleTarget] = useState<Person | null>(null);
   const [roleValue, setRoleValue] = useState<HouseholdRole>("member");
   const [roleUntil, setRoleUntil] = useState("");
@@ -162,7 +160,6 @@ export function PeopleAccess() {
     if (!canManage) {
       setInviteOpen(false);
       setInviteLink(null);
-      setCopyMessage(null);
       setRoleTarget(null);
       return;
     }
@@ -245,22 +242,6 @@ export function PeopleAccess() {
       }
       inFlight.current = false;
       if (activeRef.current) setInvitePending(false);
-    }
-  }
-
-  async function copyInvite() {
-    if (!inviteLink || copying) return;
-    setCopying(true);
-    setCopyMessage(null);
-    try {
-      await navigator.clipboard.writeText(inviteLink);
-      if (activeRef.current) setCopyMessage("Link copied.");
-    } catch {
-      if (activeRef.current) {
-        setCopyMessage("Couldn't copy. Select the link and copy it.");
-      }
-    } finally {
-      if (activeRef.current) setCopying(false);
     }
   }
 
@@ -625,14 +606,8 @@ export function PeopleAccess() {
           label="Invite link"
           link={inviteLink}
           closeLabel="Close invite"
-          copying={copying}
-          copyMessage={copyMessage}
           returnFocusRef={inviteButtonRef}
-          onCopy={() => void copyInvite()}
-          onClose={() => {
-            setInviteLink(null);
-            setCopyMessage(null);
-          }}
+          onClose={() => setInviteLink(null)}
         />
       ) : null}
     </div>

@@ -613,6 +613,60 @@ test("a 503 on the people list keeps an issued invite link", async () => {
   ).toHaveLength(1);
 });
 
+test.each([
+  { result: "works", when: "after the link is closed" },
+  { result: "fails", when: "after the link is closed" },
+  { result: "works", when: "with the next link open" },
+  { result: "fails", when: "with the next link open" },
+])("a slow copy that $result $when says nothing", async ({ result, when }) => {
+  const browserUser = userEvent.setup();
+  let finish!: () => void;
+  const copy = new Promise<void>((resolve, reject) => {
+    finish = result === "works" ? resolve : () => reject(new Error("not allowed"));
+  });
+  vi.stubGlobal("navigator", { clipboard: { writeText: () => copy } });
+  let invites = 0;
+  installFetch({
+    handle: (request) => {
+      if (request.method !== "POST" || !request.path.endsWith("/access/invites")) return undefined;
+      invites += 1;
+      return Response.json(
+        {
+          id: `invite-${invites}`,
+          link: `/invite/token-${invites}`,
+          expires_at: "2026-12-22T17:00:00+00:00",
+        },
+        { status: 201 },
+      );
+    },
+  });
+  mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
+  const invite = async () => {
+    await waitFor(() =>
+      expect(button("Invite person").getAttribute("aria-disabled")).toBe("false"),
+    );
+    await askToInvite(browserUser, "member");
+    await confirmCurrent(browserUser);
+    return screen.findByRole("dialog", { name: "Invite ready" });
+  };
+
+  await browserUser.click(within(await invite()).getByRole("button", { name: "Copy" }));
+  expect(button("Copying…").disabled).toBe(true);
+  await browserUser.click(button("Close invite"));
+  if (when === "after the link is closed") await act(async () => finish());
+  const next = await invite();
+  expect(within(next).getByLabelText<HTMLInputElement>("Invite link").value).toContain("token-2");
+  expect(within(next).getByRole<HTMLButtonElement>("button", { name: "Copy" }).disabled).toBe(
+    false,
+  );
+  if (when === "with the next link open") await act(async () => finish());
+  await settle();
+
+  expect(within(next).getByRole("status").textContent).toBe("");
+  expect(within(next).getByRole("button", { name: "Copy" })).not.toBeNull();
+});
+
 test("a confirmation for a person who became an Admin sends nothing", async () => {
   const browserUser = userEvent.setup();
   let people = basePeople;

@@ -1369,6 +1369,88 @@ test("a reset link survives a same-account recheck and copies only on request", 
   );
 });
 
+test.each([
+  { result: "works", when: "after its link is closed" },
+  { result: "fails", when: "after its link is closed" },
+  { result: "works", when: "with another person's link open" },
+  { result: "fails", when: "with another person's link open" },
+])("a slow copy that $result $when says nothing", async ({ result, when }) => {
+  const browserUser = userEvent.setup();
+  let finish!: () => void;
+  const copy = new Promise<void>((resolve, reject) => {
+    finish = result === "works" ? resolve : () => reject(new Error("not allowed"));
+  });
+  vi.stubGlobal("navigator", { clipboard: { writeText: () => copy } });
+  installFetch((request) =>
+    request.path.endsWith("/reset")
+      ? Response.json(
+          {
+            link: `/reset/for-${request.path.split("/").at(-2)}`,
+            expires_at: "2026-12-22T17:00:00+00:00",
+          },
+          { status: 201 },
+        )
+      : undefined,
+  );
+  mountAdmin();
+  await screen.findByText("Target Person");
+  const reset = async (name: string) => {
+    await browserUser.click(button(`Reset sign-in for ${name}`));
+    await confirmCurrent(browserUser);
+    return screen.findByRole("dialog", { name: "Reset link ready" });
+  };
+
+  const first = await reset("Target Person");
+  await browserUser.click(within(first).getByRole("button", { name: "Copy" }));
+  expect(button("Copying…").disabled).toBe(true);
+  await browserUser.click(button("Close reset link"));
+  if (when === "after its link is closed") await act(async () => finish());
+  const next = await reset("Admin Two");
+  expect(within(next).getByLabelText<HTMLInputElement>("Reset link").value).toContain(
+    "for-admin-2",
+  );
+  expect(within(next).getByRole<HTMLButtonElement>("button", { name: "Copy" }).disabled).toBe(
+    false,
+  );
+  if (when === "with another person's link open") await act(async () => finish());
+  await settle();
+
+  expect(within(next).getByRole("status").textContent).toBe("");
+  expect(within(next).getByRole("button", { name: "Copy" })).not.toBeNull();
+});
+
+test("a copy that fails says how to copy the link", async () => {
+  const browserUser = userEvent.setup();
+  vi.stubGlobal("navigator", {
+    clipboard: { writeText: () => Promise.reject(new Error("not allowed")) },
+  });
+  installFetch((request) =>
+    request.path.endsWith("/reset")
+      ? Response.json(
+          { link: "/reset/made-up", expires_at: "2026-12-22T17:00:00+00:00" },
+          { status: 201 },
+        )
+      : undefined,
+  );
+  mountAdmin();
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Reset sign-in for Target Person" }),
+  );
+  await confirmCurrent(browserUser);
+  const dialog = await screen.findByRole("dialog", { name: "Reset link ready" });
+
+  await browserUser.click(within(dialog).getByRole("button", { name: "Copy" }));
+
+  await waitFor(() =>
+    expect(within(dialog).getByRole("status").textContent).toBe(
+      "Couldn't copy. Select the link and copy it.",
+    ),
+  );
+  expect(within(dialog).getByRole<HTMLButtonElement>("button", { name: "Copy" }).disabled).toBe(
+    false,
+  );
+});
+
 test("a late reset-link response after unmount does not refetch or navigate", async () => {
   const browserUser = userEvent.setup();
   let resolveWrite!: (response: Response) => void;

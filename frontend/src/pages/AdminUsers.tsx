@@ -60,8 +60,6 @@ export function AdminUsers() {
   const [inviteLink, setInviteLink] = useState<string | null>(null);
   const [resetting, setResetting] = useState<string | null>(null);
   const [resetLink, setResetLink] = useState<string | null>(null);
-  const [copying, setCopying] = useState(false);
-  const [copyMessage, setCopyMessage] = useState<string | null>(null);
   const inFlight = useRef(false);
   const activeRef = useRef(true);
   const inviteButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -134,7 +132,6 @@ export function AdminUsers() {
       created = true;
       if (activeRef.current) {
         oneTimeReturnFocusRef.current = inviteButtonRef.current;
-        setCopyMessage(null);
         setInviteLink(absoluteOneTimeLink(response.link, "/invite/"));
         setInviteOpen(false);
         setInviteEmail("");
@@ -168,10 +165,7 @@ export function AdminUsers() {
         );
       });
       created = true;
-      if (activeRef.current) {
-        setCopyMessage(null);
-        setResetLink(absoluteOneTimeLink(response.link, "/reset/"));
-      }
+      if (activeRef.current) setResetLink(absoluteOneTimeLink(response.link, "/reset/"));
     } catch (caught) {
       if (confirmed && activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
@@ -253,22 +247,6 @@ export function AdminUsers() {
           setActionError(authErrorMessage(failure));
         }
       }
-    }
-  }
-
-  async function copyLink(link: string) {
-    if (copying) return;
-    setCopying(true);
-    setCopyMessage(null);
-    try {
-      await navigator.clipboard.writeText(link);
-      if (activeRef.current) setCopyMessage("Link copied.");
-    } catch {
-      if (activeRef.current) {
-        setCopyMessage("Couldn't copy. Select the link and copy it.");
-      }
-    } finally {
-      if (activeRef.current) setCopying(false);
     }
   }
 
@@ -421,14 +399,8 @@ export function AdminUsers() {
           label="Admin invite link"
           link={inviteLink}
           closeLabel="Close invite"
-          copying={copying}
-          copyMessage={copyMessage}
           returnFocusRef={oneTimeReturnFocusRef}
-          onCopy={() => void copyLink(inviteLink)}
-          onClose={() => {
-            setInviteLink(null);
-            setCopyMessage(null);
-          }}
+          onClose={() => setInviteLink(null)}
         />
       ) : null}
 
@@ -438,14 +410,8 @@ export function AdminUsers() {
           label="Reset link"
           link={resetLink}
           closeLabel="Close reset link"
-          copying={copying}
-          copyMessage={copyMessage}
           returnFocusRef={oneTimeReturnFocusRef}
-          onCopy={() => void copyLink(resetLink)}
-          onClose={() => {
-            setResetLink(null);
-            setCopyMessage(null);
-          }}
+          onClose={() => setResetLink(null)}
         />
       ) : null}
     </div>
@@ -512,22 +478,33 @@ export function OneTimeDialog({
   label,
   link,
   closeLabel,
-  copying,
-  copyMessage,
   returnFocusRef,
-  onCopy,
   onClose,
 }: {
   title: string;
   label: string;
   link: string;
   closeLabel: string;
-  copying: boolean;
-  copyMessage: string | null;
   returnFocusRef: RefObject<HTMLElement | null>;
-  onCopy: () => void;
   onClose: () => void;
 }) {
+  // Kept here, so it goes with the box: a late result can't speak for the next link.
+  const [copying, setCopying] = useState(false);
+  const [copyMessage, setCopyMessage] = useState<string | null>(null);
+
+  async function copy() {
+    setCopying(true);
+    setCopyMessage(null);
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopyMessage("Link copied.");
+    } catch {
+      setCopyMessage("Couldn't copy. Select the link and copy it.");
+    } finally {
+      setCopying(false);
+    }
+  }
+
   return (
     <Question returnFocusRef={returnFocusRef} title={title} onClose={onClose}>
       <p className="mt-2 mb-5 text-small text-ink-muted">
@@ -542,7 +519,7 @@ export function OneTimeDialog({
         onFocus={(event) => event.currentTarget.select()}
       />
       <div className="mt-4 flex flex-wrap gap-3">
-        <Button disabled={copying} kind="main" working={copying} onClick={onCopy}>
+        <Button disabled={copying} kind="main" working={copying} onClick={() => void copy()}>
           {copying ? "Copying…" : "Copy"}
         </Button>
         <Button onClick={onClose}>{closeLabel}</Button>
