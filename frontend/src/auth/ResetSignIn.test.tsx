@@ -137,6 +137,36 @@ test.each([
     marked ? screen.getByRole("alert").id : null,
   );
   expect(password.value).toBe("made-up");
+  if (!marked) return;
+
+  await user.type(password, "2");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(password.getAttribute("aria-invalid")).toBeNull();
+  expect(password.value).toBe("made-up2");
+});
+
+test("the new password keeps the cursor and can't be changed while it's sent", async () => {
+  const user = userEvent.setup();
+  let answer!: (response: Response) => void;
+  const write = new Promise<Response>((resolve) => {
+    answer = resolve;
+  });
+  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+    init?.method === "POST" ? write : validReset(),
+  ));
+  renderReset();
+  const password = await screen.findByLabelText<HTMLInputElement>("New password");
+  await user.type(password, "made-up{Enter}");
+  await screen.findByRole("button", { name: "Resetting…" });
+
+  expect(document.activeElement).toBe(password);
+  await user.keyboard("x");
+  expect(password).toMatchObject({ readOnly: true, disabled: false, value: "made-up" });
+
+  await act(async () =>
+    answer(Response.json({ error: { code: "too_short", message: "ignored" } }, { status: 422 })),
+  );
+  expect(password.readOnly).toBe(false);
 });
 
 test("a link that can't be opened still says why after a refused password", async () => {

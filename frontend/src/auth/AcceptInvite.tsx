@@ -208,6 +208,7 @@ export function AcceptInvite() {
                       id="invite-name"
                       label="Display name"
                       autoComplete="name"
+                      readOnly={pending}
                       required
                       value={displayName}
                       onChange={(event) => setDisplayName(event.target.value)}
@@ -216,8 +217,10 @@ export function AcceptInvite() {
                       id="invite-password"
                       label="Password"
                       error={passwordError}
+                      clearError={() => setError(null)}
                       type="password"
                       autoComplete="new-password"
+                      readOnly={pending}
                       required
                       value={password}
                       onChange={(event) => setPassword(event.target.value)}

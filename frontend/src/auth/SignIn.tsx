@@ -169,9 +169,11 @@ export function SignIn() {
               id="auth-code"
               label="Authenticator code"
               error={codeError}
+              clearError={() => setError(null)}
               autoComplete="one-time-code"
               inputMode="numeric"
               autoFocus
+              readOnly={pending}
               required
               value={code}
               onChange={(event) => setCode(event.target.value)}
@@ -204,6 +206,7 @@ export function SignIn() {
               label="Email"
               type="email"
               autoComplete="username"
+              readOnly={pending}
               required
               value={email}
               onChange={(event) => setEmail(event.target.value)}
@@ -213,6 +216,7 @@ export function SignIn() {
               label="Password"
               type="password"
               autoComplete="current-password"
+              readOnly={pending}
               required
               value={password}
               onChange={(event) => setPassword(event.target.value)}

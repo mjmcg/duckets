@@ -346,6 +346,36 @@ test("confirm_failed stays local and the protected request is not replayed", asy
   expect(password.value).toBe("wrong-password");
   expect(calls.filter(({ path }) => path === "/api/protected")).toHaveLength(1);
   expect(window.location.pathname).toBe("/h/known");
+
+  // The message was about that password, not the next one.
+  await user.type(password, "2");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(password.getAttribute("aria-invalid")).toBeNull();
+  expect(password.value).toBe("wrong-password2");
+});
+
+test("the confirmation's password can't be changed while it's checked", async () => {
+  const user = userEvent.setup();
+  const answer = held<Response>();
+  installConfirmFetch({ confirm: () => answer.promise });
+  window.history.replaceState({}, "", "/h/known");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Where You Stand" });
+  confirmAction(needed`save the change`, async () => "saved").catch(() => undefined);
+  const password = await screen.findByLabelText<HTMLInputElement>("Current password");
+  await user.type(password, "wrong-password{Enter}");
+  await screen.findByRole("button", { name: "Confirming…" });
+
+  await user.type(password, "2");
+  expect(password).toMatchObject({ readOnly: true, value: "wrong-password" });
+
+  await act(async () =>
+    answer.release(
+      Response.json({ error: { code: "confirm_failed", message: "ignored" } }, { status: 401 }),
+    ),
+  );
+  expect(password.readOnly).toBe(false);
+  expect(password.getAttribute("aria-invalid")).toBe("true");
 });
 
 test("a confirmation that failed for another reason doesn't mark the password", async () => {
@@ -358,7 +388,7 @@ test("a confirmation that failed for another reason doesn't mark the password", 
   render(<App />);
   await screen.findByRole("heading", { name: "Where You Stand" });
 
-  confirmAction(needed`save the change`,async () => "saved").catch(() => undefined);
+  confirmAction(needed`save the change`, async () => "saved").catch(() => undefined);
   await user.type(await screen.findByLabelText("Current password"), "a-made-up-password{Enter}");
 
   expect((await screen.findByRole("alert")).textContent).toBe(
@@ -669,7 +699,7 @@ test("leaving the page closes the confirmation and sends nothing", async () => {
   const calls = installConfirmFetch({ protectedAction: () => Response.json({ saved: true }) });
   await openWithHistory();
 
-  const action = confirmAction(needed`save the change`,() =>
+  const action = confirmAction(needed`save the change`, () =>
     api.send("POST", "/api/protected", { value: 1 }),
   );
   action.catch(() => undefined);
@@ -690,7 +720,7 @@ test("a confirmation in flight when the page changes sends nothing", async () =>
   });
   await openWithHistory();
 
-  const action = confirmAction(needed`save the change`,() =>
+  const action = confirmAction(needed`save the change`, () =>
     api.send("POST", "/api/protected", { value: 1 }),
   );
   action.catch(() => undefined);
@@ -710,7 +740,7 @@ test("a search change keeps the confirmation open", async () => {
   installConfirmFetch();
   await openWithHistory("/h/known?view=earlier#details");
 
-  const action = confirmAction(needed`save the change`,async () => "saved");
+  const action = confirmAction(needed`save the change`, async () => "saved");
   action.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await goBack();
@@ -850,7 +880,7 @@ test.each([
       },
     });
     await openWithHistory();
-    const abandoned = confirmAction(needed`save the change`,async () => "first");
+    const abandoned = confirmAction(needed`save the change`, async () => "first");
     abandoned.catch(() => undefined);
     await user.type(await screen.findByLabelText("Current password"), "a-made-up-password");
     await user.click(screen.getByRole("button", { name: "Confirm" }));
@@ -915,7 +945,7 @@ test.each(["options", "credential"] as const)(
     });
     const calls = installConfirmFetch({ hasPassword: false, confirmOptions: options });
     await openWithHistory();
-    const action = confirmAction(needed`save the change`,async () => "saved");
+    const action = confirmAction(needed`save the change`, async () => "saved");
     action.catch(() => undefined);
     await user.click(await screen.findByRole("button", { name: "Use a passkey" }));
     await waitFor(() => expect(awaited === "options" ? options : get).toHaveBeenCalled());
@@ -985,7 +1015,7 @@ test.each([
   const prompt = installPasskeyPrompt();
   const calls = installConfirmFetch({ hasPassword: false });
   await openWithHistory();
-  const action = confirmAction(needed`save the change`,async () => "saved");
+  const action = confirmAction(needed`save the change`, async () => "saved");
   action.catch(() => undefined);
   await userEvent.click(await screen.findByRole("button", { name: "Use a passkey" }));
   await waitFor(() => expect(prompt.get).toHaveBeenCalledTimes(1));
@@ -1004,13 +1034,13 @@ test("after leaving a passkey prompt, the next page can open its own", async () 
   const prompt = installPasskeyPrompt();
   const calls = installConfirmFetch({ hasPassword: false });
   await openWithHistory();
-  const abandoned = confirmAction(needed`save the change`,async () => "first");
+  const abandoned = confirmAction(needed`save the change`, async () => "first");
   abandoned.catch(() => undefined);
   await userEvent.click(await screen.findByRole("button", { name: "Use a passkey" }));
   await waitFor(() => expect(prompt.get).toHaveBeenCalledTimes(1));
   await goBack();
 
-  const next = confirmAction(needed`save the change`,async () => "second");
+  const next = confirmAction(needed`save the change`, async () => "second");
   next.catch(() => undefined);
   await userEvent.click(await screen.findByRole("button", { name: "Use a passkey" }));
   await waitFor(() => expect(prompt.get).toHaveBeenCalledTimes(2));

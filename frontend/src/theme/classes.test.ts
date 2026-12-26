@@ -98,7 +98,12 @@ it("gives the shared fields the same edge", () => {
     createElement(
       Fragment,
       null,
-      createElement(TextField, { id: "text", label: "Text", error: "Wrong" }),
+      createElement(TextField, {
+        id: "text",
+        label: "Text",
+        error: "Wrong",
+        clearError: () => undefined,
+      }),
       createElement(ListField, { id: "list", label: "List" }),
     ),
   );

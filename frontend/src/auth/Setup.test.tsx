@@ -353,6 +353,49 @@ test.each([
   await user.click(screen.getByRole("button", { name: "Use a passkey instead" }));
   expect(screen.queryByLabelText("Password")).toBeNull();
   expect(screen.getByRole("alert").textContent).toBe(message);
+
+  // Typing in the field takes it away, for good.
+  await user.click(screen.getByRole("button", { name: "Use a password instead" }));
+  await user.type(screen.getByLabelText("Password"), "2");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByLabelText("Password").getAttribute("aria-invalid")).toBeNull();
+  expect(screen.getByLabelText("Password")).toHaveProperty("value", "made-up2");
+  await user.click(screen.getByRole("button", { name: "Use a passkey instead" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("the fields can't be changed while set-up checks them", async () => {
+  const user = userEvent.setup();
+  let answer!: (response: Response) => void;
+  const calls = installSetupFetch({
+    setup: () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  });
+  window.history.replaceState({}, "", "/setup");
+  render(<App />);
+  const typed = [
+    ["Setup code", "ABCDEFGH1234"],
+    ["Email", "alex@example.test"],
+    ["Display name", "Alex"],
+    ["Password", "made-up"],
+  ];
+  await screen.findByLabelText("Setup code");
+  for (const [label, value] of typed) await user.type(screen.getByLabelText(label), value);
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(calls.some(({ path }) => path === "/api/auth/setup")).toBe(true));
+
+  for (const [label, value] of typed) {
+    const field = screen.getByLabelText<HTMLInputElement>(label);
+    await user.type(field, "x");
+    expect(field).toMatchObject({ readOnly: true, value });
+  }
+
+  await act(async () =>
+    answer(Response.json({ error: { code: "too_short", message: "ignored" } }, { status: 422 })),
+  );
+  expect(screen.getByLabelText("Password")).toHaveProperty("readOnly", false);
 });
 
 test("keeps password setup when the server refuses passkeys", async () => {

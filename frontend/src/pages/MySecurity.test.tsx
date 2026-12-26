@@ -1590,6 +1590,38 @@ test("keeps code_failed local and never retries authenticator verification", asy
     calls.filter(({ path }) => path === "/api/auth/totp/finish"),
   ).toHaveLength(1);
   expect(screen.getByText("VERIFY-SYNTHETIC-SECRET")).not.toBeNull();
+
+  await browserUser.type(code, "7");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(code.getAttribute("aria-invalid")).toBeNull();
+  expect(code.value).toBe("1234567");
+  // Nor does it come back once the field is gone.
+  await browserUser.click(screen.getByRole("button", { name: "Close enrollment" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("typing another new password takes the last one's message away", async () => {
+  const browserUser = userEvent.setup();
+  installFetch((request) =>
+    request.path === "/api/auth/password"
+      ? Response.json({ error: { code: "too_short", message: "ignored" } }, { status: 422 })
+      : undefined,
+  );
+  renderSecurity();
+  await browserUser.type(
+    await screen.findByLabelText("Current password for this change"),
+    "a-made-up-current-password",
+  );
+  const password = screen.getByLabelText<HTMLInputElement>("New password");
+  await browserUser.type(password, "made-up{Enter}");
+  await confirmCurrent(browserUser);
+  await screen.findByText("Use at least 12 characters.");
+
+  await browserUser.type(password, "2");
+
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(password.getAttribute("aria-invalid")).toBeNull();
+  expect(password.value).toBe("made-up2");
 });
 
 test.each([

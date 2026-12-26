@@ -126,6 +126,7 @@ export function Setup() {
             help="Use the printed code shown when Duckets started."
             autoCapitalize="characters"
             autoComplete="off"
+            readOnly={pending}
             required
             value={code}
             onChange={(event) => setCode(event.target.value)}
@@ -135,6 +136,7 @@ export function Setup() {
             label="Email"
             type="email"
             autoComplete="email"
+            readOnly={pending}
             required
             value={email}
             onChange={(event) => setEmail(event.target.value)}
@@ -143,6 +145,7 @@ export function Setup() {
             id="setup-name"
             label="Display name"
             autoComplete="name"
+            readOnly={pending}
             required
             value={displayName}
             onChange={(event) => setDisplayName(event.target.value)}
@@ -154,8 +157,10 @@ export function Setup() {
                 id="setup-password"
                 label="Password"
                 error={passwordError}
+                clearError={() => setError(null)}
                 type="password"
                 autoComplete="new-password"
+                readOnly={pending}
                 required
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}

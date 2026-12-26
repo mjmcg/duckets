@@ -211,7 +211,7 @@ export function MySecurity() {
     setStartingTotp(true);
     let sent = false;
     try {
-      const next = await confirmAction(needed`turn on authenticator codes`,() => {
+      const next = await confirmAction(needed`turn on authenticator codes`, () => {
         sent = true;
         return api.send<TotpEnrollment>("POST", "/api/auth/totp/start");
       });
@@ -233,7 +233,7 @@ export function MySecurity() {
     let completed = false;
     let failure: unknown = null;
     try {
-      await confirmAction(needed`turn on authenticator codes`,async () => {
+      await confirmAction(needed`turn on authenticator codes`, async () => {
         sent = true;
         await api.send("POST", "/api/auth/totp/finish", { code: totpCode });
       });
@@ -266,7 +266,7 @@ export function MySecurity() {
     let completed = false;
     let failure: unknown = null;
     try {
-      await confirmAction(needed`turn off authenticator codes`,async () => {
+      await confirmAction(needed`turn off authenticator codes`, async () => {
         sent = true;
         await api.send("DELETE", "/api/auth/totp");
       });
@@ -298,7 +298,7 @@ export function MySecurity() {
     let completed = false;
     let failure: unknown = null;
     try {
-      await confirmAction(needed`remove your password`,async () => {
+      await confirmAction(needed`remove your password`, async () => {
         sent = true;
         await api.send("DELETE", "/api/auth/password");
       });
@@ -363,7 +363,7 @@ export function MySecurity() {
     let confirmed = false;
     let sent = false;
     try {
-      await confirmAction(needed`add a passkey`,async () => {
+      await confirmAction(needed`add a passkey`, async () => {
         confirmed = true;
         const options = await api.send<PasskeyOptions>(
           "POST",
@@ -503,6 +503,7 @@ export function MySecurity() {
             id="security-new-password"
             label="New password"
             error={passwordError}
+            clearError={() => setActionError(null)}
             type="password"
             autoComplete="new-password"
             readOnly={savingPassword}
@@ -562,6 +563,7 @@ export function MySecurity() {
                 id="totp-verification-code"
                 label="Authenticator code"
                 error={codeError}
+                clearError={() => setActionError(null)}
                 autoComplete="one-time-code"
                 autoFocus
                 inputMode="numeric"

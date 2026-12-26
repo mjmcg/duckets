@@ -243,9 +243,11 @@ export function ConfirmationProvider({ user }: Props) {
                   id="confirm-password"
                   label="Current password"
                   error={passwordError}
+                  clearError={() => setError(null)}
                   type="password"
                   autoComplete="current-password"
                   data-confirm-initial-focus
+                  readOnly={pending}
                   required
                   value={password}
                   onChange={(event) => setPassword(event.target.value)}

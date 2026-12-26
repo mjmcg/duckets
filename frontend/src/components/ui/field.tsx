@@ -2,7 +2,12 @@ import { CircleAlert } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
 import { ApiError } from "../../api/client";
 
-type FieldProps = { id: string; label: string; help?: ReactNode; error?: string | null };
+type FrameProps = { id: string; label: string; help?: ReactNode; error?: string | null };
+
+// A message is about the value that was sent, so it goes at the first change: the field calls
+// `clearError`, which every field with an `error` must have.
+type FieldProps = FrameProps &
+  ({ error?: null; clearError?: undefined } | { clearError: () => void });
 
 // 16px at least: a phone zooms the page into a field with smaller words.
 const look =
@@ -11,7 +16,7 @@ const look =
   "aria-invalid:border-danger aria-invalid:outline-1 aria-invalid:outline-offset-0 aria-invalid:outline-danger aria-invalid:focus:outline-2 " +
   "disabled:bg-sunk disabled:text-ink-muted aria-disabled:bg-sunk aria-disabled:text-ink-muted";
 
-function describe({ id, help, error }: FieldProps) {
+function describe({ id, help, error }: FrameProps) {
   return {
     "aria-invalid": error ? true : undefined,
     "aria-describedby":
@@ -19,7 +24,7 @@ function describe({ id, help, error }: FieldProps) {
   };
 }
 
-function Frame({ id, label, help, error, children }: FieldProps & { children: ReactNode }) {
+function Frame({ id, label, help, error, children }: FrameProps & { children: ReactNode }) {
   return (
     <div className="min-w-0 space-y-1">
       <label className="block text-small font-semibold" htmlFor={id}>
@@ -40,12 +45,22 @@ export function TextField({
   label,
   help,
   error,
+  clearError,
+  onChange,
   ...input
 }: Omit<ComponentProps<"input">, "className"> & FieldProps) {
   const field = { id: input.id, label, help, error };
   return (
     <Frame {...field}>
-      <input {...input} {...describe(field)} className={look} />
+      <input
+        {...input}
+        {...describe(field)}
+        className={look}
+        onChange={(event) => {
+          if (error) clearError?.();
+          onChange?.(event);
+        }}
+      />
     </Frame>
   );
 }
@@ -54,12 +69,22 @@ export function ListField({
   label,
   help,
   error,
+  clearError,
+  onChange,
   ...select
 }: Omit<ComponentProps<"select">, "className"> & FieldProps) {
   const field = { id: select.id, label, help, error };
   return (
     <Frame {...field}>
-      <select {...select} {...describe(field)} className={look} />
+      <select
+        {...select}
+        {...describe(field)}
+        className={look}
+        onChange={(event) => {
+          if (error) clearError?.();
+          onChange?.(event);
+        }}
+      />
     </Frame>
   );
 }

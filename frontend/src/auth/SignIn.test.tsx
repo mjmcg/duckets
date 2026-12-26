@@ -477,6 +477,77 @@ test("a wrong authenticator code keeps the active ticket in the form", async () 
   expect(screen.getByLabelText("Password").getAttribute("aria-invalid")).toBeNull();
 });
 
+test("typing another code takes the last one's message away", async () => {
+  const user = userEvent.setup();
+  installSignInFetch((call) =>
+    Response.json(
+      call.path.endsWith("/sign-in/code")
+        ? { error: { code: "sign_in_failed", message: "ignored" } }
+        : { error: { code: "code_needed", message: "ignored" }, ticket: "active-ticket" },
+      { status: 401 },
+    ),
+  );
+  window.history.replaceState({}, "", "/sign-in");
+  render(<App />);
+  await user.type(await screen.findByLabelText("Email"), "alex@example.test");
+  await user.type(screen.getByLabelText("Password"), "a-made-up-password{Enter}");
+  const code = await screen.findByLabelText<HTMLInputElement>("Authenticator code");
+  await user.type(code, "000000{Enter}");
+  await screen.findByRole("alert");
+
+  await user.type(code, "{Backspace}1");
+
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(code.getAttribute("aria-invalid")).toBeNull();
+  expect(code.value).toBe("000001");
+  // Nor does it come back with the password.
+  await user.click(screen.getByRole("button", { name: "Use password again" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("the sign-in fields can't be changed while they're checked", async () => {
+  const user = userEvent.setup();
+  const signIn = held<Response>();
+  const second = held<Response>();
+  installSignInFetch((call) =>
+    call.path.endsWith("/sign-in/code") ? second.promise : signIn.promise,
+  );
+  window.history.replaceState({}, "", "/sign-in");
+  render(<App />);
+  await user.type(await screen.findByLabelText("Email"), "alex@example.test");
+  await user.type(screen.getByLabelText("Password"), "a-made-up-password{Enter}");
+  await screen.findByRole("button", { name: "Signing in…" });
+  for (const [label, value] of [
+    ["Email", "alex@example.test"],
+    ["Password", "a-made-up-password"],
+  ]) {
+    const field = screen.getByLabelText<HTMLInputElement>(label);
+    await user.type(field, "x");
+    expect(field).toMatchObject({ readOnly: true, value });
+  }
+
+  await act(async () =>
+    signIn.release(
+      Response.json(
+        { error: { code: "code_needed", message: "ignored" }, ticket: "active-ticket" },
+        { status: 401 },
+      ),
+    ),
+  );
+  const code = screen.getByLabelText<HTMLInputElement>("Authenticator code");
+  await user.type(code, "123456{Enter}");
+  await screen.findByRole("button", { name: "Submitting…" });
+  await user.type(code, "7");
+  expect(code).toMatchObject({ readOnly: true, value: "123456" });
+
+  await act(async () =>
+    second.release(
+      Response.json({ error: { code: "sign_in_failed", message: "ignored" } }, { status: 401 }),
+    ),
+  );
+  expect(code.readOnly).toBe(false);
+});
+
 test("a code that couldn't be checked isn't called wrong", async () => {
   const user = userEvent.setup();
   installSignInFetch((call) =>

@@ -138,9 +138,10 @@ export function ResetSignIn() {
                 id="reset-new-password"
                 label="New password"
                 error={passwordError}
+                clearError={() => setError(null)}
                 type="password"
                 autoComplete="new-password"
-                disabled={pending}
+                readOnly={pending}
                 required
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}

@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createRef } from "react";
+import { createRef, useState } from "react";
 import { expect, test, vi } from "vitest";
 import { ApiError } from "../../api/client";
 import { ErrorMessage, isNewPasswordError, ListField, TextField } from "./field";
@@ -69,7 +69,13 @@ test.each([
   expect(screen.queryByRole("alert")).toBeNull();
 
   rerender(
-    <Field id="made-up" label="Code" help="Six digits." error="That code isn't correct." />,
+    <Field
+      id="made-up"
+      label="Code"
+      help="Six digits."
+      error="That code isn't correct."
+      clearError={() => undefined}
+    />,
   );
   expect(screen.getByLabelText("Code")).toBe(field);
   expect(described(field)).toEqual(["Six digits.", "That code isn't correct."]);
@@ -80,6 +86,72 @@ test.each([
   expect(described(field)).toEqual(["Six digits."]);
   expect(field.getAttribute("aria-invalid")).toBeNull();
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("a text field drops its message as soon as someone types, and keeps what they typed", async () => {
+  const user = userEvent.setup();
+  const clear = vi.fn();
+  function Screen() {
+    const [value, setValue] = useState("000000");
+    const [error, setError] = useState<string | null>("That code isn't correct.");
+    return (
+      <TextField
+        id="made-up"
+        label="Code"
+        help="Six digits."
+        error={error}
+        clearError={() => {
+          clear();
+          setError(null);
+        }}
+        value={value}
+        onChange={(event) => setValue(event.target.value)}
+      />
+    );
+  }
+  render(<Screen />);
+  const field = screen.getByLabelText<HTMLInputElement>("Code");
+  await user.click(field);
+  expect(screen.getByRole("alert").textContent).toBe("That code isn't correct.");
+
+  await user.keyboard("12");
+
+  expect(field.value).toBe("00000012");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(field.getAttribute("aria-invalid")).toBeNull();
+  expect(described(field)).toEqual(["Six digits."]);
+  expect(clear).toHaveBeenCalledTimes(1);
+});
+
+test("a list drops its message as soon as someone chooses", async () => {
+  const user = userEvent.setup();
+  const clear = vi.fn();
+  const change = vi.fn();
+  render(
+    <ListField
+      id="made-up"
+      label="Role"
+      error="Choose another role."
+      clearError={clear}
+      value="member"
+      onChange={(event) => change(event.target.value)}
+    >
+      <option value="member">Member</option>
+      <option value="owner">Owner</option>
+    </ListField>,
+  );
+
+  await user.selectOptions(screen.getByLabelText("Role"), "owner");
+
+  expect(clear).toHaveBeenCalledTimes(1);
+  expect(change).toHaveBeenCalledWith("owner");
+});
+
+// Never drawn: the typecheck fails if a message can be given without a way to drop it.
+void (() => {
+  const error = "That code isn't correct." as string | null;
+  // @ts-expect-error no clearError
+  void (<TextField id="made-up" label="Code" error={error} />);
 });
 
 test("a message is red, with an icon a screen reader skips", () => {
