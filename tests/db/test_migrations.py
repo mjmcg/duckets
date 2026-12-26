@@ -352,7 +352,10 @@ _ACCOUNTS_0013 = [
     ),
     ("DEFERREDCOMPRETIREMENTROTH401K", "Example", ["tax_free roth"], "retirement", "401k"),
     ("DEFERREDCOMPRETIREMENT403B", "Example", ["tax_deferred after_tax"], "retirement", "403b"),
-    ("RETIREMENTOTHER", "Example", ["tax_deferred pre_tax"], "retirement", None),
+    # A retirement type that doesn't name its plan isn't known, whatever its parts.
+    ("RETIREMENTOTHER", "Example", ["tax_deferred pre_tax"], None, None),
+    ("RETIREMENTOTHER", "Example without a part", [], None, None),
+    ("DEFERREDCOMP", "Example 409A", ["tax_deferred pre_tax"], None, None),
     ("CHECKING", "Example", ["taxable whole"], "bank", None),
     ("savings", "Example lower case", ["taxable whole"], "bank", None),
     ("CASH", "Example without a part", [], "bank", None),

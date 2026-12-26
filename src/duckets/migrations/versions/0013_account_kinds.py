@@ -49,8 +49,9 @@ def _from_type(account_type):
     if name in _BY_TYPE:
         return _BY_TYPE[name]
     if name.startswith(("RETIREMENT", "DEFERREDCOMP")):
-        plan_type = next((plan for plan in ("401k", "403b") if plan.upper() in name), None)
-        return "retirement", plan_type, _IRA | _ROTH
+        for plan_type in ("401k", "403b"):
+            if plan_type.upper() in name:
+                return "retirement", plan_type, _IRA | _ROTH
     if name.startswith("BROKERAGE"):
         return "brokerage", None, _TAXABLE
     return None
