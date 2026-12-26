@@ -18,6 +18,7 @@ from tests.api.conftest import _signed_client, was
 from tests.api.test_access import _stored, _waiting
 from tests.api.test_admin_api import _dump, _session_id
 from tests.conftest import connect_accounts
+from tests.households.test_store import HIDDEN, VARIATION_MARKS
 
 
 def test_get_users_lists_people_and_trusted_admin(api_client, hh, admin_user_id):
@@ -365,6 +366,22 @@ def test_waiting_invites_are_listed(
         assert client_as(role).get(mine).status_code == 403
     anon_client.cookies.clear()
     assert anon_client.get(mine).status_code == 401
+
+
+@pytest.mark.parametrize("kind", ["household", "admin"])
+def test_a_new_invites_email_hides_nothing(api_app, api_client, household_id, hh, kind):
+    path = f"{hh}/access/invites" if kind == "household" else "/api/admin/invites"
+    kind_fields = {"role": "editor"} if kind == "household" else {"admin": True}
+    before = _stored(api_app, household_id)
+
+    for char in (*HIDDEN, *VARIATION_MARKS, " ", "\u00a0", "\u3000"):
+        body = {"email": f"sam{char}@example.test", **kind_fields}
+        refused = api_client.post(path, json=body)
+        assert (refused.status_code, refused.json()["error"]["code"]) == (422, "invalid"), body
+
+    assert _stored(api_app, household_id) == before
+    body = {"email": " Sam@example.test ", **kind_fields}
+    assert api_client.post(path, json=body).status_code == 201
 
 
 def test_a_former_admins_household_invite_is_listed_until_revoked(

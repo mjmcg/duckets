@@ -8,7 +8,6 @@ import os
 import secrets
 import stat
 import threading
-import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -41,6 +40,7 @@ from duckets.households.store import (
     ensure_private_dirs,
     household_name_key,
     valid_id,
+    valid_name,
 )
 from duckets.keys import load_server_key
 from duckets.models import Household
@@ -647,12 +647,8 @@ class HouseholdRegistry:
 
     @staticmethod
     def _valid_name(value: str) -> str:
-        if not isinstance(value, str):
-            raise ValueError("household name must be 1 to 100 characters")
-        name = value.strip()
-        if not 1 <= len(name) <= 100 or any(
-            unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in name
-        ):
+        name = value.strip() if isinstance(value, str) else value
+        if not valid_name(name):
             raise ValueError("household name must be 1 to 100 characters")
         return name
 

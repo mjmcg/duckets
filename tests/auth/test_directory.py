@@ -1,9 +1,13 @@
 import os
 import stat
 import unicodedata
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+
+from duckets.auth.passkeys import Passkey
+from tests.households.test_store import HIDDEN, MARKED_NAMES, ONLY_MARKS, VARIATION_MARKS
 
 
 def _directory(settings):
@@ -83,6 +87,62 @@ def test_user_and_household_directory_validation(settings):
 
         directory.remove_household(user_id, "0123456789abcdef")
         assert directory.household_ids(user_id) == []
+    finally:
+        directory.close()
+
+
+def _passkey(name, user_id, passkey_id=b"passkey"):
+    return Passkey(
+        id=passkey_id,
+        user_id=user_id,
+        rp_id="localhost",
+        user_handle=b"handle",
+        public_key=b"key",
+        sign_count=0,
+        name=name,
+        created_at=datetime.now(UTC),
+    )
+
+
+def test_sign_in_and_passkey_names_hold_nothing_hidden(settings):
+    from duckets.auth.directory import InvalidDisplayName, InvalidPasskeyName
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        directory.add_passkey(user_id, _passkey("Laptop", user_id))
+        for name in (*(f"Sam{char}ple" for char in HIDDEN), *ONLY_MARKS):
+            with pytest.raises(InvalidDisplayName):
+                directory.create_user("new@example.test", name)
+            with pytest.raises(InvalidPasskeyName):
+                directory.add_passkey(user_id, _passkey(name, user_id, b"another"))
+            with pytest.raises(InvalidPasskeyName):
+                directory.rename_passkey(user_id, b"passkey", name)
+        assert [user.id for user in directory.list_users()] == [user_id]
+        assert [passkey.name for passkey in directory.list_passkeys(user_id)] == ["Laptop"]
+
+        for number, name in enumerate(MARKED_NAMES):
+            new_id = directory.create_user(f"new-{number}@example.test", name)
+            assert directory.get(new_id).display_name == name
+            assert directory.rename_passkey(user_id, b"passkey", name)
+    finally:
+        directory.close()
+
+
+def test_a_new_invites_email_holds_nothing_hidden(settings):
+    from duckets.auth.directory import InvalidEmail, validated_email_key
+
+    assert validated_email_key(" Müller@Example.test ") == "müller@example.test"
+    directory = _directory(settings)
+    try:
+        spaces = (" ", "\t", "\u00a0", "\u2003", "\u3000")
+        for number, char in enumerate((*HIDDEN, *VARIATION_MARKS, *spaces)):
+            for email in (f"sam{char}@example{number}.test", f"sam@exam{char}ple{number}.test"):
+                with pytest.raises(InvalidEmail):
+                    validated_email_key(email)
+                if char != "\t":  # A control character was never allowed.
+                    saved_id = directory.create_user(email, "Saved before")
+                    assert directory.find(email).id == saved_id
     finally:
         directory.close()
 

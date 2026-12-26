@@ -957,6 +957,15 @@ def test_sign_in_rate_limit_uses_shared_email_key(settings, tmp_path):
     assert limited.status_code == 429
 
 
+@pytest.mark.parametrize("char", ["\u3164", "\ufe0f", "\u00a0"], ids=["hidden", "mark", "space"])
+def test_a_saved_email_no_new_invite_may_have_still_signs_in(api_app, char):
+    email = f"sam{char}ple@example.test"
+    user_id = api_app.state.directory.create_user(email, "Saved before", PASSWORD)
+
+    assert _try_password(api_app, email, PASSWORD).status_code == 200
+    assert len(api_app.state.sessions.list(user_id)) == 1
+
+
 def test_session_timestamp_is_utc(settings, tmp_path):
     app = create_app(settings, web_dist=tmp_path / "dist")
     with _client(app) as client:

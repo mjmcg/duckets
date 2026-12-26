@@ -212,6 +212,8 @@ def test_directory_failure_is_classified_at_access_read(
         {"name": ""},
         {"name": "   "},
         {"name": "x" * 101},
+        {"name": "Sam\u3164ple"},
+        {"name": "\ufe0f"},
         {"name": 123},
         {"name": "Valid", "extra": True},
     ],
