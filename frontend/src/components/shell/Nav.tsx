@@ -21,7 +21,8 @@ export const menuName = (icons: boolean) =>
 
 export function Nav({ icons }: { icons: boolean }) {
   const householdId = useLinkedHouseholdId();
-  const households = useHouseholds().data?.households;
+  const { data, isSuccess } = useHouseholds();
+  const noHousehold = isSuccess && data.households.length === 0;
   const home = householdId ? householdPath(householdId) : "/";
   const onHome = usePageTitle() === "Home";
 
@@ -37,7 +38,7 @@ export function Nav({ icons }: { icons: boolean }) {
         {icons ? "D" : "Duckets"}
       </Link>
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-1">
-        {households?.length === 0 ? null : (
+        {noHousehold ? null : (
           <Link
             aria-current={onHome ? "page" : undefined}
             className={menuRow(onHome)}

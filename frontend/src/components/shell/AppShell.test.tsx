@@ -213,6 +213,32 @@ describe("the menu", () => {
     expect(menu().getByRole("link", { name: "Duckets, go to Home" })).not.toBeNull();
   });
 
+  test("shows Home again when an empty list can't be read afresh, and / says so", async () => {
+    let readable = true;
+    stubServer({
+      isAdmin: false,
+      list: () =>
+        readable
+          ? Response.json({ households: [] })
+          : Response.json({ error: { code: "x" } }, { status: 403 }),
+    });
+    window.history.replaceState({}, "", "/me/security");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<App queryClient={queryClient} />);
+    await drawn();
+    await waitFor(() => expect(menu().queryByRole("link", { name: "Home" })).toBeNull());
+
+    readable = false;
+    await act(() => queryClient.refetchQueries({ queryKey: ["households"] }));
+    await userEvent.click(await screen.findByRole("link", { name: "Home" }));
+
+    expect(window.location.pathname).toBe("/");
+    expect(screen.getByText("Duckets can't read the household list.")).not.toBeNull();
+    readable = true;
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(/You're not in a household yet/)).not.toBeNull();
+  });
+
   test("marks Home only on Home", async () => {
     stubServer();
     await open("/h/maple");
@@ -497,6 +523,8 @@ describe("the top bar", () => {
     ["/h/maple/imports", "Imports"],
     ["/h/maple/imports/check", "Check accounts"],
     ["/H/maple/Imports/", "Imports"],
+    ["/h/maple/%69mports", "Imports"],
+    ["/h/maple/imports/%63heck", "Check accounts"],
     ["/h/maple/settings", "Settings"],
     ["/h/maple/settings/people", "Settings"],
     ["/h/maple/settings/log", "Settings"],

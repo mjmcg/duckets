@@ -19,7 +19,8 @@ export function ChooseHousehold() {
 
   if (query.isPending) return <p>Loading…</p>;
 
-  if (query.isError && !query.data) {
+  // An empty list from before may be out of date: they may be in one by now.
+  if (query.isError && !query.data?.households.length) {
     return (
       <div>
         <p>Duckets can't read the household list.</p>

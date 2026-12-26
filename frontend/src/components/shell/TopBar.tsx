@@ -1,6 +1,6 @@
-import { ChevronRight, Import, Menu, Settings, type LucideIcon } from "lucide-react";
+import { ChevronRight, Import, PanelLeft, Settings, type LucideIcon } from "lucide-react";
 import type { RefObject } from "react";
-import { Link, matchPath, useLocation } from "react-router";
+import { Link, useMatch } from "react-router";
 import {
   householdPath,
   useCanImport,
@@ -8,12 +8,14 @@ import {
 } from "../../households/HouseholdContext";
 
 export function usePageTitle() {
-  const { pathname } = useLocation();
-  const at = (path: string) => matchPath(path, pathname) !== null;
-  if (at("/h/:householdId/imports/check")) return "Check accounts";
-  if (at("/h/:householdId/imports")) return "Imports";
-  if (at("/") || at("/h/:householdId")) return "Home";
-  return "Settings";
+  // As the router matches them, so an oddly encoded address has the title of its page.
+  const check = useMatch("/h/:householdId/imports/check");
+  const imports = useMatch("/h/:householdId/imports");
+  const home = useMatch("/h/:householdId");
+  const root = useMatch("/");
+  if (check) return "Check accounts";
+  if (imports) return "Imports";
+  return home || root ? "Home" : "Settings";
 }
 
 // 40px to press, with a 36px outline drawn inside; on a phone 44px tall.
@@ -87,7 +89,7 @@ export function TopBar({
         type="button"
         onClick={(event) => onMenu(event.detail > 0)}
       >
-        <Menu aria-hidden="true" size={20} strokeWidth={1.9} />
+        <PanelLeft aria-hidden="true" size={20} strokeWidth={1.9} />
       </button>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 px-1.5 py-1">
         {checking ? (

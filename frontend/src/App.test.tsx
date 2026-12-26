@@ -191,7 +191,7 @@ test.each([
       });
     }
     if (request === "/api/households") {
-      return Response.json({ households: [{ id: "known", name: "Known" }] });
+      return Response.json({ households: [{ id: "known", name: "Known", role: "admin" }] });
     }
     if (request === "/api/auth/passkeys") return Response.json({ passkeys: [] });
     if (request === "/api/auth/sessions") return Response.json({ sessions: [] });
@@ -234,6 +234,8 @@ test.each([
 
   expect(await screen.findByRole("heading", { name: heading })).not.toBeNull();
   expect(screen.getByRole("navigation")).not.toBeNull();
+  await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
+  expect(window.location.pathname).toBe(path);
 });
 
 test("/admin/log sends a person who isn't an Admin away without asking for the log", async () => {
