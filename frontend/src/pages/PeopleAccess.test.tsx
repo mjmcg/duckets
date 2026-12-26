@@ -747,8 +747,11 @@ test("a second confirmation can't save over a newer change", async () => {
   mountPeople();
   await screen.findByRole("button", { name: "Invite person" });
   await askToChange(browserUser, "Viewer One", "viewer", "2031-05-06");
+  const line = await neededTo();
   await confirmCurrent(browserUser);
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  await settle();
+  expect(await neededTo()).toBe(line);
   await confirmCurrent(browserUser);
 
   expect((await screen.findByRole("alert")).textContent).toBe(
@@ -1317,7 +1320,7 @@ async function askToChange(browserUser: BrowserUser, name: string, role: string,
   await browserUser.click(button(`Save role for ${name}`));
 }
 
-test.each([
+const confirmations = [
   {
     action: "inviting an Editor",
     ask: (browserUser: BrowserUser) => askToInvite(browserUser, "editor"),
@@ -1370,13 +1373,37 @@ test.each([
     ask: (browserUser: BrowserUser) => browserUser.click(button("Remove Editor One")),
     line: "This is needed to remove editor@example.test (Editor One) from Known.",
   },
-])("the confirmation says what it's for ($action)", async ({ ask, line }) => {
+];
+
+test.each(confirmations)("the confirmation says what it's for ($action)", async ({ ask, line }) => {
   const browserUser = userEvent.setup();
   installFetch();
   mountPeople();
   await screen.findByRole("button", { name: "Invite person" });
 
   await ask(browserUser);
+
+  expect(await neededTo()).toBe(line);
+});
+
+test.each(confirmations)("a second confirmation says the same ($action)", async ({ ask, line }) => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch({
+    handle: (request) =>
+      writes([request]).length > 0
+        ? Response.json(
+            { error: { code: "confirm_required", message: "ignored" } },
+            { status: 403 },
+          )
+        : undefined,
+  });
+  mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
+
+  await ask(browserUser);
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  await settle();
 
   expect(await neededTo()).toBe(line);
 });

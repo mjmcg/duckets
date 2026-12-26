@@ -164,13 +164,14 @@ export function PeopleAccess() {
     try {
       const response = await confirmAction(what, () => {
         confirmed = true;
-        return api.send<Invite>("POST", `${basePath}/invites`, {
+        const body = {
           email: inviteEmail,
           role: inviteRole,
           ...(inviteRole === "viewer" && inviteUntil
             ? { viewer_until: inviteUntil }
             : {}),
-        });
+        };
+        return api.send<Invite>("POST", `${basePath}/invites`, body, what);
       });
       if (activeRef.current) {
         setInviteLink(absoluteInviteLink(response.link));
@@ -222,11 +223,13 @@ export function PeopleAccess() {
     try {
       await confirmAction(what, () => {
         confirmed = true;
-        return api.send("PATCH", `${basePath}/users/${encodeURIComponent(roleTarget.id)}`, {
+        const path = `${basePath}/users/${encodeURIComponent(roleTarget.id)}`;
+        const body = {
           was: { role, viewer_until },
           role: roleValue,
           viewer_until: until || null,
-        });
+        };
+        return api.send("PATCH", path, body, what);
       });
       if (activeRef.current) setRoleTarget(null);
     } catch (caught) {
@@ -278,6 +281,8 @@ export function PeopleAccess() {
         await api.send(
           "DELETE",
           `${basePath}/users/${encodeURIComponent(freshTarget.id)}`,
+          undefined,
+          what,
         );
       });
       if (accessChanged && activeRef.current) {

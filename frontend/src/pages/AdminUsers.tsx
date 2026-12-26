@@ -99,9 +99,8 @@ export function AdminUsers() {
     try {
       await confirmAction(what, () => {
         sent = true;
-        return api.send("PATCH", `/api/admin/users/${encodeURIComponent(target.id)}`, {
-          admin,
-        });
+        const path = `/api/admin/users/${encodeURIComponent(target.id)}`;
+        return api.send("PATCH", path, { admin }, what);
       });
     } catch (caught) {
       if (sent && activeRef.current) setActionError(authErrorMessage(caught));
@@ -126,10 +125,8 @@ export function AdminUsers() {
     try {
       const response = await confirmAction(what, () => {
         confirmed = true;
-        return api.send<OneTimeLink>("POST", "/api/admin/invites", {
-          email: inviteEmail,
-          admin: true,
-        });
+        const body = { email: inviteEmail, admin: true };
+        return api.send<OneTimeLink>("POST", "/api/admin/invites", body, what);
       });
       created = true;
       if (activeRef.current) {
@@ -164,6 +161,8 @@ export function AdminUsers() {
         return api.send<OneTimeLink>(
           "POST",
           `/api/admin/users/${encodeURIComponent(target.id)}/reset`,
+          undefined,
+          what,
         );
       });
       created = true;
@@ -225,6 +224,8 @@ export function AdminUsers() {
         await api.send(
           "DELETE",
           `/api/admin/users/${encodeURIComponent(freshTarget.id)}`,
+          undefined,
+          what,
         );
       });
     } catch (caught) {

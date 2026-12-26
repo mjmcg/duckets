@@ -1138,7 +1138,7 @@ async function askToDelete(
   await browserUser.keyboard("{Enter}");
 }
 
-test.each([
+const confirmations = [
   {
     action: "making an Admin",
     ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
@@ -1169,13 +1169,33 @@ test.each([
       askToDelete(browserUser, "Target Person", "target@example.test"),
     line: "This is needed to delete the account for target@example.test (Target Person).",
   },
-])("the confirmation says what it's for ($action)", async ({ ask, line }) => {
+];
+
+test.each(confirmations)("the confirmation says what it's for ($action)", async ({ ask, line }) => {
   const browserUser = userEvent.setup();
   installFetch();
   mountAdmin();
   await screen.findByText("Target Person");
 
   await ask(browserUser);
+
+  expect(await neededTo()).toBe(line);
+});
+
+test.each(confirmations)("a second confirmation says the same ($action)", async ({ ask, line }) => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) =>
+    writes([request]).length > 0
+      ? Response.json({ error: { code: "confirm_required", message: "ignored" } }, { status: 403 })
+      : undefined,
+  );
+  mountAdmin();
+  await screen.findByText("Target Person");
+
+  await ask(browserUser);
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  await settle();
 
   expect(await neededTo()).toBe(line);
 });
