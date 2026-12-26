@@ -191,6 +191,28 @@ def test_409a_not_in_group_note(session, demo):
     assert note() == "Penalty-free after 59½ · RMDs by birth year"
 
 
+def test_tax_free_note_needs_a_roth_part(session, demo):
+    def note(person_id=None):
+        return _group(where_you_stand(session, DEMO_TODAY, person_id), "tax_free").note
+
+    assert note() == "No RMDs on Roth accounts"
+    # A 529 alone doesn't bring it.
+    session.get_one(Account, demo.sam_roth).is_included = False
+    plan = session.get_one(Account, demo.alex_401k)
+    roth = next(source for source in plan.sources if source.kind == "roth")
+    roth.bucket = session.scalars(select(Bucket).where(Bucket.key == "taxable")).one()
+    _account(session, "Demo 529", "1000", bucket="tax_free", owner=demo.alex)
+    _refresh(session)
+    group = _group(where_you_stand(session, DEMO_TODAY), "tax_free")
+    assert [item.label for item in group.items] == ["Demo 529"]
+    assert note() == ""
+    # Nor does an empty group, or someone else's Roth account.
+    assert note(demo.sam) == ""
+    session.get_one(Account, demo.sam_roth).is_included = True
+    assert note(demo.alex) == ""
+    assert note(demo.sam) == note() == "No RMDs on Roth accounts"
+
+
 def test_taxable_note_skips_split_account(session, demo):
     account = session.get_one(Account, demo.joint_brokerage)
     tax_deferred_id = session.scalars(select(Bucket.id).where(Bucket.key == "tax_deferred")).one()

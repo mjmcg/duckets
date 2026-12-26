@@ -389,10 +389,17 @@ def _group_note(
             retirement_age = "70½" if age == Decimal("70.5") else str(int(age))
             return f"Penalty-free after 59½ · RMDs from {retirement_age}"
         return "Penalty-free after 59½ · RMDs by birth year"
+    if key == "tax_free":
+        roth_ids = {
+            source.id
+            for account in accounts.values()
+            for source in account.sources
+            if source.kind == "roth"
+        }
+        return "No RMDs on Roth accounts" if any(item.ref_id in roth_ids for item in items) else ""
     if key == "employer" and shown_not_counted != _ZERO:
         return f"{whole_money_text(shown_not_counted)} unvested shown, not counted"
     return {
-        "tax_free": "No RMDs on Roth accounts",
         "real_estate": "Net of mortgages",
         "liabilities": "Subtracted from net worth",
     }.get(key, "")
