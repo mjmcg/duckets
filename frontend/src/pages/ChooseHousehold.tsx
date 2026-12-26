@@ -1,6 +1,6 @@
 import { Navigate } from "react-router";
 import { useAuth } from "../auth/AuthGate";
-import { SignOutButton } from "../auth/SignOutButton";
+import { useSignOut } from "../auth/SignOutButton";
 import { Button } from "../components/ui/button";
 import { householdPath, useHouseholds } from "../households/HouseholdContext";
 
@@ -15,6 +15,7 @@ function storedHouseholdId(): string | null {
 export function ChooseHousehold() {
   const query = useHouseholds();
   const { user } = useAuth();
+  const { pending, signOut } = useSignOut();
 
   if (query.isPending) return <p>Loading…</p>;
 
@@ -35,7 +36,15 @@ export function ChooseHousehold() {
       return (
         <div>
           <p>You're not in a household yet. Ask an Admin to invite you.</p>
-          <SignOutButton />
+          <Button
+            aria-disabled={pending}
+            className="mt-2"
+            size="small"
+            working={pending}
+            onClick={() => void signOut()}
+          >
+            {pending ? "Signing out…" : "Sign out"}
+          </Button>
         </div>
       );
     }

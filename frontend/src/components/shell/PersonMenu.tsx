@@ -48,7 +48,7 @@ export function PersonMenu({ icons }: { icons: boolean }) {
       }}
       buttonRef={buttonRef}
       label="Your menu"
-      open={open || pending}
+      open={open}
       place="bottom-full left-0 mb-1.5 origin-bottom-left"
       onOpenChange={setOpen}
     >
@@ -58,7 +58,13 @@ export function PersonMenu({ icons }: { icons: boolean }) {
           <p className="text-small text-ink-muted">{user?.email}</p>
         </div>
         {user?.is_admin ? (
-          <Link className={popupRow} to="/admin/users" onClick={() => setOpen(false)}>
+          <Link
+            className={popupRow}
+            to="/admin/users"
+            onClick={() => {
+              if (!pending) setOpen(false);
+            }}
+          >
             <Users aria-hidden="true" className="shrink-0" size={18} strokeWidth={1.9} />
             Duckets Admin
           </Link>
@@ -67,10 +73,7 @@ export function PersonMenu({ icons }: { icons: boolean }) {
           aria-disabled={pending}
           className={`${popupRow} ${pending ? "cursor-progress" : ""}`}
           type="button"
-          onClick={() => {
-            setOpen(true);
-            void signOut();
-          }}
+          onClick={() => void signOut()}
         >
           {pending ? (
             <LoaderCircle aria-hidden="true" className="shrink-0 motion-safe:animate-spin" size={18} />

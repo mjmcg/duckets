@@ -39,7 +39,7 @@ export function Popup({
   const [still, setStill] = useState(false); // from the keyboard, it opens and closes at once
 
   function change(next: boolean, fromKeyboard: boolean) {
-    if (busy) return;
+    if (busy && !next) return;
     setStill(fromKeyboard);
     onOpenChange(next);
   }

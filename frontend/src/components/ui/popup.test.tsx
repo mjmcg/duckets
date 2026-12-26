@@ -141,11 +141,11 @@ test("inside a dialog, leaving it for the dialog's own controls closes it", asyn
   expect(isOpen()).toBe(false);
 });
 
-test("nothing closes it while what's in it is working", async () => {
+test("while what's in it is working, it opens, and then nothing closes it", async () => {
   const user = userEvent.setup();
-  const { rerender } = render(<Example />);
+  const { rerender } = render(<Example busy />);
   await user.click(opener());
-  rerender(<Example busy />);
+  expect(isOpen()).toBe(true);
 
   await user.keyboard("{Escape}");
   expect(isOpen()).toBe(true);

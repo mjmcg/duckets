@@ -548,7 +548,20 @@ describe("the person's menu", () => {
 });
 
 describe("signing out", () => {
-  const failure = "Duckets is busy. Try again later.";
+  const failure =
+    "Sign-out didn't finish, so you may still be signed in. Duckets is busy. Try again later.";
+  const scrolled = vi.fn();
+
+  beforeEach(() => {
+    // jsdom has none.
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolled(this.textContent);
+    };
+    scrolled.mockClear();
+  });
+  afterEach(() => {
+    delete (Element.prototype as Partial<Element>).scrollIntoView;
+  });
 
   async function signOut() {
     if (!personMenu()) await userEvent.click(person());
@@ -625,10 +638,88 @@ describe("signing out", () => {
     expect(alert.textContent).toBe(failure);
     expect(personMenu()).toBeNull();
     expect(document.activeElement).toBe(person());
-    expect(
-      alert.compareDocumentPosition(screen.getByRole("banner")) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).not.toBe(0);
+    expect(scrolled.mock.calls).toEqual([[failure]]);
     expect(window.location.pathname).toBe("/h/maple");
+    // Between the menu and the top bar: beside the person's button, not above it.
+    const position = (element: Element) => alert.compareDocumentPosition(element);
+    expect(position(screen.getByRole("navigation"))).toBe(Node.DOCUMENT_POSITION_PRECEDING);
+    expect(position(screen.getByRole("banner"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+
+  test("on a phone, the failure stays in reach behind the menu", async () => {
+    stubServer({ signOut: busy });
+    await open("/h/maple", 375);
+    await userEvent.click(menuButton());
+    await signOut();
+    const alert = await screen.findByRole("alert");
+
+    await userEvent.click(menuButton());
+
+    expect(screen.getByRole("banner", { hidden: true }).closest("[inert]")).not.toBeNull();
+    expect(alert.isConnected).toBe(true);
+    expect(alert.closest("[inert]")).toBeNull();
+  });
+
+  test("failing after going to a page without the frame is still seen", async () => {
+    const answer = held<Response>();
+    stubServer({ signOut: () => answer.promise });
+    visits("/reset/made-up", "/h/maple");
+    render(<App />);
+    await drawn();
+    await signOut();
+    await goBack();
+    expect(await screen.findByRole("heading", { name: "Reset sign-in" })).not.toBeNull();
+
+    await act(async () => answer.release(busy()));
+
+    expect(screen.getAllByText(failure)).toHaveLength(1);
+    expect(scrolled.mock.calls).toEqual([[failure]]);
+  });
+
+  test("the page's own button and the menu's are one sign-out", async () => {
+    const user = userEvent.setup();
+    const answer = held<Response>();
+    const { signOuts } = stubServer({
+      isAdmin: false,
+      households: [],
+      signOut: () => answer.promise,
+    });
+    await open("/");
+    const page = within(screen.getByRole("main"));
+    await user.click(page.getByRole("button", { name: "Sign out" }));
+
+    // The menu opens only for the person, and then stays.
+    const working = page.getByRole("button", { name: "Signing out…" });
+    expect(document.activeElement).toBe(working);
+    expect(personMenu()).toBeNull();
+    await user.click(person());
+    const mine = within(personMenu()!).getByRole("button", { name: "Signing out…" });
+    await user.click(mine);
+    await user.click(working);
+    await user.click(person());
+    expect(personMenu()).not.toBeNull();
+    expect(signOuts()).toBe(1);
+
+    await act(async () => answer.release(busy()));
+
+    expect(screen.getByRole("alert").textContent).toBe(failure);
+    expect(page.queryByRole("alert")).toBeNull();
+    expect(page.getByRole("button", { name: "Sign out" })).not.toBeNull();
+    expect(personMenu()).toBeNull();
+  });
+
+  test("choosing Duckets Admin doesn't close the menu while it works", async () => {
+    const answer = held<Response>();
+    stubServer({ signOut: () => answer.promise });
+    await open("/h/maple");
+    await signOut();
+
+    await userEvent.click(screen.getByRole("link", { name: "Duckets Admin" }));
+
+    expect(window.location.pathname).toBe("/admin/users");
+    expect(personMenu()).not.toBeNull();
+    await act(async () => answer.release(busy()));
+    expect(personMenu()).toBeNull();
   });
 
   test("doesn't take the cursor back from someone who has moved on", async () => {
@@ -748,6 +839,8 @@ describe("signing out", () => {
 
     await user.keyboard("{Escape}");
     await user.click(screen.getByTestId("menu-backdrop"));
+    await user.click(screen.getByRole("link", { name: "Duckets Admin" }));
+    expect(window.location.pathname).toBe("/admin/users");
     expect(screen.getByRole("dialog", { name: "Menu" })).not.toBeNull();
     expect(screen.getByRole("button", { name: "Signing out…" })).not.toBeNull();
 
@@ -756,5 +849,21 @@ describe("signing out", () => {
     expect(screen.getByRole("alert").textContent).toBe(failure);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(menuButton());
+  });
+
+  test("on a phone, so does a menu opened after the page's own button", async () => {
+    const answer = held<Response>();
+    stubServer({ isAdmin: false, households: [], signOut: () => answer.promise });
+    await open("/", 375);
+    await userEvent.click(
+      within(screen.getByRole("main")).getByRole("button", { name: "Sign out" }),
+    );
+    await userEvent.click(menuButton());
+
+    await userEvent.click(menu().getByRole("link", { name: "Duckets, go to Home" }));
+
+    expect(screen.getByRole("dialog", { name: "Menu" })).not.toBeNull();
+    await act(async () => answer.release(busy()));
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

@@ -8,7 +8,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { Outlet } from "react-router";
-import { useSignOut } from "../../auth/SignOutButton";
+import { SignOutFailure, useSignOut } from "../../auth/SignOutButton";
 import { Nav } from "./Nav";
 import { TopBar } from "./TopBar";
 
@@ -118,24 +118,28 @@ export function AppShell() {
         ref={menuRef}
         role={sliding ? "dialog" : undefined}
         onClick={(event) => {
-          if ((event.target as Element).closest("a")) setSlidOut(false);
+          if (!pending && (event.target as Element).closest("a")) setSlidOut(false);
         }}
         onKeyDown={onMenuKeyDown}
       >
         <Nav icons={icons} />
       </div>
-      <div className="min-w-0 flex-1" inert={sliding}>
-        <TopBar
-          menuLabel={menuLabel}
-          menuOpen={phone ? sliding : !icons}
-          menuRef={menuButtonRef}
-          onMenu={toggleMenu}
-        />
-        <main className="px-4 py-4 tablet:px-[clamp(20px,3vw,36px)] tablet:py-3">
-          <div className="mx-auto max-w-[67.5rem]">
-            <Outlet />
-          </div>
-        </main>
+      <div className="min-w-0 flex-1">
+        {/* Never inert, or a screen reader may not say it. */}
+        <SignOutFailure />
+        <div inert={sliding}>
+          <TopBar
+            menuLabel={menuLabel}
+            menuOpen={phone ? sliding : !icons}
+            menuRef={menuButtonRef}
+            onMenu={toggleMenu}
+          />
+          <main className="px-4 py-4 tablet:px-[clamp(20px,3vw,36px)] tablet:py-3">
+            <div className="mx-auto max-w-[67.5rem]">
+              <Outlet />
+            </div>
+          </main>
+        </div>
       </div>
     </div>
   );

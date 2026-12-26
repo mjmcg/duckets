@@ -73,33 +73,42 @@ type SigningOut = { error: string | null; pending: boolean; signOut: () => Promi
 
 const SignOutContext = createContext<SigningOut | null>(null);
 
-// For Sign out in the person's menu. An invite or a reset has no frame, so whether it's working or
-// has failed is kept here, above every page, and so is the message.
+// The one sign-out for every button but the invite's. An invite or a reset has no frame, so whether
+// it's working or has failed is kept here, above every page. The frame shows the failure itself.
 export function SignOutProvider({ children }: { children: ReactNode }) {
   const { clearError, ...signingOut } = useSigningOut();
-  const { error } = signingOut;
   const { pathname } = useLocation();
   const how = useNavigationType();
-  const messageRef = useRef<HTMLDivElement>(null);
 
   // A redirect isn't the person going to another page.
   useLayoutEffect(() => {
     if (how !== "REPLACE") clearError();
   }, [pathname]);
 
+  return (
+    <SignOutContext.Provider value={signingOut}>
+      {isPublicAuthPath(pathname) ? <SignOutFailure /> : null}
+      {children}
+    </SignOutContext.Provider>
+  );
+}
+
+export function SignOutFailure() {
+  const { error } = useSignOut();
+  const messageRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     if (error) messageRef.current?.scrollIntoView?.({ block: "nearest" });
   }, [error]);
 
+  if (!error) return null;
+  // "May": when only the answer was lost, the server has signed them out.
   return (
-    <SignOutContext.Provider value={signingOut}>
-      {error ? (
-        <div className="border-b border-line bg-card px-4 py-3" ref={messageRef}>
-          <ErrorMessage>{error}</ErrorMessage>
-        </div>
-      ) : null}
-      {children}
-    </SignOutContext.Provider>
+    <div className="border-b border-line bg-card px-4 py-3" ref={messageRef}>
+      <ErrorMessage>
+        {`Sign-out didn't finish, so you may still be signed in. ${error}`}
+      </ErrorMessage>
+    </div>
   );
 }
 
