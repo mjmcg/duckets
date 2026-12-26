@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { useAuth } from "../auth/AuthGate";
-import { confirmAction } from "../auth/ConfirmDialog";
+import { confirmAction, needed } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
 import { createPasskey } from "../auth/webauthn";
 import { api, ApiError } from "../api/client";
@@ -175,8 +175,9 @@ export function MySecurity() {
     let sent = false;
     let completed = false;
     let failure: unknown = null;
+    const what = hasPassword ? needed`change your password` : needed`set a password`;
     try {
-      await confirmAction(hasPassword ? "change your password" : "set a password", async () => {
+      await confirmAction(what, async () => {
         sent = true;
         await api.send("POST", "/api/auth/password", {
           ...(hasPassword ? { current: currentPassword } : {}),
@@ -210,7 +211,7 @@ export function MySecurity() {
     setStartingTotp(true);
     let sent = false;
     try {
-      const next = await confirmAction("turn on authenticator codes", () => {
+      const next = await confirmAction(needed`turn on authenticator codes`,() => {
         sent = true;
         return api.send<TotpEnrollment>("POST", "/api/auth/totp/start");
       });
@@ -232,7 +233,7 @@ export function MySecurity() {
     let completed = false;
     let failure: unknown = null;
     try {
-      await confirmAction("turn on authenticator codes", async () => {
+      await confirmAction(needed`turn on authenticator codes`,async () => {
         sent = true;
         await api.send("POST", "/api/auth/totp/finish", { code: totpCode });
       });
@@ -265,7 +266,7 @@ export function MySecurity() {
     let completed = false;
     let failure: unknown = null;
     try {
-      await confirmAction("turn off authenticator codes", async () => {
+      await confirmAction(needed`turn off authenticator codes`,async () => {
         sent = true;
         await api.send("DELETE", "/api/auth/totp");
       });
@@ -297,7 +298,7 @@ export function MySecurity() {
     let completed = false;
     let failure: unknown = null;
     try {
-      await confirmAction("remove your password", async () => {
+      await confirmAction(needed`remove your password`,async () => {
         sent = true;
         await api.send("DELETE", "/api/auth/password");
       });
@@ -329,7 +330,7 @@ export function MySecurity() {
     let sent = false;
     let failure: unknown = null;
     try {
-      await confirmAction(`remove the passkey "${passkey.name}"`, async () => {
+      await confirmAction(needed`remove the passkey "${passkey.name}"`, async () => {
         sent = true;
         await api.send(
           "DELETE",
@@ -362,7 +363,7 @@ export function MySecurity() {
     let confirmed = false;
     let sent = false;
     try {
-      await confirmAction("add a passkey", async () => {
+      await confirmAction(needed`add a passkey`,async () => {
         confirmed = true;
         const options = await api.send<PasskeyOptions>(
           "POST",

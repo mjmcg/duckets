@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router";
 import { useAuth } from "../auth/AuthGate";
-import { confirmAction } from "../auth/ConfirmDialog";
+import { confirmAction, needed } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
 import { api, ApiError, pageNavigation } from "../api/client";
 import { Button, linkClasses } from "../components/ui/button";
@@ -214,7 +214,7 @@ export function PeopleAccess() {
     setActionError(null);
     setSignedOut(null);
     const as = { owner: "an Owner", member: "a Member", view_only: "View only" }[inviteRole];
-    const what = `invite ${inviteEmail} to ${householdName()} as ${as}`;
+    const what = needed`invite ${inviteEmail} to ${householdName()} as ${as}`;
     let confirmed = false;
     try {
       const response = await confirmAction(what, () => {
@@ -296,8 +296,8 @@ export function PeopleAccess() {
     const name = latestTarget.display_name;
     const what =
       latestTarget.role === "view_only" && roleValue === "view_only"
-        ? `change when ${name}'s View only access ends`
-        : `change ${name} from ${roleName(latestTarget.role)} to ${roleName(roleValue)}`;
+        ? needed`change when ${name}'s View only access ends`
+        : needed`change ${name} from ${roleName(latestTarget.role)} to ${roleName(roleValue)}`;
     try {
       await confirmAction(what, async () => {
         confirmed = true;
@@ -358,7 +358,7 @@ export function PeopleAccess() {
     let confirmed = false;
     let sent = false;
     let accessChanged = false;
-    const what = `remove ${person.display_name} from ${householdName()}`;
+    const what = needed`remove ${person.display_name} from ${householdName()}`;
     try {
       await confirmAction(what, async () => {
         confirmed = true;

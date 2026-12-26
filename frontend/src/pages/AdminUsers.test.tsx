@@ -964,9 +964,14 @@ test.each([
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-async function neededTo() {
+async function rawNeededTo() {
   const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
   return within(dialog).getByText(/^This is needed to/).textContent;
+}
+
+// Without the invisible marks around each name.
+async function neededTo() {
+  return (await rawNeededTo())?.replace(/[\u2068\u2069]/g, "");
 }
 
 async function askToInvite(browserUser: ReturnType<typeof userEvent.setup>, email: string) {
@@ -991,13 +996,13 @@ test.each([
     action: "making an Admin",
     ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
       browserUser.click(button("Make Target Person a Duckets Admin")),
-    line: "This is needed to make Target Person (target@example.test) an Admin, who can open every household on this server.",
+    line: "This is needed to make target@example.test (Target Person) an Admin, who can open every household on this server.",
   },
   {
     action: "stopping an Admin",
     ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
       browserUser.click(button("Stop Admin Two being a Duckets Admin")),
-    line: "This is needed to stop Admin Two (admin-two@example.test) being an Admin.",
+    line: "This is needed to stop admin-two@example.test (Admin Two) being an Admin.",
   },
   {
     action: "inviting an Admin",
@@ -1009,13 +1014,13 @@ test.each([
     action: "resetting a sign-in",
     ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
       browserUser.click(button("Reset sign-in for Target Person")),
-    line: "This is needed to make a link that resets sign-in for Target Person (target@example.test).",
+    line: "This is needed to make a link that resets sign-in for target@example.test (Target Person).",
   },
   {
     action: "deleting an account",
     ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
       askToDelete(browserUser, "Target Person", "target@example.test"),
-    line: "This is needed to delete the account for Target Person (target@example.test).",
+    line: "This is needed to delete the account for target@example.test (Target Person).",
   },
 ])("the confirmation says what it's for ($action)", async ({ ask, line }) => {
   const browserUser = userEvent.setup();
@@ -1053,11 +1058,33 @@ test("two people with the same name show their own emails", async () => {
     const makes = await screen.findAllByRole("button", { name: "Make Pat a Duckets Admin" });
     await browserUser.click(makes[row]);
     expect(await neededTo()).toBe(
-      `This is needed to make Pat (${email}) an Admin, who can open every household on this server.`,
+      `This is needed to make ${email} (Pat) an Admin, who can open every household on this server.`,
     );
     await browserUser.click(button("Cancel"));
     await settle();
   }
+});
+
+test("a name that looks like another person's email comes after the real one, each on its own", async () => {
+  const browserUser = userEvent.setup();
+  const name = "pat@example.test (\u05d3\u05e0\u05d4\u2028\u2069";
+  installFetch((request) =>
+    request.path === "/api/admin/users"
+      ? Response.json({
+          users: users.map((each) =>
+            each.id === "target-1" ? { ...each, display_name: name } : each,
+          ),
+        })
+      : undefined,
+  );
+  mountAdmin();
+  const row = (await screen.findByText("target@example.test")).closest("li")!;
+
+  await browserUser.click(within(row).getByRole("button", { name: /^Reset sign-in/ }));
+
+  expect(await rawNeededTo()).toBe(
+    "This is needed to make a link that resets sign-in for \u2068target@example.test\u2069 (\u2068pat@example.test (\u05d3\u05e0\u05d4 \u2069).",
+  );
 });
 
 // The words are read once: what's sent is what they said, whatever happens on the page behind.
@@ -1074,7 +1101,7 @@ test("the confirmation still names what it sends after a list refresh and a seco
   const other = button("Stop Admin Two being a Duckets Admin");
   await browserUser.click(button("Make Target Person a Duckets Admin"));
   const line =
-    "This is needed to make Target Person (target@example.test) an Admin, who can open every household on this server.";
+    "This is needed to make target@example.test (Target Person) an Admin, who can open every household on this server.";
   expect(await neededTo()).toBe(line);
 
   // Someone else makes them an Admin meanwhile, under another name.

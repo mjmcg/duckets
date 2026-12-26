@@ -17,9 +17,12 @@ export class ApiError extends Error {
   }
 }
 
+// Made only by `needed` in ConfirmDialog, so no name goes into the words as it is.
+export type ConfirmationWords = string & { readonly madeByNeeded: true };
+
 export type ConfirmationRequest = {
   handled: boolean;
-  what?: string; // completes "This is needed to …"
+  what?: ConfirmationWords; // completes "This is needed to …"
   resolve: () => void;
   reject: (error: unknown) => void;
 };
@@ -185,7 +188,7 @@ function requireActiveRequest(request: PendingRequest): void {
   if (request.cancelled) throw new Error("Page load started");
 }
 
-export function requestConfirmation(what?: string): Promise<void> {
+export function requestConfirmation(what?: ConfirmationWords): Promise<void> {
   if (leaving) return Promise.reject(new Error("Page is leaving"));
   // One confirmation, one action: another while it's open is answered as if cancelled.
   if (pendingConfirmation) return Promise.reject(new Error("Confirmation cancelled"));
@@ -238,7 +241,7 @@ async function request<T>(
   path: string,
   init?: RequestInit,
   allowConfirmation = true,
-  what?: string,
+  what?: ConfirmationWords,
 ): Promise<T> {
   requireOpenPage();
   const stillThere = watchPage();
@@ -322,7 +325,12 @@ export const api = {
   },
 
   // `what` completes "This is needed to …", for a request the server may ask to confirm.
-  send<T>(method: MutationMethod, path: string, body?: unknown, what?: string): Promise<T> {
+  send<T>(
+    method: MutationMethod,
+    path: string,
+    body?: unknown,
+    what?: ConfirmationWords,
+  ): Promise<T> {
     const init = {
       method,
       headers: { "X-Duckets-Request": "1", "Content-Type": "application/json" },

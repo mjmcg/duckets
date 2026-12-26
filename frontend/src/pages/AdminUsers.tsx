@@ -2,7 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState, type FormEvent, type RefObject } from "react";
 import { Link } from "react-router";
 import { useAuth } from "../auth/AuthGate";
-import { confirmAction } from "../auth/ConfirmDialog";
+import { confirmAction, needed } from "../auth/ConfirmDialog";
 import { authErrorMessage } from "../auth/messages";
 import { api, ApiError } from "../api/client";
 import { Button, linkClasses } from "../components/ui/button";
@@ -27,13 +27,6 @@ function absoluteOneTimeLink(path: string, prefix: string): string {
     throw new Error("The generated link was not usable");
   }
   return new URL(path, window.location.origin).href;
-}
-
-const anAdmin = "an Admin, who can open every household on this server";
-
-// Two people can share a name.
-function nameAndEmail({ display_name, email }: AdminUser): string {
-  return `${display_name} (${email})`;
 }
 
 const definiteDeleteRefusalCodes = new Set([
@@ -98,9 +91,10 @@ export function AdminUsers() {
     setChangingAdmin(target.id);
     setActionError(null);
     const admin = !target.is_admin;
+    const { email, display_name: name } = target; // the email first: anyone can pick any name
     const what = admin
-      ? `make ${nameAndEmail(target)} ${anAdmin}`
-      : `stop ${nameAndEmail(target)} being an Admin`;
+      ? needed`make ${email} (${name}) an Admin, who can open every household on this server`
+      : needed`stop ${email} (${name}) being an Admin`;
     let sent = false;
     try {
       await confirmAction(what, () => {
@@ -126,10 +120,11 @@ export function AdminUsers() {
     inFlight.current = true;
     setInviting(true);
     setActionError(null);
+    const what = needed`invite ${inviteEmail} as an Admin, who can open every household on this server`;
     let confirmed = false;
     let created = false;
     try {
-      const response = await confirmAction(`invite ${inviteEmail} as ${anAdmin}`, () => {
+      const response = await confirmAction(what, () => {
         confirmed = true;
         return api.send<OneTimeLink>("POST", "/api/admin/invites", {
           email: inviteEmail,
@@ -161,7 +156,7 @@ export function AdminUsers() {
     oneTimeReturnFocusRef.current = returnFocus;
     setResetting(target.id);
     setActionError(null);
-    const what = `make a link that resets sign-in for ${nameAndEmail(target)}`;
+    const what = needed`make a link that resets sign-in for ${target.email} (${target.display_name})`;
     let confirmed = false;
     let created = false;
     try {
@@ -205,8 +200,9 @@ export function AdminUsers() {
     let revalidated = false;
     let accessChanged = false;
     let failure: unknown = null;
+    const what = needed`delete the account for ${target.email} (${target.display_name})`;
     try {
-      await confirmAction(`delete the account for ${nameAndEmail(target)}`, async () => {
+      await confirmAction(what, async () => {
         revalidated = true;
         const refreshed = await users.refetch({ cancelRefetch: true });
         const freshUsers = refreshed.data?.users;

@@ -1,4 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
+import { needed } from "../auth/ConfirmDialog";
 import { api, ApiError, pageNavigation, requestConfirmation } from "./client";
 import * as client from "./client";
 
@@ -287,7 +288,7 @@ test("confirm_required opens one confirmation and retries the same request once"
 });
 
 test.each([
-  ["the words it was given", "create the household \"Maple Street\""],
+  ["the words it was given", needed`create the household "${"Maple Street"}"`],
   ["no words when it was given none", undefined],
 ])("the retry asks with %s", async (_name, what) => {
   vi.stubGlobal(

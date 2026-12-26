@@ -179,12 +179,18 @@ test("the confirmation says which household it creates", async () => {
   window.history.replaceState({}, "", "/households/new");
   render(<App />);
 
-  await user.type(await screen.findByLabelText("Name"), " Maple Street ");
+  fireEvent.change(await screen.findByLabelText("Name"), {
+    target: { value: " Maple\u2028Street " },
+  });
   await user.click(screen.getByRole("button", { name: "Create" }));
 
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   expect(screen.getByText(/^This is needed to/).textContent).toBe(
-    'This is needed to create the household "Maple Street".',
+    'This is needed to create the household "\u2068Maple Street\u2069".',
+  );
+  // Only the words change, not what's sent.
+  expect(postCalls(vi.mocked(fetch))[0]?.[1]?.body).toBe(
+    JSON.stringify({ name: "Maple\u2028Street" }),
   );
 });
 

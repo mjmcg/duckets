@@ -6,7 +6,13 @@ import {
   type FormEvent,
 } from "react";
 import { useLocation } from "react-router";
-import { api, ApiError, requestConfirmation, type ConfirmationRequest } from "../api/client";
+import {
+  api,
+  ApiError,
+  requestConfirmation,
+  type ConfirmationRequest,
+  type ConfirmationWords,
+} from "../api/client";
 import { Button } from "../components/ui/button";
 import { ErrorMessage, TextField } from "../components/ui/field";
 import { questionBackdrop, questionCard } from "../components/ui/question";
@@ -27,8 +33,23 @@ function passkeysAvailable(): boolean {
   );
 }
 
+// Writes a confirmation's words, the only way to: needed`remove ${name}`. Each value stays on one
+// line and in its place, whatever it holds: U+2068 to U+2069 keeps its direction to itself.
+export function needed(words: TemplateStringsArray, ...values: string[]): ConfirmationWords {
+  const kept = values.map((value) => {
+    const plain = value
+      .replace(/\p{Bidi_Control}/gu, "")
+      .replace(/[\p{White_Space}\u001c-\u001e]+/gu, " ");
+    return `\u2068${plain}\u2069`;
+  });
+  return String.raw({ raw: words }, ...kept) as ConfirmationWords;
+}
+
 // `what` completes "This is needed to …". Read it once, from what `action` will send.
-export async function confirmAction<T>(what: string, action: () => Promise<T>): Promise<T> {
+export async function confirmAction<T>(
+  what: ConfirmationWords,
+  action: () => Promise<T>,
+): Promise<T> {
   await requestConfirmation(what);
   return action();
 }

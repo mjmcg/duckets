@@ -1189,7 +1189,8 @@ function refreshablePeople() {
 
 async function neededTo() {
   const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
-  return within(dialog).getByText(/^This is needed to/).textContent;
+  const line = within(dialog).getByText(/^This is needed to/).textContent;
+  return line?.replace(/[\u2068\u2069]/g, ""); // the invisible marks around each name
 }
 
 async function askToInvite(browserUser: BrowserUser, role: string) {

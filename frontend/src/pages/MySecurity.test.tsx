@@ -2078,7 +2078,9 @@ async function askAndCancel({ totpOn = false, ask }: Asking, way: string) {
   const back = await ask(browserUser);
   const sent = writes(calls).length;
   const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
-  const line = within(confirmation).getByText(/^This is needed to/).textContent;
+  const line = within(confirmation)
+    .getByText(/^This is needed to/)
+    .textContent?.replace(/[\u2068\u2069]/g, ""); // the invisible marks around each name
   if (way === "Escape") await browserUser.keyboard("{Escape}");
   else await browserUser.click(within(confirmation).getByRole("button", { name: "Cancel" }));
   await settle();
