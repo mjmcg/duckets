@@ -601,6 +601,34 @@ describe("the top bar", () => {
     );
   });
 
+  test.each([
+    ["/h/gone/settings", "Settings"],
+    ["/h/gone/settings/people", "Settings"],
+    ["/h/gone/imports/check", "Check accounts"],
+  ])("at %s, of no such household, opens /settings and offers no Imports", async (path, says) => {
+    stubServer();
+    await open(path);
+    await screen.findByRole("heading", { name: "No such household" });
+
+    expect(title()).toBe(says);
+    expect(names(bar().getAllByRole("link"))).toEqual(["Settings"]);
+    const gear = bar().getByRole("link", { name: "Settings" });
+    expect(gear.getAttribute("aria-current")).toBeNull();
+    expect(gear.getAttribute("href")).toBe("/settings");
+    await userEvent.click(gear);
+    expect(bar().getByRole("link", { name: "Close Settings" })).not.toBeNull();
+  });
+
+  test("Check accounts has no way to Imports before the person's role is known", async () => {
+    stubServer({ list: () => new Promise(() => undefined) });
+    window.history.replaceState({}, "", "/h/maple/imports/check");
+    render(<App />);
+    await screen.findByText("Loading…");
+
+    expect(title()).toBe("Check accounts");
+    expect(bar().queryByRole("link", { name: /Imports/ })).toBeNull();
+  });
+
   test.each(["admin", "editor"])("offers Imports to its %s", async (role) => {
     stubServer({ isAdmin: role === "admin", households: [{ ...maple, role }] });
     await open("/h/maple");

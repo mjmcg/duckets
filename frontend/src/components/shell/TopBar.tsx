@@ -5,6 +5,7 @@ import {
   householdPath,
   useCanImport,
   useLinkedHouseholdId,
+  useOptionalHouseholdId,
 } from "../../households/HouseholdContext";
 
 export function usePageTitle() {
@@ -72,6 +73,7 @@ export function TopBar({
   onMenu: (tapped: boolean) => void; // or from the keyboard
 }) {
   const householdId = useLinkedHouseholdId();
+  const missing = useOptionalHouseholdId() !== householdId; // "No such household" is shown
   const canImport = useCanImport();
   const title = usePageTitle();
   const home = householdId ? householdPath(householdId) : "/";
@@ -92,7 +94,7 @@ export function TopBar({
         <PanelLeft aria-hidden="true" size={20} strokeWidth={1.9} />
       </button>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 px-1.5 py-1">
-        {checking ? (
+        {checking && canImport ? (
           <>
             <Link
               className="-ml-1.5 inline-flex min-h-control items-center rounded-thumb px-1.5 font-medium text-link hover:bg-sunk"
@@ -115,7 +117,7 @@ export function TopBar({
         />
       ) : null}
       <PageButton
-        current={title === "Settings"}
+        current={title === "Settings" && !missing}
         home={home}
         icon={Settings}
         name="Settings"
