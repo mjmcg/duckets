@@ -185,7 +185,7 @@ def _delete(session: Session, call: Callable[[], int]) -> JSONResponse:
     try:
         return _write(session, lambda: {"deleted": call()})
     except service.InUse as error:
-        return error_response(409, "in_use", str(error))
+        return error_response(409, "in_use", str(error), details={"uses": error.uses})
 
 
 @router.get("/people", dependencies=[needs(Need.READ)])

@@ -1,11 +1,11 @@
 """Read and replace hand-entered records without committing."""
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import Select, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.sql import ColumnElement
 
@@ -37,7 +37,11 @@ from duckets.services.rules import _rmd_milestone, age_date
 
 
 class InUse(Exception):
-    """A record can't be deleted because another record refers to it."""
+    """A record can't be deleted because other records refer to it: how many, by kind."""
+
+    def __init__(self, message: str, uses: dict[str, int]) -> None:
+        super().__init__(message)
+        self.uses = uses
 
 
 @dataclass(frozen=True)
@@ -274,6 +278,18 @@ def _exists(query: Select) -> Select[tuple[bool]]:
     return select(query.exists())
 
 
+def _require_unused(
+    session: Session, message: str, references: Mapping[str, ColumnElement[bool]]
+) -> None:
+    counts = {
+        kind: session.scalar(select(func.count()).where(refers))
+        for kind, refers in references.items()
+    }
+    # The counts decide, so a refusal always says what stops it.
+    if uses := {kind: count for kind, count in counts.items() if count}:
+        raise InUse(message, uses)
+
+
 def _person_row(row: Person) -> PersonRow:
     return PersonRow(
         row.id,
@@ -401,18 +417,18 @@ def update_person(
 
 def delete_person(session: Session, person_id: int) -> int:
     row = _get(session, Person, person_id, "Person")
-    if _used(
+    _require_unused(
         session,
-        (
-            _exists(select(AccountOwner.person_id).where(AccountOwner.person_id == person_id)),
-            _exists(select(Account.id).where(Account.beneficiary_id == person_id)),
-            _exists(select(EquityAward.id).where(EquityAward.person_id == person_id)),
-            _exists(select(DeferredCompPlan.id).where(DeferredCompPlan.person_id == person_id)),
-            _exists(select(IncomeStream.id).where(IncomeStream.person_id == person_id)),
-            _exists(select(KeyDate.id).where(KeyDate.person_id == person_id)),
-        ),
-    ):
-        raise InUse("This person is used by other records.")
+        "This person is used by other records.",
+        {
+            "accounts": AccountOwner.person_id == person_id,
+            "beneficiary_accounts": Account.beneficiary_id == person_id,
+            "grants": EquityAward.person_id == person_id,
+            "deferred_comp": DeferredCompPlan.person_id == person_id,
+            "income_streams": IncomeStream.person_id == person_id,
+            "key_dates": KeyDate.person_id == person_id,
+        },
+    )
     return _delete(session, row)
 
 
@@ -485,15 +501,15 @@ def update_employer(
 
 def delete_employer(session: Session, employer_id: int) -> int:
     row = _get(session, Employer, employer_id, "Employer")
-    if _used(
+    _require_unused(
         session,
-        (
-            _exists(select(Account.id).where(Account.employer_id == employer_id)),
-            _exists(select(EquityAward.id).where(EquityAward.employer_id == employer_id)),
-            _exists(select(DeferredCompPlan.id).where(DeferredCompPlan.employer_id == employer_id)),
-        ),
-    ):
-        raise InUse("This employer is used by other records.")
+        "This employer is used by other records.",
+        {
+            "accounts": Account.employer_id == employer_id,
+            "grants": EquityAward.employer_id == employer_id,
+            "deferred_comp": DeferredCompPlan.employer_id == employer_id,
+        },
+    )
     return _delete(session, row)
 
 
