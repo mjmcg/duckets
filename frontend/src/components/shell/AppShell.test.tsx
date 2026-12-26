@@ -403,6 +403,24 @@ describe("the menu on a phone", () => {
     expectClosed();
   });
 
+  // With a screen reader there's no Escape key on a phone, and no backdrop to tap.
+  test("has a Close button after Duckets, for a tap or the keyboard", async () => {
+    const user = userEvent.setup();
+    stubServer();
+    await openMenu();
+    const close = () => menu().getByRole("button", { name: "Close menu" });
+    expect(document.activeElement).toBe(menu().getByRole("link", { name: "Duckets, go to Home" }));
+
+    await user.click(close());
+    expectClosed();
+
+    await user.click(menuButton());
+    await user.tab();
+    expect(document.activeElement).toBe(close());
+    await user.keyboard("{Enter}");
+    expectClosed();
+  });
+
   test("choosing the page that's open closes it", async () => {
     stubServer();
     await openMenu();
@@ -518,6 +536,15 @@ describe("the menu on a phone", () => {
     await user.click(menu().getByRole("link", { name: "Home" }));
     expect(sliding()).toBeNull();
     expect(moves()).toBe(false);
+
+    await user.click(menuButton());
+    await user.click(menu().getByRole("button", { name: "Close menu" }));
+    expect(moves()).toBe(true);
+    await user.click(menuButton());
+    menu().getByRole("button", { name: "Close menu" }).focus();
+    await user.keyboard("{Enter}");
+    expect(sliding()).toBeNull();
+    expect(moves()).toBe(false);
   });
 
   test("a question that opens behind it can be answered, and gives the cursor back to it", async () => {
@@ -602,6 +629,29 @@ describe("the top bar", () => {
     expect(gear.getAttribute("aria-label")).toBe(
       expected === "Settings" ? "Close Settings" : "Settings",
     );
+  });
+
+  // jsdom does no layout. The control size is never under 44px where it's touched.
+  test("its buttons, and the menu's rows, are the control size where they're touched", async () => {
+    stubServer();
+    await open("/h/maple");
+
+    const buttons = [
+      menuButton(),
+      bar().getByRole("link", { name: "Imports" }),
+      bar().getByRole("link", { name: "Settings" }),
+    ];
+    for (const button of buttons) {
+      expect([...button.classList]).toEqual(
+        expect.arrayContaining(["min-h-control", "min-w-control"]),
+      );
+      expect(button.className).not.toMatch(/min-[hw]-11/);
+    }
+    for (const row of [menu().getByRole("link", { name: "Home" }), person()]) {
+      expect([...row.classList]).toEqual(
+        expect.arrayContaining(["pointer-coarse:tablet:min-h-control", "max-tablet:min-h-12"]),
+      );
+    }
   });
 
   test("Check accounts has Imports before its title, a link", async () => {
@@ -739,6 +789,35 @@ describe("the person's menu", () => {
 
     expect(within(personMenu()!).queryAllByRole("link")).toEqual([]);
     expect(within(personMenu()!).getByRole("button", { name: "Sign out" })).not.toBeNull();
+  });
+
+  test("shows Duckets Admin as soon as a later check makes the person an Admin", async () => {
+    let isAdmin = false;
+    stubServer({
+      other: (path) =>
+        path === "/api/auth/me"
+          ? Response.json({
+              id: "user-1",
+              email: "alex@example.test",
+              display_name: "Alex",
+              is_admin: isAdmin,
+              has_password: true,
+              totp_on: false,
+            })
+          : undefined,
+    });
+    window.history.replaceState({}, "", "/h/maple");
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<App queryClient={queryClient} />);
+    await drawn();
+    await userEvent.click(person());
+    expect(within(personMenu()!).queryByRole("link", { name: "Duckets Admin" })).toBeNull();
+
+    isAdmin = true;
+    await act(() => queryClient.refetchQueries({ queryKey: ["auth", "snapshot"] }));
+    await settle();
+
+    expect(within(personMenu()!).getByRole("link", { name: "Duckets Admin" })).not.toBeNull();
   });
 
   test("closes when Duckets Admin is chosen", async () => {

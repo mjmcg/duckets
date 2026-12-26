@@ -19,11 +19,11 @@ export function usePageTitle() {
   return home || root ? "Home" : "Settings";
 }
 
-// 40px to press, with a 36px outline drawn inside; on a phone 44px tall.
+// 40px to press, or the control size (44px) on a phone or by touch, with a 36px outline in the middle.
 const barButton =
-  "relative isolate grid size-10 shrink-0 place-items-center rounded-control max-tablet:min-h-11 pointer-coarse:min-h-11 pointer-coarse:tablet:min-w-11";
+  "relative isolate grid size-10 min-h-control min-w-control shrink-0 place-items-center rounded-control";
 const outline =
-  "before:absolute before:inset-0.5 before:-z-10 before:rounded-control before:border before:shadow-btn max-tablet:before:inset-y-1";
+  "before:absolute before:inset-0 before:-z-10 before:m-auto before:size-9 before:rounded-control before:border before:shadow-btn";
 
 // Opens a page, and once it's open, closes it. F5 has nowhere to go back to but Home.
 function PageButton({

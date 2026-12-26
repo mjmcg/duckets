@@ -1,4 +1,4 @@
-import { House } from "lucide-react";
+import { House, X } from "lucide-react";
 import { Link } from "react-router";
 import {
   householdPath,
@@ -9,7 +9,7 @@ import { PersonMenu } from "./PersonMenu";
 import { usePageTitle } from "./TopBar";
 
 export const menuRow = (current: boolean) =>
-  `flex min-h-8.5 w-full items-center gap-3 rounded-thumb px-3 py-1 text-left pointer-coarse:tablet:min-h-11 max-tablet:min-h-12 ${
+  `flex min-h-8.5 w-full items-center gap-3 rounded-thumb px-3 py-1 text-left pointer-coarse:tablet:min-h-control max-tablet:min-h-12 ${
     current
       ? "bg-nav-current font-bold text-on-ink"
       : "font-medium text-ink-muted hover:bg-sunk hover:text-ink"
@@ -19,7 +19,13 @@ export const menuRow = (current: boolean) =>
 export const menuName = (icons: boolean) =>
   icons ? "sr-only" : "line-clamp-2 min-w-0 flex-1 wrap-anywhere";
 
-export function Nav({ icons }: { icons: boolean }) {
+export function Nav({
+  icons,
+  onClose,
+}: {
+  icons: boolean;
+  onClose?: (tapped: boolean) => void; // on a phone; or from the keyboard
+}) {
   const householdId = useLinkedHouseholdId();
   const { data, isSuccess } = useHouseholds();
   const noHousehold = isSuccess && data.households.length === 0;
@@ -28,15 +34,28 @@ export function Nav({ icons }: { icons: boolean }) {
 
   return (
     <nav aria-label="Main" className="flex h-full flex-col">
-      <Link
-        aria-label="Duckets, go to Home"
-        className={`mx-3 flex min-h-12 items-center rounded-thumb px-3 text-heading font-bold ${icons ? "justify-center" : ""}`}
-        title="Home"
-        to={home}
-      >
-        {/* No logo yet, and the word doesn't fit beside icons. */}
-        {icons ? "D" : "Duckets"}
-      </Link>
+      <div className="mx-3 flex items-center">
+        <Link
+          aria-label="Duckets, go to Home"
+          className={`flex min-h-12 min-w-0 flex-1 items-center rounded-thumb px-3 text-heading font-bold ${icons ? "justify-center" : ""}`}
+          title="Home"
+          to={home}
+        >
+          {/* No logo yet, and the word doesn't fit beside icons. */}
+          {icons ? "D" : "Duckets"}
+        </Link>
+        {onClose ? (
+          <button
+            aria-label="Close menu"
+            className="grid min-h-control min-w-control shrink-0 place-items-center rounded-control text-ink-muted hover:bg-sunk hover:text-ink"
+            title="Close menu"
+            type="button"
+            onClick={(event) => onClose(event.detail > 0)}
+          >
+            <X aria-hidden="true" size={20} strokeWidth={1.9} />
+          </button>
+        ) : null}
+      </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-1">
         {noHousehold ? null : (
           <Link

@@ -1,17 +1,13 @@
-import { useQueryClient } from "@tanstack/react-query";
 import { ChevronsUpDown, LogOut, Users } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Link, useLocation } from "react-router";
+import { useAuth } from "../../auth/AuthGate";
 import { useSignOut } from "../../auth/SignOutButton";
 import { Popup, popupRow } from "../ui/popup";
 import { menuName, menuRow } from "./Nav";
 
 export function PersonMenu({ icons }: { icons: boolean }) {
-  const user = useQueryClient().getQueryData<{
-    email: string;
-    display_name: string;
-    is_admin: boolean;
-  }>(["auth", "me"]);
+  const { user } = useAuth();
   const signOut = useSignOut();
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);

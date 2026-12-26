@@ -133,7 +133,7 @@ export function AppShell() {
         ref={menuRef}
         role={sliding ? "dialog" : undefined}
       >
-        <Nav icons={icons} />
+        <Nav icons={icons} onClose={phone ? (tapped) => slide(false, tapped) : undefined} />
       </div>
       <div className="min-w-0 flex-1" inert={sliding}>
         <TopBar
