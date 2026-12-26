@@ -82,9 +82,10 @@ async function drawn() {
   await waitFor(() => expect(within(page).queryByText("Loading…")).toBeNull());
 }
 
+// Each with a key of its own, as the router gives them.
 function visits(...paths: string[]) {
-  window.history.replaceState({}, "", paths[0]);
-  for (const path of paths.slice(1)) window.history.pushState({}, "", path);
+  window.history.replaceState({ key: "0" }, "", paths[0]);
+  paths.slice(1).forEach((path, i) => window.history.pushState({ key: `${i + 1}` }, "", path));
 }
 
 async function goBack() {
@@ -424,7 +425,6 @@ describe("the menu on a phone", () => {
     const empty = screen.getByRole("navigation", { name: "Main" });
 
     await user.click(empty);
-    expect(sliding()!.contains(document.activeElement)).toBe(true);
     await user.tab({ shift: true });
     expect(document.activeElement).toBe(person());
     await user.click(empty);
@@ -434,6 +434,48 @@ describe("the menu on a phone", () => {
     await user.keyboard("{Escape}");
 
     expectClosed();
+  });
+
+  test.each([
+    ["Tab", false],
+    ["Shift+Tab", true],
+  ])("when the row with the cursor goes, %s comes back in and Escape closes it", async (_name, shift) => {
+    const user = userEvent.setup();
+    const list = held<Response>();
+    stubServer({ list: () => list.promise });
+    await openMenu("/me/security");
+    const loseTheRow = menu().getByRole("link", { name: "Home" });
+    loseTheRow.focus();
+
+    await act(async () => list.release(Response.json({ households: [] })));
+    await waitFor(() => expect(loseTheRow.isConnected).toBe(false));
+    expect(document.activeElement).toBe(document.body);
+    await user.tab({ shift });
+    expect(document.activeElement).toBe(
+      shift ? person() : menu().getByRole("link", { name: "Duckets, go to Home" }),
+    );
+    act(() => (document.activeElement as HTMLElement).blur());
+    await user.keyboard("{Escape}");
+
+    expectClosed();
+  });
+
+  test("browser Back closes it, and the person's menu in it", async () => {
+    stubServer({ households: [maple, cedar] });
+    visits("/h/cedar", "/h/maple");
+    window.innerWidth = 375;
+    render(<App />);
+    await drawn();
+    await userEvent.click(menuButton());
+    await userEvent.click(person());
+
+    await goBack();
+
+    expect(window.location.pathname).toBe("/h/cedar");
+    expectClosed();
+    await userEvent.click(menuButton());
+    expect(sliding()).not.toBeNull();
+    expect(personMenu()).toBeNull();
   });
 
   test("moves only for a tap", async () => {
@@ -486,6 +528,14 @@ describe("the menu on a phone", () => {
     const question = screen.getByRole("dialog", { name: "Reset link ready" });
     expect(question.closest("[inert]")).toBeNull();
     expect(question.contains(document.activeElement)).toBe(true);
+    // While it's copying, the question ignores Escape. So does the menu under it.
+    const copied = held<void>();
+    vi.spyOn(navigator.clipboard, "writeText").mockReturnValue(copied.promise);
+    await user.click(screen.getByRole("button", { name: "Copy" }));
+    await user.keyboard("{Escape}");
+    expect(question.isConnected).toBe(true);
+    expect(sliding()).not.toBeNull();
+    await act(async () => copied.release());
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "Reset link ready" })).toBeNull();
     expect(sliding()!.contains(first)).toBe(true);
@@ -652,6 +702,19 @@ describe("the person's menu", () => {
     await userEvent.click(screen.getByRole("link", { name: "Duckets Admin" }));
 
     expect(window.location.pathname).toBe("/admin/users");
+    expect(personMenu()).toBeNull();
+  });
+
+  test("closes on browser Back", async () => {
+    stubServer();
+    visits("/me/security", "/h/maple");
+    render(<App />);
+    await drawn();
+    await userEvent.click(person());
+
+    await goBack();
+
+    expect(window.location.pathname).toBe("/me/security");
     expect(personMenu()).toBeNull();
   });
 });

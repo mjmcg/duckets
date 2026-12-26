@@ -129,7 +129,7 @@ function focusableControls(dialog: HTMLElement): HTMLElement[] {
   );
 }
 
-function isTopmostDialog(dialog: HTMLElement): boolean {
+export function isTopmostDialog(dialog: HTMLElement): boolean {
   const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
   return dialogs.item(dialogs.length - 1) === dialog;
 }

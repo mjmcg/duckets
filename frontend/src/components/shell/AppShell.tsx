@@ -1,5 +1,4 @@
 import {
-  type KeyboardEvent,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -7,8 +6,8 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { Outlet } from "react-router";
-import { questionsId } from "../ui/question";
+import { Outlet, useLocation } from "react-router";
+import { isTopmostDialog, questionsId } from "../ui/question";
 import { Nav } from "./Nav";
 import { TopBar } from "./TopBar";
 
@@ -46,6 +45,7 @@ function useMedia(query: string): boolean {
 }
 
 export function AppShell() {
+  const { key } = useLocation();
   const phone = useMedia("(width < 45rem)"); // the theme's tablet: and desktop:
   const wide = useMedia("(width >= 62.5rem)");
   const [choice, setChoice] = useState(storedMenu);
@@ -72,9 +72,8 @@ export function AppShell() {
     storeMenu(next);
   }
 
-  useEffect(() => {
-    if (!phone) slide(false);
-  }, [phone]);
+  // The key changes with every page chosen, a redirect and Back, and for the page that's open too.
+  useLayoutEffect(() => slide(false), [key, phone]);
 
   useLayoutEffect(() => {
     if (sliding) menuRef.current?.querySelector("a")?.focus();
@@ -82,23 +81,27 @@ export function AppShell() {
     slidingRef.current = sliding;
   }, [sliding]);
 
-  function onMenuKeyDown(event: KeyboardEvent) {
+  // On the document: a tap on an empty part, or a row that goes, leaves the cursor nowhere. A popup
+  // in the menu keeps Escape from getting here, and a question over it has handled its keys first.
+  useEffect(() => {
     if (!sliding) return;
-    if (event.key === "Escape") slide(false);
-    if (event.key !== "Tab") return;
-    const controls = [
-      ...event.currentTarget.querySelectorAll<HTMLElement>("a, button:not(:disabled)"),
-    ].filter((control) => !control.closest("[hidden]"));
-    const [first, last] = [controls[0], controls[controls.length - 1]];
-    const { activeElement } = document;
-    // A tap on an empty part puts the cursor on the menu itself, which is before the first.
-    const atEnd = event.shiftKey
-      ? activeElement === first || activeElement === menuRef.current
-      : activeElement === last;
-    if (!atEnd) return;
-    event.preventDefault();
-    (event.shiftKey ? last : first).focus();
-  }
+    const pressed = (event: KeyboardEvent) => {
+      const menu = menuRef.current;
+      if (!menu || event.defaultPrevented || !isTopmostDialog(menu)) return;
+      if (event.key === "Escape") slide(false);
+      if (event.key !== "Tab") return;
+      const controls = [...menu.querySelectorAll<HTMLElement>("a, button:not(:disabled)")].filter(
+        (control) => !control.closest("[hidden]"),
+      );
+      const [first, last] = [controls[0], controls[controls.length - 1]];
+      const { activeElement } = document;
+      if (menu.contains(activeElement) && activeElement !== (event.shiftKey ? first : last)) return;
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    };
+    document.addEventListener("keydown", pressed);
+    return () => document.removeEventListener("keydown", pressed);
+  }, [sliding]);
 
   const menuLabel = phone ? "Open menu" : icons ? "Expand menu" : "Collapse menu";
 
@@ -115,7 +118,7 @@ export function AppShell() {
       <div
         aria-label={sliding ? "Menu" : undefined}
         aria-modal={sliding || undefined}
-        className={`border-r border-line bg-ground max-tablet:fixed max-tablet:inset-y-0 max-tablet:left-0 max-tablet:z-35 max-tablet:w-3/4 outline-none tablet:sticky tablet:top-0 tablet:z-20 tablet:h-dvh tablet:shrink-0 ${
+        className={`border-r border-line bg-ground max-tablet:fixed max-tablet:inset-y-0 max-tablet:left-0 max-tablet:z-35 max-tablet:w-3/4 tablet:sticky tablet:top-0 tablet:z-20 tablet:h-dvh tablet:shrink-0 ${
           icons ? "tablet:w-[max(68px,4.25rem)]" : "tablet:w-60"
         } ${sliding ? "" : "max-tablet:-translate-x-full"} ${
           tapped
@@ -129,11 +132,6 @@ export function AppShell() {
         hidden={phone && !sliding}
         ref={menuRef}
         role={sliding ? "dialog" : undefined}
-        tabIndex={sliding ? -1 : undefined}
-        onClick={(event) => {
-          if ((event.target as Element).closest("a")) slide(false);
-        }}
-        onKeyDown={onMenuKeyDown}
       >
         <Nav icons={icons} />
       </div>

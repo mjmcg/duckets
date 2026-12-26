@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { ChevronsUpDown, LogOut, Users } from "lucide-react";
-import { useRef, useState } from "react";
-import { Link } from "react-router";
+import { useLayoutEffect, useRef, useState } from "react";
+import { Link, useLocation } from "react-router";
 import { useSignOut } from "../../auth/SignOutButton";
 import { Popup, popupRow } from "../ui/popup";
 import { menuName, menuRow } from "./Nav";
@@ -16,6 +16,9 @@ export function PersonMenu({ icons }: { icons: boolean }) {
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const name = user?.display_name ?? "You";
+  const { key } = useLocation();
+
+  useLayoutEffect(() => setOpen(false), [key]); // on going to any page, as the phone's menu does
 
   return (
     <Popup
@@ -48,7 +51,7 @@ export function PersonMenu({ icons }: { icons: boolean }) {
         <p className="text-small text-ink-muted">{user?.email}</p>
       </div>
       {user?.is_admin ? (
-        <Link className={popupRow} to="/admin/users" onClick={() => setOpen(false)}>
+        <Link className={popupRow} to="/admin/users">
           <Users aria-hidden="true" className="shrink-0" size={18} strokeWidth={1.9} />
           Duckets Admin
         </Link>
