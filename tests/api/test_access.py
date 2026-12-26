@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from duckets.api import deps
+from duckets.app import create_app
 from tests.api.conftest import _signed_client, was
 from tests.api.test_admin_api import _dump, _HeldLock, _role
 
@@ -612,6 +613,39 @@ def test_sensitive_action_confirm_expires_at_the_boundary(api_app, admin_user_id
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "confirm_required"
     client.close()
+
+
+@pytest.mark.parametrize(
+    ("path", "status"),
+    [
+        ("/api/households/{household_id}/access/users", 200),
+        ("/api/households/{household_id}/access/invites", 200),
+        ("/api/admin/invites", 200),
+        ("/api/households/{household_id}/accounts", 200),
+        (f"/api/households/{_NOBODY}/accounts", 404),
+        ("/api/no-such-route", 404),
+    ],
+)
+def test_nothing_the_api_sends_is_kept(api_client, household_id, path, status):
+    answer = api_client.get(path.format(household_id=household_id))
+    assert (answer.status_code, answer.headers.get_list("cache-control")) == (status, ["no-store"])
+
+
+def test_pages_and_files_keep_their_own_headers(settings, tmp_path):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<p>app</p>", encoding="utf-8")
+    (dist / "app.js").write_text("console.log('app');", encoding="utf-8")
+    app = create_app(settings, web_dist=dist)
+    with (
+        closing(app.state.directory),
+        closing(app.state.households),
+        closing(TestClient(app, base_url="https://localhost", client=("127.0.0.1", 50000))) as web,
+    ):
+        for path in ("/", "/h/known/settings/people", "/app.js"):
+            answer = web.get(path)
+            assert (answer.status_code, answer.headers.get("cache-control")) == (200, None)
+            assert "etag" in answer.headers
 
 
 def test_editors_keep_every_other_write(api_app, client_as, household_id):

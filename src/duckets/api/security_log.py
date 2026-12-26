@@ -36,9 +36,7 @@ def _page(database: Session | Connection, before: int) -> JSONResponse:
     events = [dict(row) for row in rows]
     more = len(events) > _PAGE
     events = events[:_PAGE]
-    answer = respond({"events": events, "next": events[-1]["id"] if more else None})
-    answer.headers["Cache-Control"] = "no-store"
-    return answer
+    return respond({"events": events, "next": events[-1]["id"] if more else None})
 
 
 @router.get("/security-log", dependencies=[needs(Need.ADMIN)])
