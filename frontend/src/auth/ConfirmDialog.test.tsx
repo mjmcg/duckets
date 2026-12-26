@@ -91,6 +91,8 @@ async function openWithHistory(previous = "/h/known/imports") {
   window.history.pushState({}, "", "/h/known");
   render(<App />);
   await screen.findByRole("heading", { name: "Home" });
+  // The frame is there first; its Imports comes with the household list.
+  await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
 }
 
 const openPersonMenu = () =>

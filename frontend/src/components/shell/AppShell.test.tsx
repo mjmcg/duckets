@@ -69,7 +69,18 @@ async function open(path: string, width?: number) {
   if (width) window.innerWidth = width;
   window.history.replaceState({}, "", path);
   render(<App />);
-  await screen.findByRole("banner");
+  await drawn();
+}
+
+// The frame is there before the household list is read: wait for the page in it.
+async function drawn() {
+  const page = await screen.findByRole("main");
+  await waitFor(() => expect(within(page).queryByText("Loading…")).toBeNull());
+}
+
+function visits(...paths: string[]) {
+  window.history.replaceState({}, "", paths[0]);
+  for (const path of paths.slice(1)) window.history.pushState({}, "", path);
 }
 
 async function goBack() {
@@ -98,6 +109,68 @@ beforeEach(() => localStorage.clear());
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe("one frame", () => {
+  test("stays when the household changes, or none is open", async () => {
+    stubServer({ households: [maple, cedar] });
+    visits("/me/security", "/h/cedar", "/h/maple");
+    render(<App />);
+    await drawn();
+    const top = screen.getByRole("banner");
+    const mine = person();
+    mine.focus();
+
+    for (const path of ["/h/cedar", "/me/security"]) {
+      await goBack();
+      expect(window.location.pathname).toBe(path);
+      await drawn();
+      expect(screen.getByRole("banner")).toBe(top);
+      expect(person()).toBe(mine);
+      expect(document.activeElement).toBe(mine);
+    }
+  });
+
+  test("is there while the household list is read, and when it can't be", async () => {
+    const list = held<Response>();
+    stubServer({ list: () => list.promise });
+    window.history.replaceState({}, "", "/h/maple");
+    render(<App />);
+
+    const main = within(await screen.findByRole("main"));
+    expect(main.getByText("Loading…")).not.toBeNull();
+    expect(person()).not.toBeNull();
+    list.release(Response.json({ error: { code: "x" } }, { status: 403 }));
+    expect(await main.findByText("Duckets can't read the household list.")).not.toBeNull();
+    expect(menu().getByRole("link", { name: "Home" }).getAttribute("href")).toBe("/h/maple");
+  });
+
+  test("with no such household, nothing in it leads back to the same message", async () => {
+    stubServer();
+    await open("/h/gone");
+
+    expect(
+      within(screen.getByRole("main")).getByRole("heading", { name: "No such household" }),
+    ).not.toBeNull();
+    for (const link of menu().getAllByRole("link")) expect(link.getAttribute("href")).toBe("/");
+    expect(bar().getByRole("link", { name: "Settings" }).getAttribute("href")).toBe("/settings");
+  });
+
+  test("a menu left open doesn't take the cursor on a later page", async () => {
+    stubServer();
+    window.innerWidth = 375;
+    visits("/h/maple", "/reset/made-up", "/h/maple");
+    render(<App />);
+    await drawn();
+    await userEvent.click(menuButton());
+
+    await goBack();
+    expect(await screen.findByRole("heading", { name: "Reset sign-in" })).not.toBeNull();
+    await goBack();
+    await drawn();
+
+    expect(document.activeElement).toBe(document.body);
+  });
 });
 
 describe("the menu", () => {
@@ -492,7 +565,7 @@ describe("signing out", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     window.history.replaceState({}, "", "/h/maple");
     render(<App queryClient={queryClient} />);
-    await screen.findByRole("banner");
+    await drawn();
     queryClient.setQueryData(["old-account", "balances"], { secret: "stale" });
 
     await signOut();
@@ -556,7 +629,6 @@ describe("signing out", () => {
     expect(alert.textContent).toBe(failure);
     expect(personMenu()).toBeNull();
     expect(document.activeElement).toBe(person());
-    // Above the frame, so nothing that's drawn afresh takes it along.
     expect(
       alert.compareDocumentPosition(screen.getByRole("banner")) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).not.toBe(0);
@@ -606,7 +678,7 @@ describe("signing out", () => {
     window.history.replaceState({}, "", "/me/security");
     window.history.pushState({}, "", "/h/maple");
     render(<App />);
-    await screen.findByRole("banner");
+    await drawn();
     await signOut();
     await goBack();
     expect(await screen.findByRole("heading", { name: "My security" })).not.toBeNull();
@@ -666,7 +738,7 @@ describe("signing out", () => {
     list.release(Response.json({ households: [maple] }));
 
     await waitFor(() => expect(window.location.pathname).toBe("/h/maple"));
-    await screen.findByRole("banner");
+    await drawn();
     expect(screen.getByRole("alert")).toBe(alert);
   });
 

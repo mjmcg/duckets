@@ -45,10 +45,6 @@ function useMedia(query: string): boolean {
   return useSyncExternalStore(subscribe, () => window.matchMedia(query).matches);
 }
 
-// Another household, or a page without one, draws the frame afresh. The cursor stays on the same
-// button of it: the one named here, from the old frame to the next.
-let cursorOn: "menu" | "household" | null = null;
-
 export function AppShell() {
   const { error, pending } = useSignOut();
   const phone = useMedia("(width < 45rem)"); // the theme's tablet: and desktop:
@@ -80,20 +76,6 @@ export function AppShell() {
     else if (slidingRef.current && phone) menuButtonRef.current?.focus();
     slidingRef.current = sliding;
   }, [sliding]);
-
-  useLayoutEffect(() => {
-    const household = () =>
-      menuRef.current?.querySelector<HTMLElement>("[data-household] button");
-    if (cursorOn && document.activeElement === document.body) {
-      (cursorOn === "menu" ? menuButtonRef.current : household())?.focus();
-    }
-    cursorOn = null;
-    return () => {
-      const { activeElement } = document;
-      if (slidingRef.current || activeElement === menuButtonRef.current) cursorOn = "menu";
-      else if (activeElement && activeElement === household()) cursorOn = "household";
-    };
-  }, []);
 
   function onMenuKeyDown(event: KeyboardEvent) {
     if (!sliding) return;

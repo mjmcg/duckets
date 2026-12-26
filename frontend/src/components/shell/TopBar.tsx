@@ -4,7 +4,7 @@ import { Link, matchPath, useLocation } from "react-router";
 import {
   householdPath,
   useCanImport,
-  useOptionalHouseholdId,
+  useLinkedHouseholdId,
 } from "../../households/HouseholdContext";
 
 export function usePageTitle() {
@@ -69,7 +69,7 @@ export function TopBar({
   menuRef: RefObject<HTMLButtonElement | null>;
   onMenu: () => void;
 }) {
-  const householdId = useOptionalHouseholdId();
+  const householdId = useLinkedHouseholdId();
   const canImport = useCanImport();
   const title = usePageTitle();
   const home = householdId ? householdPath(householdId) : "/";

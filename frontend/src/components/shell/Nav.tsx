@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import {
   householdPath,
   useHouseholds,
-  useOptionalHouseholdId,
+  useLinkedHouseholdId,
 } from "../../households/HouseholdContext";
 import { HouseholdSwitcher } from "../../households/HouseholdSwitcher";
 import { PersonMenu } from "./PersonMenu";
@@ -25,7 +25,7 @@ export const menuTile =
   "-mx-0.5 grid size-6 shrink-0 place-items-center bg-nav-current text-micro font-bold text-on-ink";
 
 export function Nav({ icons }: { icons: boolean }) {
-  const householdId = useOptionalHouseholdId();
+  const householdId = useLinkedHouseholdId();
   const households = useHouseholds().data?.households;
   const home = householdId ? householdPath(householdId) : "/";
   const onHome = usePageTitle() === "Home";

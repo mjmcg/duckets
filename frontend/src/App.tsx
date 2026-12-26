@@ -85,18 +85,18 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
                     }
                   />
                 </Route>
-              </Route>
-              <Route path="/h/:householdId" element={<HouseholdLayout />}>
-                <Route index element={<Placeholder />} />
-                <Route element={<ImportersOnly />}>
-                  <Route path="imports" element={<Imports />} />
-                  <Route path="imports/check" element={<CheckAccounts />} />
-                </Route>
-                <Route path="settings/*" element={<Settings />} />
-                <Route element={<SettingsPage />}>
-                  <Route path="settings/people" element={<PeopleAccess />} />
-                  <Route path="settings/log" element={<HouseholdLog />} />
-                  <Route path="settings/security" element={<MySecurity />} />
+                <Route path="/h/:householdId" element={<HouseholdLayout />}>
+                  <Route index element={<Placeholder />} />
+                  <Route element={<ImportersOnly />}>
+                    <Route path="imports" element={<Imports />} />
+                    <Route path="imports/check" element={<CheckAccounts />} />
+                  </Route>
+                  <Route path="settings/*" element={<Settings />} />
+                  <Route element={<SettingsPage />}>
+                    <Route path="settings/people" element={<PeopleAccess />} />
+                    <Route path="settings/log" element={<HouseholdLog />} />
+                    <Route path="settings/security" element={<MySecurity />} />
+                  </Route>
                 </Route>
               </Route>
               <Route path="*" element={<Navigate to="/" replace />} />

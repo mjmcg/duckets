@@ -73,8 +73,8 @@ type SigningOut = { error: string | null; pending: boolean; signOut: () => Promi
 
 const SignOutContext = createContext<SigningOut | null>(null);
 
-// For Sign out in the person's menu. The frame is drawn afresh for another household, so whether
-// it's working or has failed is kept here, above every page, and so is the message.
+// For Sign out in the person's menu. An invite or a reset has no frame, so whether it's working or
+// has failed is kept here, above every page, and so is the message.
 export function SignOutProvider({ children }: { children: ReactNode }) {
   const { clearError, ...signingOut } = useSigningOut();
   const { error } = signingOut;

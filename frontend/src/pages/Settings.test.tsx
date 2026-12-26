@@ -37,7 +37,9 @@ function stubServer(role: Role, households = [{ id: "maple", name: "Maple Street
 async function open(path: string) {
   window.history.replaceState({}, "", path);
   render(<App />);
-  await screen.findByRole("banner");
+  // The frame is there before the household list is read: wait for the page in it.
+  await screen.findByRole("main");
+  await waitFor(() => expect(page().queryByText("Loading…")).toBeNull());
 }
 
 const page = () => within(screen.getByRole("main"));

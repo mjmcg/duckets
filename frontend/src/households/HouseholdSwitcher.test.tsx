@@ -11,6 +11,7 @@ import {
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api } from "../api/client";
 import { SignOutProvider } from "../auth/SignOutButton";
+import { AppShell } from "../components/shell/AppShell";
 import {
   HouseholdLayout,
   householdKey,
@@ -41,9 +42,11 @@ function renderHousehold(path: string, page: ReactNode = <h1>Household page</h1>
       <MemoryRouter initialEntries={[path]}>
         <SignOutProvider>
           <Routes>
-            <Route path="/h/:householdId" element={<HouseholdLayout />}>
-              <Route index element={page} />
-              <Route path="imports" element={page} />
+            <Route element={<AppShell />}>
+              <Route path="/h/:householdId" element={<HouseholdLayout />}>
+                <Route index element={page} />
+                <Route path="imports" element={page} />
+              </Route>
             </Route>
           </Routes>
         </SignOutProvider>
@@ -157,7 +160,7 @@ test("choosing another household keeps the cursor on the button", async () => {
   await choose("Alpha", "Beta");
   const next = await householdButton("Beta");
 
-  expect(next).not.toBe(previous);
+  expect(next).toBe(previous);
   await waitFor(() => expect(document.activeElement).toBe(next));
   expect(screen.queryByRole("group", { name: "Households" })).toBeNull();
 });
