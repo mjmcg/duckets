@@ -9,6 +9,7 @@ import {
 } from "react";
 import { Outlet } from "react-router";
 import { SignOutFailure, useSignOut } from "../../auth/SignOutButton";
+import { questionsId } from "../ui/question";
 import { Nav } from "./Nav";
 import { TopBar } from "./TopBar";
 
@@ -141,6 +142,7 @@ export function AppShell() {
           </main>
         </div>
       </div>
+      <div id={questionsId} />
     </div>
   );
 }

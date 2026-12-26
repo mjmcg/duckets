@@ -29,7 +29,9 @@ function stubServer({
   households = [maple],
   list = () => Response.json({ households }),
   signOut = () => new Response(null, { status: 204 }),
+  other = () => undefined,
 }: {
+  other?: (path: string) => Promise<Response> | Response | undefined;
   isAdmin?: boolean;
   households?: Household[];
   list?: () => Promise<Response> | Response;
@@ -37,6 +39,8 @@ function stubServer({
 } = {}) {
   const fetch = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
     const path = String(input);
+    const answer = other(path);
+    if (answer) return answer;
     if (path === "/api/auth/state") {
       return Response.json({ setup_needed: false, signed_in: true });
     }
@@ -385,6 +389,37 @@ describe("the menu on a phone", () => {
 
     await waitFor(() => expect(window.location.pathname).toBe(to));
     await waitFor(expectClosed);
+  });
+
+  test("a question that opens behind it can be answered, and gives the cursor back to it", async () => {
+    const user = userEvent.setup();
+    const reset = held<Response>();
+    const riley = { id: "user-2", email: "riley@example.test", display_name: "Riley", is_admin: false, households: [] };
+    stubServer({
+      other: (path) => {
+        if (path === "/api/admin/users") return Response.json({ users: [riley] });
+        if (path === "/api/auth/confirm") return new Response(null, { status: 204 });
+        if (path === "/api/admin/users/user-2/reset") return reset.promise;
+      },
+    });
+    await open("/admin/users", 375);
+    await user.click(await screen.findByRole("button", { name: "Reset sign-in for Riley" }));
+    await user.type(await screen.findByLabelText("Current password"), "a-made-up-password{Enter}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(menuButton());
+    const first = document.activeElement;
+
+    await act(async () => reset.release(Response.json({ link: "/reset/made-up" })));
+
+    const question = screen.getByRole("dialog", { name: "Reset link ready" });
+    expect(question.closest("[inert]")).toBeNull();
+    expect(question.contains(document.activeElement)).toBe(true);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog", { name: "Reset link ready" })).toBeNull();
+    expect(sliding()!.contains(first)).toBe(true);
+    expect(document.activeElement).toBe(first);
+    await user.keyboard("{Escape}");
+    expectClosed();
   });
 
   test("a wider window leaves nothing out of reach", async () => {
