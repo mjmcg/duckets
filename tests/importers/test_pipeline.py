@@ -517,10 +517,31 @@ def test_read_without_temporary_space_is_listed(configured, factory, household, 
 
 
 @pytest.mark.parametrize("refused", ["INSERT", "DELETE"])
+@pytest.mark.parametrize(
+    ("code", "error_class"),
+    [
+        ("locked", "QuickenEncrypted"),
+        ("currency", "ExistingAccountCurrencyChanged"),
+        ("not_saved", "ValueError"),
+    ],
+)
 def test_failed_row_that_cannot_be_saved(
-    configured, factory, household, bundle, monkeypatch, caplog, refused
+    configured,
+    factory,
+    household,
+    bundle,
+    tmp_path,
+    monkeypatch,
+    caplog,
+    code,
+    error_class,
+    refused,
 ):
-    stored = _add_runs(factory, *[("quicken", "failed")] * 10)
+    def boom(_data):
+        raise ValueError("Zanzibar")
+
+    good = read_quicken_now(household, configured, today=TODAY)
+    stored = [good.import_run_id, *_add_runs(factory, *[("quicken", "failed")] * 10)]
     with factory() as session:
         session.execute(
             text(
@@ -529,15 +550,23 @@ def test_failed_row_that_cannot_be_saved(
             )
         )
         session.commit()
-    _break_bundle(bundle, "locked", monkeypatch)
+    if code == "locked":
+        _break_bundle(bundle, "locked", monkeypatch)
+    elif code == "currency":
+        accounts = (replace(_BUNDLE.accounts[0], currency="GBP"), _BUNDLE.accounts[1])
+        bundle = build_quicken(tmp_path / "foreign", replace(_BUNDLE, accounts=accounts))
+    else:
+        monkeypatch.setattr(importer.mapping, "map_transactions", boom)
+    before = _counts(factory)
 
-    result = read_quicken_now(household, configured, today=TODAY)
+    result = read_quicken_now(household, configured, bundle=bundle, today=TODAY)
 
-    assert result == ReadResult(None, None, 0, FAILURE_WORDS["locked"], False, "locked")
+    assert result == ReadResult(None, None, 0, FAILURE_WORDS[code], False, code)
     # The new row and the clean-up are one change: neither happens without the other.
     assert [row.id for row in _rows(factory)] == stored
+    assert _counts(factory) == before
     assert [record.getMessage() for record in caplog.records] == [
-        "Quicken read failed: locked (QuickenEncrypted)",
+        f"Quicken read failed: {code} ({error_class})",
         "Failed Quicken read not saved: IntegrityError",
     ]
     assert "Zanzibar" not in caplog.text
