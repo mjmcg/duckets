@@ -168,7 +168,7 @@ def household_read_authority(
                     logger.warning("Ignored a directory entry with no membership.")
                     _ignored_directory_entries.add(key)
                 raise UnknownHousehold("Unknown household.")
-            if authority.role is Role.VIEW_ONLY and authority.viewer_until is not None:
+            if authority.role is Role.VIEWER and authority.viewer_until is not None:
                 viewer_until = authority.viewer_until
                 if isinstance(viewer_until, str):
                     viewer_until = datetime.fromisoformat(viewer_until).date()
@@ -178,8 +178,4 @@ def household_read_authority(
 
 
 def _permits(role: Role, level: Need) -> bool:
-    return (
-        level is Need.READ
-        or (level is Need.WRITE and role in {Role.OWNER, Role.MEMBER})
-        or (level is Need.OWNER and role is Role.OWNER)
-    )
+    return level is Need.READ or (level is Need.WRITE and role is Role.EDITOR)

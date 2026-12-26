@@ -23,7 +23,7 @@ from duckets.auth import totp
 from duckets.auth.passkeys import Passkey
 from duckets.auth.passwords import hash_password, verify_password_hash
 from duckets.db.engine import connect_encrypted
-from duckets.households.store import valid_id, valid_name
+from duckets.households.store import HIDDEN, VARIATION_MARKS, valid_id, valid_name
 from duckets.keys import load_server_key
 from duckets.settings import Settings
 
@@ -726,7 +726,7 @@ class UserDirectory:
 
     @staticmethod
     def _require_another_admin(connection: Connection, user_id: str) -> None:
-        """Refuse to go on if this person doesn't exist or is the last Duckets Admin."""
+        """Refuse to go on if this person doesn't exist or is the last Admin."""
         is_admin = connection.exec_driver_sql(
             "SELECT is_admin FROM user WHERE id = ?", (user_id,)
         ).scalar_one_or_none()
@@ -947,7 +947,11 @@ def email_key(value: str) -> str:
 
 
 def validated_email_key(value: object) -> str:
-    return _email_key(value)
+    """A new invite's email. Saved emails keep the looser `_email_key`, so they still sign in."""
+    key = _email_key(value)
+    if HIDDEN.search(key) or VARIATION_MARKS.search(key) or any(char.isspace() for char in key):
+        raise InvalidEmail()
+    return key
 
 
 def _display_name(value: object) -> str:

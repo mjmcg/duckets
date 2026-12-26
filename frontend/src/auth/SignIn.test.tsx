@@ -458,7 +458,7 @@ test("a wrong authenticator code keeps the active ticket in the form", async () 
   await user.click(screen.getByRole("button", { name: "Submit code" }));
 
   expect((await screen.findByRole("alert")).textContent).toBe(
-    "That code isn't right. After 10 wrong tries, the password is locked until a Duckets Admin resets it. Passkeys still work.",
+    "That code isn't right. After 10 wrong tries, the password is locked until an Admin resets it. Passkeys still work.",
   );
   const code = screen.getByLabelText<HTMLInputElement>("Authenticator code");
   // Said about the code, which stays as typed.
@@ -716,7 +716,7 @@ test("shows a fixed sign-in error and never renders server text", async () => {
   await user.click(screen.getByRole("button", { name: "Sign in" }));
 
   expect((await screen.findByRole("alert")).textContent).toBe(
-    "That email and password don't match. After 10 wrong tries, the password is locked until a Duckets Admin resets it. Passkeys still work.",
+    "That email and password don't match. After 10 wrong tries, the password is locked until an Admin resets it. Passkeys still work.",
   );
   expect(screen.queryByText("<img src=x onerror=alert(1)>")).toBeNull();
   expect(window.location.pathname).toBe("/sign-in");

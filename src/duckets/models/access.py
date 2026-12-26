@@ -15,14 +15,12 @@ class Need(StrEnum):
     SIGNED_IN = "signed_in"
     READ = "read"
     WRITE = "write"
-    OWNER = "owner"
     ADMIN = "admin"
 
 
 class Role(StrEnum):
-    OWNER = "owner"
-    MEMBER = "member"
-    VIEW_ONLY = "view_only"
+    EDITOR = "editor"
+    VIEWER = "viewer"
 
 
 class NotAllowed(Exception):
@@ -42,7 +40,7 @@ class Membership(Base):
             "length(user_id) = 16 AND user_id NOT GLOB '*[^0-9a-f]*'",
             name="user_id",
         ),
-        CheckConstraint("role IN ('owner', 'member', 'view_only')", name="role"),
+        CheckConstraint("role IN ('editor', 'viewer')", name="role"),
     )
 
 
@@ -63,7 +61,7 @@ class Invite(Base):
             "length(id) = 16 AND id NOT GLOB '*[^0-9a-f]*'",
             name="id",
         ),
-        CheckConstraint("role IN ('owner', 'member', 'view_only')", name="role"),
+        CheckConstraint("role IN ('editor', 'viewer')", name="role"),
         CheckConstraint("length(code_hash) = 64", name="code_hash"),
     )
 

@@ -117,10 +117,10 @@ function invitePath(token: string): string {
   return `/invite/${token}`;
 }
 
-const memberInvite = {
+const editorInvite = {
   household_name: "Known household",
   email: "invited@example.test",
-  role: "member",
+  role: "editor",
 };
 
 function held<T>() {
@@ -158,7 +158,7 @@ async function acceptAsSomeoneElse(
   const calls = installInviteFetch({
     households,
     signOut,
-    invite: memberInvite,
+    invite: editorInvite,
     signedIn: true,
     signedInAs: "other@example.test",
     accept: () =>
@@ -186,10 +186,20 @@ test.each([
     invite: {
       household_name: "Known household",
       email: "invited@example.test",
-      role: "member",
+      role: "editor",
     },
     heading: "Join Known household",
-    role: "Member",
+    role: "Editor",
+  },
+  {
+    token: "viewer-token",
+    invite: {
+      household_name: "Known household",
+      email: "invited@example.test",
+      role: "viewer",
+    },
+    heading: "Join Known household",
+    role: "Viewer",
   },
   {
     token: "admin.token",
@@ -199,7 +209,7 @@ test.each([
       role: "admin",
     },
     heading: "Join Duckets as an Admin",
-    role: "Duckets Admin",
+    role: "Admin",
   },
 ])("shows the bound email, role, and household for $token", async ({
   token,
@@ -234,7 +244,7 @@ test.each([
       return Response.json({
         household_name: "Known household",
         email: "invited@example.test",
-        role: "member",
+        role: "editor",
       });
     }
     throw new Error(`Unexpected fetch: ${String(input)}`);
@@ -303,7 +313,7 @@ test("a same-session auth recheck does not discard an invite preview", async () 
   resolveInvite(Response.json({
     household_name: "Known household",
     email: "invited@example.test",
-    role: "member",
+    role: "editor",
   }));
 
   expect(await screen.findByRole("heading", { name: "Join Known household" })).not.toBeNull();
@@ -318,7 +328,7 @@ test("signs up through a household invite without persisting its token", async (
     invite: {
       household_name: "Known household",
       email: "invited@example.test",
-      role: "member",
+      role: "editor",
     },
   });
   window.history.replaceState({}, "", invitePath(token));
@@ -346,7 +356,7 @@ test.each([
 ])("a refused signup (%s) marks the password only when it's about it", async (code, message, marked) => {
   const user = userEvent.setup();
   installInviteFetch({
-    invite: memberInvite,
+    invite: editorInvite,
     accept: () => Response.json({ error: { code, message: "server text" } }, { status: 422 }),
   });
   window.history.replaceState({}, "", invitePath("household-token"));
@@ -373,7 +383,7 @@ test.each([
 test("a new account's fields can't be changed while the invite is accepted", async () => {
   const user = userEvent.setup();
   const answer = held<Response>();
-  const calls = installInviteFetch({ invite: memberInvite, accept: () => answer.promise });
+  const calls = installInviteFetch({ invite: editorInvite, accept: () => answer.promise });
   window.history.replaceState({}, "", invitePath("household-token"));
   render(<App />);
   await user.type(await screen.findByLabelText("Display name"), "Invited person");
@@ -430,7 +440,7 @@ test("a signed-in invited account accepts with an empty body", async () => {
     invite: {
       household_name: "Known household",
       email: "invited@example.test",
-      role: "member",
+      role: "editor",
     },
     accept: () => Response.json({ id: "user-1" }),
   });
@@ -453,7 +463,7 @@ test("a successful invite signup loads the app as a new sign-in", async () => {
     invite: {
       household_name: "Known household",
       email: "invited@example.test",
-      role: "member",
+      role: "editor",
     },
   });
   window.history.replaceState({}, "", invitePath("fresh-signup-token"));
@@ -475,7 +485,7 @@ test("sign_in_first asks for the bound email without putting the token in next",
     invite: {
       household_name: "Known household",
       email: "invited@example.test",
-      role: "member",
+      role: "editor",
     },
     accept: () =>
       Response.json(
@@ -600,7 +610,7 @@ test("keeps invite acceptance visibly pending and reports household_busy locally
     invite: {
       household_name: "Known household",
       email: "invited@example.test",
-      role: "member",
+      role: "editor",
     },
     accept: () => pending,
   });
@@ -636,7 +646,7 @@ test("a signed-in invite acceptance retries only the auth refresh", async () => 
     invite: {
       household_name: "Known household",
       email: "invited@example.test",
-      role: "member",
+      role: "editor",
     },
     refreshFailures: 1,
   });
@@ -667,8 +677,8 @@ test("a late answer about one invite doesn't change another's page", async () =>
     answer = resolve;
   });
   installInviteFetch({
-    invite: { household_name: "Other household", email: "other@example.test", role: "member" },
-    invitesByPath: { "/api/auth/invite/own-token": memberInvite },
+    invite: { household_name: "Other household", email: "other@example.test", role: "editor" },
+    invitesByPath: { "/api/auth/invite/own-token": editorInvite },
     signedIn: true,
     accept: () => held,
   });
@@ -706,8 +716,8 @@ test("accepting doesn't move someone who has gone to another invite", async () =
   const user = userEvent.setup();
   const reply = held<Response>();
   const calls = installInviteFetch({
-    invite: { ...memberInvite, household_name: "Other household" },
-    invitesByPath: { "/api/auth/invite/own-token": memberInvite },
+    invite: { ...editorInvite, household_name: "Other household" },
+    invitesByPath: { "/api/auth/invite/own-token": editorInvite },
     signedIn: true,
     accept: () => reply.promise,
   });
@@ -736,7 +746,7 @@ test.each(["reply", "refresh"] as const)(
     const reply = held<Response>();
     const refresh = held<void>();
     const calls = installInviteFetch({
-      invite: memberInvite,
+      invite: editorInvite,
       signedIn: true,
       accept: () => reply.promise,
       refreshHeld: refresh.promise,
@@ -770,7 +780,7 @@ test("accepting while signed out keeps the half-filled reset form the person wen
   const user = userEvent.setup();
   const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
   const reply = held<Response>();
-  const calls = installInviteFetch({ invite: memberInvite, accept: () => reply.promise });
+  const calls = installInviteFetch({ invite: editorInvite, accept: () => reply.promise });
   window.history.replaceState({}, "", "/reset/made-up-token");
   window.history.pushState({}, "", invitePath("signed-out-token"));
   render(<App />);
@@ -797,7 +807,7 @@ test("accepting doesn't move someone who left and came back to the same invite",
   const user = userEvent.setup();
   const reply = held<Response>();
   const calls = installInviteFetch({
-    invite: memberInvite,
+    invite: editorInvite,
     signedIn: true,
     accept: () => reply.promise,
   });
@@ -824,7 +834,7 @@ test("the household list is read again after accepting, wherever the person is",
   const user = userEvent.setup();
   const reply = held<Response>();
   const calls = installInviteFetch({
-    invite: memberInvite,
+    invite: editorInvite,
     signedIn: true,
     accept: () => reply.promise,
   });
@@ -850,7 +860,7 @@ test("a household list still being read when the invite is accepted is read afre
   const reply = held<Response>();
   const firstList = held<void>();
   const calls = installInviteFetch({
-    invite: memberInvite,
+    invite: editorInvite,
     signedIn: true,
     accept: () => reply.promise,
     firstListHeld: firstList.promise,
@@ -873,7 +883,7 @@ test("a failed check after accepting keeps what's typed on the next page", async
   const user = userEvent.setup();
   const reply = held<Response>();
   installInviteFetch({
-    invite: memberInvite,
+    invite: editorInvite,
     signedIn: true,
     accept: () => reply.promise,
     refreshFailures: 1,

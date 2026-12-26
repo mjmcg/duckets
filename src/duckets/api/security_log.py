@@ -36,13 +36,10 @@ def _page(database: Session | Connection, before: int) -> JSONResponse:
     events = [dict(row) for row in rows]
     more = len(events) > _PAGE
     events = events[:_PAGE]
-    answer = respond({"events": events, "next": events[-1]["id"] if more else None})
-    answer.headers["Cache-Control"] = "no-store"
-    return answer
+    return respond({"events": events, "next": events[-1]["id"] if more else None})
 
 
-# WRITE on a read: Admins, Owners and Members see who did what here, and View Only doesn't.
-@router.get("/security-log", dependencies=[needs(Need.WRITE)])
+@router.get("/security-log", dependencies=[needs(Need.ADMIN)])
 def household_log(
     session: Annotated[Session, Depends(get_session)], before: Before = _LAST_ID
 ) -> JSONResponse:

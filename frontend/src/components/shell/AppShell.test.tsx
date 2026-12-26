@@ -130,6 +130,32 @@ test("renders the same shell outside a household without a household switcher", 
   expect(screen.queryByLabelText("Household")).toBeNull();
 });
 
+// The menu knows only whether someone is an Admin, so an Editor's and a Viewer's are the same.
+test("an Editor or a Viewer sees no People & roles or Duckets Admin", () => {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queryClient.setQueryData(["auth", "me"], { id: "user-1", is_admin: false });
+
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/h/known"]}>
+        <Routes>
+          <Route path="/h/:householdId" element={<AppShell />}>
+            <Route index element={<h1>Where You Stand</h1>} />
+          </Route>
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  const nav = within(screen.getByRole("navigation"));
+  expect(nav.getAllByRole("link").map(({ textContent }) => textContent)).toEqual([
+    "Where You Stand",
+    "Accounts & Imports",
+    "Settings",
+    "My security",
+  ]);
+});
+
 test("hides the global Admin link for a non-Admin", () => {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },

@@ -8,6 +8,11 @@ from duckets.app import create_app
 from duckets.dev.demo import seed_demo
 
 
+def was(role: str, viewer_until: str | None = None) -> dict[str, object]:
+    """What a role change says the list of people showed."""
+    return {"was": {"role": role, "viewer_until": viewer_until}}
+
+
 def sign_in_admin(app) -> tuple[TestClient, str]:
     with app.state.directory.read() as connection:
         user_id = connection.exec_driver_sql(
@@ -83,7 +88,7 @@ def client_as(api_app, household_id, admin_user_id):
             client.user_id = admin_user_id
             clients.append(client)
             return client
-        if role not in {"owner", "member", "view_only"}:
+        if role not in {"editor", "viewer"}:
             raise ValueError("unknown client role")
         sequence += 1
         user_id = api_app.state.directory.create_user(

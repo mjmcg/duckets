@@ -1199,7 +1199,7 @@ def test_invite_acceptance_is_busy_before_creating_a_user(
     email = "busy-invite@example.test"
     created = api_client.post(
         f"{hh}/access/invites",
-        json={"email": email, "role": "member"},
+        json={"email": email, "role": "editor"},
     )
     token = created.json()["link"].removeprefix("/invite/")
     original_create_user = api_app.state.directory.create_user
@@ -1261,7 +1261,7 @@ def test_account_delete_is_atomic_before_a_full_second_household(
     household_id,
     monkeypatch,
 ):
-    target = client_as("member")
+    target = client_as("editor")
     second_id = api_app.state.households.create("Second busy deletion household")
     api_app.state.directory.add_household(target.user_id, second_id)
     second = api_app.state.households.open(second_id)
@@ -1270,7 +1270,7 @@ def test_account_delete_is_atomic_before_a_full_second_household(
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                VALUES (:user_id, 'editor', NULL, '2026-12-20T00:00:00+00:00')
                 """
             ),
             {"user_id": target.user_id},
@@ -1330,7 +1330,7 @@ def test_account_delete_is_atomic_before_a_full_second_household(
                     text("SELECT role FROM membership WHERE user_id = :user_id"),
                     {"user_id": target.user_id},
                 ).scalar_one()
-                == "member"
+                == "editor"
             )
 
 
@@ -1342,8 +1342,8 @@ def test_account_delete_takes_household_writers_in_order_and_holds_off_a_promoti
     household_id,
     monkeypatch,
 ):
-    deletion_target = client_as("member")
-    concurrent_deletion_target = client_as("member")
+    deletion_target = client_as("editor")
+    concurrent_deletion_target = client_as("editor")
     concurrent_promotion_target = api_app.state.directory.create_user(
         "concurrent-promotion@example.test",
         "Concurrent Promotion",
@@ -1360,7 +1360,7 @@ def test_account_delete_takes_household_writers_in_order_and_holds_off_a_promoti
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                VALUES (:user_id, 'editor', NULL, '2026-12-20T00:00:00+00:00')
                 """
             ),
             [{"user_id": target_id} for target_id in deletion_targets],

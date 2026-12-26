@@ -33,6 +33,7 @@ from duckets.households.registry import (
 from duckets.households.store import HouseholdEntry, HouseholdList, valid_id
 from duckets.keys import load_server_key
 from duckets.models import Household, Person
+from tests.households.test_store import HIDDEN, MARKED_NAMES, ONLY_MARKS
 
 
 def _row(opened):
@@ -76,7 +77,7 @@ def test_create_makes_a_migrated_file_named_by_id(settings):
         assert (path.exists(), row.name, row.uid) == (True, name, household_id)
         with opened.engine.connect() as conn:
             assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
-                "0013"
+                "0014"
             )
         assert household_id in registry.ids()
         assert all(name not in file.name for file in settings.data_dir.rglob("*"))
@@ -104,7 +105,14 @@ def test_create_validates_generated_id_before_reading_list(settings, monkeypatch
         registry.close()
 
 
-@pytest.mark.parametrize("name", ["", "   ", "x" * 101, "bad\nname", "\u200b", "\ud800"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        *("", "   ", "x" * 101, "bad\nname", "\u200b", "\ud800"),
+        *(f"Sam{char}ple" for char in HIDDEN),
+        *ONLY_MARKS,
+    ],
+)
 def test_create_refuses_bad_names(settings, name):
     registry = HouseholdRegistry(settings)
     try:
@@ -114,6 +122,38 @@ def test_create_refuses_bad_names(settings, name):
         assert settings.data_dir.exists()
         assert not settings.list_path.exists()
         assert not settings.households_dir.exists()
+    finally:
+        registry.close()
+
+
+def test_create_keeps_names_with_variation_marks(settings):
+    registry = HouseholdRegistry(settings)
+    try:
+        for name in MARKED_NAMES:
+            registry.create(f" {name} ")
+        assert [entry.name for entry in registry.households()] == list(MARKED_NAMES)
+    finally:
+        registry.close()
+
+
+def test_a_household_with_an_old_name_still_opens(settings):
+    registry = HouseholdRegistry(settings)
+    try:
+        old_id = registry.create("Sample")
+    finally:
+        registry.close()
+    old_name = "Sam\u3164ple"
+    saved = settings.list_path.read_text(encoding="utf-8")
+    settings.list_path.write_text(saved.replace("Sample", old_name), encoding="utf-8")
+
+    registry = HouseholdRegistry(settings)
+    try:
+        assert _row(registry.open(old_id)).uid == old_id
+        other_id = registry.create("Another household")
+        assert [entry.name for entry in registry.households()] == [old_name, "Another household"]
+        registry.remove(other_id)
+        assert [entry.name for entry in registry.households()] == [old_name]
+        assert _row(registry.open(old_id)).uid == old_id
     finally:
         registry.close()
 
@@ -530,7 +570,7 @@ def test_reader_guard_refuses_multiple_revision_rows_on_returned_handle(settings
             connection.execute("CREATE TABLE alembic_version (version_num VARCHAR(32))")
             connection.executemany(
                 "INSERT INTO alembic_version (version_num) VALUES (?)",
-                [("0013",), ("0013",)],
+                [("0014",), ("0014",)],
             )
 
         with pytest.raises(HouseholdUnavailable):

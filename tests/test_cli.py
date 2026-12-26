@@ -815,7 +815,7 @@ def test_reset_admin_refuses_anyone_else(email, cli_env_empty, capsys, caplog):
     assert main(["reset-admin", email]) == 1
 
     out = capsys.readouterr()
-    assert (out.out, out.err) == ("", "No Duckets Admin has that email address.\n")
+    assert (out.out, out.err) == ("", "No Admin has that email address.\n")
     assert email not in caplog.text
     assert _stored_resets(cli_env_empty) == 0
 

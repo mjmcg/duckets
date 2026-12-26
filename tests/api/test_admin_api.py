@@ -24,7 +24,7 @@ from tests.conftest import connect_accounts
 
 
 def test_only_admin_creates_household(api_client, client_as):
-    member = client_as("member")
+    member = client_as("editor")
     assert member.post("/api/households", json={"name": "Refused household"}).status_code == 403
 
     created = api_client.post("/api/households", json={"name": "Admin household"})
@@ -266,7 +266,7 @@ def test_two_people_using_one_admin_invite_leave_one_account(
 
 
 def test_deleting_the_last_admin_changes_no_household(api_app, admin_user_id, household_id):
-    _add_role(api_app, admin_user_id, household_id, "owner")
+    _add_role(api_app, admin_user_id, household_id, "editor")
 
     with pytest.raises(LastAdmin):
         delete_account(
@@ -279,7 +279,7 @@ def test_deleting_the_last_admin_changes_no_household(api_app, admin_user_id, ho
 
     assert api_app.state.directory.get(admin_user_id).is_admin is True
     assert api_app.state.directory.household_ids(admin_user_id) == [household_id]
-    assert _role(api_app, admin_user_id, household_id) == "owner"
+    assert _role(api_app, admin_user_id, household_id) == "editor"
 
 
 def test_two_admins_demoting_each_other_leave_one(
@@ -405,7 +405,7 @@ def test_a_broken_household_does_not_stop_deleting_an_admin_who_is_not_in_it(
     target_id = api_app.state.directory.create_user("leaving@example.test", "Leaving Admin")
     promoted = api_client.patch(f"/api/admin/users/{target_id}", json={"admin": True})
     assert promoted.status_code == 200
-    _add_role(api_app, target_id, household_id, "member")
+    _add_role(api_app, target_id, household_id, "editor")
     broken_id = api_app.state.households.create("Broken household")
     _break_household(api_app, broken_id)
 
@@ -436,7 +436,7 @@ def test_admin_cannot_demote_self(api_app, api_client, admin_user_id, admins):
     assert response.status_code == 409
     assert response.json()["error"] == {
         "code": "cannot_demote_self",
-        "message": "Only another Duckets Admin can stop you being one.",
+        "message": "Only another Admin can stop you being one.",
     }
     assert api_app.state.directory.get(admin_user_id).is_admin is True
 
@@ -507,8 +507,8 @@ def test_admin_user_list_names_households(api_app, api_client, client_as, monkey
     assert len(reads) == 1
     for private in ("123456789", *ids.values()):
         assert private not in response.text
-    # Only a Duckets Admin sees which households there are.
-    assert client_as("member").get("/api/admin/users").status_code == 403
+    # Only an Admin sees which households there are.
+    assert client_as("editor").get("/api/admin/users").status_code == 403
 
 
 def test_admin_user_list_fails_when_households_cannot_be_read(api_app, api_client, monkeypatch):
@@ -671,7 +671,7 @@ def test_admin_invite_revoke_refuses_non_admin(
     )
     invite_id = invited.json()["id"]
     token = invited.json()["link"].removeprefix("/invite/")
-    member = client_as("member")
+    member = client_as("editor")
 
     revoked = member.delete(f"/api/admin/invites/{invite_id}")
 
@@ -712,7 +712,7 @@ def test_admin_account_delete_removes_every_link_and_session(
     household_id,
     hh,
 ):
-    member = client_as("member")
+    member = client_as("editor")
     user_id = member.user_id
     assert member.get(f"{hh}/accounts").status_code == 200
 
@@ -759,7 +759,7 @@ def test_admin_account_delete_does_not_hold_install_write_while_waiting_for_hous
     hh,
     monkeypatch,
 ):
-    target = client_as("member")
+    target = client_as("editor")
     household = api_app.state.households.open(hh.rsplit("/", 1)[1])
     original_writing = household.writing
     attempted = threading.Event()
@@ -809,7 +809,7 @@ def test_delete_refuses_revoked_authority_after_wait(
         user_id=backup_id,
         value=True,
     )
-    target = client_as("member")
+    target = client_as("editor")
     api_app.state.directory.add_household(target.user_id, second_id)
     second_household = api_app.state.households.open(second_id)
     with second_household.factory() as session:
@@ -817,7 +817,7 @@ def test_delete_refuses_revoked_authority_after_wait(
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'member', NULL, '2026-12-21')
+                VALUES (:user_id, 'editor', NULL, '2026-12-21')
                 """
             ),
             {"user_id": target.user_id},
@@ -961,7 +961,7 @@ def test_delete_refuses_changed_scope_after_wait(
         user_id=backup_id,
         value=True,
     )
-    target = client_as("member")
+    target = client_as("editor")
     second_household = api_app.state.households.open(second_id)
     if change == "shrinkage":
         api_app.state.directory.add_household(target.user_id, second_id)
@@ -970,7 +970,7 @@ def test_delete_refuses_changed_scope_after_wait(
                 text(
                     """
                     INSERT INTO membership (user_id, role, viewer_until, created_at)
-                    VALUES (:user_id, 'member', NULL, '2026-12-21')
+                    VALUES (:user_id, 'editor', NULL, '2026-12-21')
                     """
                 ),
                 {"user_id": target.user_id},
@@ -1030,7 +1030,7 @@ def test_delete_refuses_changed_scope_after_wait(
                         text(
                             """
                             INSERT INTO membership (user_id, role, viewer_until, created_at)
-                            VALUES (:user_id, 'member', NULL, '2026-12-21')
+                            VALUES (:user_id, 'editor', NULL, '2026-12-21')
                             """
                         ),
                         {"user_id": target.user_id},
@@ -1089,7 +1089,7 @@ def test_delete_checks_its_households_last(
 ):
     target_id = api_app.state.directory.create_user("late-link@example.test", "Late Link")
     if linked:
-        _add_role(api_app, target_id, household_id, "member")
+        _add_role(api_app, target_id, household_id, "editor")
     late_id = api_app.state.households.create("Late deletion household")
     target = _signed_client(api_app, target_id)
     original_check = api_app.state.directory._require_another_admin
@@ -1119,7 +1119,7 @@ def test_delete_checks_its_households_last(
         assert api_app.state.directory.household_ids(target_id) == (
             [household_id] if linked else []
         )
-        assert _role(api_app, target_id, household_id) == ("member" if linked else None)
+        assert _role(api_app, target_id, household_id) == ("editor" if linked else None)
         assert target.get("/api/auth/me").status_code == 200
     finally:
         target.close()
@@ -1132,7 +1132,7 @@ def test_delete_refuses_vanished_target_with_household_scope(
     household_id,
     monkeypatch,
 ):
-    target = client_as("member")
+    target = client_as("editor")
     household = api_app.state.households.open(household_id)
     original_writing = household.writing
     original_delete_user = api_app.state.directory.delete_user
@@ -1188,7 +1188,7 @@ def test_delete_ignores_stale_link_added_after_wait(
 ):
     stale_id = api_app.state.households.create("Removed deletion-scope household")
     api_app.state.households.remove(stale_id)
-    target = client_as("member")
+    target = client_as("editor")
     household = api_app.state.households.open(household_id)
     original_writing = household.writing
     stale_link_added = threading.Event()
@@ -1228,7 +1228,7 @@ def test_delete_accepts_changed_registry_order_after_wait(
     monkeypatch,
 ):
     second_id = api_app.state.households.create("Reordered deletion scope")
-    target = client_as("member")
+    target = client_as("editor")
     api_app.state.directory.add_household(target.user_id, second_id)
     second_household = api_app.state.households.open(second_id)
     with second_household.factory() as session:
@@ -1236,7 +1236,7 @@ def test_delete_accepts_changed_registry_order_after_wait(
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'member', NULL, '2026-12-21')
+                VALUES (:user_id, 'editor', NULL, '2026-12-21')
                 """
             ),
             {"user_id": target.user_id},
@@ -1339,7 +1339,7 @@ def test_delete_refuses_changed_scope_at_empty_boundary(
                 text(
                     """
                     INSERT INTO membership (user_id, role, viewer_until, created_at)
-                    VALUES (:user_id, 'member', NULL, '2026-12-21')
+                    VALUES (:user_id, 'editor', NULL, '2026-12-21')
                     """
                 ),
                 {"user_id": target_id},
@@ -1370,7 +1370,7 @@ def test_delete_refuses_changed_scope_at_empty_boundary(
                             """
                             INSERT INTO membership
                                 (user_id, role, viewer_until, created_at)
-                            VALUES (:user_id, 'member', NULL, '2026-12-21')
+                            VALUES (:user_id, 'editor', NULL, '2026-12-21')
                             """
                         ),
                         {"user_id": target_id},
@@ -1499,7 +1499,7 @@ def test_delete_busy_install_before_final_authorization_preserves_household(
     settings,
     monkeypatch,
 ):
-    target = client_as("member")
+    target = client_as("editor")
     household = api_app.state.households.open(household_id)
     target_deletes = []
     writer_entered = threading.Event()
@@ -1557,7 +1557,7 @@ def test_delete_busy_install_before_final_authorization_preserves_household(
                     text("SELECT role FROM membership WHERE user_id = :user_id"),
                     {"user_id": target.user_id},
                 ).scalar_one()
-                == "member"
+                == "editor"
             )
         assert target.get("/api/auth/me").status_code == 200
     finally:
@@ -1573,9 +1573,9 @@ def test_delete_holds_install_writer_through_directory_cleanup(
     settings,
     monkeypatch,
 ):
-    target = client_as("member")
+    target = client_as("editor")
     second_id = api_app.state.households.create("Second deletion under one install writer")
-    _add_role(api_app, target.user_id, second_id, "member")
+    _add_role(api_app, target.user_id, second_id, "editor")
     engines = [
         api_app.state.households.open(current_id).engine for current_id in (household_id, second_id)
     ]
@@ -1691,12 +1691,12 @@ def test_delete_orders_final_cleanup_with_household_invite_grant(
     order,
 ):
     second_id = api_app.state.households.create("Concurrent deletion grant household")
-    target = client_as("member")
+    target = client_as("editor")
     target_user = api_app.state.directory.get(target.user_id)
     assert target_user is not None
     invited = api_client.post(
         f"/api/households/{second_id}/access/invites",
-        json={"email": target_user.email, "role": "member"},
+        json={"email": target_user.email, "role": "editor"},
     )
     assert invited.status_code == 201
     invite_id = invited.json()["id"]
@@ -1793,7 +1793,7 @@ def test_delete_orders_final_cleanup_with_household_invite_grant(
                         ),
                         {"user_id": target.user_id},
                     ).scalar_one()
-                    == "member"
+                    == "editor"
                 )
                 assert (
                     session.execute(
@@ -1844,7 +1844,7 @@ def test_account_delete_skips_unreadable_households_outside_target_scope(
     admin_user_id,
     monkeypatch,
 ):
-    target = client_as("member")
+    target = client_as("editor")
     outside_id = api_app.state.households.create("Unreadable deletion cleanup")
     original_open = api_app.state.households.open
     opened = []
@@ -1893,7 +1893,7 @@ def test_delete_holds_all_writers_through_successful_deletes(
                 text(
                     """
                     INSERT INTO membership (user_id, role, viewer_until, created_at)
-                    VALUES (:user_id, 'member', NULL, '2026-12-21')
+                    VALUES (:user_id, 'editor', NULL, '2026-12-21')
                     """
                 ),
                 {"user_id": target_id},
@@ -2008,7 +2008,7 @@ def test_admin_account_delete_retries_a_storage_failure(
     monkeypatch,
     error,
 ):
-    target = client_as("member")
+    target = client_as("editor")
     second_id = api_app.state.households.create("Second deletion household")
     api_app.state.directory.add_household(target.user_id, second_id)
     second_household = api_app.state.households.open(second_id)
@@ -2017,7 +2017,7 @@ def test_admin_account_delete_retries_a_storage_failure(
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'member', NULL, '2026-12-20')
+                VALUES (:user_id, 'editor', NULL, '2026-12-20')
                 """
             ),
             {"user_id": target.user_id},
@@ -2067,9 +2067,9 @@ def test_a_failed_account_deletion_changes_no_household(
     fails,
     code,
 ):
-    target_id = client_as("member").user_id
+    target_id = client_as("editor").user_id
     second_id = api_app.state.households.create("Second failed deletion household")
-    _add_role(api_app, target_id, second_id, "member")
+    _add_role(api_app, target_id, second_id, "editor")
     last_id = api_app.state.households.ids()[-1]
     engine = (
         api_app.state.directory._engine
@@ -2096,8 +2096,8 @@ def test_a_failed_account_deletion_changes_no_household(
     assert api_app.state.directory.get(target_id) is not None
     assert api_app.state.directory.household_ids(target_id) == sorted([household_id, second_id])
     assert [_role(api_app, target_id, current_id) for current_id in (household_id, second_id)] == [
-        "member",
-        "member",
+        "editor",
+        "editor",
     ]
 
 
@@ -2109,7 +2109,7 @@ def test_admin_cannot_reset_their_own_sign_in(api_client, admin_user_id):
             "code": "use_recovery",
             "message": (
                 "You can't reset your own sign-in here. Change your password, or ask another "
-                "Duckets Admin to reset it. If there isn't one, run duckets reset-admin on the "
+                "Admin to reset it. If there isn't one, run duckets reset-admin on the "
                 "computer that runs Duckets."
             ),
         }
@@ -2134,7 +2134,7 @@ def test_create_household_waits_for_admin_deletion(
         user_id=target_id,
         value=True,
     )
-    _add_role(api_app, target_id, household_id, "member")
+    _add_role(api_app, target_id, household_id, "editor")
     household = api_app.state.households.open(household_id)
     first_write = threading.Event()
     release_deletion = threading.Event()
@@ -2243,7 +2243,7 @@ def test_admin_deletion_waits_for_household_creation(
         user_id=target_id,
         value=True,
     )
-    _add_role(api_app, target_id, household_id, "member")
+    _add_role(api_app, target_id, household_id, "editor")
     create_reached = threading.Event()
     release_creation = threading.Event()
     lock_attempted = threading.Event()
@@ -2494,7 +2494,7 @@ def test_admin_changes_lock_taken_before_writers(
         user_id=deletion_target,
         value=True,
     )
-    _add_role(api_app, deletion_target, household_id, "member")
+    _add_role(api_app, deletion_target, household_id, "editor")
     promotion_target = api_app.state.directory.create_user(
         "lock-order-promote@example.test",
         "Lock Order Promote",
@@ -2781,7 +2781,7 @@ def test_a_signed_out_admins_waiting_action_is_refused(
 ):
     target_id = api_app.state.directory.create_user("waiting-target@example.test", "Target")
     api_app.state.directory.set_admin(target_id, action == "demote")
-    _add_role(api_app, target_id, household_id, "member")
+    _add_role(api_app, target_id, household_id, "editor")
     path = f"/api/admin/users/{target_id}"
     send = {
         "create": lambda: api_client.post("/api/households", json={"name": "Signed out"}),

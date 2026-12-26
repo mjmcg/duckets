@@ -68,12 +68,12 @@ def test_list_and_create_households(api_client):
     }
 
 
-def test_household_list_omits_expired_view_only_access(
+def test_household_list_omits_expired_viewer_access(
     api_app,
     client_as,
     household_id,
 ):
-    viewer = client_as("view_only")
+    viewer = client_as("viewer")
     household = api_app.state.households.open(household_id)
     with household.factory() as session:
         session.execute(
@@ -212,6 +212,8 @@ def test_directory_failure_is_classified_at_access_read(
         {"name": ""},
         {"name": "   "},
         {"name": "x" * 101},
+        {"name": "Sam\u3164ple"},
+        {"name": "\ufe0f"},
         {"name": 123},
         {"name": "Valid", "extra": True},
     ],

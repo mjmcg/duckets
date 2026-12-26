@@ -14,124 +14,11 @@ from duckets.api.access import household_read_authority
 from duckets.auth.directory import DatabaseBusy, UnknownUser
 from duckets.households.errors import HouseholdBusy, UnknownHousehold
 from duckets.services.people_access import set_admin
-from tests.api.conftest import _signed_client
-from tests.api.test_admin_api import _session_id
+from tests.api.conftest import _signed_client, was
+from tests.api.test_access import _stored, _waiting
+from tests.api.test_admin_api import _dump, _session_id
 from tests.conftest import connect_accounts
-
-
-def test_member_cannot_do_owner_things(client_as, hh):
-    response = client_as("member").post(
-        f"{hh}/access/invites",
-        json={"email": "new@example.test", "role": "member"},
-    )
-    assert response.status_code == 403
-    assert response.json()["error"]["code"] == "not_allowed"
-
-
-def test_owner_cannot_change_an_owner(api_app, client_as, hh, admin_user_id):
-    acting_owner = client_as("owner")
-    client_as("owner")
-    target = api_app.state.directory.find("owner-2@example.test")
-    assert target is not None
-
-    response = acting_owner.patch(
-        f"{hh}/access/users/{target.id}",
-        json={"role": "member"},
-    )
-    assert response.status_code == 404
-    assert response.json()["error"]["code"] == "unknown_user"
-
-    admin_response = acting_owner.patch(
-        f"{hh}/access/users/{admin_user_id}",
-        json={"role": "member"},
-    )
-    assert admin_response.status_code == 404
-    assert admin_response.json()["error"]["code"] == "unknown_user"
-
-
-def test_owner_cannot_manage_a_trusted_admin_with_a_member_row(
-    api_app,
-    api_client,
-    client_as,
-    hh,
-    household_id,
-    admin_user_id,
-):
-    owner = client_as("owner")
-    api_app.state.directory.add_household(admin_user_id, household_id)
-    household = api_app.state.households.open(household_id)
-    with household.factory() as session:
-        session.execute(
-            text(
-                """
-                INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
-                """
-            ),
-            {"user_id": admin_user_id},
-        )
-        session.commit()
-    admin_session_id = api_app.state.sessions.list(admin_user_id)[0].id
-
-    responses = (
-        owner.patch(
-            f"{hh}/access/users/{admin_user_id}",
-            json={"role": "view_only"},
-        ),
-        owner.delete(f"{hh}/access/users/{admin_user_id}"),
-        owner.get(f"{hh}/access/users/{admin_user_id}/sessions"),
-        owner.delete(f"{hh}/access/sessions/{admin_session_id}"),
-        owner.delete(f"{hh}/access/users/{admin_user_id}/sessions"),
-    )
-
-    assert [response.status_code for response in responses] == [404, 404, 404, 404, 404]
-    assert (
-        api_app.state.sessions.lookup(
-            api_client.cookies["duckets_session"],
-            datetime.now(UTC),
-        )
-        is not None
-    )
-    with household.factory() as session:
-        assert (
-            session.execute(
-                text("SELECT role FROM membership WHERE user_id = :user_id"),
-                {"user_id": admin_user_id},
-            ).scalar_one()
-            == "member"
-        )
-
-
-def test_owner_cannot_remove_another_owner(client_as, hh, api_app):
-    acting_owner = client_as("owner")
-    target = client_as("owner")
-
-    response = acting_owner.delete(f"{hh}/access/users/{target.user_id}")
-
-    assert response.status_code == 404
-    assert response.json()["error"]["code"] == "unknown_user"
-    household = api_app.state.households.open(hh.rsplit("/", 1)[1])
-    with household.factory() as session:
-        assert (
-            session.execute(
-                text("SELECT role FROM membership WHERE user_id = :user_id"),
-                {"user_id": target.user_id},
-            ).scalar_one()
-            == "owner"
-        )
-
-
-def test_owner_cannot_make_a_member_an_owner(client_as, hh):
-    owner = client_as("owner")
-    member = client_as("member")
-
-    response = owner.patch(
-        f"{hh}/access/users/{member.user_id}",
-        json={"role": "owner"},
-    )
-
-    assert response.status_code == 403
-    assert response.json()["error"]["code"] == "not_allowed"
+from tests.households.test_store import HIDDEN, VARIATION_MARKS
 
 
 def test_get_users_lists_people_and_trusted_admin(api_client, hh, admin_user_id):
@@ -140,6 +27,7 @@ def test_get_users_lists_people_and_trusted_admin(api_client, hh, admin_user_id)
     assert response.json()["users"] == [
         {
             "id": admin_user_id,
+            "email": "admin@example.test",
             "display_name": "Admin",
             "role": "admin",
             "viewer_until": None,
@@ -147,8 +35,40 @@ def test_get_users_lists_people_and_trusted_admin(api_client, hh, admin_user_id)
     ]
 
 
+def test_people_with_one_name_are_told_apart_by_email(api_app, api_client, household_id, hh):
+    directory = api_app.state.directory
+    editor_id = _person_with(api_app, household_id, *EDITOR)
+    admin_id = directory.create_user("namesake@example.test", "Person")
+    directory.set_admin(admin_id, True)
+
+    people = api_client.get(f"{hh}/access/users").json()["users"]
+
+    assert {
+        person["id"]: person["email"] for person in people if person["display_name"] == "Person"
+    } == {editor_id: "person@example.test", admin_id: "namesake@example.test"}
+
+
+@pytest.mark.parametrize(
+    ("asked", "message"),
+    [
+        ({"role": "editor", "viewer_until": "2999-01-01"}, "Only a Viewer can have a last day."),
+        ({"role": "viewer", "viewer_until": "2000-01-01"}, "The last day can't be in the past."),
+    ],
+    ids=["not-a-viewer", "past"],
+)
+def test_a_refused_last_day_says_why(api_app, api_client, household_id, hh, asked, message):
+    user_id = _person_with(api_app, household_id, *EDITOR)
+
+    invited = api_client.post(f"{hh}/access/invites", json={"email": "sam@example.test", **asked})
+    changed = api_client.patch(f"{hh}/access/users/{user_id}", json={**asked, **was(*EDITOR)})
+
+    for refused in (invited, changed):
+        assert refused.status_code == 422
+        assert refused.json() == {"error": {"code": "invalid", "message": message}}
+
+
 def _admin_with_role(api_app, household_id, role):
-    """A second Duckets Admin, with a household role too when `role` is given."""
+    """A second Admin, with a household role too when `role` is given."""
     user_id = api_app.state.directory.create_user("second-admin@example.test", "Second Admin")
     api_app.state.directory.set_admin(user_id, True)
     if role is not None:
@@ -167,7 +87,7 @@ def _admin_with_role(api_app, household_id, role):
     return user_id
 
 
-@pytest.mark.parametrize("role", [None, "member"])
+@pytest.mark.parametrize("role", [None, "editor"])
 def test_people_list_shows_every_admin_as_admin(
     api_app, api_client, household_id, hh, admin_user_id, role
 ):
@@ -184,7 +104,7 @@ def test_people_list_shows_every_admin_as_admin(
 def test_removing_an_admin_from_a_household_keeps_them_an_admin(
     api_app, api_client, household_id, hh
 ):
-    target_id = _admin_with_role(api_app, household_id, "member")
+    target_id = _admin_with_role(api_app, household_id, "editor")
 
     removed = api_client.delete(f"{hh}/access/users/{target_id}")
 
@@ -232,16 +152,16 @@ def test_household_invite_replaces_leftover_membership_without_link(
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'owner', NULL, '2026-12-20T00:00:00+00:00')
+                VALUES (:user_id, 'viewer', NULL, '2026-12-20T00:00:00+00:00')
                 """
             ),
             {"user_id": target_id},
         )
         session.commit()
-    owner = client_as("owner")
-    invited = owner.post(
+    admin = client_as("admin")
+    invited = admin.post(
         f"{hh}/access/invites",
-        json={"email": "leftover-membership@example.test", "role": "member"},
+        json={"email": "leftover-membership@example.test", "role": "editor"},
     )
     assert invited.status_code == 201
     token = invited.json()["link"].removeprefix("/invite/")
@@ -259,7 +179,7 @@ def test_household_invite_replaces_leftover_membership_without_link(
                 text("SELECT role FROM membership WHERE user_id = :user_id"),
                 {"user_id": target_id},
             ).scalar_one()
-            == "member"
+            == "editor"
         )
 
 
@@ -285,7 +205,7 @@ def test_admin_membership_without_directory_link_is_unknown(
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'owner', NULL, '2026-12-20T00:00:00+00:00')
+                VALUES (:user_id, 'editor', NULL, '2026-12-20T00:00:00+00:00')
                 """
             ),
             {"user_id": admin_user_id},
@@ -300,61 +220,11 @@ def test_admin_membership_without_directory_link_is_unknown(
     assert response.json()["error"]["code"] == "unknown_household"
 
 
-def test_invite_redeems_under_the_creators_effective_owner_membership(
-    api_app,
-    api_client,
-    anon_client,
-    admin_user_id,
-    household_id,
-    hh,
-):
-    invited = api_client.post(
-        f"{hh}/access/invites",
-        json={"email": "effective-redeem@example.test", "role": "member"},
-    )
-    assert invited.status_code == 201
-    token = invited.json()["link"].removeprefix("/invite/")
-    backup_id = api_app.state.directory.create_user("redeem-backup@example.test", "Backup")
-    set_admin(
-        api_app.state.households,
-        api_app.state.directory,
-        approver=admin_user_id,
-        approver_session=_session_id(api_app, admin_user_id),
-        user_id=backup_id,
-        value=True,
-    )
-    api_app.state.directory.add_household(admin_user_id, household_id)
-    household = api_app.state.households.open(household_id)
-    with household.factory() as session:
-        session.execute(
-            text(
-                """
-                INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'owner', NULL, '2026-12-20T00:00:00+00:00')
-                """
-            ),
-            {"user_id": admin_user_id},
-        )
-        session.commit()
-    api_app.state.directory.set_admin(admin_user_id, False)
-
-    accepted = anon_client.post(
-        f"/api/auth/invite/{token}",
-        json={
-            "display_name": "Effective Redeemer",
-            "password": "Effective-redeem-secret-8472!",
-        },
-    )
-
-    assert accepted.status_code == 201
-    assert api_app.state.directory.find("effective-redeem@example.test") is not None
-
-
 def test_invite_once_expires_and_matches_email(api_app, anon_client, client_as, hh):
-    owner = client_as("owner")
-    invited = owner.post(
+    admin = client_as("admin")
+    invited = admin.post(
         f"{hh}/access/invites",
-        json={"email": "invited@example.test", "role": "member"},
+        json={"email": "invited@example.test", "role": "editor"},
     )
     assert invited.status_code == 201
     token = invited.json()["link"].removeprefix("/invite/")
@@ -364,7 +234,7 @@ def test_invite_once_expires_and_matches_email(api_app, anon_client, client_as, 
     assert read.json() == {
         "household_name": "Example household",
         "email": "invited@example.test",
-        "role": "member",
+        "role": "editor",
     }
 
     accepted = anon_client.post(
@@ -387,14 +257,14 @@ def test_invite_once_expires_and_matches_email(api_app, anon_client, client_as, 
     )
 
     mismatched = (
-        owner.post(
+        admin.post(
             f"{hh}/access/invites",
-            json={"email": "bound@example.test", "role": "member"},
+            json={"email": "bound@example.test", "role": "editor"},
         )
         .json()["link"]
         .removeprefix("/invite/")
     )
-    wrong_session = client_as("member")
+    wrong_session = client_as("editor")
     assert (
         wrong_session.post(
             f"/api/auth/invite/{mismatched}",
@@ -407,9 +277,9 @@ def test_invite_once_expires_and_matches_email(api_app, anon_client, client_as, 
     )
 
     expired = (
-        owner.post(
+        admin.post(
             f"{hh}/access/invites",
-            json={"email": "expired@example.test", "role": "view_only"},
+            json={"email": "expired@example.test", "role": "viewer"},
         )
         .json()["link"]
         .removeprefix("/invite/")
@@ -435,17 +305,168 @@ def test_invite_once_expires_and_matches_email(api_app, anon_client, client_as, 
 
 
 def test_invite_id_revokes_the_created_grant(anon_client, client_as, hh):
-    created = client_as("owner").post(
+    created = client_as("admin").post(
         f"{hh}/access/invites",
-        json={"email": "revoked@example.test", "role": "member"},
+        json={"email": "revoked@example.test", "role": "editor"},
     )
     assert created.status_code == 201
     token = created.json()["link"].removeprefix("/invite/")
-    client = client_as("owner")
+    client = client_as("admin")
     response = client.delete(f"{hh}/access/invites/{created.json()['id']}")
 
     assert response.status_code == 204
     assert anon_client.get(f"/api/auth/invite/{token}").status_code == 404
+
+
+def _change_invite(app, household_id, invite_id, **columns):
+    """Change a stored invite: a household's, or an Admin's when there's no household ID."""
+    table = "invite" if household_id else "admin_invite"
+    engine = app.state.households.open(household_id).engine if household_id else None
+    changes = ", ".join(f"{column} = :{column}" for column in columns)
+    with engine.begin() if engine else app.state.directory.transaction() as connection:
+        changed = connection.execute(
+            text(f"UPDATE {table} SET {changes} WHERE id = :invite_id"),
+            {**columns, "invite_id": invite_id},
+        )
+        assert changed.rowcount == 1
+
+
+@pytest.mark.parametrize("kind", ["household", "admin"])
+def test_waiting_invites_are_listed(
+    api_app, api_client, anon_client, client_as, household_id, hh, kind
+):
+    admin_path, path = "/api/admin/invites", f"{hh}/access/invites"
+    other_id = api_app.state.households.create("Other household")
+    to_household = kind == "household"
+    mine = path if to_household else admin_path
+    stored_in = household_id if to_household else None
+    assert api_client.get(mine).json() == {"invites": []}
+
+    def invite(email, where=mine, **fields):
+        fields = {"admin": True} if where == admin_path else {"role": "editor", **fields}
+        answer = api_client.post(where, json={"email": email, **fields})
+        assert answer.status_code == 201
+        return answer.json()
+
+    made = {
+        "last": invite("last@example.test"),
+        "tied": invite("tied@example.test", role="viewer", viewer_until="2999-01-01"),
+        "first": invite("first@example.test", role="viewer"),
+        "used": invite("used@example.test"),
+        "expired": invite("expired@example.test"),
+        "revoked": invite("revoked@example.test"),
+    }
+    # Neither kind shows the other's, or another household's.
+    invite("elsewhere@example.test", admin_path if to_household else path)
+    invite("elsewhere@example.test", f"/api/households/{other_id}/access/invites")
+    assert api_client.delete(f"{mine}/{made['revoked']['id']}").status_code == 204
+    used = anon_client.post(
+        f"/api/auth{made['used']['link']}",
+        json={"display_name": "Used", "password": "Invite-uncommon-secret-57391!"},
+    )
+    assert used.status_code == 201
+
+    now = datetime.now(UTC)
+    soon, late, past = (
+        (now + timedelta(hours=hours)).isoformat(timespec="microseconds") for hours in (1, 3, -1)
+    )
+    ids = {"last": "b" * 16, "tied": "a" * 16, "first": "c" * 16}
+    for name, expires_at in (("last", late), ("tied", late), ("first", soon)):
+        _change_invite(api_app, stored_in, made[name]["id"], id=ids[name], expires_at=expires_at)
+    _change_invite(api_app, stored_in, made["expired"]["id"], expires_at=past)
+
+    listed = api_client.get(mine)
+
+    due = [
+        {"id": ids["first"], "email": "first@example.test", "role": "viewer", "viewer_until": None},
+        {
+            "id": ids["tied"],
+            "email": "tied@example.test",
+            "role": "viewer",
+            "viewer_until": "2999-01-01",
+        },
+        {"id": ids["last"], "email": "last@example.test", "role": "editor", "viewer_until": None},
+    ]
+    keys = ("id", "email", "role", "viewer_until") if to_household else ("id", "email")
+    assert listed.status_code == 200
+    assert listed.json() == {
+        "invites": [
+            {**{key: item[key] for key in keys}, "expires_at": expires_at}
+            for item, expires_at in zip(due, (soon, late, late), strict=True)
+        ]
+    }
+    for role in ("editor", "viewer"):
+        assert client_as(role).get(mine).status_code == 403
+    anon_client.cookies.clear()
+    assert anon_client.get(mine).status_code == 401
+
+
+@pytest.mark.parametrize("kind", ["household", "admin"])
+def test_a_new_invites_email_hides_nothing(api_app, api_client, household_id, hh, kind):
+    path = f"{hh}/access/invites" if kind == "household" else "/api/admin/invites"
+    kind_fields = {"role": "editor"} if kind == "household" else {"admin": True}
+    before = _stored(api_app, household_id)
+
+    for char in (*HIDDEN, *VARIATION_MARKS, " ", "\u00a0", "\u3000"):
+        body = {"email": f"sam{char}@example.test", **kind_fields}
+        refused = api_client.post(path, json=body)
+        assert (refused.status_code, refused.json()["error"]["code"]) == (422, "invalid"), body
+
+    assert _stored(api_app, household_id) == before
+    body = {"email": " Sam@example.test ", **kind_fields}
+    assert api_client.post(path, json=body).status_code == 201
+
+
+def test_a_former_admins_household_invite_is_listed_until_revoked(
+    api_app, api_client, household_id, hh
+):
+    maker_id = _admin_with_role(api_app, household_id, None)
+    with closing(_signed_client(api_app, maker_id)) as maker:
+        made = maker.post(
+            f"{hh}/access/invites", json={"email": "new@example.test", "role": "editor"}
+        )
+        body = {"email": "new-admin@example.test", "admin": True}
+        assert maker.post("/api/admin/invites", json=body).status_code == 201
+    api_app.state.directory.set_admin(maker_id, False)
+
+    [listed] = api_client.get(f"{hh}/access/invites").json()["invites"]
+
+    assert listed["id"] == made.json()["id"]
+    assert api_client.delete(f"{hh}/access/invites/{listed['id']}").status_code == 204
+    assert api_client.get(f"{hh}/access/invites").json() == {"invites": []}
+    # Someone who stops being an Admin loses their Admin invites at once, so none is waiting.
+    assert api_client.get("/api/admin/invites").json() == {"invites": []}
+
+
+def test_a_listed_invite_expires_when_its_link_said(api_client, hh):
+    made = api_client.post(
+        f"{hh}/access/invites", json={"email": "new@example.test", "role": "editor"}
+    ).json()
+
+    [listed] = api_client.get(f"{hh}/access/invites").json()["invites"]
+
+    assert (listed["id"], listed["expires_at"]) == (made["id"], made["expires_at"])
+
+
+@pytest.mark.parametrize("state", ["used", "expired"])
+def test_revoking_a_used_invite_is_404(api_app, api_client, anon_client, household_id, hh, state):
+    made = api_client.post(
+        f"{hh}/access/invites", json={"email": "new@example.test", "role": "editor"}
+    ).json()
+    if state == "used":
+        body = {"display_name": "New", "password": "Invite-uncommon-secret-57391!"}
+        assert anon_client.post(f"/api/auth{made['link']}", json=body).status_code == 201
+    else:
+        past = (datetime.now(UTC) - timedelta(seconds=1)).isoformat(timespec="microseconds")
+        _change_invite(api_app, household_id, made["id"], expires_at=past)
+    household = api_app.state.households.open(household_id)
+    before = _dump(household.engine)
+
+    refused = api_client.delete(f"{hh}/access/invites/{made['id']}")
+
+    assert refused.status_code == 404
+    assert refused.json() == {"error": {"code": "unknown_invite", "message": "No such invite."}}
+    assert _dump(household.engine) == before  # The invite stays, and nothing is logged.
 
 
 @pytest.mark.parametrize("kind", ["household", "admin"])
@@ -463,7 +484,7 @@ def test_invite_signup_refuses_invalid_display_name(
     else:
         created = api_client.post(
             f"/api/households/{household_id}/access/invites",
-            json={"email": "invalid-name@example.test", "role": "member"},
+            json={"email": "invalid-name@example.test", "role": "editor"},
         )
     token = created.json()["link"].removeprefix("/invite/")
 
@@ -496,7 +517,7 @@ def test_invite_signup_uses_argon_admission(
     else:
         created = api_client.post(
             f"/api/households/{household_id}/access/invites",
-            json={"email": f"argon-{kind}@example.test", "role": "member"},
+            json={"email": f"argon-{kind}@example.test", "role": "editor"},
         )
     token = created.json()["link"].removeprefix("/invite/")
 
@@ -535,9 +556,9 @@ def test_existing_invite_acceptance_ignores_password_without_hashing(
             json={"email": f"existing-{kind}@example.test", "admin": True},
         )
     else:
-        created = client_as("owner").post(
+        created = client_as("admin").post(
             f"{hh}/access/invites",
-            json={"email": f"existing-{kind}@example.test", "role": "member"},
+            json={"email": f"existing-{kind}@example.test", "role": "editor"},
         )
     token = created.json()["link"].removeprefix("/invite/")
     client = _signed_client(api_app, target_id)
@@ -597,7 +618,7 @@ def test_spent_invite_precedes_password_validation(
 ):
     created = api_client.post(
         f"{hh}/access/invites",
-        json={"email": "spent-order@example.test", "role": "member"},
+        json={"email": "spent-order@example.test", "role": "editor"},
     )
     token = created.json()["link"].removeprefix("/invite/")
     first = anon_client.post(
@@ -647,9 +668,9 @@ def test_invite_race_maps_unknown_user_to_invalid_invite(
         )
         function_name = "accept_admin_invite"
     else:
-        created = client_as("owner").post(
+        created = client_as("admin").post(
             f"{hh}/access/invites",
-            json={"email": f"missing-{kind}@example.test", "role": "member"},
+            json={"email": f"missing-{kind}@example.test", "role": "editor"},
         )
         function_name = "accept_household_invite"
     token = created.json()["link"].removeprefix("/invite/")
@@ -677,7 +698,7 @@ def test_invite_acceptance_releases_the_argon_permit_before_waiting_for_a_writer
 ):
     created = api_client.post(
         f"{hh}/access/invites",
-        json={"email": "permit-release@example.test", "role": "member"},
+        json={"email": "permit-release@example.test", "role": "editor"},
     )
     token = created.json()["link"].removeprefix("/invite/")
     api_app.state.sign_in_semaphore = asyncio.Semaphore(1)
@@ -720,7 +741,7 @@ def test_invite_acceptance_keeps_database_work_off_the_event_loop(
 ):
     created = api_client.post(
         f"{hh}/access/invites",
-        json={"email": "off-loop@example.test", "role": "member"},
+        json={"email": "off-loop@example.test", "role": "editor"},
     )
     token = created.json()["link"].removeprefix("/invite/")
     observed = []
@@ -770,11 +791,11 @@ def test_double_household_invite_acceptance_keeps_its_one_link(
     hh,
     monkeypatch,
 ):
-    owner = client_as("owner")
+    admin = client_as("admin")
     target_id = api_app.state.directory.create_user("double-invite@example.test", "Double Invite")
-    created = owner.post(
+    created = admin.post(
         f"{hh}/access/invites",
-        json={"email": "double-invite@example.test", "role": "member"},
+        json={"email": "double-invite@example.test", "role": "editor"},
     )
     token = created.json()["link"].removeprefix("/invite/")
     first = _signed_client(api_app, target_id)
@@ -840,14 +861,14 @@ def test_failed_double_accept_cleans_its_link_before_releasing_the_writer(
     hh,
     monkeypatch,
 ):
-    owner = client_as("owner")
+    admin = client_as("admin")
     target_id = api_app.state.directory.create_user(
         "failed-double-invite@example.test",
         "Failed Double",
     )
-    created = owner.post(
+    created = admin.post(
         f"{hh}/access/invites",
-        json={"email": "failed-double-invite@example.test", "role": "member"},
+        json={"email": "failed-double-invite@example.test", "role": "editor"},
     )
     token = created.json()["link"].removeprefix("/invite/")
     first = _signed_client(api_app, target_id)
@@ -939,10 +960,10 @@ def test_household_invite_acceptance_retries_after_directory_busy(
     hh,
     monkeypatch,
 ):
-    owner = client_as("owner")
-    created = owner.post(
+    admin = client_as("admin")
+    created = admin.post(
         f"{hh}/access/invites",
-        json={"email": "retry-invite@example.test", "role": "member"},
+        json={"email": "retry-invite@example.test", "role": "editor"},
     )
     token = created.json()["link"].removeprefix("/invite/")
     original_add = api_app.state.directory.add_household
@@ -987,7 +1008,7 @@ def test_invite_preview_masks_household_numbers(
     ).json()["id"]
     created = api_client.post(
         f"/api/households/{household_id}/access/invites",
-        json={"email": "preview@example.test", "role": "member"},
+        json={"email": "preview@example.test", "role": "editor"},
     )
     token = created.json()["link"].removeprefix("/invite/")
 
@@ -997,44 +1018,34 @@ def test_invite_preview_masks_household_numbers(
     assert preview.json()["household_name"] == "Preview household …3456"
 
 
-def test_owner_cannot_invite_an_admin(
-    api_app,
-    client_as,
-    hh,
-):
-    admin_id = api_app.state.directory.create_user(
-        "untrusted-admin@example.test",
-        "Untrusted Admin",
-    )
-    api_app.state.directory.set_admin(admin_id, True)
-
-    response = client_as("owner").post(
-        f"{hh}/access/invites",
-        json={"email": "untrusted-admin@example.test", "role": "member"},
-    )
-
-    assert response.status_code == 409
-    assert response.json()["error"]["code"] == "already_in_household"
-
-
-def test_admin_cannot_invite_an_admin_as_owner(
+def test_an_admin_cannot_be_invited_to_a_household(
     api_app,
     api_client,
     hh,
 ):
     admin_id = api_app.state.directory.create_user(
-        "owner-invited-admin@example.test",
-        "Owner Invited Admin",
+        "invited-admin@example.test",
+        "Invited Admin",
     )
     api_app.state.directory.set_admin(admin_id, True)
 
     response = api_client.post(
         f"{hh}/access/invites",
-        json={"email": "owner-invited-admin@example.test", "role": "owner"},
+        json={"email": "invited-admin@example.test", "role": "editor"},
     )
 
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "already_in_household"
+
+
+@pytest.mark.parametrize("role", ["admin", "owner", "member", "view_only", "Editor", ""])
+def test_an_invite_is_for_an_editor_or_a_viewer(api_client, hh, role):
+    refused = api_client.post(
+        f"{hh}/access/invites", json={"email": "new@example.test", "role": role}
+    )
+
+    assert refused.status_code == 422
+    assert refused.json()["error"]["code"] == "invalid"
 
 
 def test_household_invite_refuses_an_admin_promoted_after_creation(
@@ -1042,10 +1053,10 @@ def test_household_invite_refuses_an_admin_promoted_after_creation(
     client_as,
     hh,
 ):
-    owner = client_as("owner")
-    invited = owner.post(
+    admin = client_as("admin")
+    invited = admin.post(
         f"{hh}/access/invites",
-        json={"email": "promoted@example.test", "role": "member"},
+        json={"email": "promoted@example.test", "role": "editor"},
     )
     token = invited.json()["link"].removeprefix("/invite/")
     user_id = api_app.state.directory.create_user(
@@ -1072,74 +1083,16 @@ def test_household_invite_refuses_an_admin_promoted_after_creation(
         client.close()
 
 
-def test_owner_invite_requires_its_creator_to_remain_an_admin(
-    api_app,
-    api_client,
-    anon_client,
-    household_id,
-    admin_user_id,
-):
-    invited = api_client.post(
-        f"/api/households/{household_id}/access/invites",
-        json={"email": "owner-invite@example.test", "role": "owner"},
-    )
-    token = invited.json()["link"].removeprefix("/invite/")
-    replacement_id = api_app.state.directory.create_user(
-        "replacement@example.test",
-        "Replacement Admin",
-    )
-    set_admin(
-        api_app.state.households,
-        api_app.state.directory,
-        approver=admin_user_id,
-        approver_session=_session_id(api_app, admin_user_id),
-        user_id=replacement_id,
-        value=True,
-    )
-    household = api_app.state.households.open(household_id)
-    with household.factory() as session:
-        session.execute(
-            text(
-                """
-                INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'owner', NULL, '2026-12-20')
-                """
-            ),
-            {"user_id": admin_user_id},
-        )
-        session.commit()
-    set_admin(
-        api_app.state.households,
-        api_app.state.directory,
-        approver=replacement_id,
-        approver_session=_session_id(api_app, replacement_id),
-        user_id=admin_user_id,
-        value=False,
-    )
-
-    response = anon_client.post(
-        f"/api/auth/invite/{token}",
-        json={
-            "display_name": "Invited Owner",
-            "password": "Owner-invite-secret-8472!",
-        },
-    )
-
-    assert response.status_code == 403
-    assert response.json()["error"]["code"] == "not_allowed"
-    assert api_app.state.directory.find("owner-invite@example.test") is None
-
-
 def test_revocations_take_effect_next_request(
     api_app,
     client_as,
     hh,
 ):
-    owner = client_as("owner")
-    member = client_as("member")
+    admin = client_as("admin")
+    member = client_as("editor")
     user_id = member.user_id
 
-    removed = owner.delete(f"{hh}/access/users/{user_id}")
+    removed = admin.delete(f"{hh}/access/users/{user_id}")
     assert removed.status_code == 204
     assert member.get(f"{hh}/accounts").status_code == 404
     household_id = hh.rsplit("/", 1)[1]
@@ -1191,14 +1144,14 @@ def test_new_membership_link_tracks_household_commit(
 
     refused = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "member"},
+        json={"role": "editor", **was("admin")},
     )
     assert refused.status_code == 503
     assert household_id not in api_app.state.directory.household_ids(target_id)
 
     accepted = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "member"},
+        json={"role": "editor", **was("admin")},
     )
 
     assert accepted.status_code == 200
@@ -1220,7 +1173,7 @@ def test_role_edit_repairs_unlinked_membership(
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                VALUES (:user_id, 'editor', NULL, '2026-12-20T00:00:00+00:00')
                 """
             ),
             {"user_id": target_id},
@@ -1266,7 +1219,7 @@ def test_role_edit_repairs_unlinked_membership(
 
     refused = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "view_only"},
+        json={"role": "viewer", **was("editor")},
     )
     assert refused.status_code == 503
     assert household_id not in api_app.state.directory.household_ids(target_id)
@@ -1276,12 +1229,12 @@ def test_role_edit_repairs_unlinked_membership(
                 text("SELECT role FROM membership WHERE user_id = :user_id"),
                 {"user_id": target_id},
             ).scalar_one()
-            == "member"
+            == "editor"
         )
 
     changed = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "view_only"},
+        json={"role": "viewer", **was("editor")},
     )
 
     assert changed.status_code == 200
@@ -1294,7 +1247,7 @@ def test_role_edit_repairs_unlinked_membership(
                 text("SELECT role FROM membership WHERE user_id = :user_id"),
                 {"user_id": target_id},
             ).scalar_one()
-            == "view_only"
+            == "viewer"
         )
 
 
@@ -1305,7 +1258,7 @@ def test_role_edit_target_lookup_failure_answers_503_without_change(
     hh,
     monkeypatch,
 ):
-    owner = client_as("owner")
+    admin = client_as("admin")
     target_id = api_app.state.directory.create_user(
         "lookup-failure@example.test",
         "Lookup Failure",
@@ -1316,7 +1269,7 @@ def test_role_edit_target_lookup_failure_answers_503_without_change(
             text(
                 """
                     INSERT INTO membership (user_id, role, viewer_until, created_at)
-                    VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                    VALUES (:user_id, 'editor', NULL, '2026-12-20T00:00:00+00:00')
                     """
             ),
             {"user_id": target_id},
@@ -1330,9 +1283,9 @@ def test_role_edit_target_lookup_failure_answers_503_without_change(
         return original_get(user_id)
 
     monkeypatch.setattr(api_app.state.directory, "get", fail_target)
-    refused = owner.patch(
+    refused = admin.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "view_only"},
+        json={"role": "viewer", **was("editor")},
     )
 
     assert refused.status_code == 503
@@ -1343,7 +1296,7 @@ def test_role_edit_target_lookup_failure_answers_503_without_change(
                 text("SELECT role FROM membership WHERE user_id = :user_id"),
                 {"user_id": target_id},
             ).scalar_one()
-            == "member"
+            == "editor"
         )
 
 
@@ -1354,7 +1307,7 @@ def test_role_edit_link_lookup_failure_rolls_back_and_answers_503(
     hh,
     monkeypatch,
 ):
-    owner = client_as("owner")
+    admin = client_as("admin")
     target_id = api_app.state.directory.create_user(
         "link-lookup-failure@example.test",
         "Link Lookup Failure",
@@ -1365,7 +1318,7 @@ def test_role_edit_link_lookup_failure_rolls_back_and_answers_503(
             text(
                 """
                     INSERT INTO membership (user_id, role, viewer_until, created_at)
-                    VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                    VALUES (:user_id, 'editor', NULL, '2026-12-20T00:00:00+00:00')
                     """
             ),
             {"user_id": target_id},
@@ -1379,9 +1332,9 @@ def test_role_edit_link_lookup_failure_rolls_back_and_answers_503(
         return original_household_ids(user_id)
 
     monkeypatch.setattr(api_app.state.directory, "household_ids", fail_target_link)
-    refused = owner.patch(
+    refused = admin.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "view_only"},
+        json={"role": "viewer", **was("editor")},
     )
 
     assert refused.status_code == 503
@@ -1393,7 +1346,7 @@ def test_role_edit_link_lookup_failure_rolls_back_and_answers_503(
                 text("SELECT role FROM membership WHERE user_id = :user_id"),
                 {"user_id": target_id},
             ).scalar_one()
-            == "member"
+            == "editor"
         )
 
 
@@ -1414,7 +1367,7 @@ def test_role_edit_link_failure_answers_503(
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                VALUES (:user_id, 'editor', NULL, '2026-12-20T00:00:00+00:00')
                 """
             ),
             {"user_id": target_id},
@@ -1430,7 +1383,7 @@ def test_role_edit_link_failure_answers_503(
         failing.setattr(api_app.state.directory, "add_household", fail_link)
         refused = api_client.patch(
             f"{hh}/access/users/{target_id}",
-            json={"role": "view_only"},
+            json={"role": "viewer", **was("editor")},
         )
 
     assert refused.status_code == 503
@@ -1442,12 +1395,12 @@ def test_role_edit_link_failure_answers_503(
                 text("SELECT role FROM membership WHERE user_id = :user_id"),
                 {"user_id": target_id},
             ).scalar_one()
-            == "view_only"
+            == "viewer"
         )
 
     retried = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "view_only"},
+        json={"role": "viewer", **was("editor")},
     )
     assert retried.status_code == 200
     assert original_add(target_id, household_id) is False
@@ -1468,7 +1421,7 @@ def test_empty_role_edit_does_not_repair_unlinked_membership(
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                VALUES (:user_id, 'editor', NULL, '2026-12-20T00:00:00+00:00')
                 """
             ),
             {"user_id": target_id},
@@ -1486,7 +1439,7 @@ def test_empty_role_edit_does_not_repair_unlinked_membership(
         failing.setattr(api_app.state.directory, "household_ids", refuse_link_lookup)
         changed = api_client.patch(
             f"{hh}/access/users/{target_id}",
-            json={},
+            json=was("editor"),
         )
 
     assert changed.status_code == 200
@@ -1518,7 +1471,7 @@ def test_viewer_until_edit_restores_missing_link(
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'view_only', NULL, '2026-12-20T00:00:00+00:00')
+                VALUES (:user_id, 'viewer', NULL, '2026-12-20T00:00:00+00:00')
                 """
             ),
             {"user_id": target_id},
@@ -1527,7 +1480,7 @@ def test_viewer_until_edit_restores_missing_link(
 
     changed = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"viewer_until": "2030-01-01"},
+        json={"viewer_until": "2030-01-01", **was("viewer")},
     )
 
     assert changed.status_code == 200
@@ -1559,7 +1512,7 @@ def test_failed_role_edit_preserves_existing_link(
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                VALUES (:user_id, 'editor', NULL, '2026-12-20T00:00:00+00:00')
                 """
             ),
             {"user_id": target_id},
@@ -1582,7 +1535,7 @@ def test_failed_role_edit_preserves_existing_link(
 
     refused = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "view_only"},
+        json={"role": "viewer", **was("editor")},
     )
 
     assert refused.status_code == 503
@@ -1593,7 +1546,7 @@ def test_failed_role_edit_preserves_existing_link(
                 text("SELECT role FROM membership WHERE user_id = :user_id"),
                 {"user_id": target_id},
             ).scalar_one()
-            == "member"
+            == "editor"
         )
 
 
@@ -1610,7 +1563,7 @@ def test_role_edit_reports_missing_account_as_unknown(
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'view_only', '2030-01-01', '2026-12-20T00:00:00+00:00')
+                VALUES (:user_id, 'viewer', '2030-01-01', '2026-12-20T00:00:00+00:00')
                 """
             ),
             {"user_id": missing_id},
@@ -1619,7 +1572,7 @@ def test_role_edit_reports_missing_account_as_unknown(
 
     changed = api_client.patch(
         f"{hh}/access/users/{missing_id}",
-        json={"role": "member"},
+        json={"role": "editor", **was("viewer", "2030-01-01")},
     )
 
     assert changed.status_code == 404
@@ -1628,14 +1581,14 @@ def test_role_edit_reports_missing_account_as_unknown(
         assert session.execute(
             text("SELECT role, viewer_until, created_at FROM membership WHERE user_id = :user_id"),
             {"user_id": missing_id},
-        ).one() == ("view_only", "2030-01-01", "2026-12-20T00:00:00+00:00")
+        ).one() == ("viewer", "2030-01-01", "2026-12-20T00:00:00+00:00")
 
 
 @pytest.mark.parametrize(
     "body",
     [
         pytest.param({}, id="empty"),
-        pytest.param({"role": "view_only"}, id="role"),
+        pytest.param({"role": "viewer"}, id="role"),
     ],
 )
 def test_role_edit_of_deleted_account_row_answers_404(
@@ -1657,7 +1610,7 @@ def test_role_edit_of_deleted_account_row_answers_404(
             text(
                 """
                 INSERT INTO membership (user_id, role, viewer_until, created_at)
-                VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                VALUES (:user_id, 'editor', NULL, '2026-12-20T00:00:00+00:00')
                 """
             ),
             {"user_id": target_id},
@@ -1680,7 +1633,7 @@ def test_role_edit_of_deleted_account_row_answers_404(
             yield session
 
     monkeypatch.setattr(household, "factory", record_commits)
-    changed = api_client.patch(f"{hh}/access/users/{target_id}", json=body)
+    changed = api_client.patch(f"{hh}/access/users/{target_id}", json={**body, **was("editor")})
 
     assert changed.status_code == 404
     assert changed.json()["error"]["code"] == "unknown_user"
@@ -1691,7 +1644,7 @@ def test_role_edit_of_deleted_account_row_answers_404(
                 text("SELECT role FROM membership WHERE user_id = :user_id"),
                 {"user_id": target_id},
             ).scalar_one()
-            == "member"
+            == "editor"
         )
 
 
@@ -1702,8 +1655,8 @@ def test_membership_removal_drops_link_after_commit_and_tolerates_failure(
     hh,
     monkeypatch,
 ):
-    owner = client_as("owner")
-    target = client_as("member")
+    admin = client_as("admin")
+    target = client_as("editor")
     household = api_app.state.households.open(household_id)
     removed_after_commit = []
 
@@ -1721,7 +1674,7 @@ def test_membership_removal_drops_link_after_commit_and_tolerates_failure(
 
     monkeypatch.setattr(api_app.state.directory, "remove_household", fail_remove)
 
-    removed = owner.delete(f"{hh}/access/users/{target.user_id}")
+    removed = admin.delete(f"{hh}/access/users/{target.user_id}")
 
     assert removed.status_code == 204
     assert removed_after_commit == [True]
@@ -1736,59 +1689,44 @@ def test_membership_removal_drops_link_after_commit_and_tolerates_failure(
         )
 
 
-def test_owner_can_end_a_household_users_install_session(
+def test_an_admin_can_end_a_household_users_install_session(
     api_app,
     client_as,
     hh,
 ):
-    owner = client_as("owner")
-    member = client_as("member")
+    admin = client_as("admin")
+    member = client_as("editor")
     user_id = member.user_id
 
-    listed = owner.get(f"{hh}/access/users/{user_id}/sessions")
+    listed = admin.get(f"{hh}/access/users/{user_id}/sessions")
     assert listed.status_code == 200
     session_id = listed.json()["sessions"][0]["id"]
-    ended = owner.delete(f"{hh}/access/sessions/{session_id}")
+    ended = admin.delete(f"{hh}/access/sessions/{session_id}")
     assert ended.status_code == 204
     assert member.get("/api/auth/me").status_code == 401
 
 
-def test_owner_cannot_touch_owner_or_admin_sessions(
-    api_client,
-    client_as,
-    hh,
-    admin_user_id,
-):
-    acting_owner = client_as("owner")
-    other_owner = client_as("owner")
-    other_owner_id = other_owner.user_id
-    own_session_id = acting_owner.get("/api/auth/sessions").json()["sessions"][0]["id"]
-    other_session_id = other_owner.get("/api/auth/sessions").json()["sessions"][0]["id"]
-    admin_session_id = api_client.get("/api/auth/sessions").json()["sessions"][0]["id"]
+def test_sessions_of_someone_outside_the_household_are_404(api_app, api_client, client_as, hh):
+    other_id = api_app.state.households.create("Second session household")
+    stranger = client_as("editor", other_id)
+    session_id = stranger.get("/api/auth/sessions").json()["sessions"][0]["id"]
 
-    for user_id in (acting_owner.user_id, other_owner_id, admin_user_id):
-        response = acting_owner.get(f"{hh}/access/users/{user_id}/sessions")
-        assert response.status_code == 404
-        assert response.json()["error"]["code"] == "unknown_user"
+    listed = api_client.get(f"{hh}/access/users/{stranger.user_id}/sessions")
+    ended = api_client.delete(f"{hh}/access/sessions/{session_id}")
 
-    for session_id in (own_session_id, other_session_id, admin_session_id):
-        response = acting_owner.delete(f"{hh}/access/sessions/{session_id}")
-        assert response.status_code == 404
-        assert response.json()["error"]["code"] == "unknown_session"
-
-    assert acting_owner.get("/api/auth/me").status_code == 200
-    assert other_owner.get("/api/auth/me").status_code == 200
-    assert api_client.get("/api/auth/me").status_code == 200
+    assert (listed.status_code, listed.json()["error"]["code"]) == (404, "unknown_user")
+    assert (ended.status_code, ended.json()["error"]["code"]) == (404, "unknown_session")
+    assert stranger.get("/api/auth/me").status_code == 200
 
 
 def _still_signed_in(*clients):
     return [client.get("/api/auth/me").status_code for client in clients] == [200] * len(clients)
 
 
-@pytest.mark.parametrize("role", ["member", "view_only"])
-def test_owner_signs_a_member_out_everywhere_in_one_request(api_app, client_as, hh, role):
-    owner = client_as("owner")
-    other_member = client_as("member")
+@pytest.mark.parametrize("role", ["editor", "viewer"])
+def test_an_admin_signs_someone_out_everywhere_in_one_request(api_app, client_as, hh, role):
+    admin = client_as("admin")
+    other_member = client_as("editor")
     laptop = client_as(role)
     with (
         closing(_signed_client(api_app, laptop.user_id)) as phone,
@@ -1796,62 +1734,40 @@ def test_owner_signs_a_member_out_everywhere_in_one_request(api_app, client_as, 
     ):
         assert _still_signed_in(laptop, phone, tablet)
 
-        response = owner.delete(f"{hh}/access/users/{laptop.user_id}/sessions")
+        response = admin.delete(f"{hh}/access/users/{laptop.user_id}/sessions")
 
         assert response.status_code == 204
         assert response.content == b""
         assert "set-cookie" not in response.headers
         for client in (laptop, phone, tablet):
             assert client.get("/api/auth/me").status_code == 401
-    assert _still_signed_in(owner, other_member)
+    assert _still_signed_in(admin, other_member)
 
 
-def test_signing_out_everywhere_refuses_owners_admins_and_self(
+def test_signing_out_everywhere_refuses_someone_outside_the_household(
     api_app,
     api_client,
     client_as,
     hh,
-    admin_user_id,
 ):
-    acting_owner = client_as("owner")
-    other_owner = client_as("owner")
     second_id = api_app.state.households.create("Second sign-out household")
-    stranger = client_as("member", second_id)
+    stranger = client_as("editor", second_id)
 
-    for user_id in (
-        acting_owner.user_id,
-        other_owner.user_id,
-        admin_user_id,
-        "deadbeefdeadbeef",
-        stranger.user_id,
-    ):
-        response = acting_owner.delete(f"{hh}/access/users/{user_id}/sessions")
+    for user_id in ("deadbeefdeadbeef", stranger.user_id):
+        response = api_client.delete(f"{hh}/access/users/{user_id}/sessions")
         assert response.status_code == 404
         assert response.json() == {"error": {"code": "unknown_user", "message": "No such person."}}
 
-    assert _still_signed_in(acting_owner, other_owner, api_client, stranger)
-
-
-@pytest.mark.parametrize("role", ["member", "view_only"])
-def test_members_and_viewers_cannot_sign_anyone_out_everywhere(client_as, hh, role):
-    caller = client_as(role)
-    target = client_as("member")
-
-    for user_id in (target.user_id, caller.user_id):
-        response = caller.delete(f"{hh}/access/users/{user_id}/sessions")
-        assert response.status_code == 403
-        assert response.json()["error"]["code"] == "not_allowed"
-
-    assert _still_signed_in(caller, target)
+    assert _still_signed_in(api_client, stranger)
 
 
 def test_signing_out_everywhere_needs_sign_in_and_the_request_header(anon_client, client_as, hh):
-    owner = client_as("owner")
-    member = client_as("member")
+    admin = client_as("admin")
+    member = client_as("editor")
     path = f"{hh}/access/users/{member.user_id}/sessions"
 
     signed_out = anon_client.delete(path)
-    no_header = owner.delete(path, headers={"X-Duckets-Request": ""})
+    no_header = admin.delete(path, headers={"X-Duckets-Request": ""})
 
     assert signed_out.status_code == 401
     assert no_header.status_code == 403
@@ -1867,7 +1783,7 @@ def test_an_admin_signing_themselves_out_everywhere_clears_the_cookie(
     admin_user_id,
 ):
     other_browser = client_as("admin")
-    member = client_as("member")
+    member = client_as("editor")
 
     response = api_client.delete(f"{hh}/access/users/{admin_user_id}/sessions")
 
@@ -1882,11 +1798,11 @@ def test_an_admin_signing_themselves_out_everywhere_clears_the_cookie(
 
 
 def test_signing_out_everywhere_twice_is_204(client_as, hh):
-    owner = client_as("owner")
-    member = client_as("member")
+    admin = client_as("admin")
+    member = client_as("editor")
     path = f"{hh}/access/users/{member.user_id}/sessions"
 
-    assert [owner.delete(path).status_code for _ in range(2)] == [204, 204]
+    assert [admin.delete(path).status_code for _ in range(2)] == [204, 204]
     assert member.get("/api/auth/me").status_code == 401
 
 
@@ -1898,14 +1814,14 @@ def test_signing_out_everywhere_answers_503_when_it_cannot_finish(
     settings,
     monkeypatch,
 ):
-    owner = client_as("owner")
-    laptop = client_as("member")
+    admin = client_as("admin")
+    laptop = client_as("editor")
     household = api_app.state.households.open(household_id)
     directory = api_app.state.directory
     original_get = directory.get
 
     def refused_with():
-        response = owner.delete(f"{hh}/access/users/{laptop.user_id}/sessions")
+        response = admin.delete(f"{hh}/access/users/{laptop.user_id}/sessions")
         assert response.status_code == 503
         return response.json()["error"]["code"]
 
@@ -1955,40 +1871,262 @@ def test_signing_out_everywhere_answers_503_when_it_cannot_finish(
         assert _still_signed_in(laptop, phone)
 
 
-def test_role_change_to_view_only_takes_effect_next_request(client_as, hh):
-    owner = client_as("owner")
-    member = client_as("member")
-    changed = owner.patch(
+def _person_with(app, household_id, role, viewer_until=None, *, admin=False):
+    """Someone with this household role, or none; an Admin too when asked."""
+    user_id = app.state.directory.create_user("person@example.test", "Person")
+    app.state.directory.set_admin(user_id, admin)
+    if role is not None:
+        app.state.directory.add_household(user_id, household_id)
+        with app.state.households.open(household_id).engine.begin() as connection:
+            connection.execute(
+                text("INSERT INTO membership VALUES (:user_id, :role, :until, '2026-12-20')"),
+                {"user_id": user_id, "role": role, "until": viewer_until},
+            )
+    return user_id
+
+
+def _change_behind_the_page(app, household_id, user_id, role, viewer_until, *, admin=False):
+    with app.state.households.open(household_id).engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE membership SET role = :role, viewer_until = :until WHERE user_id = :user_id"
+            ),
+            {"user_id": user_id, "role": role, "until": viewer_until},
+        )
+    app.state.directory.set_admin(user_id, admin)
+
+
+def _saved(app, household_id, user_id):
+    with app.state.households.open(household_id).engine.connect() as connection:
+        row = connection.execute(
+            text("SELECT role, viewer_until FROM membership WHERE user_id = :user_id"),
+            {"user_id": user_id},
+        ).one()
+        return tuple(row)
+
+
+EDITOR, VIEWER = ("editor", None), ("viewer", None)
+ADMIN_EDITOR, ADMIN_VIEWER = (*EDITOR, True), (*VIEWER, True)
+UNTIL_JANUARY, UNTIL_FEBRUARY = ("viewer", "2999-01-01"), ("viewer", "2999-02-02")
+
+
+@pytest.mark.parametrize(
+    ("opened", "newer", "body"),
+    [
+        pytest.param(EDITOR, VIEWER, {"role": "viewer", "viewer_until": "2999-01-01"}, id="role"),
+        pytest.param(
+            UNTIL_JANUARY, UNTIL_FEBRUARY, {"role": "editor", "viewer_until": None}, id="last-day"
+        ),
+        pytest.param(UNTIL_JANUARY, VIEWER, {"viewer_until": "2999-03-03"}, id="last-day-removed"),
+        pytest.param(
+            EDITOR, UNTIL_FEBRUARY, {"role": "viewer", "viewer_until": None}, id="role-and-last-day"
+        ),
+        pytest.param(VIEWER, ADMIN_VIEWER, {"role": "editor"}, id="made-an-admin"),
+        pytest.param(ADMIN_VIEWER, VIEWER, {"role": "editor"}, id="stopped-being-an-admin"),
+    ],
+)
+def test_role_change_from_an_old_page_is_refused(
+    api_app, api_client, household_id, hh, opened, newer, body
+):
+    user_id = _person_with(api_app, household_id, *opened[:2], admin=len(opened) == 3)
+    shown = next(
+        person
+        for person in api_client.get(f"{hh}/access/users").json()["users"]
+        if person["id"] == user_id
+    )
+    _change_behind_the_page(api_app, household_id, user_id, *newer[:2], admin=len(newer) == 3)
+    before = _stored(api_app, household_id)
+
+    refused = api_client.patch(
+        f"{hh}/access/users/{user_id}", json={**body, **was(shown["role"], shown["viewer_until"])}
+    )
+
+    assert refused.status_code == 409
+    assert refused.json() == {
+        "error": {
+            "code": "access_changed",
+            "message": "This person's role or last day has changed. Nothing was saved.",
+        }
+    }
+    assert _stored(api_app, household_id) == before  # Nothing is logged either.
+
+
+def test_a_role_changed_during_the_wait_is_not_overwritten(
+    api_app, api_client, household_id, hh, monkeypatch
+):
+    user_id = _person_with(api_app, household_id, *EDITOR)
+    body = {"role": "viewer", "viewer_until": None, **was(*EDITOR)}
+
+    def send():
+        return api_client.patch(f"{hh}/access/users/{user_id}", json=body)
+
+    with _waiting(api_app, household_id, monkeypatch, send) as answer:
+        _change_behind_the_page(api_app, household_id, user_id, *UNTIL_JANUARY)
+        before = _stored(api_app, household_id)
+    refused = answer.result(timeout=5)
+
+    assert (refused.status_code, refused.json()["error"]["code"]) == (409, "access_changed")
+    assert _stored(api_app, household_id) == before
+
+
+@pytest.mark.parametrize(
+    ("opened", "body", "saved"),
+    [
+        (EDITOR, {"role": "viewer", "viewer_until": "2999-01-01"}, UNTIL_JANUARY),
+        (UNTIL_JANUARY, {"role": "editor", "viewer_until": None}, EDITOR),
+        (UNTIL_JANUARY, {"role": "editor"}, EDITOR),
+        (VIEWER, {"viewer_until": "2999-01-01"}, UNTIL_JANUARY),
+        (UNTIL_JANUARY, {"viewer_until": None}, VIEWER),
+    ],
+)
+def test_a_role_change_sent_twice_works_twice(
+    api_app, api_client, household_id, hh, opened, body, saved
+):
+    user_id = _person_with(api_app, household_id, *opened)
+    body = {**body, **was(*opened)}
+
+    for _try in range(2):
+        answer = api_client.patch(f"{hh}/access/users/{user_id}", json=body)
+        assert (answer.status_code, answer.json()) == (200, {"id": user_id})
+        assert _saved(api_app, household_id, user_id) == saved
+
+
+@pytest.mark.parametrize(
+    "body", [{"role": "viewer", "viewer_until": "2999-01-01"}, {"role": "viewer"}, {}]
+)
+def test_asking_for_what_a_newer_change_saved_works(api_app, api_client, household_id, hh, body):
+    user_id = _person_with(api_app, household_id, *EDITOR)
+    _change_behind_the_page(api_app, household_id, user_id, *UNTIL_JANUARY)
+
+    answer = api_client.patch(f"{hh}/access/users/{user_id}", json={**body, **was(*EDITOR)})
+
+    assert answer.status_code == 200
+    assert _saved(api_app, household_id, user_id) == UNTIL_JANUARY
+
+
+_LONG_AGO = {"role": "viewer", "viewer_until": "2000-01-01"}
+
+
+@pytest.mark.parametrize(
+    ("body", "shown", "status", "code"),
+    [
+        # A page that's out of date is told so before anything else about its request.
+        ({"role": "chief"}, VIEWER, 409, "access_changed"),
+        (_LONG_AGO, VIEWER, 409, "access_changed"),
+        ({"viewer_until": "2999-01-01"}, VIEWER, 409, "access_changed"),
+        ({"role": "chief"}, EDITOR, 422, "invalid"),
+        (_LONG_AGO, EDITOR, 422, "invalid"),
+        ({"viewer_until": "2999-01-01"}, EDITOR, 422, "invalid"),
+    ],
+)
+def test_an_old_page_is_refused_before_a_bad_request(
+    api_app, api_client, household_id, hh, body, shown, status, code
+):
+    user_id = _person_with(api_app, household_id, *EDITOR)
+    before = _stored(api_app, household_id)
+
+    refused = api_client.patch(f"{hh}/access/users/{user_id}", json={**body, **was(*shown)})
+    unknown = api_client.patch(f"{hh}/access/users/{'0' * 16}", json={**body, **was(*shown)})
+
+    assert (refused.status_code, refused.json()["error"]["code"]) == (status, code)
+    assert (unknown.status_code, unknown.json()["error"]["code"]) == (404, "unknown_user")
+    assert _stored(api_app, household_id) == before
+
+
+def test_a_last_day_that_has_passed_is_refused_again(api_app, api_client, household_id, hh):
+    user_id = _person_with(api_app, household_id, "viewer", "2000-01-01")
+
+    refused = api_client.patch(
+        f"{hh}/access/users/{user_id}", json={**_LONG_AGO, **was("viewer", "2000-01-01")}
+    )
+
+    assert (refused.status_code, refused.json()["error"]["code"]) == (422, "invalid")
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        {},
+        {"was": None},
+        {"was": {}},
+        {"was": {"role": "editor"}},
+        {"was": {"viewer_until": None}},
+        {"was": {"role": "editor", "viewer_until": None, "email": "person@example.test"}},
+        {"was": {"role": None, "viewer_until": None}},
+        {"was": {"role": "member", "viewer_until": None}},
+        {"was": {"role": "viewer", "viewer_until": "soon"}},
+    ],
+)
+def test_a_role_change_must_say_what_it_started_from(api_app, api_client, household_id, hh, said):
+    user_id = _person_with(api_app, household_id, *EDITOR)
+    before = _stored(api_app, household_id)
+
+    refused = api_client.patch(f"{hh}/access/users/{user_id}", json={"role": "viewer", **said})
+
+    assert (refused.status_code, refused.json()["error"]["code"]) == (422, "invalid")
+    assert _stored(api_app, household_id) == before
+
+
+@pytest.mark.parametrize(
+    ("role", "viewer_until", "admin", "asked"),
+    [
+        ("editor", None, False, "viewer"),
+        ("viewer", None, False, "editor"),
+        ("viewer", "2999-01-01", False, "editor"),
+        (None, None, True, "editor"),
+        ("editor", None, True, "viewer"),
+        ("viewer", "2999-01-01", True, "editor"),
+    ],
+    ids=["editor", "viewer", "dated-viewer", "admin", "admin-and-editor", "admin-and-viewer"],
+)
+def test_was_matches_the_list(
+    api_app, api_client, household_id, hh, role, viewer_until, admin, asked
+):
+    user_id = _person_with(api_app, household_id, role, viewer_until, admin=admin)
+    people = api_client.get(f"{hh}/access/users").json()["users"]
+    [shown] = [person for person in people if person["id"] == user_id]
+    if admin:
+        assert (shown["role"], shown["viewer_until"]) == ("admin", None)
+
+    answer = api_client.patch(
+        f"{hh}/access/users/{user_id}",
+        json={"role": asked, **was(shown["role"], shown["viewer_until"])},
+    )
+
+    assert answer.status_code == 200
+    assert _saved(api_app, household_id, user_id) == (asked, None)
+
+
+def test_role_change_to_viewer_takes_effect_next_request(client_as, hh):
+    admin = client_as("admin")
+    member = client_as("editor")
+    employer = {"name": "Example employer", "symbol": None}
+    assert member.post(f"{hh}/employers", json=employer).status_code == 201
+    changed = admin.patch(
         f"{hh}/access/users/{member.user_id}",
-        json={"role": "view_only"},
+        json={"role": "viewer", **was("editor")},
     )
     assert changed.status_code == 200
     assert member.get(f"{hh}/accounts").status_code == 200
-    assert (
-        member.put(
-            f"{hh}/settings/household",
-            json={"time_zone": "Europe/London"},
-        ).status_code
-        == 403
-    )
+    assert member.post(f"{hh}/employers", json=employer).status_code == 403
 
 
-def test_explicit_null_changes_view_only_to_member(
+def test_explicit_null_changes_a_viewer_to_editor(
     api_app,
     client_as,
     hh,
 ):
-    owner = client_as("owner")
-    member = client_as("member")
-    made_viewer = owner.patch(
+    admin = client_as("admin")
+    member = client_as("editor")
+    made_viewer = admin.patch(
         f"{hh}/access/users/{member.user_id}",
-        json={"role": "view_only", "viewer_until": "2030-01-01"},
+        json={"role": "viewer", "viewer_until": "2030-01-01", **was("editor")},
     )
     assert made_viewer.status_code == 200
 
-    changed = owner.patch(
+    changed = admin.patch(
         f"{hh}/access/users/{member.user_id}",
-        json={"role": "member", "viewer_until": None},
+        json={"role": "editor", "viewer_until": None, **was("viewer", "2030-01-01")},
     )
 
     assert changed.status_code == 200
@@ -2003,74 +2141,21 @@ def test_explicit_null_changes_view_only_to_member(
                 """
             ),
             {"user_id": member.user_id},
-        ).one() == ("member", None)
+        ).one() == ("editor", None)
 
 
-def test_invite_refuses_a_creator_removed_from_the_directory(
+def test_viewer_invite_refuses_a_past_last_day_at_acceptance(
     api_app,
     anon_client,
     client_as,
     hh,
 ):
-    owner = client_as("owner")
-    invited = owner.post(
-        f"{hh}/access/invites",
-        json={"email": "orphaned-creator@example.test", "role": "member"},
-    )
-    token = invited.json()["link"].removeprefix("/invite/")
-    api_app.state.directory.delete_user(owner.user_id)
-
-    accepted = anon_client.post(
-        f"/api/auth/invite/{token}",
-        json={
-            "display_name": "Invited Person",
-            "password": "Invite-orphan-secret-57391!",
-        },
-    )
-    assert accepted.status_code == 403
-    assert accepted.json()["error"]["code"] == "not_allowed"
-
-
-def test_invite_refuses_a_creator_without_the_households_directory_link(
-    api_app,
-    anon_client,
-    client_as,
-    hh,
-):
-    owner = client_as("owner")
-    invited = owner.post(
-        f"{hh}/access/invites",
-        json={"email": "unlinked-creator@example.test", "role": "member"},
-    )
-    token = invited.json()["link"].removeprefix("/invite/")
-    household_id = hh.rsplit("/", 1)[1]
-    api_app.state.directory.remove_household(owner.user_id, household_id)
-
-    accepted = anon_client.post(
-        f"/api/auth/invite/{token}",
-        json={
-            "display_name": "Unlinked Creator",
-            "password": "Invite-unlinked-secret-57391!",
-        },
-    )
-
-    assert accepted.status_code == 403
-    assert accepted.json()["error"]["code"] == "not_allowed"
-    assert api_app.state.directory.find("unlinked-creator@example.test") is None
-
-
-def test_view_only_invite_refuses_a_past_end_date_at_acceptance(
-    api_app,
-    anon_client,
-    client_as,
-    hh,
-):
-    owner = client_as("owner")
-    invited = owner.post(
+    admin = client_as("admin")
+    invited = admin.post(
         f"{hh}/access/invites",
         json={
             "email": "past-viewer@example.test",
-            "role": "view_only",
+            "role": "viewer",
             "viewer_until": "2030-01-01",
         },
     )
@@ -2098,19 +2183,9 @@ def test_view_only_invite_refuses_a_past_end_date_at_acceptance(
         },
     )
     assert accepted.status_code == 422
-    assert accepted.json()["error"]["code"] == "invalid"
-
-
-def test_owner_cannot_change_or_remove_self(client_as, hh):
-    owner = client_as("owner")
-    assert (
-        owner.patch(
-            f"{hh}/access/users/{owner.user_id}",
-            json={"role": "member"},
-        ).status_code
-        == 404
-    )
-    assert owner.delete(f"{hh}/access/users/{owner.user_id}").status_code == 404
+    assert accepted.json() == {
+        "error": {"code": "invalid", "message": "The last day can't be in the past."}
+    }
 
 
 def test_cannot_remove_the_last_admin_from_a_household(

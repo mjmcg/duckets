@@ -15,10 +15,13 @@ import {
 } from "../households/HouseholdContext";
 import { OneTimeDialog } from "./AdminUsers";
 
+type HouseholdRole = "editor" | "viewer";
+
 type Person = {
   id: string;
+  email: string;
   display_name: string;
-  role: "admin" | "owner" | "member" | "view_only";
+  role: "admin" | HouseholdRole;
   viewer_until: string | null;
 };
 
@@ -28,44 +31,19 @@ type Invite = {
   expires_at: string;
 };
 
-type HouseholdRole = "owner" | "member" | "view_only";
+const roleOptions: HouseholdRole[] = ["editor", "viewer"];
 
 export function roleName(role: Person["role"]): string {
-  if (role === "admin") return "Duckets Admin";
-  if (role === "owner") return "Owner";
-  if (role === "member") return "Member";
-  return "View only";
+  return { admin: "Admin", editor: "Editor", viewer: "Viewer" }[role];
 }
 
-function roleOptionsFor(role: Person["role"] | undefined): HouseholdRole[] {
-  return role === "admin"
-    ? ["owner", "member", "view_only"]
-    : ["member", "view_only"];
+// An Admin may also sign out another Admin, whose role is changed only on the Duckets Admin page.
+function maySignOut(viewer: Person | undefined, target: Person): boolean {
+  return viewer?.role === "admin" && target.id !== viewer.id;
 }
 
-function mayActOn(
-  viewer: Person | undefined,
-  viewerId: string,
-  target: Person | undefined,
-): target is Person {
-  if (!viewer || !target || target.id === viewerId || target.role === "admin") {
-    return false;
-  }
-  if (viewer.role === "admin") return true;
-  return (
-    viewer.role === "owner" &&
-    (target.role === "member" || target.role === "view_only")
-  );
-}
-
-// An Admin may also sign out another Admin, whose role is changed only on the Admin page.
-function maySignOut(
-  viewer: Person | undefined,
-  viewerId: string,
-  target: Person,
-): boolean {
-  if (viewer?.role === "admin") return target.id !== viewerId;
-  return mayActOn(viewer, viewerId, target);
+function mayActOn(viewer: Person | undefined, target: Person | undefined): target is Person {
+  return target !== undefined && target.role !== "admin" && maySignOut(viewer, target);
 }
 
 function absoluteInviteLink(path: string): string {
@@ -89,12 +67,12 @@ export function PeopleAccess() {
   const queryClient = useQueryClient();
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState("");
-  const [inviteRole, setInviteRole] = useState<HouseholdRole>("member");
+  const [inviteRole, setInviteRole] = useState<HouseholdRole>("editor");
   const [inviteUntil, setInviteUntil] = useState("");
   const [inviteLink, setInviteLink] = useState<string | null>(null);
   const [invitePending, setInvitePending] = useState(false);
   const [roleTarget, setRoleTarget] = useState<Person | null>(null);
-  const [roleValue, setRoleValue] = useState<HouseholdRole>("member");
+  const [roleValue, setRoleValue] = useState<HouseholdRole>("editor");
   const [roleUntil, setRoleUntil] = useState("");
   const [rolePending, setRolePending] = useState(false);
   const [removingPerson, setRemovingPerson] = useState<string | null>(null);
@@ -136,19 +114,11 @@ export function PeopleAccess() {
 
   const listedPeople = people.data?.users ?? [];
   const current = listedPeople.find(({ id }) => id === user?.id);
-  const canManage =
-    current?.role === "admin" || current?.role === "owner";
+  const canManage = current?.role === "admin";
   const managementCurrent =
     canManage &&
     people.isSuccess &&
     people.fetchStatus === "idle";
-  const canActOn = (person: Person) => {
-    return managementCurrent && mayActOn(current, user?.id ?? "", person);
-  };
-  const canSignOut = (person: Person) => {
-    return managementCurrent && maySignOut(current, user?.id ?? "", person);
-  };
-  const roleOptions = roleOptionsFor(current?.role);
   const rowOff =
     !managementCurrent ||
     invitePending ||
@@ -163,36 +133,11 @@ export function PeopleAccess() {
       setRoleTarget(null);
       return;
     }
-    if (inviteOpen && !roleOptions.includes(inviteRole)) {
-      setInviteOpen(false);
-      setInviteRole("member");
-      setInviteUntil("");
-    }
     if (!roleTarget) return;
-    const latestTarget = listedPeople.find(({ id }) => id === roleTarget.id);
-    if (
-      !latestTarget ||
-      latestTarget.id === user?.id ||
-      latestTarget.role === "admin" ||
-      (current?.role !== "admin" &&
-        latestTarget.role !== "member" &&
-        latestTarget.role !== "view_only") ||
-      !roleOptions.includes(roleValue)
-    ) {
+    if (!mayActOn(current, listedPeople.find(({ id }) => id === roleTarget.id))) {
       setRoleTarget(null);
-      setRoleUntil("");
     }
-  }, [
-    canManage,
-    current?.role,
-    inviteOpen,
-    inviteRole,
-    listedPeople,
-    roleOptions,
-    roleTarget,
-    roleValue,
-    user?.id,
-  ]);
+  }, [canManage, current, listedPeople, roleTarget]);
 
   if (!user) return null;
   const currentUserId = user.id;
@@ -210,28 +155,29 @@ export function PeopleAccess() {
     setInvitePending(true);
     setActionError(null);
     setSignedOut(null);
-    const as = { owner: "an Owner", member: "a Member", view_only: "View only" }[inviteRole];
+    const as = { editor: "an Editor", viewer: "a Viewer" }[inviteRole];
     const what =
-      inviteRole === "view_only" && inviteUntil
+      inviteRole === "viewer" && inviteUntil
         ? needed`invite ${inviteEmail} to ${householdName()} as ${as} until ${inviteUntil}`
         : needed`invite ${inviteEmail} to ${householdName()} as ${as}`;
     let confirmed = false;
     try {
       const response = await confirmAction(what, () => {
         confirmed = true;
-        return api.send<Invite>("POST", `${basePath}/invites`, {
+        const body = {
           email: inviteEmail,
           role: inviteRole,
-          ...(inviteRole === "view_only" && inviteUntil
+          ...(inviteRole === "viewer" && inviteUntil
             ? { viewer_until: inviteUntil }
             : {}),
-        });
+        };
+        return api.send<Invite>("POST", `${basePath}/invites`, body, what);
       });
       if (activeRef.current) {
         setInviteLink(absoluteInviteLink(response.link));
         setInviteOpen(false);
         setInviteEmail("");
-        setInviteRole("member");
+        setInviteRole("editor");
         setInviteUntil("");
       }
     } catch (caught) {
@@ -246,93 +192,59 @@ export function PeopleAccess() {
   }
 
   function startRoleChange(person: Person) {
-    if (inFlight.current || !managementCurrent || !canActOn(person)) return;
+    if (inFlight.current || !managementCurrent || person.role === "admin") return;
     setActionError(null);
     setSignedOut(null);
     setRoleTarget(person);
-    setRoleValue(
-      person.role === "admin"
-        ? "member"
-        : person.role,
-    );
+    setRoleValue(person.role);
     setRoleUntil(person.viewer_until ?? "");
   }
 
   async function changeRole(event: FormEvent) {
     event.preventDefault();
     if (!roleTarget || inFlight.current || !managementCurrent) return;
-    const latestTarget = listedPeople.find(({ id }) => id === roleTarget.id);
-    if (
-      !latestTarget ||
-      !canActOn(latestTarget) ||
-      !roleOptions.includes(roleValue)
-    ) {
-      setRoleTarget(null);
-      return;
-    }
     inFlight.current = true;
     setRolePending(true);
     setActionError(null);
     setSignedOut(null);
     let confirmed = false;
-    let sent = false;
-    let accessChanged = false;
-    const name = latestTarget.display_name;
-    const from = roleName(latestTarget.role);
-    const until = roleValue === "view_only" ? roleUntil : "";
+    // What the form opened with. The server refuses if the person has changed since.
+    const { email, display_name: name, role, viewer_until } = roleTarget;
+    const from = roleName(role);
+    const until = roleValue === "viewer" ? roleUntil : "";
     let what = until
-      ? needed`change ${name} from ${from} to ${roleName(roleValue)} until ${until}`
-      : needed`change ${name} from ${from} to ${roleName(roleValue)}`;
-    if (latestTarget.role === "view_only" && roleValue === "view_only") {
+      ? needed`change ${email} (${name}) from ${from} to ${roleName(roleValue)} until ${until}`
+      : needed`change ${email} (${name}) from ${from} to ${roleName(roleValue)}`;
+    if (role === "viewer" && roleValue === "viewer" && until !== (viewer_until ?? "")) {
       what = until
-        ? needed`change ${name}'s View only access to end on ${until}`
-        : needed`change ${name}'s View only access to have no end date`;
+        ? needed`change the last day for ${email} (${name}) to ${until}`
+        : needed`remove the last day for ${email} (${name})`;
     }
     try {
-      await confirmAction(what, async () => {
+      await confirmAction(what, () => {
         confirmed = true;
-        const refreshed = await people.refetch({ cancelRefetch: true });
-        const freshUsers = refreshed.data?.users;
-        const freshViewer = freshUsers?.find(({ id }) => id === currentUserId);
-        const freshTarget = freshUsers?.find(({ id }) => id === roleTarget.id);
-        if (!refreshed.isSuccess || !freshUsers) {
-          throw refreshed.error ?? new Error("The people list couldn't be refreshed");
-        }
-        const freshOptions = roleOptionsFor(freshViewer?.role);
-        if (
-          !mayActOn(freshViewer, currentUserId, freshTarget) ||
-          freshTarget.role !== latestTarget.role || // no longer what the box said
-          freshTarget.viewer_until !== roleTarget.viewer_until || // or what the form started from
-          !freshOptions.includes(roleValue)
-        ) {
-          accessChanged = true;
-          return;
-        }
-        if (!activeRef.current) return;
-        sent = true;
-        await api.send(
-          "PATCH",
-          `${basePath}/users/${encodeURIComponent(freshTarget.id)}`,
-          {
-            role: roleValue,
-            ...(roleValue === "view_only"
-              ? { viewer_until: roleUntil || null }
-              : freshTarget.role === "view_only"
-                ? { viewer_until: null }
-                : {}),
-          },
-        );
+        const path = `${basePath}/users/${encodeURIComponent(roleTarget.id)}`;
+        const body = {
+          was: { role, viewer_until },
+          role: roleValue,
+          viewer_until: until || null,
+        };
+        return api.send("PATCH", path, body, what);
       });
-      if (activeRef.current) {
-        setRoleTarget(null);
-        if (accessChanged) {
-          setActionError("This person's access changed. Nothing was sent.");
+      if (activeRef.current) setRoleTarget(null);
+    } catch (caught) {
+      if (confirmed && activeRef.current) {
+        setActionError(authErrorMessage(caught));
+        // The form started from someone who has changed or gone.
+        if (
+          caught instanceof ApiError &&
+          (caught.code === "access_changed" || caught.status === 404)
+        ) {
+          setRoleTarget(null);
         }
       }
-    } catch (caught) {
-      if (confirmed && activeRef.current) setActionError(authErrorMessage(caught));
     } finally {
-      if (sent && activeRef.current) {
+      if (confirmed && activeRef.current) {
         await refetchAfterWrite(queryClient, peopleQueryKey);
       }
       inFlight.current = false;
@@ -341,7 +253,7 @@ export function PeopleAccess() {
   }
 
   async function removePerson(person: Person) {
-    if (inFlight.current || !canActOn(person)) return;
+    if (inFlight.current || !managementCurrent) return;
     inFlight.current = true;
     setRemovingPerson(person.id);
     setActionError(null);
@@ -349,7 +261,7 @@ export function PeopleAccess() {
     let confirmed = false;
     let sent = false;
     let accessChanged = false;
-    const what = needed`remove ${person.display_name} from ${householdName()}`;
+    const what = needed`remove ${person.email} (${person.display_name}) from ${householdName()}`;
     try {
       await confirmAction(what, async () => {
         confirmed = true;
@@ -360,7 +272,7 @@ export function PeopleAccess() {
         if (!refreshed.isSuccess || !freshUsers) {
           throw refreshed.error ?? new Error("The people list couldn't be refreshed");
         }
-        if (!mayActOn(freshViewer, currentUserId, freshTarget)) {
+        if (!mayActOn(freshViewer, freshTarget)) {
           accessChanged = true;
           return;
         }
@@ -369,6 +281,8 @@ export function PeopleAccess() {
         await api.send(
           "DELETE",
           `${basePath}/users/${encodeURIComponent(freshTarget.id)}`,
+          undefined,
+          what,
         );
       });
       if (accessChanged && activeRef.current) {
@@ -386,7 +300,7 @@ export function PeopleAccess() {
   }
 
   async function signOutEverywhere(person: Person) {
-    if (inFlight.current || !canSignOut(person)) return;
+    if (inFlight.current || !managementCurrent) return;
     inFlight.current = true;
     setSigningOutPerson(person.id);
     setActionError(null);
@@ -416,7 +330,7 @@ export function PeopleAccess() {
           <p className="mt-2 text-small text-ink-muted">
             Household roles control what each person can open and change.
           </p>
-          {current && current.role !== "view_only" ? (
+          {canManage ? (
             <p className="mt-1">
               <Link className={linkClasses} to={householdPath(householdId, "/settings/log")}>
                 Security log
@@ -454,19 +368,20 @@ export function PeopleAccess() {
             <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
               <div className="min-w-0">
                 <p className="font-medium wrap-anywhere">{person.display_name}</p>
+                <p className="text-small text-ink-muted wrap-anywhere">{person.email}</p>
                 <p className="text-small text-ink-muted">
                   {roleName(person.role)}
                   {person.viewer_until ? ` until ${person.viewer_until}` : ""}
                 </p>
                 {person.role === "admin" ? (
                   <p className="text-small text-ink-muted">
-                    Duckets Admins have full access. Change this on the Admin page.
+                    Admins have full access. Change this on the Duckets Admin page.
                   </p>
                 ) : null}
               </div>
-              {maySignOut(current, currentUserId, person) ? (
+              {maySignOut(current, person) ? (
                 <div className="flex flex-wrap items-start gap-2">
-                  {mayActOn(current, currentUserId, person) ? (
+                  {mayActOn(current, person) ? (
                     <>
                       <Button
                         aria-disabled={rowOff}
@@ -525,10 +440,10 @@ export function PeopleAccess() {
                     </option>
                   ))}
                 </ListField>
-                {roleValue === "view_only" ? (
+                {roleValue === "viewer" ? (
                   <TextField
                     id={`person-until-${person.id}`}
-                    label="View only until"
+                    label="Last day"
                     type="date"
                     readOnly={rolePending}
                     value={roleUntil}
@@ -578,10 +493,10 @@ export function PeopleAccess() {
                 </option>
               ))}
             </ListField>
-            {inviteRole === "view_only" ? (
+            {inviteRole === "viewer" ? (
               <TextField
                 id="household-invite-until"
-                label="View only until"
+                label="Last day"
                 type="date"
                 readOnly={invitePending}
                 value={inviteUntil}

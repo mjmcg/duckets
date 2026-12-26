@@ -13,7 +13,7 @@ type CredentialKind = "password" | "code" | "passkey";
 
 // Shown for every name, from the first wrong try, so it doesn't tell whether an account exists.
 const lockWarning =
-  "After 10 wrong tries, the password is locked until a Duckets Admin resets it. Passkeys still work.";
+  "After 10 wrong tries, the password is locked until an Admin resets it. Passkeys still work.";
 
 function passkeysAvailable(): boolean {
   return (
@@ -132,7 +132,7 @@ export function SignIn() {
       <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
         <section className="w-full rounded-card border border-line bg-card p-6 shadow-card">
           <h1 className="text-headline font-semibold">Duckets isn't set up yet.</h1>
-          <p className="mt-2 text-small text-ink-muted">Set up the first Duckets Admin to continue.</p>
+          <p className="mt-2 text-small text-ink-muted">Set up the first Admin to continue.</p>
           <Link className={`mt-4 ${linkClasses}`} to="/setup">
             Set up Duckets
           </Link>

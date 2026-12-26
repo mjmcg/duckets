@@ -38,11 +38,15 @@ export function Nav() {
           to: householdPath(householdId, "/accounts"),
           icon: Wallet,
         },
-        {
-          label: "People & roles",
-          to: householdPath(householdId, "/settings/people"),
-          icon: Users,
-        },
+        ...(isAdmin
+          ? [
+              {
+                label: "People & roles",
+                to: householdPath(householdId, "/settings/people"),
+                icon: Users,
+              },
+            ]
+          : []),
         {
           label: "Settings",
           to: householdPath(householdId, "/settings"),

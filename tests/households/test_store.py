@@ -15,7 +15,24 @@ from duckets.households.store import (
     HouseholdListError,
     household_name_key,
     valid_id,
+    valid_name,
 )
+
+# Line and paragraph separators, and characters that draw nothing: each one, or a range's two ends.
+HIDDEN = (
+    *("\u2028", "\u2029", "\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5", "\u2065", "\u2800"),
+    *("\u3164", "\uffa0", "\ufff0", "\ufff8", "\U000e0000", "\U000e00ff"),
+    *("\U000e01f0", "\U000e0fff"),
+)
+VARIATION_MARKS = (*("\u180b", "\u180d", "\u180f", "\ufe00", "\ufe0f", "\U000e0100", "\U000e01ef"),)
+# A red heart, a keycap one, and a Japanese name written with a particular form of its character.
+MARKED_NAMES = ("\u2764\ufe0f", "1\ufe0f\u20e3", "\u845b\U000e0100")
+ONLY_MARKS = (*VARIATION_MARKS, "\ufe0f\ufe0f", "\ufe0f \ufe0f")
+
+
+def code_point(char):
+    return "-".join(f"U+{ord(each):04X}" for each in char)
+
 
 FIRST = HouseholdEntry(
     id="0123456789abcdef", file="households/0123456789abcdef.sqlite3", name="First household"
@@ -257,6 +274,49 @@ def test_list_refuses_bad_names(settings, name_a, name_b):
 
     with pytest.raises(HouseholdListError, match="^The household list can't be read\\.$"):
         HouseholdList(settings).entries()
+
+
+@pytest.mark.parametrize("char", HIDDEN, ids=code_point)
+def test_a_name_holds_nothing_hidden(char):
+    assert not valid_name(f"Sam{char}ple")
+    assert not valid_name(char)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        *MARKED_NAMES,
+        *(f"Sam{mark}ple" for mark in VARIATION_MARKS),
+        # The characters on either side of the ones refused.
+        *(f"Sam{char}ple" for char in "\u034e\u0350\u115e\u1161\u17b3\u17b6\u27ff\u2801\u3163"),
+        *(f"Sam{char}ple" for char in "\u3165\uff9f\uffa1\uffef\ufffc\U000e1000"),
+    ],
+    ids=code_point,
+)
+def test_a_name_may_hold_a_mark_or_a_neighbour_of_a_hidden_character(name):
+    assert valid_name(name)
+
+
+@pytest.mark.parametrize("name", ONLY_MARKS, ids=code_point)
+def test_a_name_of_only_variation_marks_is_refused(name):
+    assert not valid_name(name)
+
+
+@pytest.mark.parametrize("name", [*HIDDEN, *ONLY_MARKS], ids=code_point)
+def test_a_list_with_an_old_name_still_works(settings, name):
+    # A separator can't end a saved name, so give those two something either side.
+    name = f"Sam{name}ple" if name in "\u2028\u2029" else name
+    old = HouseholdEntry(id=FIRST.id, file=FIRST.file, name=name)
+    settings.data_dir.mkdir(parents=True)
+    payload = {"version": 1, "households": [{"id": old.id, "file": old.file, "name": old.name}]}
+    settings.list_path.write_text(json.dumps(payload), encoding="utf-8")
+    store = HouseholdList(settings)
+
+    assert store.entries() == [old]
+    store.add(SECOND)
+    assert store.entries() == [old, SECOND]
+    store.remove(SECOND.id)
+    assert store.entries() == [old]
 
 
 def test_add_refuses_listed_id(settings):

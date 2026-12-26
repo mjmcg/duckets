@@ -111,7 +111,7 @@ export function Setup() {
       <section className="w-full rounded-card border border-line bg-card p-6 shadow-card">
         <h1 className="text-headline font-semibold">Set up Duckets</h1>
         <p className="mt-2 text-small text-ink-muted">
-          Create the first Duckets Admin. A passkey is recommended; a password is available too.
+          Create the first Admin. A passkey is recommended; a password is available too.
         </p>
         {passkeysNeedAName(window.location.hostname) ? (
           <p className="mt-2 text-small text-ink-muted">

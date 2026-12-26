@@ -79,7 +79,7 @@ def test_alembic_env_needs_a_db_argument(tmp_path, monkeypatch, capfd):
         lambda _self, text, *args: messages.append(text % args if args else str(text)),
     )
     alembic_main(["-x", f"db={scratch}", "current"])
-    assert messages[-1].startswith("0013")
+    assert messages[-1].startswith("0014")
 
 
 def test_upgrade_with_rows_present(settings):
@@ -575,5 +575,113 @@ def test_0013_down_and_up_again(settings):
                         assert run("PRAGMA foreign_key_check").all() == []
             finally:
                 driver.execute("PRAGMA foreign_keys=ON")
+    finally:
+        engine.dispose()
+
+
+def test_0014_down_and_up_again(settings):
+    from alembic import command
+    from sqlalchemy.exc import IntegrityError
+
+    from duckets.db import make_engine
+    from duckets.db.engine import alembic_config
+
+    old_roles = ("owner", "member", "view_only")
+    up = {"owner": "editor", "member": "editor", "view_only": "viewer"}
+    down = {"editor": "member", "viewer": "view_only"}
+    made = "2026-12-20T00:00:00+00:00"
+    # (role, last day): a last day on an old Owner or Member is junk, and must still be kept.
+    memberships = [(role, day) for role in old_roles for day in (None, "2030-01-01")]
+    # Waiting, used and expired.
+    times = [("2999-01-01", None), ("2999-01-01", "2026-12-21"), ("2000-01-01", None)]
+    invites = [(role, day, *when) for role, day in memberships for when in times]
+    engine = make_engine(settings.data_dir / "test.sqlite3", os.urandom(32))
+    cfg = alembic_config()
+    try:
+        with engine.begin() as conn:
+            cfg.attributes["connection"] = conn
+            run = conn.exec_driver_sql
+            command.upgrade(cfg, "0013")
+            for number, (role, day) in enumerate(memberships):
+                run(
+                    "INSERT INTO membership VALUES (?, ?, ?, ?)",
+                    (f"{number:016x}", role, day, made),
+                )
+            for number, (role, day, expires, used) in enumerate(invites):
+                run(
+                    "INSERT INTO invite VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        *(f"{number:016x}", f"{number:064x}", f"{number}@example.test"),
+                        *(role, day, f"{number + 99:016x}", expires, used),
+                    ),
+                )
+
+            def stored():
+                return {
+                    table: [
+                        dict(row) for row in run(f"SELECT * FROM {table} ORDER BY 1").mappings()
+                    ]
+                    for table in ("membership", "invite")
+                }
+
+            def with_roles(tables, words):
+                return {
+                    table: [{**row, "role": words[row["role"]]} for row in rows]
+                    for table, rows in tables.items()
+                }
+
+            def rules():
+                """Every column and constraint by name and meaning, without the roles' own check."""
+                found = inspect(conn)
+                return {
+                    table: (
+                        [
+                            (c["name"], str(c["type"]), c["nullable"], c["default"])
+                            for c in found.get_columns(table)
+                        ],
+                        found.get_pk_constraint(table)["constrained_columns"],
+                        {
+                            c["name"]: c["sqltext"]
+                            for c in found.get_check_constraints(table)
+                            if c["name"] != f"ck_{table}_role"
+                        },
+                        {
+                            (u["name"], *u["column_names"])
+                            for u in found.get_unique_constraints(table)
+                        },
+                    )
+                    for table in ("membership", "invite")
+                }
+
+            def allowed_roles(table):
+                allowed = set()
+                for word in ("admin", *old_roles, *down):
+                    before = run(f"SELECT rowid, role FROM {table} LIMIT 1").one()
+                    try:
+                        run(f"UPDATE {table} SET role = ? WHERE rowid = ?", (word, before[0]))
+                    except IntegrityError as error:
+                        assert f"ck_{table}_role" in str(error)
+                    else:
+                        allowed.add(word)
+                        run(f"UPDATE {table} SET role = ? WHERE rowid = ?", before[::-1])
+                return allowed
+
+            before, rules_before = stored(), rules()
+            assert [len(rows) for rows in before.values()] == [6, 18]
+
+            for _ in range(2):
+                command.upgrade(cfg, "0014")
+                upgraded = with_roles(before, up)
+                assert stored() == upgraded
+                assert rules() == rules_before
+                for table in upgraded:
+                    assert allowed_roles(table) == {"editor", "viewer"}
+
+                command.downgrade(cfg, "0013")
+                before = with_roles(upgraded, down)
+                assert stored() == before
+                assert rules() == rules_before
+                for table in before:
+                    assert allowed_roles(table) == set(old_roles)
     finally:
         engine.dispose()

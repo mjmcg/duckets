@@ -31,7 +31,7 @@ def record_household(
     subject_name: str | None = None,
     detail: str | None = None,
 ) -> None:
-    """Add one row, in the caller's transaction. Never pass an email address: Members read this."""
+    """Add one row, in the caller's transaction. Never pass an email: this log holds none."""
     if actor is not MAINTENANCE and not isinstance(actor, Actor):
         raise ValueError("a security event needs an actor")
     who = (

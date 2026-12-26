@@ -372,7 +372,7 @@ test.each(["/INVITE/invite-secret", "/RESET/reset-secret", "/%69nvite/invite-sec
         return Response.json({
           household_name: "Known household",
           email: "invited@example.test",
-          role: "member",
+          role: "editor",
         });
       }
       throw new Error(`Unexpected fetch: ${String(input)}`);
@@ -424,7 +424,7 @@ test.each([
         return Response.json({
           household_name: "Known household",
           email: "invited@example.test",
-          role: "member",
+          role: "editor",
         });
       }
       throw new Error(`Unexpected fetch: ${String(input)}`);

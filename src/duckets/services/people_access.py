@@ -119,6 +119,10 @@ class AlreadyInHousehold(Exception):
     code = "already_in_household"
 
 
+class AccessChanged(Exception):
+    code = "access_changed"
+
+
 class InvalidAccessInput(Exception):
     code = "invalid"
 
@@ -271,6 +275,20 @@ def create_admin_invite(
     return AdminInviteGrant(invite_id, f"admin.{code}", expires_at)
 
 
+def list_admin_invites(directory: UserDirectory) -> list[dict[str, object]]:
+    with directory.read() as connection:
+        rows = connection.exec_driver_sql(
+            """
+            SELECT id, email_key AS email, expires_at
+            FROM admin_invite
+            WHERE used_at IS NULL AND expires_at > ?
+            ORDER BY expires_at, id
+            """,
+            (_stamp(datetime.now(UTC)),),
+        )
+        return [dict(row) for row in rows.mappings()]
+
+
 def revoke_admin_invite(
     directory: UserDirectory,
     *,
@@ -410,6 +428,7 @@ def list_people(session: Session, directory: UserDirectory) -> list[dict[str, ob
             continue
         people[user.id] = {
             "id": user.id,
+            "email": user.email,
             "display_name": user.display_name,
             "role": row["role"],
             "viewer_until": row["viewer_until"],
@@ -419,6 +438,7 @@ def list_people(session: Session, directory: UserDirectory) -> list[dict[str, ob
             continue
         people[user.id] = {
             "id": user.id,
+            "email": user.email,
             "display_name": user.display_name,
             "role": "admin",
             "viewer_until": None,
@@ -555,13 +575,11 @@ def create_invite(
         role = Role(role_value)
     except (InvalidEmail, ValueError):
         raise InvalidAccessInput("The request isn't valid.") from None
-    if role is Role.OWNER and not principal.is_admin:
-        raise NotAllowed()
-    if role is not Role.VIEW_ONLY and viewer_until is not None:
-        raise InvalidAccessInput("Viewer end dates apply only to View Only.")
-    if role is Role.VIEW_ONLY and viewer_until is not None:
+    if role is not Role.VIEWER and viewer_until is not None:
+        raise InvalidAccessInput("Only a Viewer can have a last day.")
+    if role is Role.VIEWER and viewer_until is not None:
         if viewer_until < household_today(session):
-            raise InvalidAccessInput("The Viewer end date can't be in the past.")
+            raise InvalidAccessInput("The last day can't be in the past.")
 
     user = directory.find(email_value)
     if user is not None:
@@ -772,27 +790,14 @@ def accept_household_invite(
                     session.commit()
                 link_added = directory.add_household(user_id, invite.household_id)
                 creator = directory.get(invite.created_by)
-                creator_authority = (
-                    effective_household_authority(
-                        session,
-                        directory,
-                        invite.household_id,
-                        creator,
-                    )
-                    if creator is not None
-                    else None
-                )
-                if creator_authority is None or (
-                    not creator_authority.is_admin
-                    and (invite.role is Role.OWNER or creator_authority.role is not Role.OWNER)
-                ):
+                if creator is None or not creator.is_admin:
                     raise NotAllowed()
                 if (
-                    invite.role is Role.VIEW_ONLY
+                    invite.role is Role.VIEWER
                     and invite.viewer_until is not None
                     and invite.viewer_until < household_today(session)
                 ):
-                    raise InvalidAccessInput("The Viewer end date can't be in the past.")
+                    raise InvalidAccessInput("The last day can't be in the past.")
                 consumed = session.execute(
                     text(
                         """
@@ -848,26 +853,44 @@ def accept_household_invite(
     return user_id, created
 
 
+def list_invites(session: Session) -> list[dict[str, object]]:
+    rows = session.execute(
+        text(
+            """
+            SELECT id, email_key AS email, role, viewer_until, expires_at
+            FROM invite
+            WHERE used_at IS NULL AND expires_at > :now
+            ORDER BY expires_at, id
+            """
+        ),
+        {"now": _stamp(datetime.now(UTC))},
+    )
+    return [dict(row) for row in rows.mappings()]
+
+
 def remove_invite(session: Session, invite_id: str) -> bool:
     result = session.execute(
-        text("DELETE FROM invite WHERE id = :id"),
-        {"id": invite_id},
+        text("DELETE FROM invite WHERE id = :id AND used_at IS NULL AND expires_at > :now"),
+        {"id": invite_id, "now": _stamp(datetime.now(UTC))},
     )
     return result.rowcount == 1
 
 
 def change_user(
     session: Session,
-    directory: UserDirectory,
-    principal: Principal,
-    user_id: str,
+    person: dict[str, object],
     *,
+    was: tuple[str, date | None],
     role_value: str | None,
     role_supplied: bool,
     viewer_until: date | None,
     viewer_until_supplied: bool,
 ) -> tuple[bool, bool]:
-    """Return whether they were already in the household, and whether the end date changed."""
+    """Change someone in `list_people`, if they're still as `was` says the asker saw them.
+
+    Return whether they were already in the household, and whether the end date changed.
+    """
+    user_id = person["id"]
     membership = (
         session.execute(
             text(
@@ -882,49 +905,40 @@ def change_user(
         .mappings()
         .first()
     )
-    target = directory.get(user_id)
-    target_is_admin = target is not None and target.is_admin
-    if membership is None and not target_is_admin:
-        raise UnknownPerson()
-    if not principal.is_admin:
-        if user_id == principal.user_id or target_is_admin:
-            raise UnknownPerson()
-        if membership is None or membership["role"] not in {
-            Role.MEMBER.value,
-            Role.VIEW_ONLY.value,
-        }:
-            raise UnknownPerson()
-
     current_role = Role(membership["role"]) if membership is not None else None
+    current_date = _date(membership["viewer_until"]) if membership is not None else None
+    asked_role = role_value if role_supplied else current_role
+    if viewer_until_supplied:
+        next_date = viewer_until
+    else:
+        next_date = current_date if asked_role == current_role else None
+    # Asking for what's stored overwrites nothing newer, and a retry can add a missing link.
+    already_saved = membership is not None and (asked_role, next_date) == (
+        current_role,
+        current_date,
+    )
+    if not already_saved and was != (person["role"], _date(person["viewer_until"])):
+        raise AccessChanged()
+
     if role_supplied:
         try:
             next_role = Role(role_value)
         except (TypeError, ValueError):
             raise InvalidAccessInput("The request isn't valid.") from None
-        if not principal.is_admin and next_role not in {Role.MEMBER, Role.VIEW_ONLY}:
-            raise NotAllowed()
     else:
         next_role = current_role
     if next_role is None:
         raise InvalidAccessInput("Choose a role for this person.")
 
-    if viewer_until_supplied and viewer_until is not None and next_role is not Role.VIEW_ONLY:
-        raise InvalidAccessInput("Viewer end dates apply only to View Only.")
+    if viewer_until_supplied and viewer_until is not None and next_role is not Role.VIEWER:
+        raise InvalidAccessInput("Only a Viewer can have a last day.")
     if (
         viewer_until_supplied
         and viewer_until is not None
         and viewer_until < household_today(session)
     ):
-        raise InvalidAccessInput("The Viewer end date can't be in the past.")
+        raise InvalidAccessInput("The last day can't be in the past.")
 
-    current_date = membership["viewer_until"] if membership is not None else None
-    next_date = (
-        viewer_until
-        if viewer_until_supplied
-        else None
-        if next_role is not current_role
-        else current_date
-    )
     session.execute(
         text(
             """
@@ -942,52 +956,25 @@ def change_user(
             "created_at": _stamp(datetime.now(UTC)),
         },
     )
-    return membership is not None, _day(next_date) != _day(current_date)
+    return membership is not None, next_date != current_date
 
 
-def remove_household_user(
-    session: Session,
-    directory: UserDirectory,
-    principal: Principal,
-    user_id: str,
-) -> str:
-    membership = session.execute(
-        text("SELECT role FROM membership WHERE user_id = :user_id"),
-        {"user_id": user_id},
-    ).scalar_one_or_none()
-    if membership is None:
-        raise UnknownPerson()
-    if not principal.is_admin:
-        target = directory.get(user_id)
-        if user_id == principal.user_id or (target is not None and target.is_admin):
-            raise UnknownPerson()
-        if membership not in {Role.MEMBER.value, Role.VIEW_ONLY.value}:
-            raise UnknownPerson()
-    session.execute(
+def remove_household_user(session: Session, user_id: str) -> None:
+    removed = session.execute(
         text("DELETE FROM membership WHERE user_id = :user_id"),
         {"user_id": user_id},
     )
-    return user_id
+    if removed.rowcount != 1:
+        raise UnknownPerson()
 
 
-def ensure_household_user(
-    session: Session,
-    directory: UserDirectory,
-    principal: Principal,
-    user_id: str,
-) -> None:
+def ensure_household_user(session: Session, directory: UserDirectory, user_id: str) -> None:
     role = session.execute(
         text("SELECT role FROM membership WHERE user_id = :user_id"),
         {"user_id": user_id},
     ).scalar_one_or_none()
     user = directory.get(user_id)
     if user is None or (role is None and not user.is_admin):
-        raise UnknownPerson()
-    if not principal.is_admin and (
-        user_id == principal.user_id
-        or user.is_admin
-        or role not in {Role.MEMBER.value, Role.VIEW_ONLY.value}
-    ):
         raise UnknownPerson()
 
 
