@@ -32,10 +32,10 @@ export function Nav() {
     false;
   const links = householdId
     ? [
-        { label: "Where You Stand", to: householdPath(householdId), icon: Compass },
+        { label: "Home", to: householdPath(householdId), icon: Compass },
         {
-          label: "Accounts & Imports",
-          to: householdPath(householdId, "/accounts"),
+          label: "Imports",
+          to: householdPath(householdId, "/imports"),
           icon: Wallet,
         },
         ...(isAdmin

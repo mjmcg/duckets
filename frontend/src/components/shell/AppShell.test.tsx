@@ -33,7 +33,7 @@ function renderShell(page = <Page />, initialEntry = "/h/known") {
         <Routes>
           <Route path="/h/:householdId" element={<AppShell />}>
             <Route index element={page} />
-            <Route path="accounts" element={<h1>Accounts &amp; Imports</h1>} />
+            <Route path="imports" element={<h1>Imports</h1>} />
             <Route path="settings/people" element={<h1>People &amp; roles</h1>} />
           </Route>
           <Route path="/sign-in" element={<h1>Sign in</h1>} />
@@ -74,9 +74,9 @@ test("links to the available household and account screens and disables later sc
   const nav = within(screen.getByRole("navigation"));
 
   expect(nav.getAllByRole("link")).toHaveLength(6);
-  expect(nav.getByRole("link", { name: "Where You Stand" }).getAttribute("href")).toBe("/h/known");
-  expect(nav.getByRole("link", { name: "Accounts & Imports" }).getAttribute("href")).toBe(
-    "/h/known/accounts",
+  expect(nav.getByRole("link", { name: "Home" }).getAttribute("href")).toBe("/h/known");
+  expect(nav.getByRole("link", { name: "Imports" }).getAttribute("href")).toBe(
+    "/h/known/imports",
   );
   expect(nav.getByRole("link", { name: "Settings" }).getAttribute("href")).toBe(
     "/h/known/settings",
@@ -126,7 +126,7 @@ test("renders the same shell outside a household without a household switcher", 
   expect(screen.getByRole("heading", { name: "My security" })).not.toBeNull();
   expect(nav.getByRole("link", { name: "My security" })).not.toBeNull();
   expect(nav.getByRole("link", { name: "Duckets Admin" })).not.toBeNull();
-  expect(nav.queryByRole("link", { name: "Where You Stand" })).toBeNull();
+  expect(nav.queryByRole("link", { name: "Home" })).toBeNull();
   expect(screen.queryByLabelText("Household")).toBeNull();
 });
 
@@ -140,7 +140,7 @@ test("an Editor or a Viewer sees no People & roles or Duckets Admin", () => {
       <MemoryRouter initialEntries={["/h/known"]}>
         <Routes>
           <Route path="/h/:householdId" element={<AppShell />}>
-            <Route index element={<h1>Where You Stand</h1>} />
+            <Route index element={<h1>Home</h1>} />
           </Route>
         </Routes>
       </MemoryRouter>
@@ -149,8 +149,8 @@ test("an Editor or a Viewer sees no People & roles or Duckets Admin", () => {
 
   const nav = within(screen.getByRole("navigation"));
   expect(nav.getAllByRole("link").map(({ textContent }) => textContent)).toEqual([
-    "Where You Stand",
-    "Accounts & Imports",
+    "Home",
+    "Imports",
     "Settings",
     "My security",
   ]);
@@ -207,8 +207,8 @@ test("shows, updates, and clears the active page's panel sections", async () => 
   expect(panel.getByText("Page detail")).not.toBeNull();
   await user.click(screen.getByRole("button", { name: "Update page" }));
   expect(panel.getByText("Updated detail")).not.toBeNull();
-  await user.click(screen.getByRole("link", { name: "Accounts & Imports" }));
-  expect(screen.getByRole("heading", { name: "Accounts & Imports" })).not.toBeNull();
+  await user.click(screen.getByRole("link", { name: "Imports" }));
+  expect(screen.getByRole("heading", { name: "Imports" })).not.toBeNull();
   expect(panel.queryByRole("heading", { name: "Page notes" })).toBeNull();
 });
 

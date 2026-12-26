@@ -46,7 +46,7 @@ test("/ goes to the last household", async () => {
 
   render(<App />);
 
-  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
   expect(window.location.pathname).toBe("/h/b");
 });
 
@@ -59,7 +59,7 @@ test("/ goes to the first household when none was stored", async () => {
 
   render(<App />);
 
-  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
   expect(window.location.pathname).toBe("/h/a");
 });
 
@@ -80,7 +80,7 @@ test("a stored household that is not listed is ignored", async () => {
 
   render(<App />);
 
-  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
   expect(window.location.pathname).toBe("/h/current");
 });
 
@@ -90,7 +90,17 @@ test("an unknown path goes to / and chooses a household", async () => {
 
   render(<App />);
 
-  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
+  expect(window.location.pathname).toBe("/h/first");
+});
+
+test("the old Accounts & Imports address is gone", async () => {
+  window.history.replaceState({}, "", "/h/first/accounts");
+  stubHouseholds([{ id: "first", name: "First" }]);
+
+  render(<App />);
+
+  expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
   expect(window.location.pathname).toBe("/h/first");
 });
 
@@ -122,7 +132,7 @@ test("waits for auth state before mounting household routes", async () => {
   expect(fetch).toHaveBeenCalledWith("/api/auth/state", undefined);
   expect(fetch).not.toHaveBeenCalledWith("/api/households", undefined);
   resolveState(Response.json({ setup_needed: false, signed_in: true }));
-  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
 });
 
 test("routes a signed-out person to sign in instead of loading households", async () => {
@@ -152,6 +162,12 @@ test.each([
   ["/admin/log", "Sign-in log"],
   ["/h/known/settings/people", "People & roles"],
   ["/h/known/settings/log", "Security log"],
+  ["/h/known/settings/security", "My security"],
+  ["/h/known/settings", "Settings"],
+  ["/h/known/settings/not-built-yet", "Settings"],
+  ["/settings", "Settings"],
+  ["/h/known/imports", "Imports"],
+  ["/h/known/imports/check", "Check accounts"],
 ])("routes %s through the signed-in shell", async (path, heading) => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const request = String(input);
@@ -311,7 +327,7 @@ test("a failed auth-state check can retry before any household route mounts", as
   expect(await screen.findByRole("heading", { name: "Can't check sign-in" })).not.toBeNull();
   expect(fetch).not.toHaveBeenCalledWith("/api/households", undefined);
   await user.click(screen.getByRole("button", { name: "Try again" }));
-  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
 });
 
 test("a reset route stays public and is not rewritten to a signed-in destination", async () => {

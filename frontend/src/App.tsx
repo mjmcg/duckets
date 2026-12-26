@@ -11,12 +11,15 @@ import { ApiError, pageNavigation } from "./api/client";
 import { AppShell } from "./components/shell/AppShell";
 import { HouseholdLayout } from "./households/HouseholdContext";
 import { AdminUsers } from "./pages/AdminUsers";
+import { CheckAccounts } from "./pages/CheckAccounts";
 import { ChooseHousehold } from "./pages/ChooseHousehold";
 import { CreateHousehold } from "./pages/CreateHousehold";
+import { Imports } from "./pages/Imports";
 import { MySecurity } from "./pages/MySecurity";
 import { PeopleAccess } from "./pages/PeopleAccess";
 import { Placeholder } from "./pages/Placeholder";
 import { HouseholdLog, InstallLog } from "./pages/SecurityLog";
+import { Settings } from "./pages/Settings";
 
 type Props = {
   queryClient?: QueryClient;
@@ -55,6 +58,7 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
             <Route path="/" element={<ChooseHousehold />} />
             <Route path="/households/new" element={<CreateHousehold />} />
             <Route element={<AppShell />}>
+              <Route path="/settings" element={<Settings />} />
               <Route path="/me/security" element={<MySecurity />} />
               <Route
                 path="/admin/users"
@@ -74,11 +78,13 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
               />
             </Route>
             <Route path="/h/:householdId" element={<HouseholdLayout />}>
-              <Route index element={<Placeholder title="Where You Stand" />} />
-              <Route path="accounts" element={<Placeholder title="Accounts & Imports" />} />
-              <Route path="settings" element={<Placeholder title="Settings" />} />
+              <Route index element={<Placeholder title="Home" />} />
+              <Route path="imports" element={<Imports />} />
+              <Route path="imports/check" element={<CheckAccounts />} />
+              <Route path="settings/*" element={<Settings />} />
               <Route path="settings/people" element={<PeopleAccess />} />
               <Route path="settings/log" element={<HouseholdLog />} />
+              <Route path="settings/security" element={<MySecurity />} />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>

@@ -41,7 +41,7 @@ function renderHousehold(path: string, page: ReactNode = <h1>Household page</h1>
         <Routes>
           <Route path="/h/:householdId" element={<HouseholdLayout />}>
             <Route index element={page} />
-            <Route path="accounts" element={page} />
+            <Route path="imports" element={page} />
           </Route>
           <Route path="/households/new" element={<h1>New household</h1>} />
         </Routes>
@@ -114,13 +114,13 @@ test("switching households keeps the page and changes the id", async () => {
   );
   vi.stubGlobal("fetch", fetch);
 
-  renderHousehold("/h/a%2Fb/accounts?x=1#fragment", <LocationPage />);
+  renderHousehold("/h/a%2Fb/imports?x=1#fragment", <LocationPage />);
 
   const select = await screen.findByLabelText("Household");
   fireEvent.change(select, { target: { value: "b" } });
 
   await waitFor(() =>
-    expect(screen.getByText("/h/b/accounts")).not.toBeNull(),
+    expect(screen.getByText("/h/b/imports")).not.toBeNull(),
   );
 });
 
@@ -133,7 +133,7 @@ test("switching households moves focus to the new switcher", async () => {
   );
   vi.stubGlobal("fetch", fetch);
 
-  renderHousehold("/h/a/accounts", <h1>Household page</h1>);
+  renderHousehold("/h/a/imports", <h1>Household page</h1>);
 
   const previous = await screen.findByLabelText("Household");
   fireEvent.change(previous, { target: { value: "b" } });
