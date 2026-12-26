@@ -52,15 +52,21 @@ export function AppShell() {
   const wide = useMedia("(width >= 62.5rem)");
   const [choice, setChoice] = useState(storedMenu);
   const [slidOut, setSlidOut] = useState(false);
+  const [tapped, setTapped] = useState(false); // only a tap moves it: all else is instant
   const sliding = phone && slidOut;
   const icons = !phone && (choice ? choice === "icons" : !wide);
   const slidingRef = useRef(sliding);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
 
-  function toggleMenu() {
+  function slide(out: boolean, tapped = false) {
+    setTapped(tapped);
+    setSlidOut(out);
+  }
+
+  function toggleMenu(tapped: boolean) {
     if (phone) {
-      setSlidOut(!sliding);
+      slide(!sliding, tapped);
       return;
     }
     const next = icons ? "open" : "icons";
@@ -69,7 +75,7 @@ export function AppShell() {
   }
 
   useEffect(() => {
-    if (!phone || error) setSlidOut(false);
+    if (!phone || error) slide(false);
   }, [error, phone]);
 
   useLayoutEffect(() => {
@@ -80,13 +86,18 @@ export function AppShell() {
 
   function onMenuKeyDown(event: KeyboardEvent) {
     if (!sliding) return;
-    if (event.key === "Escape" && !pending) setSlidOut(false);
+    if (event.key === "Escape" && !pending) slide(false);
     if (event.key !== "Tab") return;
     const controls = [
       ...event.currentTarget.querySelectorAll<HTMLElement>("a, button:not(:disabled)"),
     ].filter((control) => !control.closest("[hidden]"));
     const [first, last] = [controls[0], controls[controls.length - 1]];
-    if (document.activeElement !== (event.shiftKey ? first : last)) return;
+    const { activeElement } = document;
+    // A tap on an empty part puts the cursor on the menu itself, which is before the first.
+    const atEnd = event.shiftKey
+      ? activeElement === first || activeElement === menuRef.current
+      : activeElement === last;
+    if (!atEnd) return;
     event.preventDefault();
     (event.shiftKey ? last : first).focus();
   }
@@ -101,15 +112,19 @@ export function AppShell() {
           className="fixed inset-0 z-35 touch-none bg-[rgb(var(--tint)/0.35)]"
           data-testid="menu-backdrop"
           onClick={() => {
-            if (!pending) setSlidOut(false);
+            if (!pending) slide(false, true);
           }}
         />
       ) : null}
       <div
         aria-label={sliding ? "Menu" : undefined}
         aria-modal={sliding || undefined}
-        className={`border-r border-line bg-ground max-tablet:fixed max-tablet:inset-y-0 max-tablet:left-0 max-tablet:z-35 max-tablet:w-3/4 max-tablet:transition-[translate,display] max-tablet:transition-discrete max-tablet:ease-(--ease-sheet) tablet:sticky tablet:top-0 tablet:z-20 tablet:h-dvh tablet:shrink-0 ${
+        className={`border-r border-line bg-ground max-tablet:fixed max-tablet:inset-y-0 max-tablet:left-0 max-tablet:z-35 max-tablet:w-3/4 outline-none tablet:sticky tablet:top-0 tablet:z-20 tablet:h-dvh tablet:shrink-0 ${
           icons ? "tablet:w-[max(68px,4.25rem)]" : "tablet:w-60"
+        } ${
+          tapped
+            ? "max-tablet:transition-[translate,display] max-tablet:transition-discrete max-tablet:ease-(--ease-sheet)"
+            : ""
         } ${
           sliding
             ? "max-tablet:duration-(--duration-sheet) max-tablet:starting:-translate-x-full"
@@ -118,8 +133,9 @@ export function AppShell() {
         hidden={phone && !sliding}
         ref={menuRef}
         role={sliding ? "dialog" : undefined}
+        tabIndex={sliding ? -1 : undefined}
         onClick={(event) => {
-          if (!pending && (event.target as Element).closest("a")) setSlidOut(false);
+          if (!pending && (event.target as Element).closest("a")) slide(false);
         }}
         onKeyDown={onMenuKeyDown}
       >

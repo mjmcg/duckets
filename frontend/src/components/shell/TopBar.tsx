@@ -67,7 +67,7 @@ export function TopBar({
   menuLabel: string;
   menuOpen: boolean;
   menuRef: RefObject<HTMLButtonElement | null>;
-  onMenu: () => void;
+  onMenu: (tapped: boolean) => void; // or from the keyboard
 }) {
   const householdId = useLinkedHouseholdId();
   const canImport = useCanImport();
@@ -85,7 +85,7 @@ export function TopBar({
         ref={menuRef}
         title={menuLabel}
         type="button"
-        onClick={onMenu}
+        onClick={(event) => onMenu(event.detail > 0)}
       >
         <Menu aria-hidden="true" size={20} strokeWidth={1.9} />
       </button>

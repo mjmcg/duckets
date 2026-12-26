@@ -391,6 +391,59 @@ describe("the menu on a phone", () => {
     await waitFor(expectClosed);
   });
 
+  test("Escape still closes it after a tap on an empty part, and Tab stays inside", async () => {
+    const user = userEvent.setup();
+    stubServer();
+    await openMenu();
+    const empty = screen.getByRole("navigation", { name: "Main" });
+
+    await user.click(empty);
+    expect(sliding()!.contains(document.activeElement)).toBe(true);
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(person());
+    await user.click(empty);
+    await user.tab();
+    expect(document.activeElement).toBe(menu().getByRole("link", { name: "Duckets, go to Home" }));
+    await user.click(empty);
+    await user.keyboard("{Escape}");
+
+    expectClosed();
+  });
+
+  test("moves only for a tap", async () => {
+    const user = userEvent.setup();
+    const answers = [busy()];
+    stubServer({ signOut: () => answers.pop()! });
+    await open("/h/maple", 375);
+    const moves = () =>
+      screen
+        .getByRole("navigation", { name: "Main", hidden: true })
+        .parentElement!.className.includes("transition-[");
+
+    await user.click(menuButton());
+    expect(moves()).toBe(true);
+    await user.keyboard("{Escape}");
+    expect(moves()).toBe(false);
+
+    await user.keyboard("{Enter}");
+    expect(sliding()).not.toBeNull();
+    expect(moves()).toBe(false);
+    await user.click(screen.getByTestId("menu-backdrop"));
+    expect(moves()).toBe(true);
+
+    await user.click(menuButton());
+    await user.click(menu().getByRole("link", { name: "Home" }));
+    expect(sliding()).toBeNull();
+    expect(moves()).toBe(false);
+
+    await user.click(menuButton());
+    expect(moves()).toBe(true);
+    await user.click(person());
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(sliding()).toBeNull());
+    expect(moves()).toBe(false);
+  });
+
   test("a question that opens behind it can be answered, and gives the cursor back to it", async () => {
     const user = userEvent.setup();
     const reset = held<Response>();
