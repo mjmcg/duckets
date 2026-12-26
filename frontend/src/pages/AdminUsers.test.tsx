@@ -668,11 +668,136 @@ test("a delete that couldn't be checked says so in its question, which stays ope
   expect(alert.textContent).toBe("Duckets is busy. Try again later.");
   expect(input.value).toBe("target@example.test");
   expect(calls.some(({ method }) => method === "DELETE")).toBe(false);
+  // The page behind doesn't say it too.
+  expect(screen.getAllByRole("alert")).toEqual([alert]);
 
   // Only the list's own message is left once the question is answered.
   await browserUser.click(within(deletion).getByRole("button", { name: "Keep account" }));
   expect(screen.queryByRole("dialog")).toBeNull();
-  expect(screen.getAllByRole("alert")).toHaveLength(1);
+  expect(screen.getAllByRole("alert").map(({ textContent }) => textContent)).toEqual([
+    "Duckets is busy. Try again later.",
+  ]);
+});
+
+test("a list that fails behind the delete question still says so when the question doesn't", async () => {
+  const browserUser = userEvent.setup();
+  let reads = 0;
+  installFetch((request) => {
+    if (request.path !== "/api/admin/users") return undefined;
+    reads += 1;
+    return reads === 1
+      ? undefined
+      : Response.json({ error: { code: "household_busy", message: "ignored" } }, { status: 503 });
+  });
+  const { queryClient } = mountAdmin();
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Delete account for Target Person" }),
+  );
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: ["admin", "users"] });
+  });
+
+  expect((await screen.findByRole("alert")).textContent).toBe("Duckets is busy. Try again later.");
+  expect(within(screen.getByRole("dialog")).queryByRole("alert")).toBeNull();
+});
+
+const withoutTarget = users.filter(({ id }) => id !== "target-1");
+const serverError = () =>
+  Response.json({ error: { code: "server_error", message: "ignored" } }, { status: 500 });
+
+test.each([
+  {
+    how: "deleted",
+    answer: () => new Response(null, { status: 204 }),
+    left: withoutTarget,
+    line: null,
+  },
+  {
+    how: "deleted, though the answer was an error",
+    answer: serverError,
+    left: withoutTarget,
+    line: /^Duckets couldn't finish deleting this account\..* The list below is current\.$/,
+  },
+])("once an account is $how, the cursor goes to the list's heading", async (outcome) => {
+  const browserUser = userEvent.setup();
+  let directory = users;
+  installFetch((request) => {
+    if (request.path === "/api/admin/users") return Response.json({ users: directory });
+    if (request.method !== "DELETE") return undefined;
+    directory = outcome.left;
+    return outcome.answer();
+  });
+  mountAdmin();
+  await screen.findByText("Target Person");
+  await askToDelete(browserUser, "Target Person", "target@example.test");
+  await confirmCurrent(browserUser);
+
+  await waitFor(() => expect(screen.queryByText("Target Person")).toBeNull());
+  await settle();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Duckets Admin" }));
+  if (outcome.line) expect(screen.getByRole("alert").textContent).toMatch(outcome.line);
+  else expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("when the account had already gone, the cursor goes to the list's heading", async () => {
+  const browserUser = userEvent.setup();
+  let directory = users;
+  const calls = installFetch((request) =>
+    request.path === "/api/admin/users" ? Response.json({ users: directory }) : undefined,
+  );
+  mountAdmin();
+  await screen.findByText("Target Person");
+  await askToDelete(browserUser, "Target Person", "target@example.test");
+  directory = withoutTarget;
+  await confirmCurrent(browserUser);
+
+  await screen.findByText("This person's access changed. Nothing was sent.");
+  await settle();
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Duckets Admin" }));
+  expect(calls.some(({ method }) => method === "DELETE")).toBe(false);
+});
+
+test("a delete that failed returns the cursor to its button", async () => {
+  const browserUser = userEvent.setup();
+  installFetch((request) => (request.method === "DELETE" ? serverError() : undefined));
+  mountAdmin();
+  await screen.findByText("Target Person");
+  await askToDelete(browserUser, "Target Person", "target@example.test");
+  await confirmCurrent(browserUser);
+
+  await screen.findByText(/^Duckets couldn't finish deleting this account\./);
+  await settle();
+  expect(document.activeElement).toBe(button("Delete account for Target Person"));
+});
+
+test("after a delete, a cursor moved while the list is read again stays where it was put", async () => {
+  const browserUser = userEvent.setup();
+  let release!: (response: Response) => void;
+  let deleted = false;
+  installFetch((request) => {
+    if (request.method === "DELETE") {
+      deleted = true;
+      return serverError();
+    }
+    return request.path === "/api/admin/users" && deleted
+      ? new Promise<Response>((resolve) => {
+          release = resolve;
+        })
+      : undefined;
+  });
+  mountAdmin();
+  await screen.findByText("Target Person");
+  await askToDelete(browserUser, "Target Person", "target@example.test");
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(release).toBeDefined());
+  const link = screen.getByRole("link", { name: "Sign-in log" });
+  act(() => link.focus());
+
+  await act(async () => release(Response.json({ users: withoutTarget })));
+  await waitFor(() => expect(screen.queryByText("Target Person")).toBeNull());
+  await settle();
+  expect(document.activeElement).toBe(link);
 });
 
 test("the refresh after a delete is a new read", async () => {

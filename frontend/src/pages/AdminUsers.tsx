@@ -64,6 +64,8 @@ export function AdminUsers() {
   const activeRef = useRef(true);
   const inviteButtonRef = useRef<HTMLButtonElement | null>(null);
   const oneTimeReturnFocusRef = useRef<HTMLElement | null>(null);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const deleteReturnFocusRef = useRef<HTMLElement | null>(null);
   const users = useAdminDirectory();
 
   useEffect(() => {
@@ -194,6 +196,10 @@ export function AdminUsers() {
     let revalidated = false;
     let accessChanged = false;
     let failure: unknown = null;
+    const gone = () =>
+      !queryClient
+        .getQueryData<{ users: AdminUser[] }>(adminDirectoryQueryKey)
+        ?.users.some(({ id }) => id === target.id);
     const what = needed`delete the account for ${target.email} (${target.display_name})`;
     try {
       await confirmAction(what, async () => {
@@ -225,6 +231,9 @@ export function AdminUsers() {
       failure = caught;
     } finally {
       let listCurrent = false;
+      const button = deleteReturnFocusRef.current;
+      // The button goes with its row, so the cursor goes to the heading.
+      if ((sent && failure === null) || gone()) deleteReturnFocusRef.current = headingRef.current;
       if (sent && activeRef.current) {
         setDeleteTarget(null);
         setDeleteEmail("");
@@ -232,6 +241,13 @@ export function AdminUsers() {
           queryClient,
           adminDirectoryQueryKey,
         );
+        // The answer was an error, but the row has gone. A cursor they've moved since stays put.
+        if (gone()) {
+          deleteReturnFocusRef.current = headingRef.current;
+          if ([button, document.body].includes(document.activeElement as HTMLElement)) {
+            headingRef.current?.focus();
+          }
+        }
       } else if (accessChanged && activeRef.current) {
         setDeleteTarget(null);
         setDeleteEmail("");
@@ -254,7 +270,13 @@ export function AdminUsers() {
     <div className="mx-auto w-full max-w-5xl space-y-8">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="text-headline font-semibold tracking-tight">Duckets Admin</h1>
+          <h1
+            className="text-headline font-semibold tracking-tight"
+            ref={headingRef}
+            tabIndex={-1}
+          >
+            Duckets Admin
+          </h1>
           <p className="mt-2 text-small text-ink-muted">
             Manage accounts and install-wide Duckets Admin access.
           </p>
@@ -282,7 +304,8 @@ export function AdminUsers() {
       {users.isPending ? (
         <p className="text-small text-ink-muted">Loading accounts…</p>
       ) : null}
-      {users.isError ? (
+      {/* While Delete account shows a failure, it isn't said here too. */}
+      {users.isError && !(deleteTarget && actionError) ? (
         <ErrorMessage>{authErrorMessage(users.error)}</ErrorMessage>
       ) : null}
 
@@ -335,8 +358,9 @@ export function AdminUsers() {
                     aria-disabled={rowOff}
                     kind="remove"
                     size="small"
-                    onClick={() => {
+                    onClick={(event) => {
                       if (inFlight.current || !directoryCurrent) return;
+                      deleteReturnFocusRef.current = event.currentTarget;
                       setDeleteTarget(account);
                       setDeleteEmail("");
                       setActionError(null);
@@ -382,6 +406,7 @@ export function AdminUsers() {
           deleting={deleting}
           email={deleteEmail}
           error={actionError}
+          returnFocusRef={deleteReturnFocusRef}
           target={deleteTarget}
           onClose={() => {
             setDeleteTarget(null);
@@ -423,6 +448,7 @@ function DeleteAccountDialog({
   email,
   error,
   deleting,
+  returnFocusRef,
   onEmailChange,
   onSubmit,
   onClose,
@@ -431,6 +457,7 @@ function DeleteAccountDialog({
   email: string;
   error: string | null;
   deleting: boolean;
+  returnFocusRef: RefObject<HTMLElement | null>;
   onEmailChange: (email: string) => void;
   onSubmit: (event: FormEvent) => void;
   onClose: () => void;
@@ -438,6 +465,7 @@ function DeleteAccountDialog({
   return (
     <Question
       pending={deleting}
+      returnFocusRef={returnFocusRef}
       title={`Delete account for ${target.display_name}?`}
       onClose={onClose}
     >

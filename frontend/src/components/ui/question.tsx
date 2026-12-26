@@ -59,9 +59,7 @@ function useDialogFocus({
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
-    const restoreFocus =
-      returnFocusRef?.current ??
-      (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const controls = focusableControls(dialog);
     const initial =
       dialog.querySelector<HTMLElement>("[data-dialog-initial-focus]") ?? controls[0];
@@ -95,6 +93,8 @@ function useDialogFocus({
 
     return () => {
       document.removeEventListener("keydown", containFocus, true);
+      // Read as it closes: the answer can change where the cursor goes.
+      const restoreFocus = returnFocusRef?.current ?? opener;
       if (restoreFocus?.isConnected) restoreFocus.focus();
     };
   }, [returnFocusRef]);
