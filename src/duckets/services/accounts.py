@@ -120,6 +120,14 @@ def _owner_problem(session: Session, account: Account) -> str | None:
     )
 
 
+def _parts_fit(account: Account) -> bool:
+    """Whether the account's kind and plan type allow every part it has."""
+    if account.kind is None:
+        return True
+    allowed = KINDS[account.kind].parts.get(account.plan_type, ())
+    return all((source.bucket.key, source.kind) in allowed for source in account.sources)
+
+
 def _to_check(session: Session, account: Account, with_securities: set[int]) -> bool:
     """Whether a person must still look at this account; worked out, never stored."""
     return not account.is_closed and (
@@ -127,6 +135,7 @@ def _to_check(session: Session, account: Account, with_securities: set[int]) -> 
         or not account.owners
         or not account.sources
         or account.kind is None
+        or not _parts_fit(account)
         or (account.id in with_securities and not KINDS[account.kind].securities)
         or _owner_problem(session, account) is not None
     )
@@ -293,13 +302,17 @@ def _apply_kind(session: Session, account: Account, changes: Mapping[str, object
         part = next((part for part in allowed if part[1] == changes["tax_part"]), None)
         if part is None:
             raise ValueError(WRONG_PART)
-    elif new_type and not set(parts) <= set(allowed):
+    elif new_type and not _parts_fit(account):
         part = allowed[0]
     elif not parts and kind is not None and (new_type or "confirmed" in changes):
         part = allowed[0]  # An account with no part isn't counted in net worth.
     if part is not None and parts != [part]:
         bucket = session.scalars(select(Bucket).where(Bucket.key == part[0])).one()
-        account.sources = [AccountSource(kind=part[1], bucket=bucket, source="manual")]
+        if len(account.sources) == 1:
+            # The same money under another tax type: its balance, note and dates still hold.
+            account.sources[0].bucket, account.sources[0].kind = bucket, part[1]
+        else:
+            account.sources = [AccountSource(kind=part[1], bucket=bucket, source="manual")]
 
     beneficiary_id = changes.get("beneficiary_id", account.beneficiary_id)
     if kind != "education_529":
@@ -328,6 +341,8 @@ def _apply_kind(session: Session, account: Account, changes: Mapping[str, object
             raise ValueError(PICK_KIND)
         if problem is not None:
             raise ValueError(problem)
+        if not _parts_fit(account):
+            raise ValueError(WRONG_PART)
         account.mapping_confirmed = True
 
 
@@ -385,6 +400,10 @@ def update_account(
         if account.institution_id is not None
         else None
     )
+    # Investments only make an open account of a kind that can't hold them "to check".
+    securities_matter = (
+        not account.is_closed and account.kind is not None and not KINDS[account.kind].securities
+    )
     return _account_row(
         session,
         account,
@@ -392,7 +411,7 @@ def update_account(
         latest_engine_run(session),
         today,
         _holding_origins(session, account.id),
-        _with_securities(session, account.id),
+        _with_securities(session, account.id) if securities_matter else set(),
     )
 
 

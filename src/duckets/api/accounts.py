@@ -140,10 +140,11 @@ def household_settings(session: DbSession) -> JSONResponse:
 def set_household_settings(settings: _HouseholdSettings, session: DbSession) -> JSONResponse:
     if "concentration_threshold" in settings.model_fields_set:
         accounts.set_concentration_threshold(session, settings.concentration_threshold)
+    recalculated = True
     if "time_zone" in settings.model_fields_set:
-        change_time_zone(session, settings.time_zone)
+        recalculated = change_time_zone(session, settings.time_zone)
     session.commit()
-    return respond(_household_settings_response(session))
+    return respond(_household_settings_response(session) | {"recalculated": recalculated})
 
 
 def _household_settings_response(session: Session) -> dict[str, object]:

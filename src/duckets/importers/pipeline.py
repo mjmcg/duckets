@@ -8,6 +8,8 @@ and class names.
 from __future__ import annotations
 
 import json
+import logging
+import sqlite3
 import tempfile
 import threading
 from collections import Counter
@@ -29,11 +31,11 @@ from duckets.households.settings import (
 )
 from duckets.importers.quicken.importer import (
     EXISTING_ACCOUNT_CURRENCY_MESSAGE,
+    ExistingAccountCurrencyChanged,
     import_quicken,
 )
 from duckets.importers.quicken.reader import (
     QuickenError,
-    QuickenNotFound,
     open_readonly,
     read_quicken,
     snapshot_copy,
@@ -50,8 +52,20 @@ from duckets.prices.service import PriceRefresh, refresh_prices
 from duckets.prices.yahoo import YahooProvider
 from duckets.settings import Settings
 
+logger = logging.getLogger("duckets")
+
 FILE_LABEL = "Quicken file"
-MISSING_FILE = "Quicken file not found. Check the Quicken file setting or --file."
+# Why a read failed, and the words for it. Never an error's own text: it can hold the file's path.
+FAILURE_MESSAGES = {
+    "file_missing": "Duckets couldn't find the Quicken file. Nothing was changed.",
+    "locked": "Quicken's file is locked while Quicken is closed. Open Quicken, then read again.",
+    "changing": "Quicken's file changed while it was being copied. Read again.",
+    "not_quicken": "This isn't a Quicken file.",
+    "unreadable": "Duckets couldn't read the Quicken file. Nothing was changed.",
+    "currency": EXISTING_ACCOUNT_CURRENCY_MESSAGE,
+    "not_saved": "Duckets couldn't save this read. Nothing was changed.",
+}
+KEPT_FAILURES = 10  # For each source.
 
 
 @dataclass(frozen=True)
@@ -61,6 +75,8 @@ class ReadResult:
     differences: int
     message: str
     ok: bool
+    # A code in FAILURE_MESSAGES, "busy" or "not_recalculated".
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -79,8 +95,6 @@ class QuickenPathNotSet(ValueError):
 
 def change_time_zone(session: Session, value: str, now: datetime | None = None) -> bool:
     previous = read_settings(session).time_zone
-    if value == previous:
-        return True
     instant = now or datetime.now(UTC)
     previous_today = household_today_in_zone(previous, instant)
     set_time_zone(session, value)
@@ -201,7 +215,56 @@ def read_quicken_now(
                 today=today,
             )
     except HouseholdBusy:
-        return ReadResult(None, None, 0, "The household is busy. Try again.", False)
+        return ReadResult(None, None, 0, "The household is busy. Try again.", False, "busy")
+
+
+def _reject_json_constant(_value: str) -> object:
+    raise ValueError("invalid JSON constant")
+
+
+def failure_reason(summary: str | None) -> str:
+    """The code for a failed import, from what it stored: a code, a class name or a sentence."""
+    try:
+        stored = json.loads(summary or "", parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        return "not_saved"
+    error = stored.get("error") if isinstance(stored, dict) else None
+    if error == EXISTING_ACCOUNT_CURRENCY_MESSAGE:
+        return "currency"
+    return error if isinstance(error, str) and error in FAILURE_MESSAGES else "not_saved"
+
+
+def _drop_old_failures(session: Session) -> None:
+    failed = (ImportRun.source == "quicken", ImportRun.status == "failed")
+    newest = select(ImportRun.id).where(*failed).order_by(ImportRun.id.desc()).limit(KEPT_FAILURES)
+    session.execute(delete(ImportRun).where(*failed, ImportRun.id.not_in(newest)))
+
+
+def _save_failed_read(
+    session_factory: sessionmaker[Session], started_at: datetime, code: str
+) -> int | None:
+    """List a read whose file couldn't be read; None when even that can't be saved."""
+    try:
+        with session_factory() as session:
+            run = ImportRun(
+                source="quicken",
+                file_label=FILE_LABEL,
+                started_at=started_at,
+                finished_at=datetime.now(UTC),
+                status="failed",
+                added=0,
+                changed=0,
+                removed=0,
+                summary=json.dumps({"error": code}),
+            )
+            session.add(run)
+            session.flush()
+            _drop_old_failures(session)
+            session.commit()
+            return run.id
+    except Exception as error:  # A full disk, or a household that has since been closed.
+        logger.warning("Failed Quicken read not saved: %s", type(error).__name__)
+        return None
 
 
 def _read_quicken_locked(
@@ -212,12 +275,19 @@ def _read_quicken_locked(
     *,
     today: date | None,
 ) -> ReadResult:
+    started_at = datetime.now(UTC)
+    code = None
     try:
         data = _read_bundle(bundle)
-    except QuickenNotFound:
-        return ReadResult(None, None, 0, MISSING_FILE, False)
-    except QuickenError as error:
-        return ReadResult(None, None, 0, str(error), False)
+    except (QuickenError, OSError, sqlite3.Error, ArithmeticError, TypeError, ValueError) as error:
+        # A damaged file gives all of these. Anything else is a fault in Duckets, and goes up.
+        code = error.code if isinstance(error, QuickenError) else "unreadable"
+        error_class = type(error).__name__
+    if code is not None:
+        # Outside the except block, so no new error carries the first one and its path.
+        logger.warning("Quicken read failed: %s (%s)", code, error_class)
+        run_id = _save_failed_read(session_factory, started_at, code)
+        return ReadResult(run_id, None, 0, FAILURE_MESSAGES[code], False, code)
 
     current_today = today or household_today_in_zone(time_zone)
     read_at = datetime.now(UTC)
@@ -231,14 +301,22 @@ def _read_quicken_locked(
             today=current_today,
         )
         if run.status != "ok":
-            error = json.loads(run.summary or "{}").get("error", "unknown")
-            session.commit()
-            message = (
-                error
-                if error == EXISTING_ACCOUNT_CURRENCY_MESSAGE
-                else f"The import failed ({error}); nothing was imported."
+            reason = failure_reason(run.summary)
+            # The import stores the error's class name, or the currency sentence.
+            error_class = (
+                ExistingAccountCurrencyChanged.__name__
+                if reason == "currency"
+                else json.loads(run.summary)["error"]
             )
-            return ReadResult(run.id, None, 0, message, False)
+            logger.warning("Quicken read failed: %s (%s)", reason, error_class)
+            run_id = run.id
+            try:
+                _drop_old_failures(session)
+                session.commit()
+            except Exception as error:  # A full disk. The row goes too, when the session closes.
+                logger.warning("Failed Quicken read not saved: %s", type(error).__name__)
+                run_id = None
+            return ReadResult(run_id, None, 0, FAILURE_MESSAGES[reason], False, reason)
         counts = f"{run.added} added, {run.changed} changed, {run.removed} removed"
         engine_run = run_engine(session, current_today, time_zone, run)
         if engine_run.status != "ok":
@@ -246,7 +324,12 @@ def _read_quicken_locked(
             engine_run.summary = json.dumps({"error": "EngineError"})
             session.commit()
             return ReadResult(
-                run.id, engine_run.id, 0, f"Read Quicken: {counts}; the engine run failed.", False
+                run.id,
+                engine_run.id,
+                0,
+                f"Read Quicken: {counts}; the figures couldn't be worked out.",
+                False,
+                "not_recalculated",
             )
         rows = reconcile(session, engine_run)
         differences = sum(row.status != "match" for row in rows)
@@ -303,12 +386,9 @@ def refresh_prices_now(
 
 
 def summary_lines(household: OpenHousehold, result: ReadResult) -> list[str]:
-    def reject_json_constant(_value: str) -> object:
-        raise ValueError("invalid JSON constant")
-
     lines = [result.message]
-    if result.import_run_id is None and result.engine_run_id is None:
-        return lines
+    if not result.ok and result.engine_run_id is None:
+        return lines  # The message already says why it failed, and there's nothing to add.
     with household.factory() as session:
         if result.engine_run_id is not None:
             engine_run = session.get(EngineRun, result.engine_run_id)
@@ -340,7 +420,7 @@ def summary_lines(household: OpenHousehold, result: ReadResult) -> list[str]:
                 and import_run.summary is not None
             ):
                 try:
-                    summary = json.loads(import_run.summary, parse_constant=reject_json_constant)
+                    summary = json.loads(import_run.summary, parse_constant=_reject_json_constant)
                 except (TypeError, ValueError, RecursionError):
                     summary = None
                 if isinstance(summary, dict):

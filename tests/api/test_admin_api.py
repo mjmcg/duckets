@@ -11,6 +11,7 @@ from sqlcipher3 import dbapi2 as sqlcipher
 
 from duckets.auth.directory import DatabaseBusy, LastAdmin
 from duckets.households.errors import HouseholdUnavailable
+from duckets.households.store import HouseholdListError
 from duckets.services import people_access as people_access_service
 from duckets.services.people_access import (
     InvalidInvite,
@@ -469,7 +470,58 @@ def test_admin_user_list_carries_email_and_households(api_app, api_client, house
         "email": "member@example.test",
         "display_name": "Member",
         "is_admin": False,
-        "households": [household_id],
+        "households": [api_app.state.households.households()[0].name],
+    }
+
+
+def test_admin_user_list_names_households(api_app, api_client, client_as, monkeypatch):
+    names = ("Den 5", "zoo", "Den 123456789", "Yard", "attic")
+    ids = {
+        name: api_client.post("/api/households", json={"name": name}).json()["id"] for name in names
+    }
+    directory = api_app.state.directory
+    several, one, none = (
+        directory.create_user(f"{who}@example.test", who) for who in ("several", "one", "none")
+    )
+    for household_id in ids.values():
+        directory.add_household(several, household_id)
+    directory.add_household(one, ids["zoo"])
+    for user_id in (several, one):
+        directory.add_household(user_id, "0123456789abcdef")  # No longer on the server.
+
+    reads = []
+    real_households = api_app.state.households.households
+
+    def count_reads():
+        reads.append(1)
+        return real_households()
+
+    monkeypatch.setattr(api_app.state.households, "households", count_reads)
+    response = api_client.get("/api/admin/users")
+
+    assert response.status_code == 200
+    households = {user["id"]: user["households"] for user in response.json()["users"]}
+    # Sorted by the whole name, ignoring case, and only then masked.
+    assert households[several] == ["attic", "Den …6789", "Den 5", "Yard", "zoo"]
+    assert (households[one], households[none]) == (["zoo"], [])
+    assert len(reads) == 1
+    for private in ("123456789", *ids.values()):
+        assert private not in response.text
+    # Only a Duckets Admin sees which households there are.
+    assert client_as("member").get("/api/admin/users").status_code == 403
+
+
+def test_admin_user_list_fails_when_households_cannot_be_read(api_app, api_client, monkeypatch):
+    def broken():
+        raise HouseholdListError("Zanzibar")
+
+    monkeypatch.setattr(api_app.state.households, "households", broken)
+    response = api_client.get("/api/admin/users")
+
+    assert response.status_code == 503
+    assert response.json()["error"] == {
+        "code": "household_unavailable",
+        "message": "This household can't be opened.",
     }
 
 

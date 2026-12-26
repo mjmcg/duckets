@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
 
@@ -326,7 +327,8 @@ def test_kind_sets_tax_part(api_client, api_db, demo_ids, kind, plan_type, part,
     assert [(s["bucket_key"], s["kind"], s["balance"]) for s in row["sources"]] == [(*part, None)]
     saved = _saved(api_db, account_id)
     assert saved["type"] == (kind, plan_type)
-    assert [part[1:] for part in saved["parts"]] == [(*part, None, "manual")]
+    # The account's only part is changed where it is, so it still says where it came from.
+    assert [part[1:] for part in saved["parts"]] == [(*part, None, "quicken")]
     # Its one owner and its confirmation stay.
     assert (saved["owners"], saved["confirmed"]) == ([(demo_ids.alex, Decimal(1))], True)
 
@@ -438,6 +440,52 @@ def test_tax_part(api_client, api_db, demo_ids, hh):
     )
     _patch(api_client, hh, account_id, kind="brokerage", tax_part="whole")
     assert _parts(_saved(api_db, account_id)) == [("taxable", "whole")]
+
+
+@pytest.mark.parametrize(
+    ("fields", "part"),
+    [
+        ({"tax_part": "roth"}, ("tax_free", "roth")),
+        ({"kind": "brokerage"}, ("taxable", "whole")),
+        ({"plan_type": "roth_ira"}, ("tax_free", "roth")),
+    ],
+)
+def test_only_part_keeps_its_details(api_client, api_db, demo_ids, hh, fields, part):
+    details = {
+        "balance": Decimal("70000"),
+        "source": "quicken",
+        "source_ref": "example",
+        "source_note": "From the plan's statement",
+        "as_of": date(2026, 1, 2),
+        "last_checked": date(2026, 2, 1),
+    }
+
+    def stored(account_id):
+        api_db.expire_all()
+        rows = [
+            (row.id, (row.bucket.key, row.kind), {name: getattr(row, name) for name in details})
+            for row in api_db.get_one(Account, account_id).sources
+        ]
+        api_db.rollback()
+        return rows
+
+    account_id = demo_ids.checking
+    _store(api_db, account_id, "retirement", "401k", owners=[demo_ids.alex])
+    (only,) = api_db.get_one(Account, account_id).sources
+    for name, value in details.items():
+        setattr(only, name, value)
+    api_db.commit()
+    ((part_id, before, _),) = stored(account_id)
+    assert before == ("tax_deferred", "pre_tax")
+
+    _patch(api_client, hh, account_id, **fields)
+    assert stored(account_id) == [(part_id, part, details)]
+
+    # A split has no one part to keep, so it becomes one new part without its details.
+    assert len(stored(demo_ids.alex_401k)) == 2
+    _patch(api_client, hh, demo_ids.alex_401k, **fields)
+    ((_, new_part, new_details),) = stored(demo_ids.alex_401k)
+    assert (new_part, new_details) == (part, dict.fromkeys(details) | {"source": "manual"})
 
 
 def test_same_type_sent_again_changes_nothing(api_client, api_db, demo_ids, hh):
@@ -602,20 +650,94 @@ def test_securities_block_kind(api_client, api_db, demo_ids, record, hh):
     _refuse(api_client, api_db, hh, account_id, message, confirmed=True, kind="bank")
 
 
-def test_list_looks_for_securities_once(api_db, demo_ids):
+@contextmanager
+def _looks_for_securities(db):
+    """The queries that look for an account's investments, as they happen."""
     queries = []
 
     def note(_connection, _cursor, statement, *_args):
         if "FROM activity" in statement:
             queries.append(statement)
 
-    bind = api_db.get_bind()
+    bind = db.get_bind()
     event.listen(bind, "before_cursor_execute", note)
     try:
-        assert len(accounts.list_accounts(api_db, DEMO_TODAY)) == 7
+        yield queries
     finally:
         event.remove(bind, "before_cursor_execute", note)
+
+
+def test_list_looks_for_securities_once(api_db, demo_ids):
+    with _looks_for_securities(api_db) as queries:
+        assert len(accounts.list_accounts(api_db, DEMO_TODAY)) == 7
     assert len(queries) == 1
+
+
+@pytest.mark.parametrize(
+    ("kind", "closed", "looks"),
+    [
+        ("brokerage", False, 0),
+        ("bank", True, 0),
+        (None, False, 0),
+        ("bank", False, 1),
+    ],
+)
+def test_change_reads_no_securities_when_kind_allows_them(api_db, demo_ids, kind, closed, looks):
+    # An account that does hold investments, so a look that's left out would show in the answer.
+    account_id = demo_ids.joint_brokerage
+    _store(api_db, account_id, kind, owners=[demo_ids.alex], part=("taxable", "whole"))
+    api_db.get_one(Account, account_id).is_closed = closed
+    api_db.commit()
+
+    with _looks_for_securities(api_db) as queries:
+        row = accounts.update_account(api_db, account_id, {"notes": "x"}, DEMO_TODAY)
+
+    assert len(queries) == looks
+    listed = accounts.list_accounts(api_db, DEMO_TODAY)
+    assert row == next(other for other in listed if other.id == account_id)
+    assert row.to_check is (not closed and kind != "brokerage")
+
+
+def test_part_that_does_not_fit_is_to_check(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.checking
+    whole, roth = ("taxable", "whole"), ("tax_free", "roth")
+
+    def to_check(row):
+        assert row["to_check"] is _listed(api_client, hh, row["id"])["to_check"]
+        return row["to_check"]
+
+    # A tax type the kind doesn't allow, or the right one in the wrong tax group.
+    for part in (roth, ("real_estate", "whole")):
+        _store(api_db, account_id, "bank", owners=[demo_ids.alex], part=part)
+        assert _saved(api_db, account_id)["confirmed"] is True
+        assert to_check(_patch(api_client, hh, account_id, notes="x")) is True
+        _refuse(api_client, api_db, hh, account_id, WRONG_PART, confirmed=True)
+        # The right tax type in the same request puts it right.
+        assert to_check(_patch(api_client, hh, account_id, confirmed=True, tax_part="whole")) is (
+            False
+        )
+        assert _parts(_saved(api_db, account_id)) == [whole]
+
+    # So does a kind that allows the part it has.
+    _store(api_db, account_id, "bank", owners=[demo_ids.alex], part=roth)
+    row = _patch(
+        api_client, hh, account_id, confirmed=True, kind="retirement", plan_type="roth_ira"
+    )
+    assert to_check(row) is False
+    assert _parts(_saved(api_db, account_id)) == [roth]
+
+    # A split is judged part by part, and nothing is dropped to make it fit.
+    split = demo_ids.alex_401k
+    assert to_check(_patch(api_client, hh, split, notes="x")) is False
+    api_db.get_one(Account, split).plan_type = "traditional_ira"
+    api_db.commit()
+    assert to_check(_patch(api_client, hh, split, notes="x")) is True
+    _refuse(api_client, api_db, hh, split, WRONG_PART, confirmed=True)
+    assert to_check(_patch(api_client, hh, split, confirmed=True, plan_type="401k")) is False
+    assert [part[1:4] for part in _saved(api_db, split)["parts"]] == [
+        ("tax_deferred", "pre_tax", Decimal("70000")),
+        ("tax_free", "roth", Decimal("30000")),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -864,7 +986,10 @@ def test_threshold_bounds(api_client, api_db, hh):
     for value in ("0.2", "1"):
         response = api_client.put(f"{hh}{HOUSEHOLD_PATH}", json={"concentration_threshold": value})
         assert response.status_code == 200
-        assert response.json() == expected | {"concentration_threshold": value}
+        assert response.json() == expected | {
+            "concentration_threshold": value,
+            "recalculated": True,
+        }
     for value in ("0", "1.01", "-0.1", "abc", 0.2):
         response = api_client.put(f"{hh}{HOUSEHOLD_PATH}", json={"concentration_threshold": value})
         assert response.status_code == 422

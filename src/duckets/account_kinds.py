@@ -129,8 +129,11 @@ def _named(name: str) -> Proposal | None:
     return None
 
 
-def propose(quicken_type: str, name: str) -> Proposal:
-    """Guess a new account's kind from Quicken's type, then its name. A person checks it."""
+def propose(quicken_type: str, name: str, *, cash_only: bool = False) -> Proposal:
+    """Guess a new account's kind from Quicken's type, then its name. A person checks it.
+
+    cash_only is for an account known to hold no securities, so it could be an FSA.
+    """
     type_name = quicken_type.upper()
     if type_name in _FIXED_TYPES:
         return _proposal(_FIXED_TYPES[type_name])
@@ -150,5 +153,7 @@ def propose(quicken_type: str, name: str) -> Proposal:
         return named or _proposal("retirement")
     if type_name.startswith("BROKERAGE"):
         # An FSA can't hold securities.
-        return named if named is not None and named.kind != "fsa" else _proposal("brokerage")
+        if named is None or (named.kind == "fsa" and not cash_only):
+            return _proposal("brokerage")
+        return named
     return named or Proposal(None, None, _OTHER)

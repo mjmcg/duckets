@@ -522,7 +522,13 @@ def test_huge_start_age_refused(api_client, demo_ids, monkeypatch, age, error, h
 
 def test_delete_person_in_use_conflict(api_client, api_db, demo_ids, hh):
     body = _json(api_client.delete(f"{hh}/people/{demo_ids.alex}"), 409)
-    assert body == {"error": {"code": "in_use", "message": "This person is used by other records."}}
+    assert body == {
+        "error": {
+            "code": "in_use",
+            "message": "This person is used by other records.",
+            "uses": {"accounts": 5, "grants": 2, "deferred_comp": 1, "income_streams": 1},
+        }
+    }
     assert _record(api_db, Person, demo_ids.alex).name == "Alex"
     api_db.rollback()
     person = _json(api_client.post(f"{hh}/people", json=PERSON), 201)
@@ -541,7 +547,11 @@ def test_delete_person_used_only_by_key_date(api_client, api_db, hh):
 def test_delete_employer_in_use_conflict(api_client, api_db, demo_ids, hh):
     body = _json(api_client.delete(f"{hh}/employers/{demo_ids.acme}"), 409)
     assert body == {
-        "error": {"code": "in_use", "message": "This employer is used by other records."}
+        "error": {
+            "code": "in_use",
+            "message": "This employer is used by other records.",
+            "uses": {"grants": 2, "deferred_comp": 1},
+        }
     }
     assert _record(api_db, Employer, demo_ids.acme).name == "Acme Corp"
     api_db.rollback()
@@ -1003,9 +1013,83 @@ def test_beneficiary_cannot_be_deleted(api_client, api_db, demo_ids, hh):
     api_db.commit()
     url = f"{hh}/people/{child['id']}"
     assert _json(api_client.delete(url), 409) == {
-        "error": {"code": "in_use", "message": "This person is used by other records."}
+        "error": {
+            "code": "in_use",
+            "message": "This person is used by other records.",
+            "uses": {"beneficiary_accounts": 1},
+        }
     }
     assert _record(api_db, Person, child["id"]) is not None
     api_db.get(Account, demo_ids.sam_roth).beneficiary_id = None
     api_db.commit()
     assert _json(api_client.delete(url), 200) == {"deleted": child["id"]}
+
+
+USES = {
+    "person": (
+        "accounts",
+        "beneficiary_accounts",
+        "grants",
+        "deferred_comp",
+        "income_streams",
+        "key_dates",
+    ),
+    "employer": ("accounts", "grants", "deferred_comp"),
+}
+
+
+def _add_use(client, db, ids, hh, thing, thing_id, kind, account_id):
+    """Make one more record of this kind point at this person or employer."""
+    if kind == "accounts" and thing == "person":
+        _own(db, account_id, "bank", thing_id)
+    elif kind in ("accounts", "beneficiary_accounts"):
+        column = "employer_id" if kind == "accounts" else "beneficiary_id"
+        setattr(db.get(Account, account_id), column, thing_id)
+        db.commit()
+    else:
+        path, body = {
+            "grants": ("awards", _award(ids)),
+            "deferred_comp": ("deferred-comp", _deferred_comp(ids)),
+            "income_streams": ("income-streams", _income(ids)),
+            "key_dates": ("key-dates", KEY_DATE),
+        }[kind]
+        _add(client, hh, path, body | {f"{thing}_id": thing_id})
+
+
+@pytest.mark.parametrize(
+    ("thing", "kinds"),
+    [
+        *((thing, (kind,)) for thing, kinds in USES.items() for kind in kinds),
+        *USES.items(),
+    ],
+)
+def test_in_use_says_what(api_client, api_db, demo_ids, hh, thing, kinds):
+    path, model, body = {
+        "person": ("people", Person, PERSON),
+        "employer": ("employers", Employer, EMPLOYER),
+    }[thing]
+    thing_id = _add(api_client, hh, path, body)["id"]
+    url = f"{hh}/{path}/{thing_id}"
+    # Owning an account and being another one's beneficiary are different accounts here.
+    first = {"beneficiary_accounts": demo_ids.sam_roth}
+    second = {"beneficiary_accounts": demo_ids.alex_401k}
+
+    uses = {}
+    for accounts, default in ((first, demo_ids.checking), (second, demo_ids.alex_brokerage)):
+        for kind in kinds:
+            account_id = accounts.get(kind, default)
+            _add_use(api_client, api_db, demo_ids, hh, thing, thing_id, kind, account_id)
+            uses[kind] = uses.get(kind, 0) + 1
+            assert _json(api_client.delete(url), 409) == {
+                "error": {
+                    "code": "in_use",
+                    "message": f"This {thing} is used by other records.",
+                    "uses": uses,
+                }
+            }
+    assert _record(api_db, model, thing_id) is not None
+    api_db.rollback()
+
+    # The records of other people and employers don't count.
+    unused = _add(api_client, hh, path, body | {"name": "Someone new"})["id"]
+    assert _json(api_client.delete(f"{hh}/{path}/{unused}"), 200) == {"deleted": unused}

@@ -21,6 +21,7 @@ from duckets.services.people_access import (
     revoke_admin_invite,
     set_admin,
 )
+from duckets.text import mask_numbers
 
 router = APIRouter(prefix="/admin")
 
@@ -41,6 +42,13 @@ class _AdminInvite(_Input):
 @router.get("/users", dependencies=[needs(Need.ADMIN)])
 def list_users(request: Request) -> JSONResponse:
     directory = request.app.state.directory
+    names = {entry.id: entry.name for entry in request.app.state.households.households()}
+
+    def household_names(user_id: str) -> list[str]:
+        # A link can outlive its household; that one has no name to show.
+        listed = [names[id_] for id_ in directory.household_ids(user_id) if id_ in names]
+        return [mask_numbers(name) for name in sorted(listed, key=str.casefold)]
+
     return respond(
         {
             "users": [
@@ -49,7 +57,7 @@ def list_users(request: Request) -> JSONResponse:
                     "email": user.email,
                     "display_name": user.display_name,
                     "is_admin": user.is_admin,
-                    "households": directory.household_ids(user.id),
+                    "households": household_names(user.id),
                 }
                 for user in directory.list_users()
             ]

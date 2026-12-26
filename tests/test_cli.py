@@ -1719,6 +1719,19 @@ def test_cli_read_quicken_prints_counts_only(cli_env, tmp_path, capsys):
     assert str(bundle).lower() not in shown
 
 
+def test_cli_read_quicken_that_fails_says_why_without_the_path(cli_env, tmp_path, capsys):
+    missing = tmp_path / "Zanzibar Quokka" / "Marmoset.quicken"
+
+    assert main(["read-quicken", "--file", str(missing)]) == 1
+
+    out = capsys.readouterr()
+    assert out.out == "Duckets couldn't find the Quicken file. Nothing was changed.\n"
+    for private in ("Zanzibar", "Quokka", "Marmoset", str(tmp_path)):
+        assert private not in out.out + out.err
+    with _db_session(cli_env) as session:
+        assert session.scalars(select(ImportRun.status)).all() == ["failed"]
+
+
 def test_cli_read_quicken_without_a_path(cli_env, capsys):
     assert main(["read-quicken"]) == 2
     assert "No Quicken file is set. Use --file." in capsys.readouterr().err

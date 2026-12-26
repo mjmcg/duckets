@@ -88,6 +88,7 @@ def test_kinds_table():
         ("BROKERAGE", "Example", "brokerage", None, TAXABLE),
         ("BROKERAGENORMAL", "Example", "brokerage", None, TAXABLE),
         ("BROKERAGE", "FSA", "brokerage", None, TAXABLE),
+        ("BROKERAGE", "Savings", "brokerage", None, TAXABLE),
         ("BROKERAGE", "Hsaio brokerage", "brokerage", None, TAXABLE),
         ("BROKERAGE", "Ira's brokerage", "brokerage", None, TAXABLE),
         ("BROKERAGE", "401k", "retirement", "401k", PRE_TAX),
@@ -116,7 +117,12 @@ def test_kinds_table():
 def test_propose(quicken_type, name, kind, plan_type, part):
     from duckets.account_kinds import Proposal, propose
 
-    assert propose(quicken_type, name) == Proposal(kind, plan_type, part)
+    guess = Proposal(kind, plan_type, part)
+    assert propose(quicken_type, name) == propose(quicken_type, name, cash_only=False) == guess
+    # Holding only cash changes nothing but a brokerage named FSA.
+    if (quicken_type, name) == ("BROKERAGE", "FSA"):
+        guess = Proposal("fsa", None, TAX_FREE)
+    assert propose(quicken_type, name, cash_only=True) == guess
 
 
 def test_account_kinds_uses_only_the_standard_library():

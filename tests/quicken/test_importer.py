@@ -334,8 +334,8 @@ def test_reread_keeps_what_the_user_set(session, tmp_path):
         ("retirement", "401k", None, True, owners),
     ]
     assert [[part[1:] for part in row[5]] for row in before.values()] == [
-        [("tax_free", "whole", None, "manual")],
-        [("tax_free", "roth", None, "manual")],
+        [("tax_free", "whole", None, "quicken")],
+        [("tax_free", "roth", None, "quicken")],
     ]
 
     run = _import(session, tmp_path / "second")
