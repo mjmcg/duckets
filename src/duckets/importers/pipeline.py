@@ -240,24 +240,29 @@ def _drop_old_failures(session: Session) -> None:
     session.execute(delete(ImportRun).where(*failed, ImportRun.id.not_in(newest)))
 
 
-def _first_failure(error: BaseException) -> tuple[str, str]:
-    """The code and class name of what stopped an import, from the error of saving its failure."""
-    while error.__context__ and not isinstance(error, ExistingAccountCurrencyChanged):
-        error = error.__context__
-    currency = isinstance(error, ExistingAccountCurrencyChanged)
-    return "currency" if currency else "not_saved", type(error).__name__
-
-
-def _save_failed_run(session: Session, run: ImportRun) -> int | None:
-    """List a failed read and drop the oldest ones; None, with nothing kept, if that fails."""
+def _save_failed_read(
+    session_factory: sessionmaker[Session], started_at: datetime, code: str
+) -> int | None:
+    """List a read whose file couldn't be read; None when even that can't be saved."""
     try:
-        session.add(run)
-        session.flush()
-        _drop_old_failures(session)
-        session.commit()
-        return run.id
+        with session_factory() as session:
+            run = ImportRun(
+                source="quicken",
+                file_label=FILE_LABEL,
+                started_at=started_at,
+                finished_at=datetime.now(UTC),
+                status="failed",
+                added=0,
+                changed=0,
+                removed=0,
+                summary=json.dumps({"error": code}),
+            )
+            session.add(run)
+            session.flush()
+            _drop_old_failures(session)
+            session.commit()
+            return run.id
     except Exception as error:  # A full disk, or a household that has since been closed.
-        session.rollback()
         logger.warning("Failed Quicken read not saved: %s", type(error).__name__)
         return None
 
@@ -281,42 +286,20 @@ def _read_quicken_locked(
     if code is not None:
         # Outside the except block, so no new error carries the first one and its path.
         logger.warning("Quicken read failed: %s (%s)", code, error_class)
-        run = ImportRun(
-            source="quicken",
-            file_label=FILE_LABEL,
-            started_at=started_at,
-            finished_at=datetime.now(UTC),
-            status="failed",
-            added=0,
-            changed=0,
-            removed=0,
-            summary=json.dumps({"error": code}),
-        )
-        with session_factory() as session:
-            run_id = _save_failed_run(session, run)
+        run_id = _save_failed_read(session_factory, started_at, code)
         return ReadResult(run_id, None, 0, FAILURE_MESSAGES[code], False, code)
 
     current_today = today or household_today_in_zone(time_zone)
     read_at = datetime.now(UTC)
     with session_factory() as session:
-        unsaved = None
-        try:
-            run = import_quicken(
-                session,
-                data,
-                file_label=FILE_LABEL,
-                read_at=read_at,
-                denylist=settings.denylist,
-                today=current_today,
-            )
-        except Exception as error:
-            # It raises only when it failed and couldn't save its failed row either.
-            unsaved = type(error).__name__
-            code, error_class = _first_failure(error)
-        if unsaved is not None:
-            logger.warning("Quicken read failed: %s (%s)", code, error_class)
-            logger.warning("Failed Quicken read not saved: %s", unsaved)
-            return ReadResult(None, None, 0, FAILURE_MESSAGES[code], False, code)
+        run = import_quicken(
+            session,
+            data,
+            file_label=FILE_LABEL,
+            read_at=read_at,
+            denylist=settings.denylist,
+            today=current_today,
+        )
         if run.status != "ok":
             reason = failure_reason(run.summary)
             # The import stores the error's class name, or the currency sentence.
@@ -326,7 +309,13 @@ def _read_quicken_locked(
                 else json.loads(run.summary)["error"]
             )
             logger.warning("Quicken read failed: %s (%s)", reason, error_class)
-            run_id = _save_failed_run(session, run)
+            run_id = run.id
+            try:
+                _drop_old_failures(session)
+                session.commit()
+            except Exception as error:  # A full disk. The row goes too, when the session closes.
+                logger.warning("Failed Quicken read not saved: %s", type(error).__name__)
+                run_id = None
             return ReadResult(run_id, None, 0, FAILURE_MESSAGES[reason], False, reason)
         counts = f"{run.added} added, {run.changed} changed, {run.removed} removed"
         engine_run = run_engine(session, current_today, time_zone, run)

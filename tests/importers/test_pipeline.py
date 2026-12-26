@@ -13,7 +13,8 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
+from sqlalchemy.exc import IntegrityError
 
 from duckets.engine.errors import EngineError
 from duckets.households import settings as household_settings
@@ -517,13 +518,54 @@ def test_read_without_temporary_space_is_listed(configured, factory, household, 
     assert (result.import_run_id, result.reason) == (row.id, "unreadable")
 
 
-@pytest.mark.parametrize("refused", ["INSERT", "DELETE"])
+def _refuse(factory, statement) -> None:
+    """Make the database refuse to add or delete an import, as a disk fault would."""
+    with factory() as session:
+        session.execute(
+            text(
+                f"CREATE TRIGGER refuse BEFORE {statement} ON import_run "
+                "BEGIN SELECT RAISE(ABORT, 'Zanzibar'); END"
+            )
+        )
+        session.commit()
+
+
+def _refuse_after_clean_up(household, step, monkeypatch) -> None:
+    """Make the first commit or rollback fail once old failures have been, or can't be, dropped."""
+
+    def fail(_connection):
+        raise OSError("Zanzibar")
+
+    def drop(session):
+        event.listen(household.engine, step, fail, once=True)
+        real_drop(session)
+
+    real_drop = pipeline._drop_old_failures
+    monkeypatch.setattr(pipeline, "_drop_old_failures", drop)
+
+
+def _stop_import(code, tmp_path, monkeypatch) -> Path | None:
+    """Make the next import fail with this code; the bundle to read, if it isn't the usual one."""
+
+    def boom(_data):
+        raise ValueError("Zanzibar")
+
+    if code == "currency":
+        accounts = (replace(_BUNDLE.accounts[0], currency="GBP"), _BUNDLE.accounts[1])
+        return build_quicken(tmp_path / "foreign", replace(_BUNDLE, accounts=accounts))
+    monkeypatch.setattr(importer.mapping, "map_transactions", boom)
+    return None
+
+
 @pytest.mark.parametrize(
-    ("code", "error_class"),
+    ("code", "error_class", "statement", "step", "save_error"),
     [
-        ("locked", "QuickenEncrypted"),
-        ("currency", "ExistingAccountCurrencyChanged"),
-        ("not_saved", "ValueError"),
+        ("locked", "QuickenEncrypted", "INSERT", None, "IntegrityError"),
+        ("locked", "QuickenEncrypted", "DELETE", None, "IntegrityError"),
+        ("locked", "QuickenEncrypted", "DELETE", "rollback", "OSError"),
+        ("currency", "ExistingAccountCurrencyChanged", "DELETE", None, "IntegrityError"),
+        ("currency", "ExistingAccountCurrencyChanged", None, "commit", "OSError"),
+        ("not_saved", "ValueError", "DELETE", None, "IntegrityError"),
     ],
 )
 def test_failed_row_that_cannot_be_saved(
@@ -536,31 +578,24 @@ def test_failed_row_that_cannot_be_saved(
     caplog,
     code,
     error_class,
-    refused,
+    statement,
+    step,
+    save_error,
 ):
-    def boom(_data):
-        raise ValueError("Zanzibar")
-
     good = read_quicken_now(household, configured, today=TODAY)
     stored = [good.import_run_id, *_add_runs(factory, *[("quicken", "failed")] * 10)]
-    with factory() as session:
-        session.execute(
-            text(
-                f"CREATE TRIGGER refuse BEFORE {refused} ON import_run "
-                "BEGIN SELECT RAISE(ABORT, 'Zanzibar'); END"
-            )
-        )
-        session.commit()
+    broken = None
     if code == "locked":
         _break_bundle(bundle, "locked", monkeypatch)
-    elif code == "currency":
-        accounts = (replace(_BUNDLE.accounts[0], currency="GBP"), _BUNDLE.accounts[1])
-        bundle = build_quicken(tmp_path / "foreign", replace(_BUNDLE, accounts=accounts))
     else:
-        monkeypatch.setattr(importer.mapping, "map_transactions", boom)
+        broken = _stop_import(code, tmp_path, monkeypatch)
+    if statement is not None:
+        _refuse(factory, statement)
+    if step is not None:
+        _refuse_after_clean_up(household, step, monkeypatch)
     before = _counts(factory)
 
-    result = read_quicken_now(household, configured, bundle=bundle, today=TODAY)
+    result = read_quicken_now(household, configured, bundle=broken, today=TODAY)
 
     assert result == ReadResult(None, None, 0, FAILURE_WORDS[code], False, code)
     # The new row and the clean-up are one change: neither happens without the other.
@@ -568,9 +603,27 @@ def test_failed_row_that_cannot_be_saved(
     assert _counts(factory) == before
     assert [record.getMessage() for record in caplog.records] == [
         f"Quicken read failed: {code} ({error_class})",
-        "Failed Quicken read not saved: IntegrityError",
+        f"Failed Quicken read not saved: {save_error}",
     ]
     assert "Zanzibar" not in caplog.text
+    assert not household.write_lock.locked()
+
+
+@pytest.mark.parametrize("code", [None, "currency", "not_saved"])
+def test_import_that_cannot_add_its_row_raises(
+    configured, factory, household, tmp_path, monkeypatch, code
+):
+    good = read_quicken_now(household, configured, today=TODAY)
+    stored = [good.import_run_id, *_add_runs(factory, *[("quicken", "failed")] * 10)]
+    broken = None if code is None else _stop_import(code, tmp_path, monkeypatch)
+    _refuse(factory, "INSERT")
+    before = _counts(factory)
+
+    with pytest.raises(IntegrityError):
+        read_quicken_now(household, configured, bundle=broken, today=TODAY)
+
+    assert [row.id for row in _rows(factory)] == stored
+    assert _counts(factory) == before
     assert not household.write_lock.locked()
 
 
