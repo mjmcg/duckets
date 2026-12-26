@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { useSignOut } from "../../auth/SignOutButton";
 import { Popup, popupRow } from "../ui/popup";
-import { menuName, menuRow, menuTile } from "./Nav";
+import { menuName, menuRow } from "./Nav";
 
 export function PersonMenu({ icons }: { icons: boolean }) {
   const user = useQueryClient().getQueryData<{
@@ -34,7 +34,11 @@ export function PersonMenu({ icons }: { icons: boolean }) {
         title: name,
         children: (
           <>
-            <span aria-hidden="true" className={`${menuTile} rounded-full`}>
+            {/* As wide as an icon and its room. */}
+            <span
+              aria-hidden="true"
+              className="-mx-0.5 grid size-6 shrink-0 place-items-center rounded-full bg-nav-current text-micro font-bold text-on-ink"
+            >
               {[...name][0]}
             </span>
             <span className={menuName(icons)}>{name}</span>

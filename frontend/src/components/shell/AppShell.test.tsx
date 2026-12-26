@@ -1,5 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "../../App";
@@ -175,7 +175,7 @@ describe("one frame", () => {
 
 describe("the menu", () => {
   test("holds Duckets, Home and the person, and nothing else", async () => {
-    stubServer();
+    stubServer({ households: [maple, cedar] });
     await open("/h/maple");
 
     expect(names(menu().getAllByRole("link"))).toEqual(["Duckets, go to Home", "Home"]);
@@ -185,13 +185,12 @@ describe("the menu", () => {
     }
   });
 
-  test("goes to / with no household open, and has no household button", async () => {
+  test("goes to / with no household open", async () => {
     stubServer({ households: [maple, cedar] });
     await open("/me/security");
 
     expect(await screen.findByRole("heading", { name: "My security" })).not.toBeNull();
     await settle();
-    expect(names(menu().getAllByRole("button"))).toEqual(["Alex: your menu"]);
     for (const link of menu().getAllByRole("link")) {
       expect(link.getAttribute("href")).toBe("/");
     }
@@ -224,7 +223,7 @@ describe("the menu", () => {
     [1000, "Collapse menu", "Expand menu", "icons"],
     [999, "Expand menu", "Collapse menu", "open"],
   ])("at %s px it starts by the width, then keeps the person's choice", async (width, first, then, kept) => {
-    stubServer({ households: [maple, cedar] });
+    stubServer();
     await open("/h/maple", width);
     expect(menuButton().getAttribute("aria-label")).toBe(first);
     expect(localStorage.getItem("duckets.menu")).toBeNull();
@@ -233,18 +232,17 @@ describe("the menu", () => {
     expect(menuButton().getAttribute("aria-label")).toBe(then);
     expect(localStorage.getItem("duckets.menu")).toBe(kept);
 
-    // At the other width, and in another household's frame, the choice still wins.
+    // At the other width, and the next time Duckets opens, the choice still wins.
     window.innerWidth = width === 1000 ? 999 : 1000;
     fireEvent(window, new Event("resize"));
     expect(menuButton().getAttribute("aria-label")).toBe(then);
-    await userEvent.click(menu().getByRole("button", { name: /^Household/ }));
-    await userEvent.click(menu().getByRole("link", { name: "Cedar Lane" }));
-    await waitFor(() => expect(window.location.pathname).toBe("/h/cedar"));
+    cleanup();
+    await open("/h/maple");
     expect(menuButton().getAttribute("aria-label")).toBe(then);
   });
 
   test("as icons, every row keeps its name, and shows it as a tooltip", async () => {
-    stubServer({ households: [maple, cedar] });
+    stubServer();
     await open("/h/maple", 860);
     expect(menuButton().getAttribute("aria-label")).toBe("Expand menu");
 
@@ -254,7 +252,6 @@ describe("the menu", () => {
     ]) {
       expect(menu().getByRole("link", { name }).title).toBe(tip);
     }
-    expect(menu().getByRole("button", { name: /^Household/ }).title).toBe("Maple Street");
     expect(person().title).toBe("Alex");
   });
 
@@ -372,7 +369,6 @@ describe("the menu on a phone", () => {
   test.each([
     ["a page without a household", "/h/maple", "/admin/users", ["Alex: your menu", "Duckets Admin"]],
     ["Home, by way of /", "/me/security", "/h/maple", ["Home"]],
-    ["another household", "/h/maple", "/h/cedar", ["Household: Maple Street. Switch household", "Cedar Lane"]],
   ])("choosing %s closes it and keeps the cursor", async (_name, from, to, clicks) => {
     stubServer({ households: [maple, cedar] });
     localStorage.setItem("duckets.lastHousehold", "maple");
@@ -656,20 +652,20 @@ describe("signing out", () => {
       households: [maple, cedar],
       signOut: () => answer.promise,
     });
-    await open("/h/maple");
+    await open("/h/maple/settings");
     await signOut();
-    await userEvent.click(menu().getByRole("button", { name: /^Household/ }));
-    await userEvent.click(menu().getByRole("link", { name: "Cedar Lane" }));
-    await waitFor(() => expect(window.location.pathname).toBe("/h/cedar"));
+    await userEvent.click(screen.getByRole("button", { name: /^Household/ }));
+    await userEvent.click(screen.getByRole("link", { name: "Cedar Lane" }));
+    expect(window.location.pathname).toBe("/h/cedar/settings");
 
-    // Another household's frame still knows it's working, and sends no second request.
+    // It still knows it's working, and sends no second request.
     await userEvent.click(screen.getByRole("button", { name: "Signing out…" }));
     expect(signOuts()).toBe(1);
     await act(async () => answer.release(busy()));
 
     expect(screen.getByRole("alert").textContent).toBe(failure);
     expect(personMenu()).toBeNull();
-    expect(window.location.pathname).toBe("/h/cedar");
+    expect(window.location.pathname).toBe("/h/cedar/settings");
   });
 
   test("failing after going to /me/security is still seen", async () => {

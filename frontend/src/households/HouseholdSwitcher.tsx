@@ -1,33 +1,40 @@
 import { Check, ChevronsUpDown } from "lucide-react";
-import { useRef, useState } from "react";
-import { Link } from "react-router";
-import { menuName, menuRow, menuTile } from "../components/shell/Nav";
+import { useLayoutEffect, useRef, useState } from "react";
+import { Link, useLocation, useNavigationType } from "react-router";
+import { Button } from "../components/ui/button";
 import { Popup, popupRow } from "../components/ui/popup";
-import { householdPath, useHouseholdId, useHouseholds } from "./HouseholdContext";
+import { householdPath, useHouseholds, useOptionalHouseholdId } from "./HouseholdContext";
 
-export function HouseholdSwitcher({ icons }: { icons: boolean }) {
-  const householdId = useHouseholdId();
+// Only on Settings, and only for someone with more than one household.
+export function HouseholdSwitcher() {
+  const householdId = useOptionalHouseholdId();
   const households = useHouseholds().data?.households;
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  const { state } = useLocation();
+  const how = useNavigationType();
   const name = households?.find(({ id }) => id === householdId)?.name;
+
+  // The page is drawn afresh for the household just chosen, and the cursor stays on this button.
+  // Not when they come back to it later.
+  useLayoutEffect(() => {
+    if (how === "PUSH" && state?.switched) buttonRef.current?.focus();
+  }, []);
 
   if (!households || households.length < 2 || name === undefined) return null;
 
   return (
-    <div className="mx-3 mb-2" data-household>
+    <div className="mb-4 flex max-w-lg items-center gap-x-3 gap-y-1 max-tablet:flex-col max-tablet:items-stretch">
+      <span className="shrink-0 text-small font-semibold">Household</span>
       <Popup
+        as={Button}
         button={{
           "aria-label": `Household: ${name}. Switch household`,
-          className: menuRow(false),
-          title: name,
+          className: "max-tablet:w-full max-tablet:justify-between",
           children: (
             <>
-              <span aria-hidden="true" className={`${menuTile} rounded-tag`}>
-                {[...name][0]}
-              </span>
-              <span className={menuName(icons)}>{name}</span>
-              {icons ? null : <ChevronsUpDown aria-hidden="true" className="size-4 shrink-0" />}
+              {name}
+              <ChevronsUpDown aria-hidden="true" className="size-4 shrink-0" />
             </>
           ),
         }}
@@ -42,8 +49,10 @@ export function HouseholdSwitcher({ icons }: { icons: boolean }) {
             aria-current={household.id === householdId || undefined}
             className={popupRow}
             key={household.id}
-            to={householdPath(household.id)}
-            onClick={() => {
+            state={{ switched: true }}
+            to={householdPath(household.id, "/settings")}
+            onClick={(event) => {
+              if (household.id === householdId) event.preventDefault();
               setOpen(false);
               buttonRef.current?.focus();
             }}

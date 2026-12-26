@@ -5,7 +5,6 @@ import {
   useHouseholds,
   useLinkedHouseholdId,
 } from "../../households/HouseholdContext";
-import { HouseholdSwitcher } from "../../households/HouseholdSwitcher";
 import { PersonMenu } from "./PersonMenu";
 import { usePageTitle } from "./TopBar";
 
@@ -19,10 +18,6 @@ export const menuRow = (current: boolean) =>
 // Two lines before a long name is shortened. As icons it's only for a screen reader.
 export const menuName = (icons: boolean) =>
   icons ? "sr-only" : "line-clamp-2 min-w-0 flex-1 wrap-anywhere";
-
-// A first letter, as wide as an icon and its room.
-export const menuTile =
-  "-mx-0.5 grid size-6 shrink-0 place-items-center bg-nav-current text-micro font-bold text-on-ink";
 
 export function Nav({ icons }: { icons: boolean }) {
   const householdId = useLinkedHouseholdId();
@@ -41,7 +36,6 @@ export function Nav({ icons }: { icons: boolean }) {
         {/* No logo yet, and the word doesn't fit beside icons. */}
         {icons ? "D" : "Duckets"}
       </Link>
-      {householdId ? <HouseholdSwitcher icons={icons} /> : null}
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-1">
         {households?.length === 0 ? null : (
           <Link

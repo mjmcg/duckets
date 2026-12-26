@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
@@ -70,6 +70,51 @@ test.each([
   await open(path);
 
   expect(links()).toEqual(expected);
+});
+
+const two = (mapleRole: Role, cedarRole: Role) => [
+  { id: "maple", name: "Maple Street", role: mapleRole },
+  { id: "cedar", name: "Cedar Lane", role: cedarRole },
+];
+const switcher = (name: string) =>
+  screen.queryByRole("button", { name: `Household: ${name}. Switch household` });
+
+test("someone in two households switches here, and the frame follows the new role", async () => {
+  const user = userEvent.setup();
+  stubServer("editor", two("editor", "viewer"));
+  await open("/h/maple/settings");
+  expect(page().getByRole("list").compareDocumentPosition(switcher("Maple Street")!)).toBe(
+    Node.DOCUMENT_POSITION_PRECEDING,
+  );
+  expect(screen.getByRole("link", { name: "Imports" })).not.toBeNull();
+
+  await user.click(switcher("Maple Street")!);
+  await user.click(screen.getByRole("link", { name: "Cedar Lane" }));
+
+  expect(window.location.pathname).toBe("/h/cedar/settings");
+  expect(document.activeElement).toBe(switcher("Cedar Lane"));
+  expect(screen.queryByRole("link", { name: "Imports" })).toBeNull();
+  expect(links()).toEqual([["My security", "/h/cedar/settings/security"]]);
+
+  // A viewer there can switch back, and coming back later doesn't take the cursor.
+  const gear = screen.getByRole("link", { name: "Close Settings" });
+  await user.click(gear);
+  expect(window.location.pathname).toBe("/h/cedar");
+  await act(async () => {
+    const popped = new Promise((resolve) =>
+      window.addEventListener("popstate", resolve, { once: true }),
+    );
+    window.history.back();
+    await popped;
+  });
+  expect(switcher("Cedar Lane")).not.toBeNull();
+  expect(document.activeElement).toBe(gear);
+});
+
+test("there's nothing to switch with no household open", async () => {
+  stubServer("admin", two("admin", "admin"));
+  await open("/settings");
+  expect(page().queryByRole("button")).toBeNull();
 });
 
 test.each([

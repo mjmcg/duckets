@@ -1,4 +1,13 @@
-import { useEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
+import {
+  type ComponentProps,
+  type ElementType,
+  type MouseEvent,
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 // A link or button on a line of its own in a popup.
 export const popupRow =
@@ -6,6 +15,7 @@ export const popupRow =
 
 // A button and the small panel it opens. What's in the panel is ordinary buttons and links.
 export function Popup({
+  as: Opener = "button",
   button,
   buttonRef,
   busy = false,
@@ -15,6 +25,7 @@ export function Popup({
   onOpenChange,
   children,
 }: {
+  as?: ElementType<ComponentProps<"button">>; // `Button`, for its look
   button: Omit<ComponentProps<"button">, "ref" | "onClick">;
   buttonRef: RefObject<HTMLButtonElement | null>;
   busy?: boolean; // what's in it is working, so nothing closes it
@@ -66,12 +77,12 @@ export function Popup({
         buttonRef.current?.focus();
       }}
     >
-      <button
+      <Opener
         type="button"
         {...button}
         aria-expanded={open}
         ref={buttonRef}
-        onClick={(event) => {
+        onClick={(event: MouseEvent<HTMLButtonElement>) => {
           // Safari doesn't move the cursor to a clicked button, and Escape needs it here.
           event.currentTarget.focus();
           change(!open, event.detail === 0);
