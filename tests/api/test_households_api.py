@@ -659,6 +659,7 @@ def test_quicken_read_busy_beats_missing_path(
         "message": "The household is busy. Try again.",
         "differences": 0,
         "import_run_id": None,
+        "reason": "busy",
     }
 
 

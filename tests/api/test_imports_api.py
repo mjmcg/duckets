@@ -13,6 +13,7 @@ from sqlalchemy import func, select, text
 from duckets.api import deps
 from duckets.app import create_app
 from duckets.dev.demo import DEMO_TODAY
+from duckets.engine.errors import EngineError
 from duckets.households.settings import set_quicken_path
 from duckets.importers import pipeline
 from duckets.importers.pipeline import ReadResult
@@ -27,6 +28,8 @@ from duckets.prices.registry import ProviderRegistry
 from duckets.prices.service import PriceRefresh
 from tests.api.conftest import sign_in_admin
 from tests.api.test_admin_api import _HeldLock
+from tests.importers.test_pipeline import FAILURE_WORDS
+from tests.quicken.synth import SAccount, SynthQuicken, build_quicken
 
 REQUEST_HEADER = {"X-Duckets-Request": "1"}
 SNAPSHOT = "/imports/snapshot"
@@ -81,6 +84,7 @@ def test_read_quicken_calls_pipeline(quicken_client, tmp_path, monkeypatch):
         "message": "Read Quicken: …5678 added; 2 differences.",
         "differences": 2,
         "import_run_id": 7,
+        "reason": None,
     }
 
 
@@ -95,7 +99,56 @@ def test_concurrent_read_refused(quicken_client):
         "message": "The household is busy. Try again.",
         "differences": 0,
         "import_run_id": None,
+        "reason": "busy",
     }
+    assert quicken_client.get(f"{quicken_client.hh}/imports").json() == {"imports": []}
+
+
+def _use_quicken_file(quicken_client, path):
+    with quicken_client.household.writing(), quicken_client.household.factory() as session:
+        set_quicken_path(session, path)
+        session.commit()
+
+
+def test_quicken_read_gives_a_reason(quicken_client, tmp_path, monkeypatch):
+    def boom(_facts):
+        raise EngineError("Synthetic private failure")
+
+    hh = quicken_client.hh
+    _use_quicken_file(quicken_client, tmp_path / "Zanzibar Quokka" / "Absent.quicken")
+    failed = quicken_client.post(f"{hh}{QUICKEN}")
+    assert failed.status_code == 200
+    assert failed.json() == {
+        "ok": False,
+        "message": FAILURE_WORDS["file_missing"],
+        "differences": 0,
+        "import_run_id": failed.json()["import_run_id"],
+        "reason": "file_missing",
+    }
+    listed = quicken_client.get(f"{hh}/imports")
+    (row,) = listed.json()["imports"]
+    assert row["id"] == failed.json()["import_run_id"]
+    assert (row["status"], row["reason"], row["message"]) == (
+        "failed",
+        "file_missing",
+        FAILURE_WORDS["file_missing"],
+    )
+    for private in ("Zanzibar", "Quokka", "Absent", str(tmp_path)):
+        assert private not in failed.text + listed.text
+
+    bundle = build_quicken(tmp_path, SynthQuicken(accounts=(SAccount("cash", "Example cash"),)))
+    _use_quicken_file(quicken_client, bundle)
+    worked = quicken_client.post(f"{hh}{QUICKEN}").json()
+    assert (worked["ok"], worked["reason"]) == (True, None)
+
+    monkeypatch.setattr(runner.engine, "run", boom)
+    saved = quicken_client.post(f"{hh}{QUICKEN}").json()
+    assert (saved["ok"], saved["reason"]) == (False, "not_recalculated")
+    assert saved["message"].endswith("; the figures couldn't be worked out.")
+    # It did change the records, so Past imports shows it as one that worked.
+    newest = quicken_client.get(f"{hh}/imports").json()["imports"][0]
+    assert (newest["id"], newest["status"]) == (saved["import_run_id"], "ok")
+    assert (newest["reason"], newest["message"]) == (None, None)
 
 
 def test_read_lock_released_after_error(quicken_client, tmp_path, monkeypatch):
@@ -441,8 +494,51 @@ def test_imports_list(api_client, api_db, hh):
         "warnings": [],
         "lots_skipped": 0,
         "lot_assignments_dropped": 0,
+        "reason": None,
+        "message": None,
     }
     assert "Not public" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("summary", "reason"),
+    [
+        *((json.dumps({"error": code}), code) for code in FAILURE_WORDS),
+        (json.dumps({"error": FAILURE_WORDS["currency"]}), "currency"),
+        ('{"error": "ZanzibarError"}', "not_saved"),
+        ('{"error": "/Zanzibar/Example.quicken"}', "not_saved"),
+        ('{"error": "busy"}', "not_saved"),
+        ('{"error": ["locked"]}', "not_saved"),
+        ('{"error": {"locked": "Zanzibar"}}', "not_saved"),
+        ('{"error": null}', "not_saved"),
+        ("{}", "not_saved"),
+        ('["locked"]', "not_saved"),
+        ('"locked"', "not_saved"),
+        ("not json, Zanzibar", "not_saved"),
+        ("[" * 100_000, "not_saved"),
+        ('{"error": ' + "9" * 5000 + "}", "not_saved"),
+        (None, "not_saved"),
+    ],
+)
+def test_past_imports_give_a_reason(api_client, api_db, hh, summary, reason):
+    created = datetime(2026, 6, 15, tzinfo=UTC)
+    api_db.add_all(
+        ImportRun(source="quicken", started_at=created, status=status, summary=summary)
+        for status in ("ok", "running", "failed")
+    )
+    api_db.commit()
+
+    response = api_client.get(f"{hh}/imports")
+
+    assert response.status_code == 200
+    assert {
+        row["status"]: (row["reason"], row["message"]) for row in response.json()["imports"]
+    } == {
+        "ok": (None, None),
+        "running": (None, None),
+        "failed": (reason, FAILURE_WORDS[reason]),
+    }
+    assert "Zanzibar" not in response.text
 
 
 def test_imports_list_shows_quicken_warnings(api_client, api_db, hh):

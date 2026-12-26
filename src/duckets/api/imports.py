@@ -17,8 +17,10 @@ from duckets.api.encode import respond
 from duckets.api.errors import error_response
 from duckets.households.registry import OpenHousehold
 from duckets.importers.pipeline import (
+    FAILURE_MESSAGES,
     QuickenPathNotSet,
     commit_snapshot_now,
+    failure_reason,
     read_quicken_now,
     refresh_prices_now,
 )
@@ -69,6 +71,7 @@ def read_quicken(household: OpenedHousehold, settings: AppSettings) -> JSONRespo
             "message": mask_numbers(result.message),
             "differences": result.differences,
             "import_run_id": result.import_run_id,
+            "reason": result.reason,
         }
     )
 
@@ -204,6 +207,11 @@ def list_imports(session: DbSession) -> JSONResponse:
             defaults["lot_assignments_dropped"] = dropped
         return defaults
 
+    def failure(run: ImportRun) -> dict[str, str | None]:
+        # Only a code and its fixed words: what's stored can be an error's own class name.
+        reason = failure_reason(run.summary) if run.status == "failed" else None
+        return {"reason": reason, "message": FAILURE_MESSAGES[reason] if reason else None}
+
     runs = session.scalars(select(ImportRun).order_by(ImportRun.id.desc()).limit(50))
     return respond(
         {
@@ -221,6 +229,7 @@ def list_imports(session: DbSession) -> JSONResponse:
                     "removed": run.removed,
                     "status": run.status,
                     **quicken_summary(run),
+                    **failure(run),
                 }
                 for run in runs
             ]

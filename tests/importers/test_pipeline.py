@@ -1,8 +1,12 @@
 """The whole Quicken read, end to end, on synthetic bundles."""
 
 import json
+import shutil
+import sqlite3
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -18,7 +22,6 @@ from duckets.households.settings import set_quicken_path
 from duckets.importers import pipeline
 from duckets.importers.pipeline import (
     FILE_LABEL,
-    MISSING_FILE,
     ReadResult,
     read_quicken_now,
     refresh_prices_now,
@@ -26,7 +29,7 @@ from duckets.importers.pipeline import (
 )
 from duckets.importers.quicken import importer
 from duckets.importers.quicken.importer import _Summary
-from duckets.importers.quicken.reader import QuickenEncrypted, snapshot_copy
+from duckets.importers.quicken.reader import QuickenEncrypted, QuickenError, snapshot_copy
 from duckets.models.household import Account
 from duckets.models.portfolio import Activity, HoldingSnapshot, ImportRun, Lot, Price, Security
 from duckets.models.results import EngineRun, ReconciliationRow
@@ -46,6 +49,19 @@ from tests.quicken.synth import (
     write_encrypted_stub,
 )
 
+# The approved words for each reason a read failed, written out here rather than imported.
+FAILURE_WORDS = {
+    "file_missing": "Duckets couldn't find the Quicken file. Nothing was changed.",
+    "locked": "Quicken's file is locked while Quicken is closed. Open Quicken, then read again.",
+    "changing": "Quicken's file changed while it was being copied. Read again.",
+    "not_quicken": "This isn't a Quicken file.",
+    "unreadable": "Duckets couldn't read the Quicken file. Nothing was changed.",
+    "currency": (
+        "An account already in Duckets isn't in US dollars in this file; "
+        "the read stopped and nothing changed."
+    ),
+    "not_saved": "Duckets couldn't save this read. Nothing was changed.",
+}
 TODAY = date(2025, 1, 10)
 _DAY1 = date(2025, 1, 2)
 _DAY2 = date(2025, 1, 3)
@@ -201,6 +217,7 @@ def test_read_quicken_busy_household(settings, bundle, household):
         0,
         "The household is busy. Try again.",
         False,
+        "busy",
     )
 
 
@@ -339,7 +356,7 @@ def test_encrypted_file_message(configured, bundle, tmp_path, household):
 
     assert result.message == str(raised.value)
     assert result.ok is False
-    assert result.import_run_id is None
+    assert result.import_run_id is not None
     assert result.engine_run_id is None
 
 
@@ -351,7 +368,7 @@ def test_missing_file_message_has_no_path(settings, tmp_path, household):
 
     result = read_quicken_now(household, settings, today=TODAY)
 
-    assert result.message == MISSING_FILE
+    assert result.message == FAILURE_WORDS["file_missing"]
     assert "Zanzibar" not in result.message
     assert str(missing) not in result.message
 
@@ -368,11 +385,282 @@ def test_failed_read_changes_nothing(configured, factory, bundle, tmp_path, hous
         session.commit()
     read_quicken_now(household, configured, today=TODAY)
 
-    assert _counts(factory) == before
+    # Two reads failed, so there are two new rows in the list of imports, and nothing else.
+    assert _counts(factory) == before | {"import_run": before["import_run"] + 2}
     assert configured.denylist.read_bytes() == denylist_bytes
 
 
-def test_failed_import_keeps_only_its_run(configured, factory, household, monkeypatch):
+def _break_bundle(bundle, code, monkeypatch) -> None:
+    """Make the next read of this bundle fail with this code, the way a real one would."""
+
+    def copy_fails(source, _target):
+        raise (FileNotFoundError if code == "changing" else PermissionError)(source)
+
+    store = bundle / "data"
+    if code == "locked":
+        write_encrypted_stub(bundle)
+    elif code in {"changing", "unreadable"}:
+        monkeypatch.setattr(shutil, "copyfile", copy_fails)
+    else:
+        store.unlink()
+        if code == "not_quicken":
+            with closing(sqlite3.connect(store)) as connection:
+                connection.execute("VACUUM")
+
+
+def _rows(factory) -> list[ImportRun]:
+    with factory() as session:
+        return list(session.scalars(select(ImportRun).order_by(ImportRun.id)))
+
+
+def _add_runs(factory, *runs: tuple[str, str]) -> list[int]:
+    """Store past imports in this order. Later ones have earlier times, so only IDs order them."""
+    with factory() as session:
+        rows = [
+            ImportRun(
+                source=source,
+                status=status,
+                started_at=datetime(2025, 1, 1, tzinfo=UTC) - timedelta(days=age),
+                summary='{"error": "ValueError"}' if status == "failed" else None,
+            )
+            for age, (source, status) in enumerate(runs)
+        ]
+        for row in rows:
+            session.add(row)
+            session.flush()
+        session.commit()
+        return [row.id for row in rows]
+
+
+@pytest.mark.parametrize(
+    ("code", "error_class"),
+    [
+        ("file_missing", "QuickenNotFound"),
+        ("locked", "QuickenEncrypted"),
+        ("changing", "QuickenChanging"),
+        ("not_quicken", "NotQuicken"),
+        ("unreadable", "QuickenError"),
+    ],
+)
+def test_failed_read_is_listed(
+    configured, factory, household, bundle, monkeypatch, caplog, code, error_class
+):
+    _break_bundle(bundle, code, monkeypatch)
+    entered = []
+    real_read_bundle = pipeline._read_bundle
+
+    def note_the_time(selected):
+        entered.append(datetime.now(UTC))
+        return real_read_bundle(selected)
+
+    monkeypatch.setattr(pipeline, "_read_bundle", note_the_time)
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    (row,) = _rows(factory)
+    assert result == ReadResult(row.id, None, 0, FAILURE_WORDS[code], False, code)
+    assert (row.source, row.file_label, row.status) == ("quicken", FILE_LABEL, "failed")
+    assert (row.added, row.changed, row.removed) == (0, 0, 0)
+    assert json.loads(row.summary) == {"error": code}
+    assert row.started_at <= entered[0] <= row.finished_at
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Quicken read failed: {code} ({error_class})"
+    ]
+    assert not household.write_lock.locked()
+    assert summary_lines(household, result) == [FAILURE_WORDS[code]]
+
+
+@pytest.mark.parametrize(
+    ("statement", "error_class"),
+    [
+        (None, "DatabaseError"),
+        ("UPDATE ZTRANSACTION SET ZAMOUNT = 'Zanzibar 1234'", "InvalidOperation"),
+        ("UPDATE ZTRANSACTION SET ZENTEREDDATE = 'Zanzibar'", "TypeError"),
+        ("UPDATE ZTRANSACTION SET ZENTEREDDATE = 9e999", "ValueError"),
+        ("UPDATE ZTRANSACTION SET ZENTEREDDATE = 1e300", "OverflowError"),
+    ],
+    ids=["damaged-store", "text-amount", "text-date", "endless-date", "huge-date"],
+)
+def test_unreadable_store_is_listed(
+    configured, factory, household, bundle, caplog, statement, error_class
+):
+    store = bundle / "data"
+    if statement is None:
+        store.write_bytes(b"SQLite format 3\x00" + b"Zanzibar" * 1024)
+    else:
+        with closing(sqlite3.connect(store)) as connection, connection:
+            connection.execute(statement)
+    before = _counts(factory)
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    (row,) = _rows(factory)
+    assert result == ReadResult(row.id, None, 0, FAILURE_WORDS["unreadable"], False, "unreadable")
+    assert json.loads(row.summary) == {"error": "unreadable"}
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Quicken read failed: unreadable ({error_class})"
+    ]
+    assert _counts(factory) == before | {"import_run": 1}
+    assert "Zanzibar" not in caplog.text + repr(result)
+
+
+def test_read_without_temporary_space_is_listed(configured, factory, household, monkeypatch):
+    def full(*_args, **_kwargs):
+        raise OSError("No space left: Zanzibar")
+
+    monkeypatch.setattr(pipeline.tempfile, "TemporaryDirectory", full)
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    (row,) = _rows(factory)
+    assert (result.import_run_id, result.reason) == (row.id, "unreadable")
+
+
+@pytest.mark.parametrize("refused", ["INSERT", "DELETE"])
+def test_failed_row_that_cannot_be_saved(
+    configured, factory, household, bundle, monkeypatch, caplog, refused
+):
+    stored = _add_runs(factory, *[("quicken", "failed")] * 10)
+    with factory() as session:
+        session.execute(
+            text(
+                f"CREATE TRIGGER refuse BEFORE {refused} ON import_run "
+                "BEGIN SELECT RAISE(ABORT, 'Zanzibar'); END"
+            )
+        )
+        session.commit()
+    _break_bundle(bundle, "locked", monkeypatch)
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    assert result == ReadResult(None, None, 0, FAILURE_WORDS["locked"], False, "locked")
+    # The new row and the clean-up are one change: neither happens without the other.
+    assert [row.id for row in _rows(factory)] == stored
+    assert [record.getMessage() for record in caplog.records] == [
+        "Quicken read failed: locked (QuickenEncrypted)",
+        "Failed Quicken read not saved: IntegrityError",
+    ]
+    assert "Zanzibar" not in caplog.text
+    assert not household.write_lock.locked()
+
+
+@pytest.mark.parametrize("way", ["reading", "importing"])
+@pytest.mark.parametrize("stored", [9, 10, 15])
+def test_only_ten_failures_are_kept(
+    configured, factory, household, bundle, monkeypatch, way, stored
+):
+    def boom(_data):
+        raise ValueError
+
+    good_ids, failed_ids, other_ids = [], [], []
+    for _ in range(stored):
+        good, failed, other = _add_runs(
+            factory, ("quicken", "ok"), ("quicken", "failed"), ("snapshot", "failed")
+        )
+        good_ids.append(good)
+        failed_ids.append(failed)
+        other_ids.append(other)
+    if way == "reading":
+        _break_bundle(bundle, "locked", monkeypatch)
+    else:
+        monkeypatch.setattr(importer.mapping, "map_transactions", boom)
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    rows = _rows(factory)
+    assert result.ok is False
+    assert result.import_run_id == rows[-1].id
+    assert [row.id for row in rows if (row.source, row.status) == ("quicken", "failed")] == [
+        *failed_ids,
+        result.import_run_id,
+    ][-10:]
+    assert [row.id for row in rows if row.status == "ok"] == good_ids
+    assert [row.id for row in rows if row.source == "snapshot"] == other_ids
+
+
+def test_good_read_drops_no_failures(configured, factory, household):
+    stored = _add_runs(factory, *[("quicken", "failed")] * 12)
+
+    assert read_quicken_now(household, configured, today=TODAY).ok is True
+
+    assert [row.id for row in _rows(factory) if row.status == "failed"] == stored
+
+
+def test_reads_that_never_started_are_not_listed(settings, factory, household, bundle):
+    with pytest.raises(pipeline.QuickenPathNotSet):
+        read_quicken_now(household, settings, today=TODAY)
+
+    stop = threading.Event()
+    stop.set()
+    stopped = read_quicken_now(household, settings, bundle=bundle, today=TODAY, stop=stop)
+    assert (stopped.ok, stopped.import_run_id, stopped.reason) == (False, None, None)
+
+    with household.writing(), ThreadPoolExecutor() as executor:
+        busy = executor.submit(
+            read_quicken_now, household, settings, bundle=bundle, today=TODAY
+        ).result(timeout=5)
+    assert (busy.ok, busy.import_run_id, busy.reason) == (False, None, "busy")
+
+    assert _rows(factory) == []
+
+
+def test_fault_in_duckets_during_a_read_is_not_listed(configured, factory, household, monkeypatch):
+    def boom(_connection):
+        raise RuntimeError
+
+    monkeypatch.setattr(pipeline, "read_quicken", boom)
+
+    with pytest.raises(RuntimeError):
+        read_quicken_now(household, configured, today=TODAY)
+
+    assert _rows(factory) == []
+
+
+@pytest.mark.parametrize("error_type", [None, QuickenError, OSError, ValueError])
+def test_failed_read_stores_no_path(
+    settings, factory, household, bundle, monkeypatch, caplog, error_type
+):
+    def fail_with_the_path(_connection):
+        raise error_type(f"Can't read {bundle}")
+
+    if error_type is None:
+        (bundle / "data").unlink()  # The reader's own error for this one holds the path.
+    else:
+        monkeypatch.setattr(pipeline, "read_quicken", fail_with_the_path)
+
+    result = read_quicken_now(household, settings, bundle=bundle, today=TODAY)
+
+    assert len(_rows(factory)) == 1
+    shown = "\n".join(
+        (_all_text(factory), repr(result), *summary_lines(household, result), caplog.text)
+    )
+    for private in ("Zanzibar", "Quokka", bundle.name, str(bundle)):
+        assert private not in shown
+
+
+def test_failed_read_is_never_taken_for_the_last_good_one(
+    configured, factory, household, bundle, monkeypatch
+):
+    from duckets.services.standing import where_you_stand
+
+    good = read_quicken_now(household, configured, today=TODAY)
+    with factory() as session:
+        read_at = where_you_stand(session, TODAY).freshness.quicken_read_at
+    assert read_at is not None
+    _break_bundle(bundle, "locked", monkeypatch)
+    failed = read_quicken_now(household, configured, today=TODAY)
+    assert failed.import_run_id > good.import_run_id
+
+    with factory() as session:
+        assert where_you_stand(session, TODAY).freshness.quicken_read_at == read_at
+        # A new time zone works the figures out again, from the last read that worked.
+        assert pipeline.change_time_zone(session, "Etc/GMT-14") is True
+        newest = session.scalars(select(EngineRun).order_by(EngineRun.id.desc())).first()
+        assert newest.id > good.engine_run_id
+        assert newest.import_run_id == good.import_run_id
+
+
+def test_failed_import_keeps_only_its_run(configured, factory, household, monkeypatch, caplog):
     def boom(data):
         raise ValueError("Synthetic private text")
 
@@ -381,10 +669,14 @@ def test_failed_import_keeps_only_its_run(configured, factory, household, monkey
     result = read_quicken_now(household, configured, today=TODAY)
 
     assert result.ok is False
-    assert result.message == "The import failed (ValueError); nothing was imported."
+    assert (result.reason, result.message) == ("not_saved", FAILURE_WORDS["not_saved"])
     assert "Synthetic private text" not in _all_text(factory)
+    assert [record.getMessage() for record in caplog.records] == [
+        "Quicken read failed: not_saved (ValueError)"
+    ]
     with factory() as session:
         assert session.scalars(select(ImportRun.status)).all() == ["failed"]
+        assert session.scalars(select(ImportRun.summary)).all() == ['{"error": "ValueError"}']
         assert session.scalar(select(func.count()).select_from(EngineRun)) == 0
         assert session.scalar(select(func.count()).select_from(Account)) == 0
 
@@ -417,7 +709,7 @@ def test_an_existing_account_that_turns_non_usd_stops_the_read(
         "the read stopped and nothing changed."
     )
     assert stopped.ok is False
-    assert stopped.message == message
+    assert (stopped.reason, stopped.message) == ("currency", message)
     assert stopped.engine_run_id is None
     with factory() as session:
         assert {
@@ -438,7 +730,9 @@ def test_failed_engine_run_keeps_the_import(configured, factory, household, monk
     result = read_quicken_now(household, configured, today=TODAY)
 
     assert result.ok is False
-    assert result.message.endswith("; the engine run failed.")
+    assert result.reason == "not_recalculated"
+    assert result.message.startswith("Read Quicken: ")
+    assert result.message.endswith("; the figures couldn't be worked out.")
     with factory() as session:
         assert session.scalars(select(ImportRun.status)).all() == ["ok"]
         assert session.scalar(select(func.count()).select_from(Activity)) > 0
