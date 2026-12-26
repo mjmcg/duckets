@@ -331,6 +331,73 @@ def test_0012_down_and_up_again(settings):
         engine.dispose()
 
 
+def test_migrated_accounts_to_check(settings):
+    """What 0013 fills, or leaves, shows as "to check" where a person must still decide."""
+    from datetime import date
+
+    from alembic import command
+
+    from duckets.db import make_engine
+    from duckets.db.engine import alembic_config
+    from duckets.services.accounts import list_accounts, update_account
+
+    today = date(2026, 1, 1)
+    cfg = alembic_config()
+    engine = make_engine(settings.data_dir / "test.sqlite3", os.urandom(32))
+    try:
+        with engine.begin() as conn:
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, "0012")
+            run = conn.exec_driver_sql
+            run(
+                "INSERT INTO person (id, household_id, name, birth_date) "
+                "VALUES (1, 1, 'Alex', '1970-01-01')"
+            )
+            run(
+                "INSERT INTO security (id, name, imported_name, security_type, currency, source) "
+                "VALUES (1, 'Example', 'Example', 'stock', 'USD', 'manual')"
+            )
+            for id_, type_, name, part in (
+                (1, "CHECKING", "Cash only", ("taxable", "whole")),
+                (2, "CHECKING", "With a stock", ("taxable", "whole")),
+                (3, "CHECKING", "Without a part", None),
+                (4, "RETIREMENTPLAN", "Type not known", ("tax_deferred", "pre_tax")),
+            ):
+                run(
+                    "INSERT INTO account (id, name, imported_name, account_type, is_closed, "
+                    "is_included, tracking_mode, mapping_confirmed, source, created_at, "
+                    "updated_at) VALUES (?, ?, ?, ?, 0, 1, 'holdings', 1, 'quicken', "
+                    "'2026-01-01', '2026-01-01')",
+                    (id_, name, name, type_),
+                )
+                run("INSERT INTO account_owner VALUES (?, 1, '1')", (id_,))
+                if part is not None:
+                    run(
+                        "INSERT INTO account_source (account_id, bucket_id, kind, source) "
+                        "SELECT ?, id, ?, 'quicken' FROM bucket WHERE key = ?",
+                        (id_, part[1], part[0]),
+                    )
+            run(
+                "INSERT INTO holding_snapshot (account_id, security_id, date, quantity, origin) "
+                "VALUES (1, NULL, '2026-01-01', '1', 'quicken'), "
+                "(2, 1, '2026-01-01', '1', 'quicken')"
+            )
+        migrate(engine)
+        with session_factory(engine)() as session:
+            rows = list_accounts(session, today)
+            assert all(row.mapping_confirmed for row in rows)
+            assert [(row.name, row.kind, row.to_check, len(row.sources)) for row in rows] == [
+                ("Cash only", "bank", False, 1),
+                ("With a stock", "bank", True, 1),
+                ("Without a part", "bank", True, 0),
+                ("Type not known", None, True, 1),
+            ]
+            with pytest.raises(ValueError, match=r"^This account holds investments, so"):
+                update_account(session, 2, {"confirmed": True}, today)
+    finally:
+        engine.dispose()
+
+
 # (type, name, parts at 0012, kind and plan type after 0013)
 _ACCOUNTS_0013 = [
     ("CREDITCARD", "Example", ["liabilities whole"], "credit_card", None),

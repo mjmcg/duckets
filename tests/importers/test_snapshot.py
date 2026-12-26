@@ -948,6 +948,28 @@ def test_reread_keeps_what_the_user_set(session):
         assert account.mapping_confirmed is True
 
 
+def test_second_file_that_adds_a_security_to_a_bank_account(session):
+    from duckets.models import Person
+    from duckets.services.accounts import list_accounts, update_account
+
+    _commit_named_holding(session, "Example Plan", "CASH", 1)
+    account = session.scalars(select(Account)).one()
+    alex = Person(household_id=1, name="Alex", birth_date=date(1970, 1, 1))
+    session.add(alex)
+    session.flush()
+    changes = {"kind": "bank", "owners": [(alex.id, Decimal(1))], "confirmed": True}
+    assert update_account(session, account.id, changes, AS_OF).to_check is False
+    before = _kind_and_parts(session)
+
+    # The file is read and the person's choices stay, but the account needs a look.
+    _commit_named_holding(session, "Example Plan", "abc", 1)
+    assert _kind_and_parts(session) == before
+    (row,) = list_accounts(session, AS_OF)
+    assert (row.kind, row.mapping_confirmed, row.to_check) == ("bank", True, True)
+    with pytest.raises(ValueError, match=r"^This account holds investments, so"):
+        update_account(session, account.id, {"confirmed": True}, AS_OF)
+
+
 def test_snapshot_matches_imported_name(session):
     _commit_named_holding(session, "Old Name", "CASH", 1)
     account = session.scalars(select(Account)).one()

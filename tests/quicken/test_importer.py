@@ -30,7 +30,7 @@ from duckets.models.portfolio import (
 from duckets.models.results import AccountValuation
 from duckets.portfolio.facts import build_facts
 from duckets.portfolio.runner import run_engine
-from duckets.services.accounts import update_account
+from duckets.services.accounts import list_accounts, update_account
 from tests.quicken.synth import (
     SAccount,
     SLot,
@@ -43,6 +43,7 @@ from tests.quicken.synth import (
     build_quicken,
 )
 
+_HOLDS_INVESTMENTS = r"^This account holds investments, so it can't be that kind\.$"
 _DAY = date(2025, 1, 2)
 _READ_AT = datetime(2025, 2, 2, 0, 30, tzinfo=timezone(timedelta(hours=2)))
 _IMPORT_TODAY = _READ_AT.date()
@@ -352,6 +353,51 @@ def test_reread_leaves_an_unknown_kind_unknown(session, tmp_path):
     before = _settings(session)
     _summary(_import(session, tmp_path / "second"))
     assert _settings(session) == before
+
+
+def _to_check(session):
+    rows = list_accounts(session, _IMPORT_TODAY)
+    return {row.name: (row.kind, row.mapping_confirmed, row.to_check) for row in rows}
+
+
+def test_reread_that_adds_a_security_to_a_bank_account(session, tmp_path):
+    spec = SynthQuicken(
+        accounts=(SAccount("acct", "Example", "CHECKING"),),
+        securities=(_STOCK,),
+        transactions=(STxn("cash", "acct", 1, _DAY, 100),),
+    )
+    _summary(_import(session, tmp_path / "first", spec))
+    alex, _ = _people(session)
+    account_id = _by_ref(session, Account)["acct"].id
+    owners = [(alex, Decimal(1))]
+    update_account(session, account_id, {"owners": owners, "confirmed": True}, _IMPORT_TODAY)
+    before = _settings(session)
+    assert _to_check(session) == {"Example": ("bank", True, False)}
+
+    # The file is read and the person's choices stay, but the account needs a look.
+    with_stock = replace(spec, positions=(_POS,), transactions=(*spec.transactions, _BUY))
+    assert _import(session, tmp_path / "second", with_stock).status == "ok"
+    assert _settings(session) == before
+    assert _to_check(session) == {"Example": ("bank", True, True)}
+    with pytest.raises(ValueError, match=_HOLDS_INVESTMENTS):
+        update_account(session, account_id, {"confirmed": True}, _IMPORT_TODAY)
+
+
+def test_new_fsa_with_a_holding_cannot_be_confirmed(session, tmp_path):
+    spec = replace(_BUNDLE, accounts=(replace(_ACCOUNT, name="FSA", type_name="CHECKING"), _CLOSED))
+    _summary(_import(session, tmp_path, spec))
+    alex, _ = _people(session)
+    account_id = _by_ref(session, Account)["acct"].id
+    changes = {"owners": [(alex, Decimal(1))], "confirmed": True}
+    with pytest.raises(ValueError, match=_HOLDS_INVESTMENTS):
+        update_account(session, account_id, changes, _IMPORT_TODAY)
+    # `duckets accounts --confirm-all` confirms without these checks.
+    update_account(session, account_id, {"owners": changes["owners"]}, _IMPORT_TODAY)
+    _by_ref(session, Account)["acct"].mapping_confirmed = True
+    assert _to_check(session)["FSA"] == ("fsa", True, True)
+    # A request that also picks a kind is judged on that kind.
+    row = update_account(session, account_id, changes | {"kind": "hsa"}, _IMPORT_TODAY)
+    assert (row.kind, row.mapping_confirmed, row.to_check) == ("hsa", True, False)
 
 
 def test_engine_facts_ignore_kind(session, tmp_path):

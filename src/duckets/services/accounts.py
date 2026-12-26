@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal
 from typing import TypeGuard
 
-from sqlalchemy import select
+from sqlalchemy import select, union
 from sqlalchemy.orm import Session, selectinload
 
 from duckets.account_kinds import KINDS, WRONG_PART, owner_problem
@@ -91,6 +91,17 @@ def _holding_origins(session: Session, account_id: int | None = None) -> set[tup
     return {(id_, origin) for id_, origin in session.execute(query)}
 
 
+def _with_securities(session: Session, account_id: int | None = None) -> set[int]:
+    """The accounts that have a lot, or a holding or activity with a security."""
+    queries = []
+    for model in (Lot, HoldingSnapshot, Activity):
+        query = select(model.account_id).where(model.security_id.is_not(None))
+        if account_id is not None:
+            query = query.where(model.account_id == account_id)
+        queries.append(query)
+    return set(session.scalars(union(*queries)))
+
+
 def _source_label(account: Account, origins: set[tuple[int, str]]) -> str:
     if (account.id, "quicken") in origins:
         return "Quicken"
@@ -109,6 +120,18 @@ def _owner_problem(session: Session, account: Account) -> str | None:
     )
 
 
+def _to_check(session: Session, account: Account, with_securities: set[int]) -> bool:
+    """Whether a person must still look at this account; worked out, never stored."""
+    return not account.is_closed and (
+        not account.mapping_confirmed
+        or not account.owners
+        or not account.sources
+        or account.kind is None
+        or (account.id in with_securities and not KINDS[account.kind].securities)
+        or _owner_problem(session, account) is not None
+    )
+
+
 def _account_row(
     session: Session,
     account: Account,
@@ -116,6 +139,7 @@ def _account_row(
     run: EngineRun | None,
     today: date,
     origins: set[tuple[int, str]],
+    with_securities: set[int],
 ) -> AccountRow:
     return AccountRow(
         id=account.id,
@@ -145,13 +169,7 @@ def _account_row(
         plan_type=account.plan_type,
         beneficiary_id=account.beneficiary_id,
         one_owner=account.kind is not None and KINDS[account.kind].one_owner,
-        to_check=not account.is_closed
-        and (
-            not account.mapping_confirmed
-            or not account.owners
-            or account.kind is None
-            or _owner_problem(session, account) is not None
-        ),
+        to_check=_to_check(session, account, with_securities),
     )
 
 
@@ -167,8 +185,9 @@ def list_accounts(session: Session, today: date) -> list[AccountRow]:
     )
     run = latest_engine_run(session)
     origins = _holding_origins(session)
+    with_securities = _with_securities(session)
     return [
-        _account_row(session, account, institution, run, today, origins)
+        _account_row(session, account, institution, run, today, origins, with_securities)
         for account, institution in session.execute(query)
     ]
 
@@ -246,19 +265,6 @@ def _replace_owners(session: Session, account: Account, value: object) -> None:
     validate_owner_shares(account)
 
 
-def _holds_securities(session: Session, account_id: int) -> bool:
-    return any(
-        session.scalar(
-            select(select(model.id).where(model.account_id == account_id, has_security).exists())
-        )
-        for model, has_security in (
-            (Lot, Lot.security_id.is_not(None)),
-            (HoldingSnapshot, HoldingSnapshot.security_id.is_not(None)),
-            (Activity, Activity.security_id.is_not(None)),
-        )
-    )
-
-
 def _apply_kind(session: Session, account: Account, changes: Mapping[str, object]) -> None:
     """Apply the kind, tax part, beneficiary and confirmation, once every other field is set."""
     kind = changes.get("kind", account.kind)
@@ -269,7 +275,12 @@ def _apply_kind(session: Session, account: Account, changes: Mapping[str, object
     allowed = KINDS[kind].parts.get(plan_type) if kind is not None else None
     if allowed is None and (kind is not None or plan_type is not None):
         raise ValueError("That plan type doesn't fit this kind of account.")
-    if new_kind and not KINDS[kind].securities and _holds_securities(session, account.id):
+    if (
+        (new_kind or "confirmed" in changes)
+        and kind is not None
+        and not KINDS[kind].securities
+        and _with_securities(session, account.id)
+    ):
         raise ValueError("This account holds investments, so it can't be that kind.")
     new_type = new_kind or plan_type != account.plan_type
     account.kind, account.plan_type = kind, plan_type
@@ -282,8 +293,10 @@ def _apply_kind(session: Session, account: Account, changes: Mapping[str, object
         part = next((part for part in allowed if part[1] == changes["tax_part"]), None)
         if part is None:
             raise ValueError(WRONG_PART)
-    elif new_type and (not parts or not set(parts) <= set(allowed)):
+    elif new_type and not set(parts) <= set(allowed):
         part = allowed[0]
+    elif not parts and kind is not None and (new_type or "confirmed" in changes):
+        part = allowed[0]  # An account with no part isn't counted in net worth.
     if part is not None and parts != [part]:
         bucket = session.scalars(select(Bucket).where(Bucket.key == part[0])).one()
         account.sources = [AccountSource(kind=part[1], bucket=bucket, source="manual")]
@@ -379,6 +392,7 @@ def update_account(
         latest_engine_run(session),
         today,
         _holding_origins(session, account.id),
+        _with_securities(session, account.id),
     )
 
 

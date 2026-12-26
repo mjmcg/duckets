@@ -3,7 +3,7 @@ from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, select
+from sqlalchemy import delete, event, select
 
 from duckets.account_kinds import KINDS
 from duckets.dev.demo import DEMO_TODAY
@@ -19,6 +19,7 @@ from duckets.models.household import (
 from duckets.models.portfolio import Activity, HoldingSnapshot, Lot, Security
 from duckets.models.results import EngineRun
 from duckets.services import accounts
+from duckets.services.standing import where_you_stand
 
 BUCKETS = ["taxable", "tax_deferred", "tax_free", "employer", "real_estate"]
 HOUSEHOLD_PATH = "/settings/household"
@@ -101,6 +102,11 @@ def _patch(client, hh, account_id, **fields):
     response = client.patch(f"{hh}/accounts/{account_id}", json=fields)
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def _listed(client, hh, account_id):
+    rows = client.get(f"{hh}/accounts").json()["accounts"]
+    return next(row for row in rows if row["id"] == account_id)
 
 
 def _refuse(client, db, hh, account_id, message, **fields):
@@ -581,10 +587,78 @@ def test_securities_block_kind(api_client, api_db, demo_ids, record, hh):
         if not rule.securities:
             _refuse(api_client, api_db, hh, account_id, message, kind=kind)
     _patch(api_client, hh, account_id, kind="hsa")
-    # An account that's already such a kind can still be saved with it.
-    _store(api_db, account_id, "bank", owners=[demo_ids.alex])
-    _patch(api_client, hh, account_id, kind="bank", notes="Saved")
-    assert _saved(api_db, account_id)["notes"] == "Saved"
+    # An account that's already such a kind can still be saved with it, but not confirmed.
+    for kind, rule in KINDS.items():
+        if not rule.securities:
+            _store(api_db, account_id, kind, owners=[demo_ids.alex])
+            row = _patch(api_client, hh, account_id, kind=kind, notes=kind)
+            assert row["to_check"] is _listed(api_client, hh, account_id)["to_check"] is True
+            assert _saved(api_db, account_id)["notes"] == kind
+            _refuse(api_client, api_db, hh, account_id, message, confirmed=True)
+            _refuse(api_client, api_db, hh, account_id, message, confirmed=True, kind=kind)
+    # With a new kind in the same request, the new one counts.
+    row = _patch(api_client, hh, account_id, confirmed=True, kind="brokerage")
+    assert row["to_check"] is _listed(api_client, hh, account_id)["to_check"] is False
+    _refuse(api_client, api_db, hh, account_id, message, confirmed=True, kind="bank")
+
+
+def test_list_looks_for_securities_once(api_db, demo_ids):
+    queries = []
+
+    def note(_connection, _cursor, statement, *_args):
+        if "FROM activity" in statement:
+            queries.append(statement)
+
+    bind = api_db.get_bind()
+    event.listen(bind, "before_cursor_execute", note)
+    try:
+        assert len(accounts.list_accounts(api_db, DEMO_TODAY)) == 7
+    finally:
+        event.remove(bind, "before_cursor_execute", note)
+    assert len(queries) == 1
+
+
+@pytest.mark.parametrize(
+    ("kind", "plan_type", "part"),
+    [("bank", None, ("taxable", "whole")), ("retirement", "roth_ira", ("tax_free", "roth"))],
+)
+def test_confirming_adds_a_missing_part(api_client, api_db, demo_ids, kind, plan_type, part, hh):
+    account_id = demo_ids.checking
+
+    def without_part(kind, plan_type=None, owners=(demo_ids.alex,)):
+        _store(api_db, account_id, kind, plan_type, owners=owners)
+        api_db.execute(delete(AccountSource).where(AccountSource.account_id == account_id))
+        api_db.commit()
+
+    def net_worth():
+        api_db.expire_all()
+        standing = where_you_stand(api_db, DEMO_TODAY)
+        api_db.rollback()
+        return standing.net_worth, [note.code for note in standing.notes]
+
+    # A refused confirmation adds nothing.
+    without_part(kind, plan_type, owners=())
+    _refuse(api_client, api_db, hh, account_id, PICK_OWNER, confirmed=True)
+    without_part(None)
+    _refuse(api_client, api_db, hh, account_id, PICK_KIND, confirmed=True)
+
+    without_part(kind, plan_type)
+    row = _patch(api_client, hh, account_id, notes="x")
+    assert row["to_check"] is _listed(api_client, hh, account_id)["to_check"] is True
+    assert row["sources"] == []
+    assert net_worth() == (Decimal("429000"), ["NO_BUCKET"])
+    row = _patch(api_client, hh, account_id, confirmed=True)
+    assert row["to_check"] is _listed(api_client, hh, account_id)["to_check"] is False
+    parts = _saved(api_db, account_id)["parts"]
+    assert [saved[1:] for saved in parts] == [(*part, None, "manual")]
+    assert net_worth() == (Decimal("439000"), [])
+
+
+def test_confirming_keeps_a_split(api_client, api_db, demo_ids, hh):
+    before = _saved(api_db, demo_ids.alex_401k)
+    assert len(before["parts"]) == 2
+    _patch(api_client, hh, demo_ids.alex_401k, confirmed=True)
+    assert _saved(api_db, demo_ids.alex_401k) == before
 
 
 def test_cash_does_not_block_kind(api_client, api_db, demo_ids, hh):
@@ -599,7 +673,8 @@ def test_cash_does_not_block_kind(api_client, api_db, demo_ids, hh):
         )
     )
     api_db.commit()
-    assert _patch(api_client, hh, demo_ids.checking, kind="bank")["kind"] == "bank"
+    row = _patch(api_client, hh, demo_ids.checking, kind="bank", confirmed=True)
+    assert (row["kind"], row["to_check"]) == ("bank", False)
 
 
 def test_old_joint_ira_can_be_renamed(api_client, api_db, demo_ids, hh):
