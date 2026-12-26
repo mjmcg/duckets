@@ -320,7 +320,7 @@ export function AuthGate({ children }: Props) {
         <div
           className={
             showNotice
-              ? "fixed inset-x-0 bottom-0 z-30 flex flex-wrap items-center justify-center gap-3 border-t border-line bg-card p-4 shadow-popover"
+              ? "fixed inset-x-0 bottom-0 z-30 flex flex-wrap items-center justify-center gap-3 border-t border-line bg-card p-4 shadow-popover tablet:z-15 tablet:pl-64"
               : undefined
           }
         >

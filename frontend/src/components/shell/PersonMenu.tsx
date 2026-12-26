@@ -41,7 +41,7 @@ export function PersonMenu({ icons }: { icons: boolean }) {
             >
               {[...name][0]}
             </span>
-            <span className={menuName(icons)}>{name}</span>
+            <span className={`text-ink ${menuName(icons)}`}>{name}</span>
             {icons ? null : <ChevronsUpDown aria-hidden="true" className="size-4 shrink-0" />}
           </>
         ),
