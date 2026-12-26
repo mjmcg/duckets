@@ -653,8 +653,10 @@ def test_failed_read_is_never_taken_for_the_last_good_one(
 
     with factory() as session:
         assert where_you_stand(session, TODAY).freshness.quicken_read_at == read_at
-        # A new time zone works the figures out again, from the last read that worked.
-        assert pipeline.change_time_zone(session, "Etc/GMT-14") is True
+        # A new time zone works the figures out again, from the last read that worked. At this
+        # instant it's the 10th in New York and the 11th in the new zone, so there's work to do.
+        instant = datetime(2025, 1, 10, 12, tzinfo=UTC)
+        assert pipeline.change_time_zone(session, "Etc/GMT-14", now=instant) is True
         newest = session.scalars(select(EngineRun).order_by(EngineRun.id.desc())).first()
         assert newest.id > good.engine_run_id
         assert newest.import_run_id == good.import_run_id
