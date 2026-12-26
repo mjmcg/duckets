@@ -95,8 +95,6 @@ class QuickenPathNotSet(ValueError):
 
 def change_time_zone(session: Session, value: str, now: datetime | None = None) -> bool:
     previous = read_settings(session).time_zone
-    if value == previous:
-        return True
     instant = now or datetime.now(UTC)
     previous_today = household_today_in_zone(previous, instant)
     set_time_zone(session, value)

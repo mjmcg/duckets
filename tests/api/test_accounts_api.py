@@ -864,7 +864,10 @@ def test_threshold_bounds(api_client, api_db, hh):
     for value in ("0.2", "1"):
         response = api_client.put(f"{hh}{HOUSEHOLD_PATH}", json={"concentration_threshold": value})
         assert response.status_code == 200
-        assert response.json() == expected | {"concentration_threshold": value}
+        assert response.json() == expected | {
+            "concentration_threshold": value,
+            "recalculated": True,
+        }
     for value in ("0", "1.01", "-0.1", "abc", 0.2):
         response = api_client.put(f"{hh}{HOUSEHOLD_PATH}", json={"concentration_threshold": value})
         assert response.status_code == 422

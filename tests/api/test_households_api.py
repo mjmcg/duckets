@@ -634,6 +634,55 @@ def test_failed_time_zone_rerun_stores_sanitized_summary(
     assert latest_engine_run(api_db).id == old_id
 
 
+def test_time_zone_says_if_recalculated(
+    api_app, api_client, api_db, demo_ids, hh, household_id, monkeypatch
+):
+    from duckets.engine.errors import EngineError
+    from duckets.portfolio import runner
+
+    old_zone, new_zone = "Etc/GMT+12", "Etc/GMT-14"
+    with api_app.state.households.open(household_id).writing():
+        set_time_zone(api_db, old_zone)
+        api_db.scalars(select(EngineRun)).one().as_of = household_today_in_zone(old_zone)
+        api_db.commit()
+    real_run = runner.engine.run
+
+    def fail(_facts):
+        raise EngineError("Synthetic private failure")
+
+    def runs():
+        found = api_db.execute(select(EngineRun.id, EngineRun.status).order_by(EngineRun.id)).all()
+        api_db.rollback()  # An open read would keep the next request from saving.
+        return found
+
+    def put(**fields):
+        """What the answer says, and the status of any figures it worked out."""
+        before = runs()
+        response = api_client.put(f"{hh}/settings/household", json=fields)
+        assert response.status_code == 200
+        saved = api_client.get(f"{hh}/settings/household").json()
+        assert "recalculated" not in saved
+        answer = response.json()
+        recalculated = answer.pop("recalculated")
+        assert answer == saved
+        assert saved["time_zone"] == fields.get("time_zone", saved["time_zone"])
+        return recalculated, [status for _, status in runs()[len(before) :]]
+
+    # Nothing to do, then a change that works.
+    assert put(time_zone=old_zone) == (True, [])
+    assert put(time_zone=new_zone) == (True, ["ok"])
+    monkeypatch.setattr(runner.engine, "run", fail)
+    # The new zone is saved even though its figures didn't work out.
+    assert put(time_zone=old_zone) == (False, ["failed"])
+    # The concentration warning needs no figures, so there's nothing it could say went wrong.
+    assert put(concentration_threshold="0.2") == (True, [])
+    # Saving the same zone again is the way to try again, whether or not it works this time.
+    assert put(time_zone=old_zone) == (False, ["failed"])
+    monkeypatch.setattr(runner.engine, "run", real_run)
+    assert put(time_zone=old_zone, concentration_threshold="0.3") == (True, ["ok"])
+    assert put(time_zone=old_zone) == (True, [])
+
+
 def test_household_settings_schema_is_non_nullable(api_app):
     schemas = api_app.openapi()["components"]["schemas"]
     properties = schemas["_HouseholdSettings"]["properties"]
