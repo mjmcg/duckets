@@ -197,6 +197,8 @@ test("a held re-read keeps a failed list visible and disables Try again", async 
 
   expect(screen.getByText("Duckets can't read the household list.")).toBe(failure);
   expect(retry).toHaveProperty("disabled", true);
+  expect(retry.textContent).toBe("Trying again…");
+  expect(retry.querySelector("svg")).not.toBeNull();
   expect(fetch).toHaveBeenCalledTimes(2);
   await act(async () => {
     reread.resolve(householdResponse([{ id: "known", name: "Known" }]));

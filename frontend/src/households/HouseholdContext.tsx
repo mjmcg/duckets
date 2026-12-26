@@ -134,7 +134,7 @@ export function HouseholdLayout() {
           working={query.fetchStatus === "fetching"}
           onClick={() => void query.refetch({ cancelRefetch: false })}
         >
-          Try again
+          {query.fetchStatus === "fetching" ? "Trying again…" : "Try again"}
         </Button>
       </div>
     );

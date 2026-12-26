@@ -158,13 +158,14 @@ export function CreateHousehold() {
           id="household-name"
           label="Name"
           type="text"
+          readOnly={sending}
           value={name}
           onChange={(event) => setName(event.target.value)}
         />
         {error && <ErrorMessage>{error}</ErrorMessage>}
         <div className="flex flex-wrap items-center gap-5">
           <Button disabled={sending} kind="main" type="submit" working={sending}>
-            Create
+            {sending ? "Creating…" : "Create"}
           </Button>
           {households && households.length > 0 && (
             <Link className={linkClasses} to="/">

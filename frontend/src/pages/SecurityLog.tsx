@@ -214,7 +214,7 @@ function SecurityLog({
                 : log.refetch({ cancelRefetch: false }))
             }
           >
-            Try again
+            {log.isFetching ? "Trying again…" : "Try again"}
           </Button>
         </div>
       ) : null}

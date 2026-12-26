@@ -214,6 +214,36 @@ test("create still navigates after StrictMode replays its effect", async () => {
   ).not.toBeNull();
 });
 
+test("while a household is created, its name can't change and the button says so", async () => {
+  const user = userEvent.setup();
+  const answer = deferred<Response>();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+      init?.method === "POST" ? answer.promise : householdResponse([]),
+    ),
+  );
+  renderCreate();
+  const name = screen.getByLabelText<HTMLInputElement>("Name");
+  const create = screen.getByRole<HTMLButtonElement>("button", { name: "Create" });
+  await user.type(name, "Everyday{Enter}");
+
+  await waitFor(() => expect(create.textContent).toBe("Creating…"));
+  expect(create.disabled).toBe(true);
+  expect(create.querySelector("svg")).not.toBeNull();
+  await user.type(name, "x");
+  expect(name).toMatchObject({ readOnly: true, value: "Everyday" });
+
+  await act(async () =>
+    answer.resolve(
+      Response.json({ error: { code: "household_name_taken", message: "" } }, { status: 409 }),
+    ),
+  );
+  expect(create.textContent).toBe("Create");
+  expect(create.disabled).toBe(false);
+  expect(name.readOnly).toBe(false);
+});
+
 test("a taken name shows the fixed message", async () => {
   const user = userEvent.setup();
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

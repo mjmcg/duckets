@@ -286,8 +286,12 @@ export function AuthGate({ children }: Props) {
       <div>
         <h1>Can't read your account</h1>
         <p>Duckets couldn't read your account. Try again.</p>
-        <Button className="mt-2" onClick={() => void refresh().catch(() => undefined)}>
-          Try again
+        <Button
+          className="mt-2"
+          working={auth.isFetching}
+          onClick={() => void refresh().catch(() => undefined)}
+        >
+          {auth.isFetching ? "Trying again…" : "Try again"}
         </Button>
       </div>
     );
@@ -318,8 +322,12 @@ export function AuthGate({ children }: Props) {
             <p className="text-small font-medium">
               Can't check sign-in. Duckets will keep trying.
             </p>
-            <Button size="small" onClick={() => void refresh().catch(() => undefined)}>
-              Try again
+            <Button
+              size="small"
+              working={auth.isFetching}
+              onClick={() => void refresh().catch(() => undefined)}
+            >
+              {auth.isFetching ? "Trying again…" : "Try again"}
             </Button>
           </div>
         ) : null}

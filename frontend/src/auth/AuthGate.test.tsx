@@ -336,7 +336,7 @@ const unreachable: Answer = () => Promise.reject(new TypeError("Failed to fetch"
 function renderDraft({
   path = "/h/known",
   ...first
-}: { path?: string; signedIn?: boolean; state?: Answer } = {}) {
+}: { path?: string; signedIn?: boolean; state?: Answer; me?: Answer } = {}) {
   const account = { id: "user-1", is_admin: true };
   const server: { signedIn: boolean; state?: Answer; me?: Answer } = {
     signedIn: true,
@@ -525,6 +525,53 @@ test("a failed recheck while offline shows the notice, and Try again asks again"
   await settle();
   expect(screen.getByText(noticeText)).not.toBeNull();
   expectSameDraft(draft);
+});
+
+test.each([
+  [
+    "the notice",
+    async () => {
+      const { server } = renderDraft();
+      await typeDraft();
+      server.state = unavailable;
+      returnToWindow();
+      await screen.findByText(noticeText);
+      return server;
+    },
+  ],
+  [
+    "Can't read your account",
+    async () => {
+      const { server } = renderDraft({
+        me: () => Promise.resolve(new Response(null, { status: 204 })),
+      });
+      await screen.findByRole("heading", { name: "Can't read your account" });
+      return server;
+    },
+  ],
+])("Try again on %s says it's working until the answer comes", async (_name, open) => {
+  const server = await open();
+  const retry = await screen.findByRole("button", { name: "Try again" });
+  expect(retry.querySelector("svg")).toBeNull();
+
+  let answer!: () => void;
+  server.state = () =>
+    new Promise((resolve) => {
+      answer = () => resolve(Response.json({ setup_needed: false, signed_in: true }));
+    });
+  await userEvent.click(retry);
+
+  expect(retry.isConnected).toBe(true);
+  expect(retry.textContent).toBe("Trying again…");
+  expect(retry.querySelector("svg")).not.toBeNull();
+  // As before: it can still be pressed, and keeps the cursor.
+  expect(retry).toHaveProperty("disabled", false);
+  expect(document.activeElement).toBe(retry);
+
+  Object.assign(server, { state: undefined, me: undefined });
+  await act(async () => answer());
+  await waitFor(() => expect(retry.isConnected).toBe(false));
+  expect(screen.getByLabelText("Draft work")).not.toBeNull();
 });
 
 test("reconnecting checks at once", async () => {
