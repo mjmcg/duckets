@@ -314,12 +314,26 @@ def test_snapshot_errors_list_lines(api_client, api_db, demo_ids, hh):
     assert response.json() == {
         "error": {
             "code": "invalid_snapshot",
-            "message": "The snapshot has problems.",
-            "lines": [{"line": 2, "message": "units is not a plain decimal"}],
+            "message": "This file has mistakes. Nothing was imported.",
+            "lines": [{"line": 2, "message": "Units isn't a plain number."}],
             "total": 1,
         }
     }
     assert _count(api_db, ImportRun) == 0
+
+
+def test_snapshot_date_mistakes_are_shown_whole(api_client, hh):
+    # The words hold a date's pattern, not an example: masking would hide an example's digits.
+    text = f"{TEMPLATE_HEADER}\nExample Plan,CASH,1,,,,,,\nExample Plan,CASH,1,,,20260630,,,\n"
+    response = api_client.post(f"{hh}{SNAPSHOT}", content=text.encode())
+    assert response.status_code == 422
+    assert response.json()["error"]["lines"] == [
+        {"line": 2, "message": "The date is missing. Write it as YYYY-MM-DD."},
+        {
+            "line": 3,
+            "message": "The date isn't one Duckets can read. Write it as YYYY-MM-DD.",
+        },
+    ]
 
 
 def test_snapshot_line_messages_mask_numbers(api_client, hh, monkeypatch):
@@ -370,8 +384,8 @@ def test_snapshot_refused_is_409_masked(api_client, api_db, demo_ids, commit, hh
     assert response.json() == {
         "error": {
             "code": "snapshot_refused",
-            "message": "Checking …6789 is fed by Quicken; snapshots are for accounts Quicken "
-            "doesn't hold",
+            "message": "Checking …6789 comes from Quicken. "
+            "A file can only bring in accounts Quicken doesn't have.",
         }
     }
     assert _count(api_db, ImportRun) == 0
@@ -457,7 +471,10 @@ def test_snapshot_not_utf8(api_client, hh):
     response = api_client.post(f"{hh}{SNAPSHOT}", content=b"\xff")
     assert response.status_code == 422
     assert response.json() == {
-        "error": {"code": "invalid", "message": "The file isn't UTF-8 text."}
+        "error": {
+            "code": "invalid",
+            "message": "Duckets can't read this file. Save it as CSV (UTF-8).",
+        }
     }
 
 

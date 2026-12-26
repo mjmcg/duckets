@@ -110,14 +110,16 @@ def _snapshot_response(session: Session, body: bytearray, commit: bool) -> JSONR
     try:
         text = body.decode("utf-8-sig")
     except UnicodeDecodeError:
-        return error_response(422, "invalid", "The file isn't UTF-8 text.")
+        return error_response(
+            422, "invalid", "Duckets can't read this file. Save it as CSV (UTF-8)."
+        )
     file, errors, total = parse_snapshot_capped(text, 100)
     if errors:
         return respond(
             {
                 "error": {
                     "code": "invalid_snapshot",
-                    "message": "The snapshot has problems.",
+                    "message": "This file has mistakes. Nothing was imported.",
                     "lines": [
                         {"line": error.line, "message": mask_numbers(error.message)}
                         for error in errors

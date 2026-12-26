@@ -125,24 +125,27 @@ def _number(
 ) -> Decimal | None:
     if not value:
         if required:
-            errors.append(SnapshotError(line, f"{column} is required"))
+            errors.append(SnapshotError(line, f"{column} is missing."))
     elif _DECIMAL.fullmatch(value):
         return Decimal(value)
     else:
-        errors.append(SnapshotError(line, f"{column} is not a plain decimal"))
+        errors.append(SnapshotError(line, f"{column} isn't a plain number."))
     return None
 
 
 def _date(value: str, column: str, line: int, errors: _ErrorCollector) -> date | None:
+    # The pattern, not an example: numbers in these messages are masked before they're shown.
     if not value:
-        errors.append(SnapshotError(line, f"{column} is required"))
+        errors.append(SnapshotError(line, f"{column} is missing. Write it as YYYY-MM-DD."))
         return None
     if _DATE.fullmatch(value):
         try:
             return date.fromisoformat(value)
         except ValueError:
             pass
-    errors.append(SnapshotError(line, f"{column} is not an ISO date"))
+    errors.append(
+        SnapshotError(line, f"{column} isn't one Duckets can read. Write it as YYYY-MM-DD.")
+    )
     return None
 
 
@@ -165,7 +168,8 @@ def _parse(text: str, limit: int | None) -> tuple[SnapshotFile, list[SnapshotErr
     header_line, header = next(lines, (1, ""))
     errors = _ErrorCollector(limit)
     if header.strip() != TEMPLATE_HEADER:
-        errors.append(SnapshotError(header_line, "header doesn't match the template"))
+        message = "The first line isn't the template's. Start from Duckets' template."
+        errors.append(SnapshotError(header_line, message))
         return SnapshotFile(()), errors.sorted_errors(), errors.total
 
     holdings: dict[tuple[str, str, date], tuple[SnapshotRow, list[SnapshotLot]]] = {}
@@ -174,10 +178,11 @@ def _parse(text: str, limit: int | None) -> tuple[SnapshotFile, list[SnapshotErr
         try:
             fields = next(csv.reader([raw], strict=True))
         except csv.Error:
-            errors.append(SnapshotError(line, "invalid CSV row"))
+            message = "Duckets can't read this line. Check its quotation marks."
+            errors.append(SnapshotError(line, message))
             continue
         if len(fields) != 9:
-            errors.append(SnapshotError(line, "row doesn't have nine columns"))
+            errors.append(SnapshotError(line, "This line doesn't have 9 columns."))
             continue
 
         before = errors.total
@@ -185,27 +190,28 @@ def _parse(text: str, limit: int | None) -> tuple[SnapshotFile, list[SnapshotErr
             field.strip() for field in fields
         )
         if not account:
-            errors.append(SnapshotError(line, "account is required"))
+            errors.append(SnapshotError(line, "The account is missing."))
         if not security:
-            errors.append(SnapshotError(line, "security is required"))
+            errors.append(SnapshotError(line, "The security is missing."))
         if security.upper() == "CASH":
             security = "CASH"
-        snapshot_date = _date(as_of, "as_of", line, errors)
+        snapshot_date = _date(as_of, "The date", line, errors)
         canonical_security = security.upper() if _TICKER.fullmatch(security) else security
         key = (account, canonical_security, snapshot_date) if snapshot_date is not None else None
 
         if acquired or lot_units or lot_basis:
-            for value, column in ((units, "units"), (basis, "cost_basis"), (price, "price")):
+            for value, column in ((units, "Units"), (basis, "Cost basis"), (price, "Price")):
                 if value:
-                    errors.append(SnapshotError(line, f"{column} must be blank on a lot row"))
-            lot_date = _date(acquired, "lot_acquired", line, errors)
-            lot_quantity = _number(lot_units, "lot_units", line, errors)
-            lot_cost = _number(lot_basis, "lot_cost_basis", line, errors)
+                    message = f"{column} must be empty on a tax lot's line."
+                    errors.append(SnapshotError(line, message))
+            lot_date = _date(acquired, "The lot date", line, errors)
+            lot_quantity = _number(lot_units, "Lot units", line, errors)
+            lot_cost = _number(lot_basis, "Lot cost basis", line, errors)
             if security == "CASH":
-                errors.append(SnapshotError(line, "cash cannot have lots"))
+                errors.append(SnapshotError(line, "Cash can't have tax lots."))
             holding = holdings.get(key) if key is not None else None
             if holding is None and key is not None and account and security:
-                errors.append(SnapshotError(line, "lot has no holding above it"))
+                errors.append(SnapshotError(line, "This tax lot has no holding above it."))
             if holding is not None:
                 row, lots = holding
                 if errors.total != before:
@@ -215,13 +221,13 @@ def _parse(text: str, limit: int | None) -> tuple[SnapshotFile, list[SnapshotErr
                     assert lot_cost is not None
                     lots.append(SnapshotLot(lot_date, lot_quantity, lot_cost))
         else:
-            quantity = _number(units, "units", line, errors)
-            cost = _number(basis, "cost_basis", line, errors, required=False)
-            close = _number(price, "price", line, errors, required=False)
+            quantity = _number(units, "Units", line, errors)
+            cost = _number(basis, "Cost basis", line, errors, required=False)
+            close = _number(price, "Price", line, errors, required=False)
             if security == "CASH" and close is not None:
-                errors.append(SnapshotError(line, "cash cannot have a price"))
+                errors.append(SnapshotError(line, "Cash can't have a price."))
             if key is not None and key in holdings:
-                errors.append(SnapshotError(line, "duplicate holding"))
+                errors.append(SnapshotError(line, "This holding is already in the file."))
             if errors.total == before:
                 assert key is not None and snapshot_date is not None and quantity is not None
                 row = SnapshotRow(line, account, security, quantity, cost, close, snapshot_date, ())
@@ -230,7 +236,9 @@ def _parse(text: str, limit: int | None) -> tuple[SnapshotFile, list[SnapshotErr
     rows: list[SnapshotRow] = []
     for row, lots in holdings.values():
         if lots and row.line not in holdings_with_lot_errors and not _lots_match(row.units, lots):
-            errors.append(SnapshotError(row.line, "lot units don't add up to the holding's units"))
+            errors.append(
+                SnapshotError(row.line, "The tax lots don't add up to this line's units.")
+            )
         else:
             rows.append(replace(row, lots=tuple(lots)))
     return SnapshotFile(tuple(rows)), errors.sorted_errors(), errors.total
@@ -316,7 +324,8 @@ def _resolve_accounts(session: Session, file: SnapshotFile) -> dict[str, Account
     for name, candidates in matches.items():
         if any(a.tracking_mode == "transactions" for a in candidates):
             raise SnapshotRefused(
-                f"{name} is fed by Quicken; snapshots are for accounts Quicken doesn't hold"
+                f"{name} comes from Quicken. "
+                "A file can only bring in accounts Quicken doesn't have."
             )
         accounts[name] = (
             candidates[0]
@@ -339,7 +348,7 @@ def _prepare(
     today = household_today(session)
     for row in file.rows:
         if row.as_of > today:
-            raise SnapshotRefused(f"line {row.line}: date is after today")
+            raise SnapshotRefused(f"Line {row.line}: The date is after today.")
     accounts = _resolve_accounts(session, file)
     changes: list[_HoldingChange] = []
     securities: dict[str, Security] = {}
@@ -353,11 +362,11 @@ def _prepare(
                 securities[row.security] = _resolve_security(session, row.security, new_securities)
             security = securities[row.security]
         elif row.price is not None or row.lots:
-            raise SnapshotRefused(f"line {row.line}: cash cannot have a price or lots")
+            raise SnapshotRefused(f"Line {row.line}: Cash can't have a price or tax lots.")
         key = (account, security, row.as_of)
         if key in seen:
             raise SnapshotRefused(
-                f"line {row.line}: duplicate holding after matching accounts and securities"
+                f"Line {row.line}: This holding is already in the file under another name."
             )
         seen.add(key)
         existing = None
@@ -377,7 +386,9 @@ def _prepare(
             new_ticker = new_securities.get(f"ticker:{row.security.upper()}")
             if new_ticker is not None and new_ticker is not change.security:
                 # Creating this symbol would override today's name match on the next import.
-                raise SnapshotRefused(f"line {row.line}: ambiguous ticker matches an existing name")
+                raise SnapshotRefused(
+                    f"Line {row.line}: This ticker is already the name of another security."
+                )
     return changes, _prepare_lots(session, changes)
 
 
@@ -412,10 +423,9 @@ def _prepare_lots(
             continue
         for index, values in enumerate(row.lots, 1):
             ref = f"{row.account}|{row.security}|{row.as_of}|{index}"
+            clash = f"Line {row.line}: These tax lots can't be told apart from another holding's."
             if ref in seen:
-                raise SnapshotRefused(
-                    f"line {row.line}: lot reference collides with another holding"
-                )
+                raise SnapshotRefused(clash)
             seen.add(ref)
             lot = session.scalars(
                 select(Lot).where(Lot.source == "snapshot", Lot.source_ref == ref)
@@ -423,9 +433,7 @@ def _prepare_lots(
             if lot is None:
                 lot = Lot(source="snapshot", source_ref=ref, origin="snapshot")
             elif (lot.account_id, lot.security_id) != (account.id, security.id):
-                raise SnapshotRefused(
-                    f"line {row.line}: lot reference collides with an existing lot"
-                )
+                raise SnapshotRefused(clash)
             lots.append((account, security, values, lot))
     return lots
 

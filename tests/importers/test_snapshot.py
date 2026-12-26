@@ -1,4 +1,5 @@
 from collections import Counter
+from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -62,13 +63,13 @@ def test_each_error_reported_with_line():
     text = (FIXTURES / "snapshot-errors.csv").read_text(encoding="utf-8")
     file, errors = parse_snapshot(text)
     assert errors == [
-        SnapshotError(3, "units is required"),
-        SnapshotError(4, "cost_basis is not a plain decimal"),
-        SnapshotError(5, "as_of is not an ISO date"),
-        SnapshotError(6, "lot has no holding above it"),
-        SnapshotError(7, "lot units don't add up to the holding's units"),
-        SnapshotError(10, "duplicate holding"),
-        SnapshotError(13, "lot_cost_basis is not a plain decimal"),
+        SnapshotError(3, "Units is missing."),
+        SnapshotError(4, "Cost basis isn't a plain number."),
+        SnapshotError(5, "The date isn't one Duckets can read. Write it as YYYY-MM-DD."),
+        SnapshotError(6, "This tax lot has no holding above it."),
+        SnapshotError(7, "The tax lots don't add up to this line's units."),
+        SnapshotError(10, "This holding is already in the file."),
+        SnapshotError(13, "Lot cost basis isn't a plain number."),
     ]
     assert file.rows == (
         SnapshotRow(9, "Example Plan", "CASH", Decimal("25"), None, None, AS_OF, ()),
@@ -89,8 +90,72 @@ def test_header_mismatch_stops_parsing(basic_text):
     from duckets.importers.snapshot import SnapshotError, parse_snapshot
 
     file, errors = parse_snapshot(basic_text.replace("account,security,", "name,security,", 1))
-    assert errors == [SnapshotError(2, "header doesn't match the template")]
+    message = "The first line isn't the template's. Start from Duckets' template."
+    assert errors == [SnapshotError(2, message)]
     assert file.rows == ()
+
+
+_LOT = "Example Plan,abc,,,,2026-06-30,2025-01-02,1,10"
+
+
+@pytest.mark.parametrize(
+    ("line", "messages"),
+    [
+        ("Example Plan,def,,,,2026-06-30,,,", ["Units is missing."]),
+        ("Example Plan,def,ten,,,2026-06-30,,,", ["Units isn't a plain number."]),
+        ("Example Plan,def,1,ten,,2026-06-30,,,", ["Cost basis isn't a plain number."]),
+        ("Example Plan,def,1,,ten,2026-06-30,,,", ["Price isn't a plain number."]),
+        ("Example Plan,def,1,,,,,,", ["The date is missing. Write it as YYYY-MM-DD."]),
+        (
+            "Example Plan,def,1,,,2026-02-30,,,",
+            ["The date isn't one Duckets can read. Write it as YYYY-MM-DD."],
+        ),
+        (",abc,1,,,2026-06-30,,,", ["The account is missing."]),
+        ("Example Plan,,1,,,2026-06-30,,,", ["The security is missing."]),
+        (
+            "Example Plan,abc,1,2,3,2026-06-30,2025-01-02,1,10",
+            [
+                "Units must be empty on a tax lot's line.",
+                "Cost basis must be empty on a tax lot's line.",
+                "Price must be empty on a tax lot's line.",
+            ],
+        ),
+        (
+            "Example Plan,abc,,,,2026-06-30,,1,10",
+            ["The lot date is missing. Write it as YYYY-MM-DD."],
+        ),
+        (
+            "Example Plan,abc,,,,2026-06-30,1/2/2025,1,10",
+            ["The lot date isn't one Duckets can read. Write it as YYYY-MM-DD."],
+        ),
+        (
+            "Example Plan,abc,,,,2026-06-30,2025-01-02,,",
+            ["Lot units is missing.", "Lot cost basis is missing."],
+        ),
+        (
+            "Example Plan,abc,,,,2026-06-30,2025-01-02,ten,ten",
+            ["Lot units isn't a plain number.", "Lot cost basis isn't a plain number."],
+        ),
+        (
+            'Example Plan,"abc,1,,,2026-06-30,,,',
+            ["Duckets can't read this line. Check its quotation marks."],
+        ),
+        ("Example Plan,abc,1", ["This line doesn't have 9 columns."]),
+        ("Other Plan,cash,1,,2,2026-06-30,,,", ["Cash can't have a price."]),
+        ("Example Plan,cash,,,,2026-06-30,2025-01-02,1,10", ["Cash can't have tax lots."]),
+        (_LOT.replace("abc", "def"), ["This tax lot has no holding above it."]),
+        ("Example Plan,ABC,1,,,2026-06-30,,,", ["This holding is already in the file."]),
+        (_LOT, ["The tax lots don't add up to this line's units."]),
+    ],
+)
+def test_file_mistakes_in_plain_words(line, messages):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, SnapshotError, parse_snapshot
+
+    above = "Example Plan,abc,5,,,2026-06-30,,,\nExample Plan,CASH,1,,,2026-06-30,,,\n"
+    _file, errors = parse_snapshot(f"{TEMPLATE_HEADER}\n{above}{line}\n")
+    # Lots that don't add up are said on their holding's line.
+    where = 2 if line == _LOT else 4
+    assert errors == [SnapshotError(where, message) for message in messages]
 
 
 def test_parse_reports_each_invalid_field_and_rejects_non_plain_numbers():
@@ -104,12 +169,12 @@ def test_parse_reports_each_invalid_field_and_rejects_non_plain_numbers():
     file, errors = parse_snapshot(text)
     assert Counter(errors) == Counter(
         [
-            SnapshotError(2, "account is required"),
-            SnapshotError(2, "security is required"),
-            SnapshotError(2, "units is not a plain decimal"),
-            SnapshotError(2, "cost_basis is not a plain decimal"),
-            SnapshotError(2, "price is not a plain decimal"),
-            SnapshotError(2, "as_of is not an ISO date"),
+            SnapshotError(2, "The account is missing."),
+            SnapshotError(2, "The security is missing."),
+            SnapshotError(2, "Units isn't a plain number."),
+            SnapshotError(2, "Cost basis isn't a plain number."),
+            SnapshotError(2, "Price isn't a plain number."),
+            SnapshotError(2, "The date isn't one Duckets can read. Write it as YYYY-MM-DD."),
         ]
     )
     assert [(row.security, row.units, row.price) for row in file.rows] == [
@@ -127,7 +192,7 @@ def test_parse_lot_units_tolerance_is_inclusive():
         "Example Plan,def,1,,,2026-06-30,,,\n"
         "Example Plan,def,,,,2026-06-30,2025-01-02,0.99999998,10\n"
     )
-    assert errors == [SnapshotError(4, "lot units don't add up to the holding's units")]
+    assert errors == [SnapshotError(4, "The tax lots don't add up to this line's units.")]
     assert [row.security for row in file.rows] == ["abc"]
 
 
@@ -179,7 +244,7 @@ def test_ticker_case_folds_duplicate_holdings_and_attaches_lots():
         "Example Plan,ABC,2,,,2026-06-30,,,\n"
         "Example Plan,ABC,,,,2026-06-30,2025-01-02,1,10\n"
     )
-    assert errors == [SnapshotError(3, "duplicate holding")]
+    assert errors == [SnapshotError(3, "This holding is already in the file.")]
     (row,) = file.rows
     assert (row.line, row.security, row.units) == (2, "abc", Decimal("1"))
     assert row.lots == (SnapshotLot(date(2025, 1, 2), Decimal("1"), Decimal("10")),)
@@ -195,8 +260,8 @@ def test_parse_rejects_price_and_lots_for_cash():
         "Example Plan,CASH,,,,2026-06-30,2025-01-02,1,1\n"
     )
     assert errors == [
-        SnapshotError(2, "cash cannot have a price"),
-        SnapshotError(4, "cash cannot have lots"),
+        SnapshotError(2, "Cash can't have a price."),
+        SnapshotError(4, "Cash can't have tax lots."),
     ]
     assert [(row.line, row.security, row.lots) for row in file.rows] == [(3, "CASH", ())]
 
@@ -218,11 +283,49 @@ def test_a_future_dated_snapshot_row_is_refused(session, operation):
     )
     assert not errors
 
-    with pytest.raises(SnapshotRefused, match=r"^line 2: date is after today$"):
+    with pytest.raises(SnapshotRefused, match=r"^Line 2: The date is after today\.$"):
         if operation == "preview":
             preview_snapshot(session, file)
         else:
             commit_snapshot(session, file, file_label="future.csv")
+
+
+@pytest.mark.parametrize("operation", ["preview", "commit"])
+@pytest.mark.parametrize("problem", ["price", "lots", "same-holding"])
+def test_refused_files_say_why_in_plain_words(session, problem, operation):
+    from duckets.importers.snapshot import (
+        SnapshotFile,
+        SnapshotLot,
+        SnapshotRefused,
+        SnapshotRow,
+        commit_snapshot,
+        preview_snapshot,
+    )
+
+    session.add(Security(symbol="VTI", name="Example Fund", security_type="etf", source="manual"))
+    session.flush()
+    one = Decimal("1")
+    row = SnapshotRow(2, "Example Plan", "CASH", one, None, None, AS_OF, ())
+    # The parser refuses cash like this first; this is the check behind it.
+    rows, message = {
+        "price": ((replace(row, price=one),), "Line 2: Cash can't have a price or tax lots."),
+        "lots": (
+            (replace(row, lots=(SnapshotLot(AS_OF, one, one),)),),
+            "Line 2: Cash can't have a price or tax lots.",
+        ),
+        "same-holding": (
+            (replace(row, security="VTI"), replace(row, line=3, security="Example Fund")),
+            "Line 3: This holding is already in the file under another name.",
+        ),
+    }[problem]
+
+    with pytest.raises(SnapshotRefused) as refused:
+        if operation == "preview":
+            preview_snapshot(session, SnapshotFile(rows))
+        else:
+            commit_snapshot(session, SnapshotFile(rows), file_label="refused.csv")
+    assert str(refused.value) == message
+    assert session.scalars(select(Account)).first() is None
 
 
 def test_preview_writes_nothing(session, basic_text):
@@ -719,7 +822,8 @@ def test_quicken_account_refused(session, basic_text, operation):
         else:
             commit_snapshot(session, file, file_label="refused.csv")
     assert str(refused.value) == (
-        "Example Annuity is fed by Quicken; snapshots are for accounts Quicken doesn't hold"
+        "Example Annuity comes from Quicken. "
+        "A file can only bring in accounts Quicken doesn't have."
     )
     assert list(session.new) == [pending]
     assert list(session.dirty) == [account]
@@ -815,7 +919,7 @@ def test_refuses_a_ticker_creation_that_would_shadow_a_name_match(session):
     assert not errors
     with pytest.raises(SnapshotRefused) as refused:
         commit_snapshot(session, file, file_label="ambiguous.csv")
-    assert str(refused.value) == "line 2: ambiguous ticker matches an existing name"
+    assert str(refused.value) == "Line 2: This ticker is already the name of another security."
     assert session.scalars(select(Account)).first() is None
 
 
@@ -832,7 +936,7 @@ def test_refuses_quicken_account_renamed_in_the_session(session, basic_text):
     session.flush()
     account.imported_name = "Example Annuity"
     file, _ = parse_snapshot(basic_text)
-    with pytest.raises(SnapshotRefused, match="Example Annuity is fed by Quicken"):
+    with pytest.raises(SnapshotRefused, match=r"^Example Annuity comes from Quicken\. "):
         commit_snapshot(session, file, file_label="refused.csv")
     assert not session.new
     assert list(session.dirty) == [account]
@@ -871,11 +975,15 @@ def test_refuses_colliding_lot_references(session, separate_imports, operation):
     assert not errors
     models = (Account, AccountSource, Security, HoldingSnapshot, Lot, Price, ImportRun)
     before = {model: set(session.scalars(select(model.id))) for model in models}
-    with pytest.raises(SnapshotRefused, match="lot reference collides"):
+    with pytest.raises(SnapshotRefused) as refused:
         if operation == "preview":
             preview_snapshot(session, file)
         else:
             commit_snapshot(session, file, file_label="collision.csv")
+    line = 2 if separate_imports else 4
+    assert str(refused.value) == (
+        f"Line {line}: These tax lots can't be told apart from another holding's."
+    )
     assert not session.new
     assert not session.dirty
     assert {model: set(session.scalars(select(model.id))) for model in models} == before
