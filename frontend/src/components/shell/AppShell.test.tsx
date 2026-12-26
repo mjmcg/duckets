@@ -662,8 +662,11 @@ describe("the top bar", () => {
     for (const path of ["/h/maple/imports", "/h/maple/imports/check"]) {
       window.history.replaceState({}, "", path);
       const { unmount } = render(<App />);
-      await waitFor(() => expect(window.location.pathname).toBe("/h/maple"));
-      expect(title()).toBe("Home");
+      // The address changes before the page is drawn again.
+      await waitFor(() => {
+        expect(window.location.pathname).toBe("/h/maple");
+        expect(title()).toBe("Home");
+      });
       expect(bar().queryByRole("link", { name: /Imports/ })).toBeNull();
       unmount();
     }
@@ -1020,12 +1023,20 @@ describe("signing out", () => {
     await expect(saving).rejects.toMatchObject({ code: "confirm_required" });
   });
 
-  test("browser Back doesn't take the card away or move the cursor", async () => {
-    const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  test.each([
+    ["/me/security", "/sign-in?next=%2Fme%2Fsecurity"],
+    ["/reset/made-up", "/reset/made-up"], // public, so it opens without signing in
+  ])("browser Back to %s doesn't take the card away or move the cursor", async (path, next) => {
+    const loaded: string[] = [];
+    vi.spyOn(pageNavigation, "assign").mockImplementation((to) => void loaded.push(to));
+    // How it opens the address that's open already.
+    vi.spyOn(pageNavigation, "reload").mockImplementation(
+      () => void loaded.push(window.location.pathname),
+    );
     const answers = [held<Response>(), held<Response>()];
     let sent = 0;
     stubServer({ signOut: () => answers[sent++].promise });
-    visits("/me/security", "/h/maple/settings", "/h/maple");
+    visits(path, "/h/maple/settings", "/h/maple");
     render(<App />);
     await drawn();
     await signOut();
@@ -1037,13 +1048,14 @@ describe("signing out", () => {
     const again = screen.getByRole("button", { name: "Try again" });
     again.focus();
     await goBack();
-    expect(window.location.pathname).toBe("/me/security");
+    expect(window.location.pathname).toBe(path);
     expectFailed(busyWords);
     expect(document.activeElement).toBe(again);
 
     press("Try again");
+    expectWorking();
     await act(async () => answers[1].release(signedOut()));
-    expect(assign.mock.calls).toEqual([["/sign-in?next=%2Fme%2Fsecurity"]]);
+    expect(loaded).toEqual([next]);
   });
 
   test("a card the browser kept is loaded afresh when they come back to it", async () => {
