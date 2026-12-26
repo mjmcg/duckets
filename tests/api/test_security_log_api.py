@@ -28,7 +28,7 @@ from duckets.auth.directory import DatabaseBusy, UserDirectory, record_install
 from duckets.auth.passkeys import CeremonyStore
 from duckets.cli import main
 from duckets.services.security_log import MAINTENANCE, record_household
-from tests.api.conftest import _signed_client
+from tests.api.conftest import _signed_client, was
 from tests.api.test_admin_api import _dump, _HeldLock
 from tests.auth.software_authenticator import SoftwareAuthenticator
 from tests.test_cli import _distinctive_bundle
@@ -1065,7 +1065,9 @@ def test_each_household_action_logged(api_app, action):
         answer, rows, installs = _new_household_rows(
             api_app,
             household_id,
-            lambda: other_admin.patch(f"{access}/users/{member.user_id}", json={"role": "viewer"}),
+            lambda: other_admin.patch(
+                f"{access}/users/{member.user_id}", json={"role": "viewer", **was("editor")}
+            ),
         )
         due = _in_household(other_admin, "role_changed", **_to(member), detail="viewer")
     elif action == "added_by_an_admin":
@@ -1073,7 +1075,9 @@ def test_each_household_action_logged(api_app, action):
         answer, rows, installs = _new_household_rows(
             api_app,
             household_id,
-            lambda: admin.patch(f"{access}/users/{other.user_id}", json={"role": "editor"}),
+            lambda: admin.patch(
+                f"{access}/users/{other.user_id}", json={"role": "editor", **was("admin")}
+            ),
         )
         due = _in_household(admin, "role_changed", **_to(other), detail="editor")
     elif action == "viewer_until":
@@ -1082,7 +1086,8 @@ def test_each_household_action_logged(api_app, action):
             api_app,
             household_id,
             lambda: other_admin.patch(
-                f"{access}/users/{viewer.user_id}", json={"viewer_until": "2999-01-01"}
+                f"{access}/users/{viewer.user_id}",
+                json={"viewer_until": "2999-01-01", **was("viewer")},
             ),
         )
         due = _in_household(other_admin, "role_changed", **_to(viewer), detail="viewer_until")
@@ -1156,7 +1161,9 @@ def test_an_end_date_sent_with_a_role_is_logged(api_app, role, day, body, detail
     answer, rows, installs = _new_household_rows(
         api_app,
         household_id,
-        lambda: other_admin.patch(f"{access}/users/{person.user_id}", json=body),
+        lambda: other_admin.patch(
+            f"{access}/users/{person.user_id}", json={**body, **was(role, day)}
+        ),
     )
 
     assert answer.status_code == 200
@@ -1185,7 +1192,7 @@ def test_a_date_change_that_cannot_be_logged_is_not_saved(api_app):
     try:
         answer = other_admin.patch(
             f"{access}/users/{member.user_id}",
-            json={"role": "viewer", "viewer_until": "2999-01-01"},
+            json={"role": "viewer", "viewer_until": "2999-01-01", **was("editor")},
         )
         assert answer.status_code >= 500
     except IntegrityError:
@@ -1225,7 +1232,9 @@ def test_same_role_with_a_missing_link_is_logged(api_app, monkeypatch, link_work
     answer, rows, installs = _new_household_rows(
         api_app,
         household_id,
-        lambda: other_admin.patch(f"{access}/users/{member.user_id}", json={"role": "editor"}),
+        lambda: other_admin.patch(
+            f"{access}/users/{member.user_id}", json={"role": "editor", **was("editor")}
+        ),
     )
 
     assert answer.status_code == (200 if link_works else 503)
@@ -1257,7 +1266,9 @@ def test_deleting_an_account_logs_in_both(api_app):
 
 def test_names_outlive_the_account(api_app):
     household_id, access, admin, other_admin, member = _household(api_app)
-    changed = other_admin.patch(f"{access}/users/{member.user_id}", json={"role": "viewer"})
+    changed = other_admin.patch(
+        f"{access}/users/{member.user_id}", json={"role": "viewer", **was("editor")}
+    )
     assert changed.status_code == 200
     assert admin.post(f"/api/admin/users/{member.user_id}/reset").status_code == 201
     household_log, install_log = _household_rows(api_app, household_id), _install_rows(api_app)
@@ -1285,12 +1296,19 @@ def _refused_changes(app, household_id, access, admin, other_admin, member):
     app.state.directory.set_admin(helper.user_id, False)
     mine, theirs = f"{users}/{other_admin.user_id}", f"{users}/{member.user_id}"
     return {
-        "a-role-nobody-has": (422, lambda: other_admin.patch(theirs, json={"role": "chief"})),
+        "a-role-nobody-has": (
+            422,
+            lambda: other_admin.patch(theirs, json={"role": "chief", **was("editor")}),
+        ),
         "a-last-day-for-an-editor": (
             422,
-            lambda: other_admin.patch(theirs, json={"viewer_until": "2999-01-01"}),
+            lambda: other_admin.patch(theirs, json={"viewer_until": "2999-01-01", **was("editor")}),
         ),
-        "nothing-sent": (200, lambda: other_admin.patch(theirs, json={})),
+        "an-old-page": (
+            409,
+            lambda: other_admin.patch(theirs, json={"role": "viewer", **was("viewer")}),
+        ),
+        "nothing-sent": (200, lambda: other_admin.patch(theirs, json=was("editor"))),
         "a-stranger": (404, lambda: other_admin.delete(f"{users}/{'0' * 16}")),
         "themselves": (404, lambda: other_admin.delete(mine)),
         "an-editor-asking": (403, lambda: member.delete(mine)),
@@ -1307,6 +1325,7 @@ def _refused_changes(app, household_id, access, admin, other_admin, member):
 REFUSED_CHANGES = (
     "a-role-nobody-has",
     "a-last-day-for-an-editor",
+    "an-old-page",
     "nothing-sent",
     "a-stranger",
     "themselves",
@@ -1338,7 +1357,7 @@ def test_a_household_change_that_cannot_be_logged_is_not_saved(api_app, change):
     invite = _invited(other_admin, access, guest.email)
     path = f"{access}/users/{member.user_id}"
     act = {
-        "role": lambda: other_admin.patch(path, json={"role": "viewer"}),
+        "role": lambda: other_admin.patch(path, json={"role": "viewer", **was("editor")}),
         "removal": lambda: other_admin.delete(path),
         "invite": lambda: other_admin.delete(f"{access}/invites/{invite['id']}"),
         "acceptance": lambda: guest.post(f"/api/auth{invite['link']}", json={}),
@@ -1538,7 +1557,9 @@ def test_household_log_holds_no_email(api_app):
     assert guest.post(f"/api/auth{invite['link']}", json={}).status_code == 200
     removed = _invited(other_admin, access, "never@example.test")
     assert other_admin.delete(f"{access}/invites/{removed['id']}").status_code == 204
-    changed = other_admin.patch(f"{access}/users/{member.user_id}", json={"role": "viewer"})
+    changed = other_admin.patch(
+        f"{access}/users/{member.user_id}", json={"role": "viewer", **was("editor")}
+    )
     assert changed.status_code == 200
     assert other_admin.delete(f"{access}/users/{member.user_id}").status_code == 204
     assert admin.delete(f"/api/admin/users/{guest.user_id}").status_code == 204
@@ -1723,7 +1744,9 @@ def test_log_has_no_household_data(settings, tmp_path, monkeypatch, capsys):
         answers = [
             other.post(f"/api/auth{accepted}", json={}),
             admin.delete(f"{access}/invites/{removed}"),
-            admin.patch(f"{access}/users/{other.user_id}", json={"role": "viewer"}),
+            admin.patch(
+                f"{access}/users/{other.user_id}", json={"role": "viewer", **was("editor")}
+            ),
             admin.delete(f"{access}/users/{other.user_id}"),
             other.delete(f"/api/auth/sessions/{spare_id}"),
             other.delete(f"/api/auth/passkeys/{passkeys[0]}"),

@@ -119,6 +119,10 @@ class AlreadyInHousehold(Exception):
     code = "already_in_household"
 
 
+class AccessChanged(Exception):
+    code = "access_changed"
+
+
 class InvalidAccessInput(Exception):
     code = "invalid"
 
@@ -872,15 +876,19 @@ def remove_invite(session: Session, invite_id: str) -> bool:
 
 def change_user(
     session: Session,
-    directory: UserDirectory,
-    user_id: str,
+    person: dict[str, object],
     *,
+    was: tuple[str, date | None],
     role_value: str | None,
     role_supplied: bool,
     viewer_until: date | None,
     viewer_until_supplied: bool,
 ) -> tuple[bool, bool]:
-    """Return whether they were already in the household, and whether the end date changed."""
+    """Change someone in `list_people`, if they're still as `was` says the asker saw them.
+
+    Return whether they were already in the household, and whether the end date changed.
+    """
+    user_id = person["id"]
     membership = (
         session.execute(
             text(
@@ -895,12 +903,21 @@ def change_user(
         .mappings()
         .first()
     )
-    target = directory.get(user_id)
-    target_is_admin = target is not None and target.is_admin
-    if membership is None and not target_is_admin:
-        raise UnknownPerson()
-
     current_role = Role(membership["role"]) if membership is not None else None
+    current_date = _date(membership["viewer_until"]) if membership is not None else None
+    asked_role = role_value if role_supplied else current_role
+    if viewer_until_supplied:
+        next_date = viewer_until
+    else:
+        next_date = current_date if asked_role == current_role else None
+    # Asking for what's stored overwrites nothing newer, and a retry can add a missing link.
+    already_saved = membership is not None and (asked_role, next_date) == (
+        current_role,
+        current_date,
+    )
+    if not already_saved and was != (person["role"], _date(person["viewer_until"])):
+        raise AccessChanged()
+
     if role_supplied:
         try:
             next_role = Role(role_value)
@@ -920,14 +937,6 @@ def change_user(
     ):
         raise InvalidAccessInput("The Viewer end date can't be in the past.")
 
-    current_date = membership["viewer_until"] if membership is not None else None
-    next_date = (
-        viewer_until
-        if viewer_until_supplied
-        else None
-        if next_role is not current_role
-        else current_date
-    )
     session.execute(
         text(
             """
@@ -945,7 +954,7 @@ def change_user(
             "created_at": _stamp(datetime.now(UTC)),
         },
     )
-    return membership is not None, _day(next_date) != _day(current_date)
+    return membership is not None, next_date != current_date
 
 
 def remove_household_user(session: Session, user_id: str) -> None:

@@ -18,6 +18,17 @@ from duckets.services.people_access import (
 USER_ID = "bbbbbbbbbbbbbbbb"
 
 
+def _change(session, **asked):
+    """Change someone who is in the household, starting from what's stored."""
+    role, viewer_until = session.execute(
+        text("SELECT role, viewer_until FROM membership WHERE user_id = :user_id"),
+        {"user_id": USER_ID},
+    ).one()
+    person = {"id": USER_ID, "role": role, "viewer_until": viewer_until}
+    was = (role, viewer_until and date.fromisoformat(viewer_until))
+    return change_user(session, person, was=was, **asked)
+
+
 @pytest.fixture
 def directory(settings):
     directory = UserDirectory(settings)
@@ -25,7 +36,7 @@ def directory(settings):
     directory.close()
 
 
-def test_role_change_to_editor_clears_the_last_day(session, directory):
+def test_role_change_to_editor_clears_the_last_day(session):
     session.execute(
         text(
             """
@@ -35,10 +46,8 @@ def test_role_change_to_editor_clears_the_last_day(session, directory):
         ),
         {"user_id": USER_ID},
     )
-    change_user(
+    _change(
         session,
-        directory,
-        USER_ID,
         role_value="editor",
         role_supplied=True,
         viewer_until=None,
@@ -56,7 +65,7 @@ def test_role_change_to_editor_clears_the_last_day(session, directory):
     ).one() == ("editor", None)
 
 
-def test_role_edit_on_dated_viewer_keeps_the_date(session, directory):
+def test_role_edit_on_dated_viewer_keeps_the_date(session):
     session.execute(
         text(
             """
@@ -66,10 +75,8 @@ def test_role_edit_on_dated_viewer_keeps_the_date(session, directory):
         ),
         {"member": USER_ID},
     )
-    change_user(
+    _change(
         session,
-        directory,
-        USER_ID,
         role_value=None,
         role_supplied=False,
         viewer_until=None,
@@ -84,7 +91,7 @@ def test_role_edit_on_dated_viewer_keeps_the_date(session, directory):
     )
 
 
-def test_explicit_null_clears_date_when_a_viewer_becomes_editor(session, directory):
+def test_explicit_null_clears_date_when_a_viewer_becomes_editor(session):
     session.execute(
         text(
             """
@@ -94,10 +101,8 @@ def test_explicit_null_clears_date_when_a_viewer_becomes_editor(session, directo
         ),
         {"member": USER_ID},
     )
-    change_user(
+    _change(
         session,
-        directory,
-        USER_ID,
         role_value="editor",
         role_supplied=True,
         viewer_until=None,
@@ -109,7 +114,7 @@ def test_explicit_null_clears_date_when_a_viewer_becomes_editor(session, directo
     ).one() == ("editor", None)
 
 
-def test_past_viewer_date_is_refused(session, directory):
+def test_past_viewer_date_is_refused(session):
     session.execute(
         text(
             """
@@ -120,10 +125,8 @@ def test_past_viewer_date_is_refused(session, directory):
         {"user_id": USER_ID},
     )
     with pytest.raises(InvalidAccessInput, match="past"):
-        change_user(
+        _change(
             session,
-            directory,
-            USER_ID,
             role_value="viewer",
             role_supplied=True,
             viewer_until=date(2000, 1, 1),
@@ -131,7 +134,7 @@ def test_past_viewer_date_is_refused(session, directory):
         )
 
 
-def test_change_user_says_whether_the_end_date_changed(session, directory):
+def test_change_user_says_whether_the_end_date_changed(session):
     session.execute(
         text(
             """
@@ -143,10 +146,8 @@ def test_change_user_says_whether_the_end_date_changed(session, directory):
     )
 
     def change(role, until, *, sends_date=True):
-        return change_user(
+        return _change(
             session,
-            directory,
-            USER_ID,
             role_value=role,
             role_supplied=role is not None,
             viewer_until=until,

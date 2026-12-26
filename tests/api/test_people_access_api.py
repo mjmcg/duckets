@@ -14,7 +14,8 @@ from duckets.api.access import household_read_authority
 from duckets.auth.directory import DatabaseBusy, UnknownUser
 from duckets.households.errors import HouseholdBusy, UnknownHousehold
 from duckets.services.people_access import set_admin
-from tests.api.conftest import _signed_client
+from tests.api.conftest import _signed_client, was
+from tests.api.test_access import _stored, _waiting
 from tests.api.test_admin_api import _dump, _session_id
 from tests.conftest import connect_accounts
 
@@ -1093,14 +1094,14 @@ def test_new_membership_link_tracks_household_commit(
 
     refused = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "editor"},
+        json={"role": "editor", **was("admin")},
     )
     assert refused.status_code == 503
     assert household_id not in api_app.state.directory.household_ids(target_id)
 
     accepted = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "editor"},
+        json={"role": "editor", **was("admin")},
     )
 
     assert accepted.status_code == 200
@@ -1168,7 +1169,7 @@ def test_role_edit_repairs_unlinked_membership(
 
     refused = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "viewer"},
+        json={"role": "viewer", **was("editor")},
     )
     assert refused.status_code == 503
     assert household_id not in api_app.state.directory.household_ids(target_id)
@@ -1183,7 +1184,7 @@ def test_role_edit_repairs_unlinked_membership(
 
     changed = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "viewer"},
+        json={"role": "viewer", **was("editor")},
     )
 
     assert changed.status_code == 200
@@ -1234,7 +1235,7 @@ def test_role_edit_target_lookup_failure_answers_503_without_change(
     monkeypatch.setattr(api_app.state.directory, "get", fail_target)
     refused = admin.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "viewer"},
+        json={"role": "viewer", **was("editor")},
     )
 
     assert refused.status_code == 503
@@ -1283,7 +1284,7 @@ def test_role_edit_link_lookup_failure_rolls_back_and_answers_503(
     monkeypatch.setattr(api_app.state.directory, "household_ids", fail_target_link)
     refused = admin.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "viewer"},
+        json={"role": "viewer", **was("editor")},
     )
 
     assert refused.status_code == 503
@@ -1332,7 +1333,7 @@ def test_role_edit_link_failure_answers_503(
         failing.setattr(api_app.state.directory, "add_household", fail_link)
         refused = api_client.patch(
             f"{hh}/access/users/{target_id}",
-            json={"role": "viewer"},
+            json={"role": "viewer", **was("editor")},
         )
 
     assert refused.status_code == 503
@@ -1349,7 +1350,7 @@ def test_role_edit_link_failure_answers_503(
 
     retried = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "viewer"},
+        json={"role": "viewer", **was("editor")},
     )
     assert retried.status_code == 200
     assert original_add(target_id, household_id) is False
@@ -1388,7 +1389,7 @@ def test_empty_role_edit_does_not_repair_unlinked_membership(
         failing.setattr(api_app.state.directory, "household_ids", refuse_link_lookup)
         changed = api_client.patch(
             f"{hh}/access/users/{target_id}",
-            json={},
+            json=was("editor"),
         )
 
     assert changed.status_code == 200
@@ -1429,7 +1430,7 @@ def test_viewer_until_edit_restores_missing_link(
 
     changed = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"viewer_until": "2030-01-01"},
+        json={"viewer_until": "2030-01-01", **was("viewer")},
     )
 
     assert changed.status_code == 200
@@ -1484,7 +1485,7 @@ def test_failed_role_edit_preserves_existing_link(
 
     refused = api_client.patch(
         f"{hh}/access/users/{target_id}",
-        json={"role": "viewer"},
+        json={"role": "viewer", **was("editor")},
     )
 
     assert refused.status_code == 503
@@ -1521,7 +1522,7 @@ def test_role_edit_reports_missing_account_as_unknown(
 
     changed = api_client.patch(
         f"{hh}/access/users/{missing_id}",
-        json={"role": "editor"},
+        json={"role": "editor", **was("viewer", "2030-01-01")},
     )
 
     assert changed.status_code == 404
@@ -1582,7 +1583,7 @@ def test_role_edit_of_deleted_account_row_answers_404(
             yield session
 
     monkeypatch.setattr(household, "factory", record_commits)
-    changed = api_client.patch(f"{hh}/access/users/{target_id}", json=body)
+    changed = api_client.patch(f"{hh}/access/users/{target_id}", json={**body, **was("editor")})
 
     assert changed.status_code == 404
     assert changed.json()["error"]["code"] == "unknown_user"
@@ -1820,6 +1821,232 @@ def test_signing_out_everywhere_answers_503_when_it_cannot_finish(
         assert _still_signed_in(laptop, phone)
 
 
+def _person_with(app, household_id, role, viewer_until=None, *, admin=False):
+    """Someone with this household role, or none; an Admin too when asked."""
+    user_id = app.state.directory.create_user("person@example.test", "Person")
+    app.state.directory.set_admin(user_id, admin)
+    if role is not None:
+        app.state.directory.add_household(user_id, household_id)
+        with app.state.households.open(household_id).engine.begin() as connection:
+            connection.execute(
+                text("INSERT INTO membership VALUES (:user_id, :role, :until, '2026-12-20')"),
+                {"user_id": user_id, "role": role, "until": viewer_until},
+            )
+    return user_id
+
+
+def _change_behind_the_page(app, household_id, user_id, role, viewer_until, *, admin=False):
+    with app.state.households.open(household_id).engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE membership SET role = :role, viewer_until = :until WHERE user_id = :user_id"
+            ),
+            {"user_id": user_id, "role": role, "until": viewer_until},
+        )
+    app.state.directory.set_admin(user_id, admin)
+
+
+def _saved(app, household_id, user_id):
+    with app.state.households.open(household_id).engine.connect() as connection:
+        row = connection.execute(
+            text("SELECT role, viewer_until FROM membership WHERE user_id = :user_id"),
+            {"user_id": user_id},
+        ).one()
+        return tuple(row)
+
+
+EDITOR, VIEWER = ("editor", None), ("viewer", None)
+ADMIN_EDITOR, ADMIN_VIEWER = (*EDITOR, True), (*VIEWER, True)
+UNTIL_JANUARY, UNTIL_FEBRUARY = ("viewer", "2999-01-01"), ("viewer", "2999-02-02")
+
+
+@pytest.mark.parametrize(
+    ("opened", "newer", "body"),
+    [
+        pytest.param(EDITOR, VIEWER, {"role": "viewer", "viewer_until": "2999-01-01"}, id="role"),
+        pytest.param(
+            UNTIL_JANUARY, UNTIL_FEBRUARY, {"role": "editor", "viewer_until": None}, id="last-day"
+        ),
+        pytest.param(UNTIL_JANUARY, VIEWER, {"viewer_until": "2999-03-03"}, id="last-day-removed"),
+        pytest.param(
+            EDITOR, UNTIL_FEBRUARY, {"role": "viewer", "viewer_until": None}, id="role-and-last-day"
+        ),
+        pytest.param(VIEWER, ADMIN_VIEWER, {"role": "editor"}, id="made-an-admin"),
+        pytest.param(ADMIN_VIEWER, VIEWER, {"role": "editor"}, id="stopped-being-an-admin"),
+    ],
+)
+def test_role_change_from_an_old_page_is_refused(
+    api_app, api_client, household_id, hh, opened, newer, body
+):
+    user_id = _person_with(api_app, household_id, *opened[:2], admin=len(opened) == 3)
+    shown = next(
+        person
+        for person in api_client.get(f"{hh}/access/users").json()["users"]
+        if person["id"] == user_id
+    )
+    _change_behind_the_page(api_app, household_id, user_id, *newer[:2], admin=len(newer) == 3)
+    before = _stored(api_app, household_id)
+
+    refused = api_client.patch(
+        f"{hh}/access/users/{user_id}", json={**body, **was(shown["role"], shown["viewer_until"])}
+    )
+
+    assert refused.status_code == 409
+    assert refused.json() == {
+        "error": {
+            "code": "access_changed",
+            "message": "This person's role or last day has changed. Nothing was saved.",
+        }
+    }
+    assert _stored(api_app, household_id) == before  # Nothing is logged either.
+
+
+def test_a_role_changed_during_the_wait_is_not_overwritten(
+    api_app, api_client, household_id, hh, monkeypatch
+):
+    user_id = _person_with(api_app, household_id, *EDITOR)
+    body = {"role": "viewer", "viewer_until": None, **was(*EDITOR)}
+
+    def send():
+        return api_client.patch(f"{hh}/access/users/{user_id}", json=body)
+
+    with _waiting(api_app, household_id, monkeypatch, send) as answer:
+        _change_behind_the_page(api_app, household_id, user_id, *UNTIL_JANUARY)
+        before = _stored(api_app, household_id)
+    refused = answer.result(timeout=5)
+
+    assert (refused.status_code, refused.json()["error"]["code"]) == (409, "access_changed")
+    assert _stored(api_app, household_id) == before
+
+
+@pytest.mark.parametrize(
+    ("opened", "body", "saved"),
+    [
+        (EDITOR, {"role": "viewer", "viewer_until": "2999-01-01"}, UNTIL_JANUARY),
+        (UNTIL_JANUARY, {"role": "editor", "viewer_until": None}, EDITOR),
+        (UNTIL_JANUARY, {"role": "editor"}, EDITOR),
+        (VIEWER, {"viewer_until": "2999-01-01"}, UNTIL_JANUARY),
+        (UNTIL_JANUARY, {"viewer_until": None}, VIEWER),
+    ],
+)
+def test_a_role_change_sent_twice_works_twice(
+    api_app, api_client, household_id, hh, opened, body, saved
+):
+    user_id = _person_with(api_app, household_id, *opened)
+    body = {**body, **was(*opened)}
+
+    for _try in range(2):
+        answer = api_client.patch(f"{hh}/access/users/{user_id}", json=body)
+        assert (answer.status_code, answer.json()) == (200, {"id": user_id})
+        assert _saved(api_app, household_id, user_id) == saved
+
+
+@pytest.mark.parametrize(
+    "body", [{"role": "viewer", "viewer_until": "2999-01-01"}, {"role": "viewer"}, {}]
+)
+def test_asking_for_what_a_newer_change_saved_works(api_app, api_client, household_id, hh, body):
+    user_id = _person_with(api_app, household_id, *EDITOR)
+    _change_behind_the_page(api_app, household_id, user_id, *UNTIL_JANUARY)
+
+    answer = api_client.patch(f"{hh}/access/users/{user_id}", json={**body, **was(*EDITOR)})
+
+    assert answer.status_code == 200
+    assert _saved(api_app, household_id, user_id) == UNTIL_JANUARY
+
+
+_LONG_AGO = {"role": "viewer", "viewer_until": "2000-01-01"}
+
+
+@pytest.mark.parametrize(
+    ("body", "shown", "status", "code"),
+    [
+        # A page that's out of date is told so before anything else about its request.
+        ({"role": "chief"}, VIEWER, 409, "access_changed"),
+        (_LONG_AGO, VIEWER, 409, "access_changed"),
+        ({"viewer_until": "2999-01-01"}, VIEWER, 409, "access_changed"),
+        ({"role": "chief"}, EDITOR, 422, "invalid"),
+        (_LONG_AGO, EDITOR, 422, "invalid"),
+        ({"viewer_until": "2999-01-01"}, EDITOR, 422, "invalid"),
+    ],
+)
+def test_an_old_page_is_refused_before_a_bad_request(
+    api_app, api_client, household_id, hh, body, shown, status, code
+):
+    user_id = _person_with(api_app, household_id, *EDITOR)
+    before = _stored(api_app, household_id)
+
+    refused = api_client.patch(f"{hh}/access/users/{user_id}", json={**body, **was(*shown)})
+    unknown = api_client.patch(f"{hh}/access/users/{'0' * 16}", json={**body, **was(*shown)})
+
+    assert (refused.status_code, refused.json()["error"]["code"]) == (status, code)
+    assert (unknown.status_code, unknown.json()["error"]["code"]) == (404, "unknown_user")
+    assert _stored(api_app, household_id) == before
+
+
+def test_a_last_day_that_has_passed_is_refused_again(api_app, api_client, household_id, hh):
+    user_id = _person_with(api_app, household_id, "viewer", "2000-01-01")
+
+    refused = api_client.patch(
+        f"{hh}/access/users/{user_id}", json={**_LONG_AGO, **was("viewer", "2000-01-01")}
+    )
+
+    assert (refused.status_code, refused.json()["error"]["code"]) == (422, "invalid")
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        {},
+        {"was": None},
+        {"was": {}},
+        {"was": {"role": "editor"}},
+        {"was": {"viewer_until": None}},
+        {"was": {"role": "editor", "viewer_until": None, "email": "person@example.test"}},
+        {"was": {"role": None, "viewer_until": None}},
+        {"was": {"role": "member", "viewer_until": None}},
+        {"was": {"role": "viewer", "viewer_until": "soon"}},
+    ],
+)
+def test_a_role_change_must_say_what_it_started_from(api_app, api_client, household_id, hh, said):
+    user_id = _person_with(api_app, household_id, *EDITOR)
+    before = _stored(api_app, household_id)
+
+    refused = api_client.patch(f"{hh}/access/users/{user_id}", json={"role": "viewer", **said})
+
+    assert (refused.status_code, refused.json()["error"]["code"]) == (422, "invalid")
+    assert _stored(api_app, household_id) == before
+
+
+@pytest.mark.parametrize(
+    ("role", "viewer_until", "admin", "asked"),
+    [
+        ("editor", None, False, "viewer"),
+        ("viewer", None, False, "editor"),
+        ("viewer", "2999-01-01", False, "editor"),
+        (None, None, True, "editor"),
+        ("editor", None, True, "viewer"),
+        ("viewer", "2999-01-01", True, "editor"),
+    ],
+    ids=["editor", "viewer", "dated-viewer", "admin", "admin-and-editor", "admin-and-viewer"],
+)
+def test_was_matches_the_list(
+    api_app, api_client, household_id, hh, role, viewer_until, admin, asked
+):
+    user_id = _person_with(api_app, household_id, role, viewer_until, admin=admin)
+    people = api_client.get(f"{hh}/access/users").json()["users"]
+    [shown] = [person for person in people if person["id"] == user_id]
+    if admin:
+        assert (shown["role"], shown["viewer_until"]) == ("admin", None)
+
+    answer = api_client.patch(
+        f"{hh}/access/users/{user_id}",
+        json={"role": asked, **was(shown["role"], shown["viewer_until"])},
+    )
+
+    assert answer.status_code == 200
+    assert _saved(api_app, household_id, user_id) == (asked, None)
+
+
 def test_role_change_to_viewer_takes_effect_next_request(client_as, hh):
     admin = client_as("admin")
     member = client_as("editor")
@@ -1827,7 +2054,7 @@ def test_role_change_to_viewer_takes_effect_next_request(client_as, hh):
     assert member.post(f"{hh}/employers", json=employer).status_code == 201
     changed = admin.patch(
         f"{hh}/access/users/{member.user_id}",
-        json={"role": "viewer"},
+        json={"role": "viewer", **was("editor")},
     )
     assert changed.status_code == 200
     assert member.get(f"{hh}/accounts").status_code == 200
@@ -1843,13 +2070,13 @@ def test_explicit_null_changes_a_viewer_to_editor(
     member = client_as("editor")
     made_viewer = admin.patch(
         f"{hh}/access/users/{member.user_id}",
-        json={"role": "viewer", "viewer_until": "2030-01-01"},
+        json={"role": "viewer", "viewer_until": "2030-01-01", **was("editor")},
     )
     assert made_viewer.status_code == 200
 
     changed = admin.patch(
         f"{hh}/access/users/{member.user_id}",
-        json={"role": "editor", "viewer_until": None},
+        json={"role": "editor", "viewer_until": None, **was("viewer", "2030-01-01")},
     )
 
     assert changed.status_code == 200

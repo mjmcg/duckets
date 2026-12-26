@@ -8,6 +8,11 @@ from duckets.app import create_app
 from duckets.dev.demo import seed_demo
 
 
+def was(role: str, viewer_until: str | None = None) -> dict[str, object]:
+    """What a role change says the list of people showed."""
+    return {"was": {"role": role, "viewer_until": viewer_until}}
+
+
 def sign_in_admin(app) -> tuple[TestClient, str]:
     with app.state.directory.read() as connection:
         user_id = connection.exec_driver_sql(

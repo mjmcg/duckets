@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from duckets.api import deps
-from tests.api.conftest import _signed_client
+from tests.api.conftest import _signed_client, was
 from tests.api.test_admin_api import _dump, _HeldLock, _role
 
 
@@ -186,7 +186,7 @@ _ADMIN_ROUTES = {
     ("GET", "/access/invites"): (None, 200, False),
     ("POST", "/access/invites"): ({"email": "new@example.test", "role": "viewer"}, 201, True),
     ("DELETE", "/access/invites/{invite_id}"): (None, 404, False),
-    ("PATCH", "/access/users/{user_id}"): ({"role": "viewer"}, 200, True),
+    ("PATCH", "/access/users/{user_id}"): ({"role": "editor", **was("viewer")}, 200, True),
     ("DELETE", "/access/users/{user_id}"): (None, 204, True),
     ("GET", "/access/users/{user_id}/sessions"): (None, 200, False),
     ("DELETE", "/access/users/{user_id}/sessions"): (None, 204, False),

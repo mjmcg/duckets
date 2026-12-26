@@ -2,7 +2,7 @@
 
 import logging
 from functools import partial
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
@@ -19,6 +19,7 @@ from duckets.api.security_log import actor
 from duckets.auth.directory import DatabaseBusy, UnknownUser
 from duckets.models.access import Need, Role
 from duckets.services.people_access import (
+    AccessChanged,
     AlreadyInHousehold,
     InvalidAccessInput,
     UnknownPerson,
@@ -48,7 +49,13 @@ class _Invite(_Input):
     viewer_until: DateText | None = None
 
 
+class _Was(_Input):
+    role: Literal["editor", "viewer", "admin"]
+    viewer_until: DateText | None
+
+
 class _UserChange(_Input):
+    was: _Was
     role: str | None = None
     viewer_until: DateText | None = None
 
@@ -130,17 +137,18 @@ def change_household_user(
     link_added = False
     try:
         try:
-            existing_user = request.app.state.directory.get(user_id)
+            people = list_people(session, request.app.state.directory)
         except Exception as error:
             raise DirectoryUnavailable() from error
-        if existing_user is None:
+        person = next((person for person in people if person["id"] == user_id), None)
+        if person is None:
             return error_response(404, "unknown_user", "No such person.")
         role_supplied = "role" in body.model_fields_set
         viewer_until_supplied = "viewer_until" in body.model_fields_set
         had_membership, end_date_changed = change_user(
             session,
-            request.app.state.directory,
-            user_id,
+            person,
+            was=(body.was.role, body.was.viewer_until),
             role_value=body.role,
             role_supplied=role_supplied,
             viewer_until=body.viewer_until,
@@ -156,7 +164,7 @@ def change_household_user(
                 actor(request),
                 "role_changed",
                 subject_id=user_id,
-                subject_name=existing_user.display_name,
+                subject_name=person["display_name"],
             )
             changed(detail=body.role if role_supplied else "viewer_until")
             if role_supplied and body.role == Role.VIEWER and end_date_changed:
@@ -187,9 +195,12 @@ def change_household_user(
                 )
         if not link_needed or not had_membership:
             session.commit()
-    except (UnknownPerson, UnknownUser):
-        session.rollback()
-        return error_response(404, "unknown_user", "No such person.")
+    except AccessChanged as error:
+        return error_response(
+            409,
+            error.code,
+            "This person's role or last day has changed. Nothing was saved.",
+        )
     except InvalidAccessInput as error:
         return error_response(422, error.code, error.message)
     except BaseException as error:
