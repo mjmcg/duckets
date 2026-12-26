@@ -9,7 +9,7 @@ import { PersonMenu } from "./PersonMenu";
 import { usePageTitle } from "./TopBar";
 
 export const menuRow = (current: boolean) =>
-  `flex min-h-8.5 w-full items-center gap-3 rounded-thumb px-3 py-1 text-left pointer-coarse:tablet:min-h-control max-tablet:min-h-12 ${
+  `flex min-h-8.5 w-full items-center gap-3 rounded-thumb px-3 py-1 text-left pointer-coarse:tablet:min-h-control max-tablet:min-h-[max(var(--control-height),3rem)] ${
     current
       ? "bg-nav-current font-bold text-on-ink"
       : "font-medium text-ink-muted hover:bg-sunk hover:text-ink"
@@ -37,7 +37,7 @@ export function Nav({
       <div className="mx-3 flex items-center">
         <Link
           aria-label="Duckets, go to Home"
-          className={`flex min-h-12 min-w-0 flex-1 items-center rounded-thumb px-3 text-heading font-bold ${icons ? "justify-center" : ""}`}
+          className={`flex min-h-[max(var(--control-height),3rem)] min-w-0 flex-1 items-center rounded-thumb px-3 text-heading font-bold ${icons ? "justify-center" : ""}`}
           title="Home"
           to={home}
         >

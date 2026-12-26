@@ -647,11 +647,16 @@ describe("the top bar", () => {
       );
       expect(button.className).not.toMatch(/min-[hw]-11/);
     }
+    // On a phone they're 48px, but no smaller than the control size when the text is.
+    const atLeast = "min-h-[max(var(--control-height),3rem)]";
     for (const row of [menu().getByRole("link", { name: "Home" }), person()]) {
       expect([...row.classList]).toEqual(
-        expect.arrayContaining(["pointer-coarse:tablet:min-h-control", "max-tablet:min-h-12"]),
+        expect.arrayContaining(["pointer-coarse:tablet:min-h-control", `max-tablet:${atLeast}`]),
       );
     }
+    expect([...menu().getByRole("link", { name: "Duckets, go to Home" }).classList]).toContain(
+      atLeast,
+    );
   });
 
   test("Check accounts has Imports before its title, a link", async () => {
@@ -1149,49 +1154,120 @@ describe("signing out", () => {
       );
     });
 
-  test.each(["while it works", "after it failed"])(
-    "a sign-in change in another tab %s loads the page again, and nothing else does",
+  // Trying again could sign out someone who has signed in since.
+  function expectChanged() {
+    expectCard("You may still be signed in", ["Back to Duckets"]);
+    expect(screen.getByText("Sign-out didn't finish.")).not.toBeNull();
+    expect(screen.getByRole("alert").textContent).toBe("The sign-in changed in another tab.");
+  }
+
+  test("after a failure, a sign-in change in another tab takes Try again away, once", async () => {
+    const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+    const { signOuts } = stubServer({ signOut: busy });
+    await open("/h/maple");
+    await signOut();
+    expectFailed(busyWords);
+    const back = () => screen.getByRole("button", { name: "Back to Duckets" });
+    back().focus();
+
+    fromAnotherTab();
+    expectChanged();
+    expect(document.activeElement).toBe(heading());
+
+    const drawn = heading();
+    back().focus();
+    fromAnotherTab({ newValue: "another-tab-again" });
+    expectChanged();
+    expect(heading()).toBe(drawn);
+    expect(document.activeElement).toBe(back());
+    expect(reload).not.toHaveBeenCalled();
+
+    press("Back to Duckets");
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).toBe("");
+    expect(signOuts()).toBe(1);
+  });
+
+  test.each(["is refused", "gets no answer"])(
+    "a sign-in change in another tab while it works shows only once it %s",
+    async (how) => {
+      const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+      const answer = held<Response>();
+      const { signOuts } = stubServer({ signOut: () => answer.promise });
+      await open("/h/maple");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      press("Alex: your menu");
+      press("Sign out");
+      const drawn = heading();
+      drawn.blur();
+
+      fromAnotherTab();
+      fromAnotherTab({ newValue: "another-tab-again" });
+      expectWorking();
+      expect(heading()).toBe(drawn);
+      expect(document.activeElement).toBe(document.body);
+
+      if (how === "is refused") await act(async () => answer.release(busy()));
+      else act(() => void vi.advanceTimersByTime(15_000));
+      expectChanged();
+      expect(document.activeElement).toBe(heading());
+
+      // A refusal that comes after the 15 seconds says nothing new.
+      const back = screen.getByRole("button", { name: "Back to Duckets" });
+      back.focus();
+      await act(async () => answer.release(busy()));
+      expectChanged();
+      expect(document.activeElement).toBe(back);
+      expect(reload).not.toHaveBeenCalled();
+      expect(signOuts()).toBe(1);
+    },
+  );
+
+  test.each(["in time", "late"])(
+    "after a sign-in change in another tab, a sign-out that works %s goes to sign-in",
     async (when) => {
       const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+      const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
       const answer = held<Response>();
       stubServer({ signOut: () => answer.promise });
       await open("/h/maple");
-      await signOut();
-      if (when === "after it failed") await act(async () => answer.release(busy()));
-
-      fromAnotherTab({ key: "duckets.menu" });
-      fromAnotherTab({ newValue: null });
-      fromAnotherTab({ storageArea: sessionStorage });
-      expect(reload).not.toHaveBeenCalled();
-      if (when === "after it failed") expectFailed(busyWords);
-      else expectWorking();
-
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      press("Alex: your menu");
+      press("Sign out");
       fromAnotherTab();
-      expect(reload).toHaveBeenCalledTimes(1);
+      if (when === "late") {
+        act(() => void vi.advanceTimersByTime(15_000));
+        expectChanged();
+      }
+
+      await act(async () => answer.release(signedOut()));
+
+      expect(assign.mock.calls).toEqual([["/sign-in?next=%2Fh%2Fmaple"]]);
+      expect(reload).not.toHaveBeenCalled();
       expect(document.body.textContent).toBe("");
     },
   );
 
-  test.each([
-    ["worked", signedOut],
-    ["failed", busy],
-  ])("after that, an answer that it %s changes nothing", async (_name, late) => {
-    const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
-    const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
-    const answer = held<Response>();
-    stubServer({ signOut: () => answer.promise });
-    await open("/h/maple");
-    await signOut();
-    fromAnotherTab();
+  test.each(["while it works", "after it failed"])(
+    "%s, another key, a removed value and another storage area change nothing",
+    async (when) => {
+      const answer = held<Response>();
+      stubServer({ signOut: () => answer.promise });
+      await open("/h/maple");
+      await signOut();
+      const others = () => {
+        fromAnotherTab({ key: "duckets.menu" });
+        fromAnotherTab({ newValue: null });
+        fromAnotherTab({ storageArea: sessionStorage });
+      };
 
-    await act(async () => answer.release(late()));
-    await settle();
+      if (when === "while it works") others();
+      await act(async () => answer.release(busy()));
+      if (when === "after it failed") others();
 
-    expect(reload).toHaveBeenCalledTimes(1);
-    expect(assign).not.toHaveBeenCalled();
-    expect(localStorage.getItem(authChangeStorageKey)).toBeNull(); // no signal of its own
-    expect(document.body.textContent).toBe("");
-  });
+      expectFailed(busyWords);
+    },
+  );
 
   test("a card the browser kept is loaded afresh when they come back to it", async () => {
     const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);

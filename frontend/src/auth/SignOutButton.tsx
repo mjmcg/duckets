@@ -68,6 +68,7 @@ const SignOutContext = createContext<(() => Promise<void>) | null>(null);
 export function SignOutProvider({ children }: { children: ReactNode }) {
   const request = useSignOutRequest();
   const [card, setCard] = useState<{ error: string | null } | null>(null);
+  const [changed, setChanged] = useState(false); // the sign-in, in another tab, as the card shows
   const latest = useRef(0);
   const leaving = useSyncExternalStore(subscribeToPageLeaving, isPageLeaving);
   const shown = card !== null;
@@ -89,13 +90,14 @@ export function SignOutProvider({ children }: { children: ReactNode }) {
     }
   }
 
-  // AuthGate does both for the pages, and isn't there now.
+  // AuthGate hears both for the pages, and isn't there now. It loads the page again for a change of
+  // sign-in. The card stays: the change may be to someone still signed in, whose page would show.
   useEffect(() => {
     if (!shown) return;
     const onAuthChange = ({ key, newValue, storageArea }: StorageEvent) => {
       if (key !== authChangeStorageKey || newValue === null) return;
       if (storageArea !== null && storageArea !== window.localStorage) return;
-      pageNavigation.load();
+      setChanged(true);
     };
     const onPageShow = (event: PageTransitionEvent) => {
       if (event.persisted) pageNavigation.reload();
@@ -109,8 +111,12 @@ export function SignOutProvider({ children }: { children: ReactNode }) {
   }, [shown]);
 
   if (card && leaving) return null;
+  // Each is drawn afresh, so a screen reader says the new heading.
+  if (card?.error && changed) {
+    // No Try again: it could sign out someone who has signed in since.
+    return <SignOutCard error="The sign-in changed in another tab." key="changed" />;
+  }
   if (card) {
-    // Drawn afresh as it starts and as it fails, so a screen reader says the new heading.
     return (
       <SignOutCard error={card.error} key={card.error ? "failed" : "working"} onRetry={signOut} />
     );
@@ -118,7 +124,7 @@ export function SignOutProvider({ children }: { children: ReactNode }) {
   return <SignOutContext.Provider value={signOut}>{children}</SignOutContext.Provider>;
 }
 
-function SignOutCard({ error, onRetry }: { error: string | null; onRetry: () => void }) {
+function SignOutCard({ error, onRetry }: { error: string | null; onRetry?: () => void }) {
   const headingRef = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => headingRef.current?.focus(), []);
 
@@ -133,10 +139,16 @@ function SignOutCard({ error, onRetry }: { error: string | null; onRetry: () => 
           <>
             <p className="mt-2 mb-1 text-small text-ink-muted">Sign-out didn't finish.</p>
             <ErrorMessage>{error}</ErrorMessage>
-            <Button className="mt-6 w-full" kind="main" onClick={onRetry}>
-              Try again
-            </Button>
-            <Button className="mt-3 w-full" onClick={() => pageNavigation.load()}>
+            {onRetry ? (
+              <Button className="mt-6 w-full" kind="main" onClick={onRetry}>
+                Try again
+              </Button>
+            ) : null}
+            <Button
+              className={onRetry ? "mt-3 w-full" : "mt-6 w-full"}
+              kind={onRetry ? "standard" : "main"}
+              onClick={() => pageNavigation.load()}
+            >
               Back to Duckets
             </Button>
           </>
