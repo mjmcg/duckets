@@ -121,14 +121,14 @@ export function AppShell() {
         aria-modal={sliding || undefined}
         className={`border-r border-line bg-ground max-tablet:fixed max-tablet:inset-y-0 max-tablet:left-0 max-tablet:z-35 max-tablet:w-3/4 outline-none tablet:sticky tablet:top-0 tablet:z-20 tablet:h-dvh tablet:shrink-0 ${
           icons ? "tablet:w-[max(68px,4.25rem)]" : "tablet:w-60"
-        } ${
+        } ${sliding ? "" : "max-tablet:-translate-x-full"} ${
           tapped
-            ? "max-tablet:transition-[translate,display] max-tablet:transition-discrete max-tablet:ease-(--ease-sheet)"
+            ? `max-tablet:transition-[translate,display] max-tablet:transition-discrete max-tablet:ease-(--ease-sheet) ${
+                sliding
+                  ? "max-tablet:duration-(--duration-sheet) max-tablet:starting:-translate-x-full"
+                  : "max-tablet:duration-[calc(var(--duration-sheet)*0.7)]"
+              }`
             : ""
-        } ${
-          sliding
-            ? "max-tablet:duration-(--duration-sheet) max-tablet:starting:-translate-x-full"
-            : "max-tablet:-translate-x-full max-tablet:duration-[calc(var(--duration-sheet)*0.7)]"
         }`}
         hidden={phone && !sliding}
         ref={menuRef}

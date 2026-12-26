@@ -444,7 +444,8 @@ describe("the menu on a phone", () => {
     const moves = () =>
       screen
         .getByRole("navigation", { name: "Main", hidden: true })
-        .parentElement!.className.includes("transition-[");
+        // A duration alone moves everything: with no property named, it's `all`.
+        .parentElement!.className.includes("duration-");
 
     await user.click(menuButton());
     expect(moves()).toBe(true);
