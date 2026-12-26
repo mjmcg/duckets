@@ -218,10 +218,14 @@ def read_quicken_now(
         return ReadResult(None, None, 0, "The household is busy. Try again.", False, "busy")
 
 
+def _reject_json_constant(_value: str) -> object:
+    raise ValueError("invalid JSON constant")
+
+
 def failure_reason(summary: str | None) -> str:
     """The code for a failed import, from what it stored: a code, a class name or a sentence."""
     try:
-        stored = json.loads(summary or "")
+        stored = json.loads(summary or "", parse_constant=_reject_json_constant)
     except (ValueError, RecursionError):
         return "not_saved"
     error = stored.get("error") if isinstance(stored, dict) else None
@@ -377,9 +381,6 @@ def refresh_prices_now(
 
 
 def summary_lines(household: OpenHousehold, result: ReadResult) -> list[str]:
-    def reject_json_constant(_value: str) -> object:
-        raise ValueError("invalid JSON constant")
-
     lines = [result.message]
     if result.import_run_id is None and result.engine_run_id is None:
         return lines
@@ -414,7 +415,7 @@ def summary_lines(household: OpenHousehold, result: ReadResult) -> list[str]:
                 and import_run.summary is not None
             ):
                 try:
-                    summary = json.loads(import_run.summary, parse_constant=reject_json_constant)
+                    summary = json.loads(import_run.summary, parse_constant=_reject_json_constant)
                 except (TypeError, ValueError, RecursionError):
                     summary = None
                 if isinstance(summary, dict):

@@ -534,6 +534,10 @@ def test_imports_list(api_client, api_db, hh):
         ("not json, Zanzibar", "not_saved"),
         ("[" * 100_000, "not_saved"),
         ('{"error": ' + "9" * 5000 + "}", "not_saved"),
+        # Python reads these three words, but they aren't JSON.
+        ('{"error": "locked", "extra": NaN}', "not_saved"),
+        ('{"error": "locked", "extra": Infinity}', "not_saved"),
+        ('{"error": "locked", "extra": -Infinity}', "not_saved"),
         (None, "not_saved"),
     ],
 )
