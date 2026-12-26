@@ -740,6 +740,28 @@ test.each([
   else expect(screen.queryByRole("alert")).toBeNull();
 });
 
+test("a deleted account's row that can't be cleared yet doesn't keep the cursor", async () => {
+  const browserUser = userEvent.setup();
+  let deleted = false;
+  installFetch((request) => {
+    if (request.method === "DELETE") {
+      deleted = true;
+      return new Response(null, { status: 204 });
+    }
+    return request.path === "/api/admin/users" && deleted
+      ? Response.json({ error: { code: "household_busy", message: "ignored" } }, { status: 503 })
+      : undefined;
+  });
+  mountAdmin();
+  await screen.findByText("Target Person");
+  await askToDelete(browserUser, "Target Person", "target@example.test");
+  await confirmCurrent(browserUser);
+
+  await screen.findByRole("alert", {}, { timeout: 3_000 });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Duckets Admin" }));
+});
+
 test("when the account had already gone, the cursor goes to the list's heading", async () => {
   const browserUser = userEvent.setup();
   let directory = users;
