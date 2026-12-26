@@ -105,9 +105,10 @@ _HSA = re.compile(r"\bhsa\b", re.IGNORECASE)
 _ROTH_WORD = re.compile(r"\broth\b", re.IGNORECASE)
 # What a name says; the first match wins.
 _NAME_WORDS = (
-    (re.compile(r"\b401(?:k\b|\(k\))", re.IGNORECASE), "retirement", "401k"),
-    (re.compile(r"\b403(?:b\b|\(b\))", re.IGNORECASE), "retirement", "403b"),
-    (re.compile(r"\b409(?:a\b|\(a\))", re.IGNORECASE), "retirement", "409a"),
+    # (?!\w) ends these words, because \b doesn't match between ")" and a space.
+    (re.compile(r"\b401(?:k|\(k\))(?!\w)", re.IGNORECASE), "retirement", "401k"),
+    (re.compile(r"\b403(?:b|\(b\))(?!\w)", re.IGNORECASE), "retirement", "403b"),
+    (re.compile(r"\b409(?:a|\(a\))(?!\w)", re.IGNORECASE), "retirement", "409a"),
     (re.compile(r"\b529\b"), "education_529", None),
     (re.compile(r"\bfsa\b", re.IGNORECASE), "fsa", None),
     (_ROTH_WORD, "retirement", "roth_ira"),

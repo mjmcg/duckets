@@ -99,6 +99,13 @@ def test_kinds_table():
         ("BROKERAGE", "Roth IRA", "retirement", "roth_ira", ROTH),
         ("BROKERAGE", "Example IRA", "retirement", "traditional_ira", PRE_TAX),
         ("BROKERAGE", "Example 1529", "brokerage", None, TAXABLE),
+        # A plan name in brackets ends where a word ends.
+        ("BROKERAGE", "Example 401(k)etchup", "brokerage", None, TAXABLE),
+        ("BROKERAGE", "Example 403(b)onds", "brokerage", None, TAXABLE),
+        ("BROKERAGE", "Example 409(a)ble", "brokerage", None, TAXABLE),
+        ("BROKERAGE", "Example 401(k)-old", "retirement", "401k", PRE_TAX),
+        ("BROKERAGE", "Example 403(b)-old", "retirement", "403b", PRE_TAX),
+        ("BROKERAGE", "Example 409(a)-old", "retirement", "409a", PRE_TAX),
         # 7. Any other type: the name, else no kind.
         ("REALESTATE", "Example", None, None, OTHER),
         ("MADEUP", "Mira savings", None, None, OTHER),
