@@ -59,6 +59,14 @@ test("a list is found by its name and keeps its choices", async () => {
   expect(change).toHaveBeenCalledWith("owner");
 });
 
+// jsdom draws nothing: the width itself is checked in a browser.
+test("a long name in a field's label wraps", () => {
+  render(<TextField id="made-up" label="New name for Desk key" />);
+  expect(screen.getByText("New name for Desk key").className.split(/\s+/)).toContain(
+    "wrap-anywhere",
+  );
+});
+
 test.each([
   ["text field", TextField],
   ["list", ListField],

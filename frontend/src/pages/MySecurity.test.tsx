@@ -1471,6 +1471,19 @@ test("renames a passkey without retrying the write", async () => {
   ).toEqual({ name: "Phone key" });
 });
 
+// jsdom draws nothing: the width itself is checked in a browser.
+test("a passkey's rename field can shrink with its row", async () => {
+  const browserUser = userEvent.setup();
+  installFetch();
+  renderSecurity();
+  await browserUser.click(await screen.findByRole("button", { name: "Rename Desk key" }));
+
+  const form = screen.getByLabelText("New name for Desk key").closest("form")!;
+  const place = [...form.firstElementChild!.classList];
+  expect(place).toContain("min-w-0");
+  expect(place.filter((name) => /^min-w-(?!0$)/.test(name))).toEqual([]);
+});
+
 test("keeps password security available when passkey registration is refused", async () => {
   const browserUser = userEvent.setup();
   vi.stubGlobal("PublicKeyCredential", class {});

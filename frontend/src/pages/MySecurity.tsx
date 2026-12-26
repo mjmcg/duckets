@@ -614,7 +614,7 @@ export function MySecurity() {
             >
               {renamingPasskey?.id === passkey.id ? (
                 <form className="flex w-full flex-wrap items-end gap-3" onSubmit={renamePasskey}>
-                  <div className="min-w-48 flex-1">
+                  <div className="min-w-0 grow basis-48">
                     <TextField
                       id={`passkey-rename-${passkey.id}`}
                       label={`New name for ${passkey.name}`}

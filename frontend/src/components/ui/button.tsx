@@ -43,7 +43,7 @@ export function Button({
     <button
       type="button"
       {...button}
-      className={`inline-flex items-center justify-center gap-2 rounded-control border py-1 font-semibold transition duration-(--duration-fast) ${
+      className={`inline-flex max-w-full items-center justify-center gap-2 rounded-control border py-1 font-semibold wrap-anywhere transition duration-(--duration-fast) ${
         size === "small" ? "min-h-control-sm px-3 text-small" : "min-h-control px-4"
       } ${look} ${className}`}
     >

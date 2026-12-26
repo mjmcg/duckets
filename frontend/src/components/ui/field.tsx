@@ -27,7 +27,7 @@ function describe({ id, help, error }: FrameProps) {
 function Frame({ id, label, help, error, children }: FrameProps & { children: ReactNode }) {
   return (
     <div className="min-w-0 space-y-1">
-      <label className="block text-small font-semibold" htmlFor={id}>
+      <label className="block text-small font-semibold wrap-anywhere" htmlFor={id}>
         {label}
       </label>
       {children}

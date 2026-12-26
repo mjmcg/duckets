@@ -32,6 +32,22 @@ test.each([
   expect(classes("Small")).not.toContain("min-h-control");
 });
 
+// jsdom draws nothing: the width itself is checked in a browser.
+test("a long name wraps inside its button, which is never wider than its row", () => {
+  render(
+    <>
+      <Button>Normal</Button>
+      <Button size="small" kind="remove" className="mt-2">
+        Small
+      </Button>
+    </>,
+  );
+
+  for (const name of ["Normal", "Small"]) {
+    expect(classes(name)).toEqual(expect.arrayContaining(["max-w-full", "wrap-anywhere"]));
+  }
+});
+
 test("a button is standard, and sends no form, unless it says so", async () => {
   const submit = vi.fn((event: React.FormEvent) => event.preventDefault());
   const user = userEvent.setup();

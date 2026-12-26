@@ -288,7 +288,7 @@ export function AdminUsers() {
 
       <ul className="divide-y divide-line rounded-card border border-line bg-card">
         {listedUsers.map((account) => (
-          <li key={account.id} className="space-y-3 p-5">
+          <li key={account.id} className="space-y-3 p-5 wrap-anywhere">
             <div className="flex flex-wrap items-start justify-between gap-x-5 gap-y-3">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-baseline gap-2">

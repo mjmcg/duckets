@@ -165,7 +165,7 @@ export function AcceptInvite() {
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
-      <section className="w-full rounded-card border border-line bg-card p-6 shadow-card">
+      <section className="w-full rounded-card border border-line bg-card p-6 wrap-anywhere shadow-card">
         <h1 className="text-headline font-semibold">
           {invite?.role === "admin"
             ? "Join Duckets as an Admin"
