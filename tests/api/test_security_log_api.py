@@ -223,7 +223,7 @@ def _case_household_invite(app):
     household_id = app.state.households.create("Example household")
     invited = _person(app).post(
         f"/api/households/{household_id}/access/invites",
-        json={"email": "new@example.test", "role": "member"},
+        json={"email": "new@example.test", "role": "editor"},
     )
     browser = _browser(app)
     body = {"display_name": "New", "password": PASSWORD}
@@ -966,12 +966,12 @@ def _to(person):
 
 
 def _household(app):
-    """A household with an Owner and a Member, after a Duckets Admin."""
+    """A household with an Editor, and two Admins."""
     admin = _person(app)
     household_id = app.state.households.create("Example household")
-    owner = _join(app, household_id, _person(app, "owner@example.test"), "owner")
-    member = _join(app, household_id, _person(app, "member@example.test"), "member")
-    return household_id, f"/api/households/{household_id}/access", admin, owner, member
+    other_admin = _person(app, "other_admin@example.test", admin=True)
+    editor = _join(app, household_id, _person(app, "editor@example.test"), "editor")
+    return household_id, f"/api/households/{household_id}/access", admin, other_admin, editor
 
 
 def _join(app, household_id, person, role, *, linked=True):
@@ -995,7 +995,7 @@ def _roles(app, household_id):
         return {user_id: role for user_id, role in rows}
 
 
-def _invited(client, access, email, role="member"):
+def _invited(client, access, email, role="editor"):
     answer = client.post(f"{access}/invites", json={"email": email, "role": role})
     assert answer.status_code == 201
     return answer.json()
@@ -1015,26 +1015,26 @@ def _invited(client, access, email, role="member"):
     ],
 )
 def test_each_household_action_logged(api_app, action):
-    household_id, access, admin, owner, member = _household(api_app)
+    household_id, access, admin, other_admin, member = _household(api_app)
     installs_due = []
     if action == "invite_created":
         answer, rows, installs = _new_household_rows(
             api_app,
             household_id,
-            lambda: owner.post(
-                f"{access}/invites", json={"email": "new@example.test", "role": "view_only"}
+            lambda: other_admin.post(
+                f"{access}/invites", json={"email": "new@example.test", "role": "viewer"}
             ),
         )
         invite_id = answer.json()["id"]
-        due = _in_household(owner, "invite_created", subject_id=invite_id, detail="view_only")
+        due = _in_household(other_admin, "invite_created", subject_id=invite_id, detail="viewer")
     elif action == "invite_removed":
-        invite_id = _invited(owner, access, "new@example.test")["id"]
+        invite_id = _invited(other_admin, access, "new@example.test")["id"]
         answer, rows, installs = _new_household_rows(
-            api_app, household_id, lambda: owner.delete(f"{access}/invites/{invite_id}")
+            api_app, household_id, lambda: other_admin.delete(f"{access}/invites/{invite_id}")
         )
-        due = _in_household(owner, "invite_removed", subject_id=invite_id)
+        due = _in_household(other_admin, "invite_removed", subject_id=invite_id)
     elif action == "accepted_by_someone_new":
-        invite = _invited(owner, access, "new@example.test")
+        invite = _invited(other_admin, access, "new@example.test")
         browser = _browser(api_app)
         body = {"display_name": "new name", "password": PASSWORD}
         answer, rows, installs = _new_household_rows(
@@ -1051,46 +1051,46 @@ def test_each_household_action_logged(api_app, action):
             "device": REQUEST_DEVICE,
             "action": "invite_accepted",
             "subject_id": invite["id"],
-            "detail": "member",
+            "detail": "editor",
         }
         installs_due = [_signed_in(api_app, browser, "new@example.test", "invite")]
     elif action == "accepted_by_someone_signed_in":
         guest = _person(api_app, "guest@example.test")
-        invite = _invited(admin, access, guest.email, "owner")
+        invite = _invited(admin, access, guest.email, "viewer")
         answer, rows, installs = _new_household_rows(
             api_app, household_id, lambda: guest.post(f"/api/auth{invite['link']}", json={})
         )
-        due = _in_household(guest, "invite_accepted", subject_id=invite["id"], detail="owner")
+        due = _in_household(guest, "invite_accepted", subject_id=invite["id"], detail="viewer")
     elif action == "role_changed":
         answer, rows, installs = _new_household_rows(
             api_app,
             household_id,
-            lambda: owner.patch(f"{access}/users/{member.user_id}", json={"role": "view_only"}),
+            lambda: other_admin.patch(f"{access}/users/{member.user_id}", json={"role": "viewer"}),
         )
-        due = _in_household(owner, "role_changed", **_to(member), detail="view_only")
+        due = _in_household(other_admin, "role_changed", **_to(member), detail="viewer")
     elif action == "added_by_an_admin":
         other = _person(api_app, "other@example.test", admin=True)
         answer, rows, installs = _new_household_rows(
             api_app,
             household_id,
-            lambda: admin.patch(f"{access}/users/{other.user_id}", json={"role": "owner"}),
+            lambda: admin.patch(f"{access}/users/{other.user_id}", json={"role": "editor"}),
         )
-        due = _in_household(admin, "role_changed", **_to(other), detail="owner")
+        due = _in_household(admin, "role_changed", **_to(other), detail="editor")
     elif action == "viewer_until":
-        viewer = _join(api_app, household_id, _person(api_app, "viewer@example.test"), "view_only")
+        viewer = _join(api_app, household_id, _person(api_app, "viewer@example.test"), "viewer")
         answer, rows, installs = _new_household_rows(
             api_app,
             household_id,
-            lambda: owner.patch(
+            lambda: other_admin.patch(
                 f"{access}/users/{viewer.user_id}", json={"viewer_until": "2999-01-01"}
             ),
         )
-        due = _in_household(owner, "role_changed", **_to(viewer), detail="viewer_until")
+        due = _in_household(other_admin, "role_changed", **_to(viewer), detail="viewer_until")
     else:
         answer, rows, installs = _new_household_rows(
-            api_app, household_id, lambda: owner.delete(f"{access}/users/{member.user_id}")
+            api_app, household_id, lambda: other_admin.delete(f"{access}/users/{member.user_id}")
         )
-        due = _in_household(owner, "user_removed", **_to(member))
+        due = _in_household(other_admin, "user_removed", **_to(member))
 
     assert answer.status_code in {200, 201, 204}
     assert rows == [due]
@@ -1115,7 +1115,7 @@ def _end_on(app, household_id, person, day):
         session.commit()
 
 
-_VIEW_ONLY_TWO = ["view_only", "viewer_until"]
+_VIEWER_TWO = ["viewer", "viewer_until"]
 
 
 # The bodies the People page sends.
@@ -1123,51 +1123,52 @@ _VIEW_ONLY_TWO = ["view_only", "viewer_until"]
     ("role", "day", "body", "details"),
     [
         (
-            "view_only",
+            "viewer",
             "2999-01-01",
-            {"role": "view_only", "viewer_until": "2999-02-02"},
-            _VIEW_ONLY_TWO,
+            {"role": "viewer", "viewer_until": "2999-02-02"},
+            _VIEWER_TWO,
         ),
-        ("view_only", "2999-01-01", {"role": "view_only", "viewer_until": None}, _VIEW_ONLY_TWO),
-        ("member", None, {"role": "view_only", "viewer_until": "2999-01-01"}, _VIEW_ONLY_TWO),
+        ("viewer", "2999-01-01", {"role": "viewer", "viewer_until": None}, _VIEWER_TWO),
+        ("editor", None, {"role": "viewer", "viewer_until": "2999-01-01"}, _VIEWER_TWO),
         (
-            "view_only",
+            "viewer",
             "2999-01-01",
-            {"role": "view_only", "viewer_until": "2999-01-01"},
-            ["view_only"],
+            {"role": "viewer", "viewer_until": "2999-01-01"},
+            ["viewer"],
         ),
-        ("view_only", None, {"role": "view_only", "viewer_until": None}, ["view_only"]),
-        ("view_only", "2999-01-01", {"role": "member", "viewer_until": None}, ["member"]),
+        ("viewer", None, {"role": "viewer", "viewer_until": None}, ["viewer"]),
+        ("viewer", "2999-01-01", {"role": "editor", "viewer_until": None}, ["editor"]),
     ],
     ids=[
         "new-date",
         "date-cleared",
-        "member-to-view-only",
+        "editor-to-viewer",
         "same-date",
         "still-no-date",
-        "view-only-to-member",
+        "viewer-to-editor",
     ],
 )
 def test_an_end_date_sent_with_a_role_is_logged(api_app, role, day, body, details):
-    household_id, access, _admin, owner, _member = _household(api_app)
+    household_id, access, _admin, other_admin, _member = _household(api_app)
     person = _join(api_app, household_id, _person(api_app, "viewer@example.test"), role)
     _end_on(api_app, household_id, person, day)
 
     answer, rows, installs = _new_household_rows(
         api_app,
         household_id,
-        lambda: owner.patch(f"{access}/users/{person.user_id}", json=body),
+        lambda: other_admin.patch(f"{access}/users/{person.user_id}", json=body),
     )
 
     assert answer.status_code == 200
     assert rows == [
-        _in_household(owner, "role_changed", **_to(person), detail=detail) for detail in details
+        _in_household(other_admin, "role_changed", **_to(person), detail=detail)
+        for detail in details
     ]
     assert installs == []
 
 
 def test_a_date_change_that_cannot_be_logged_is_not_saved(api_app):
-    household_id, access, _admin, owner, member = _household(api_app)
+    household_id, access, _admin, other_admin, member = _household(api_app)
     with api_app.state.households.open(household_id).factory() as session:
         session.execute(
             text(
@@ -1182,15 +1183,15 @@ def test_a_date_change_that_cannot_be_logged_is_not_saved(api_app):
     before = _membership(api_app, household_id, member.user_id)
 
     try:
-        answer = owner.patch(
+        answer = other_admin.patch(
             f"{access}/users/{member.user_id}",
-            json={"role": "view_only", "viewer_until": "2999-01-01"},
+            json={"role": "viewer", "viewer_until": "2999-01-01"},
         )
         assert answer.status_code >= 500
     except IntegrityError:
         pass  # A 500 outside the tests.
 
-    assert _membership(api_app, household_id, member.user_id) == before == ("member", None)
+    assert _membership(api_app, household_id, member.user_id) == before == ("editor", None)
     assert _household_rows(api_app, household_id) == []
 
 
@@ -1211,7 +1212,7 @@ def test_a_new_household_is_logged_in_itself(api_app):
 
 @pytest.mark.parametrize("link_works", [True, False], ids=["linked", "busy"])
 def test_same_role_with_a_missing_link_is_logged(api_app, monkeypatch, link_works):
-    household_id, access, _admin, owner, member = _household(api_app)
+    household_id, access, _admin, other_admin, member = _household(api_app)
     directory = api_app.state.directory
     directory.remove_household(member.user_id, household_id)
     if not link_works:
@@ -1224,20 +1225,20 @@ def test_same_role_with_a_missing_link_is_logged(api_app, monkeypatch, link_work
     answer, rows, installs = _new_household_rows(
         api_app,
         household_id,
-        lambda: owner.patch(f"{access}/users/{member.user_id}", json={"role": "member"}),
+        lambda: other_admin.patch(f"{access}/users/{member.user_id}", json={"role": "editor"}),
     )
 
     assert answer.status_code == (200 if link_works else 503)
     assert (household_id in directory.household_ids(member.user_id)) is link_works
-    assert _roles(api_app, household_id)[member.user_id] == "member"
-    assert rows == [_in_household(owner, "role_changed", **_to(member), detail="member")]
+    assert _roles(api_app, household_id)[member.user_id] == "editor"
+    assert rows == [_in_household(other_admin, "role_changed", **_to(member), detail="editor")]
     assert installs == []
 
 
 def test_deleting_an_account_logs_in_both(api_app):
-    first_id, _access, admin, _owner, member = _household(api_app)
+    first_id, _access, admin, _other_admin, member = _household(api_app)
     second_id = api_app.state.households.create("Second household")
-    _join(api_app, second_id, member, "view_only")
+    _join(api_app, second_id, member, "viewer")
     link_only_id = api_app.state.households.create("Third household")
     api_app.state.directory.add_household(member.user_id, link_only_id)
 
@@ -1255,50 +1256,48 @@ def test_deleting_an_account_logs_in_both(api_app):
 
 
 def test_names_outlive_the_account(api_app):
-    household_id, access, admin, owner, member = _household(api_app)
-    changed = owner.patch(f"{access}/users/{member.user_id}", json={"role": "view_only"})
+    household_id, access, admin, other_admin, member = _household(api_app)
+    changed = other_admin.patch(f"{access}/users/{member.user_id}", json={"role": "viewer"})
     assert changed.status_code == 200
     assert admin.post(f"/api/admin/users/{member.user_id}/reset").status_code == 201
     household_log, install_log = _household_rows(api_app, household_id), _install_rows(api_app)
 
-    for person in (member, owner):
+    for person in (member, other_admin):
         assert admin.delete(f"/api/admin/users/{person.user_id}").status_code == 204
 
     assert _household_rows(api_app, household_id)[: len(household_log)] == household_log
     assert _install_rows(api_app)[: len(install_log)] == install_log
     assert (household_log[0]["actor_name"], household_log[0]["subject_name"]) == (
-        "owner name",
-        "member name",
+        "other_admin name",
+        "editor name",
     )
-    assert install_log[-1]["subject_email"] == "member@example.test"
+    assert install_log[-1]["subject_email"] == "editor@example.test"
 
 
-def _refused_changes(app, household_id, access, admin, owner, member):
+def _refused_changes(app, household_id, access, admin, other_admin, member):
     """Each refused change as its answer's status and how to ask for it."""
     users, invites = f"{access}/users", f"{access}/invites"
     guest = _person(app, "guest@example.test")
     # Their old membership outlived its link, and the invite's maker loses the right to invite.
-    _join(app, household_id, guest, "member", linked=False)
+    _join(app, household_id, guest, "editor", linked=False)
     helper = _person(app, "helper@example.test", admin=True)
-    stale = _invited(helper, access, guest.email, "owner")
+    stale = _invited(helper, access, guest.email, "editor")
     app.state.directory.set_admin(helper.user_id, False)
-    mine, theirs = f"{users}/{owner.user_id}", f"{users}/{member.user_id}"
+    mine, theirs = f"{users}/{other_admin.user_id}", f"{users}/{member.user_id}"
     return {
-        "owner-makes-an-owner": (403, lambda: owner.patch(theirs, json={"role": "owner"})),
-        "a-role-nobody-has": (422, lambda: owner.patch(theirs, json={"role": "chief"})),
-        "an-end-date-for-a-member": (
+        "a-role-nobody-has": (422, lambda: other_admin.patch(theirs, json={"role": "chief"})),
+        "a-last-day-for-an-editor": (
             422,
-            lambda: owner.patch(theirs, json={"viewer_until": "2999-01-01"}),
+            lambda: other_admin.patch(theirs, json={"viewer_until": "2999-01-01"}),
         ),
-        "their-own-role": (404, lambda: owner.patch(mine, json={"role": "member"})),
-        "nothing-sent": (200, lambda: owner.patch(theirs, json={})),
-        "a-stranger": (404, lambda: owner.delete(f"{users}/{'0' * 16}")),
-        "themselves": (404, lambda: owner.delete(mine)),
-        "a-member-asking": (403, lambda: member.delete(mine)),
-        "no-such-invite": (404, lambda: owner.delete(f"{invites}/{'0' * 16}")),
+        "nothing-sent": (200, lambda: other_admin.patch(theirs, json={})),
+        "a-stranger": (404, lambda: other_admin.delete(f"{users}/{'0' * 16}")),
+        "themselves": (404, lambda: other_admin.delete(mine)),
+        "an-editor-asking": (403, lambda: member.delete(mine)),
+        "no-such-invite": (404, lambda: other_admin.delete(f"{invites}/{'0' * 16}")),
         "already-here": (
             409,
-            lambda: owner.post(invites, json={"email": member.email, "role": "member"}),
+            lambda: other_admin.post(invites, json={"email": member.email, "role": "editor"}),
         ),
         "no-such-account": (404, lambda: admin.delete(f"/api/admin/users/{'0' * 16}")),
         "leftover-membership": (403, lambda: guest.post(f"/api/auth{stale['link']}", json={})),
@@ -1306,14 +1305,12 @@ def _refused_changes(app, household_id, access, admin, owner, member):
 
 
 REFUSED_CHANGES = (
-    "owner-makes-an-owner",
     "a-role-nobody-has",
-    "an-end-date-for-a-member",
-    "their-own-role",
+    "a-last-day-for-an-editor",
     "nothing-sent",
     "a-stranger",
     "themselves",
-    "a-member-asking",
+    "an-editor-asking",
     "no-such-invite",
     "already-here",
     "no-such-account",
@@ -1323,8 +1320,10 @@ REFUSED_CHANGES = (
 
 @pytest.mark.parametrize("change", REFUSED_CHANGES)
 def test_a_refused_change_leaves_no_row(api_app, change):
-    household_id, access, admin, owner, member = _household(api_app)
-    status, act = _refused_changes(api_app, household_id, access, admin, owner, member)[change]
+    household_id, access, admin, other_admin, member = _household(api_app)
+    status, act = _refused_changes(api_app, household_id, access, admin, other_admin, member)[
+        change
+    ]
 
     answer, rows, installs = _new_household_rows(api_app, household_id, act)
 
@@ -1334,14 +1333,14 @@ def test_a_refused_change_leaves_no_row(api_app, change):
 
 @pytest.mark.parametrize("change", ["role", "removal", "invite", "acceptance", "account"])
 def test_a_household_change_that_cannot_be_logged_is_not_saved(api_app, change):
-    household_id, access, admin, owner, member = _household(api_app)
+    household_id, access, admin, other_admin, member = _household(api_app)
     guest = _person(api_app, "guest@example.test")
-    invite = _invited(owner, access, guest.email)
+    invite = _invited(other_admin, access, guest.email)
     path = f"{access}/users/{member.user_id}"
     act = {
-        "role": lambda: owner.patch(path, json={"role": "view_only"}),
-        "removal": lambda: owner.delete(path),
-        "invite": lambda: owner.delete(f"{access}/invites/{invite['id']}"),
+        "role": lambda: other_admin.patch(path, json={"role": "viewer"}),
+        "removal": lambda: other_admin.delete(path),
+        "invite": lambda: other_admin.delete(f"{access}/invites/{invite['id']}"),
         "acceptance": lambda: guest.post(f"/api/auth{invite['link']}", json={}),
         "account": lambda: admin.delete(f"/api/admin/users/{member.user_id}"),
     }[change]
@@ -1366,15 +1365,15 @@ def test_a_household_change_that_cannot_be_logged_is_not_saved(api_app, change):
     "invited", ["household", "leftover-membership", "new-admin", "already-an-admin"]
 )
 def test_signed_out_while_accepting_an_invite_is_refused(api_app, monkeypatch, invited):
-    household_id, access, admin, owner, _member = _household(api_app)
+    household_id, access, admin, other_admin, _member = _household(api_app)
     registry, directory = api_app.state.households, api_app.state.directory
     household = registry.open(household_id)
     guest = _person(api_app, "guest@example.test")
     to_household = invited in {"household", "leftover-membership"}
     if to_household:
         if invited == "leftover-membership":
-            _join(api_app, household_id, guest, "owner", linked=False)
-        path = f"/api/auth{_invited(owner, access, guest.email)['link']}"
+            _join(api_app, household_id, guest, "viewer", linked=False)
+        path = f"/api/auth{_invited(other_admin, access, guest.email)['link']}"
         waits_for = (household, "write_lock")
     else:
         path = f"/api/auth{_admin_invite(admin, guest.email)['link']}"
@@ -1399,13 +1398,13 @@ def test_signed_out_while_accepting_an_invite_is_refused(api_app, monkeypatch, i
     assert answer.status_code == 401
     assert answer.json()["error"]["code"] == "signed_out"
     assert stored() == before  # No role, link, Admin or row, and the invite is unused.
-    left = "owner" if invited == "leftover-membership" else None
+    left = "viewer" if invited == "leftover-membership" else None
     assert _roles(api_app, household_id).get(guest.user_id) == left
 
     again = _signed_client(api_app, guest.user_id)
     assert again.post(path, json={}).status_code == 200
     if to_household:
-        assert _roles(api_app, household_id)[guest.user_id] == "member"
+        assert _roles(api_app, household_id)[guest.user_id] == "editor"
         assert directory.household_ids(guest.user_id) == [household_id]
     else:
         assert directory.get(guest.user_id).is_admin is True
@@ -1428,7 +1427,7 @@ class _LockThatRuns:
 
 def _wait_while(app, monkeypatch, waiting, meanwhile):
     """Return the answer to an action, and what's stored just after `meanwhile` ran in its wait."""
-    household_id, access, admin, owner, member = _household(app)
+    household_id, access, admin, other_admin, member = _household(app)
     registry, directory = app.state.households, app.state.directory
     household = registry.open(household_id)
     guest = _person(app, "guest@example.test", password=PASSWORD)
@@ -1449,7 +1448,9 @@ def _wait_while(app, monkeypatch, waiting, meanwhile):
         "household-invite": lambda: (
             guest,
             partial(
-                guest.post, f"/api/auth{_invited(owner, access, guest.email)['link']}", json={}
+                guest.post,
+                f"/api/auth{_invited(other_admin, access, guest.email)['link']}",
+                json={},
             ),
             (household, "write_lock"),
         ),
@@ -1531,15 +1532,15 @@ def test_a_sign_in_with_a_minute_left_still_finishes(api_app, monkeypatch, waiti
 
 
 def test_household_log_holds_no_email(api_app):
-    household_id, access, admin, owner, member = _household(api_app)
+    household_id, access, admin, other_admin, member = _household(api_app)
     guest = _person(api_app, "guest@example.test")
-    invite = _invited(owner, access, guest.email)
+    invite = _invited(other_admin, access, guest.email)
     assert guest.post(f"/api/auth{invite['link']}", json={}).status_code == 200
-    removed = _invited(owner, access, "never@example.test")
-    assert owner.delete(f"{access}/invites/{removed['id']}").status_code == 204
-    changed = owner.patch(f"{access}/users/{member.user_id}", json={"role": "view_only"})
+    removed = _invited(other_admin, access, "never@example.test")
+    assert other_admin.delete(f"{access}/invites/{removed['id']}").status_code == 204
+    changed = other_admin.patch(f"{access}/users/{member.user_id}", json={"role": "viewer"})
     assert changed.status_code == 200
-    assert owner.delete(f"{access}/users/{member.user_id}").status_code == 204
+    assert other_admin.delete(f"{access}/users/{member.user_id}").status_code == 204
     assert admin.delete(f"/api/admin/users/{guest.user_id}").status_code == 204
 
     rows = _household_rows(api_app, household_id)
@@ -1563,38 +1564,40 @@ def _household_log(household_id):
     return f"/api/households/{household_id}/security-log"
 
 
-def test_view_only_cannot_read_log(api_app):
-    household_id, access, admin, owner, member = _household(api_app)
-    viewer = _join(api_app, household_id, _person(api_app, "viewer@example.test"), "view_only")
+def test_only_admins_read_a_household_log(api_app):
+    household_id, access, admin, other_admin, member = _household(api_app)
+    viewer = _join(api_app, household_id, _person(api_app, "viewer@example.test"), "viewer")
     outsider = _person(api_app, "outsider@example.test")
-    _invited(owner, access, "new@example.test")
+    _invited(other_admin, access, "new@example.test")
     log = _household_log(household_id)
 
-    for reader in (admin, owner, member):
+    for reader in (admin, other_admin):
         answer = reader.get(log)
         assert answer.status_code == 200
         assert answer.json() == {"events": _household_rows(api_app, household_id), "next": None}
-    for reader, status in ((viewer, 403), (outsider, 404), (_browser(api_app), 401)):
+    refused = ((member, 403), (viewer, 403), (outsider, 403), (_browser(api_app), 401))
+    for reader, status in refused:
         for query in ("", "?before=1", "?before=x"):
             answer = reader.get(f"{log}{query}")
             assert (answer.status_code, set(answer.json())) == (status, {"error"})
 
 
 def test_only_admins_read_the_install_log(api_app):
-    _household_id, _access, admin, owner, member = _household(api_app)
+    household_id, _access, admin, _other_admin, member = _household(api_app)
+    viewer = _join(api_app, household_id, _person(api_app, "viewer@example.test"), "viewer")
     assert admin.post(f"/api/admin/users/{member.user_id}/reset").status_code == 201
 
     answer = admin.get(INSTALL_LOG)
     assert answer.status_code == 200
     assert answer.json() == {"events": _install_rows(api_app)[::-1], "next": None}
-    for reader, status in ((owner, 403), (member, 403), (_browser(api_app), 401)):
+    for reader, status in ((viewer, 403), (member, 403), (_browser(api_app), 401)):
         answer = reader.get(INSTALL_LOG)
         assert (answer.status_code, set(answer.json())) == (status, {"error"})
 
 
 @pytest.mark.parametrize("log", ["household", "install"])
 def test_log_pages(api_app, log):
-    household_id, _access, admin, _owner, _member = _household(api_app)
+    household_id, _access, admin, _other_admin, _member = _household(api_app)
     if log == "household":
         path = _household_log(household_id)
         with api_app.state.households.open(household_id).factory() as session:
@@ -1633,7 +1636,7 @@ def test_log_pages(api_app, log):
 _ID = re.compile(r"[0-9a-f]{16}")
 _DETAILS = {
     *("password", "passkey", "code", "invite", "reset", "setup", "code_needed"),
-    *("owner", "member", "view_only", "viewer_until"),
+    *("editor", "viewer", "viewer_until"),
     *("quicken_file_set", "quicken_file_cleared", "price_key_set", "price_key_cleared"),
     *("read-quicken", "import-snapshot", "refresh-prices", "accounts"),
 }
@@ -1720,7 +1723,7 @@ def test_log_has_no_household_data(settings, tmp_path, monkeypatch, capsys):
         answers = [
             other.post(f"/api/auth{accepted}", json={}),
             admin.delete(f"{access}/invites/{removed}"),
-            admin.patch(f"{access}/users/{other.user_id}", json={"role": "view_only"}),
+            admin.patch(f"{access}/users/{other.user_id}", json={"role": "viewer"}),
             admin.delete(f"{access}/users/{other.user_id}"),
             other.delete(f"/api/auth/sessions/{spare_id}"),
             other.delete(f"/api/auth/passkeys/{passkeys[0]}"),
@@ -1775,7 +1778,7 @@ def test_log_has_no_household_data(settings, tmp_path, monkeypatch, capsys):
 
 
 def test_log_is_never_cached(api_app):
-    household_id, _access, admin, _owner, _member = _household(api_app)
+    household_id, _access, admin, _other_admin, _member = _household(api_app)
 
     for path in (_household_log(household_id), INSTALL_LOG):
         answer = admin.get(path)

@@ -202,18 +202,18 @@ def test_a_price_refresh_is_checked_again_after_its_wait(
         pipeline, "build_registry", lambda _key: ProviderRegistry([RecordingProvider()])
     )
     monkeypatch.setattr(api_app.state.settings, "prices_enabled", True)
-    member = client_as("member")
+    editor = client_as("editor")
     household = api_app.state.households.open(household_id)
     lock = _HeldLock()
     monkeypatch.setattr(household, "write_lock", lock)
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
-            waiting = pool.submit(member.post, f"{hh}/prices/refresh")
+            waiting = pool.submit(editor.post, f"{hh}/prices/refresh")
             assert lock.arrived.acquire(timeout=5)
             with household.factory() as session:
                 session.execute(
-                    text("UPDATE membership SET role = 'view_only' WHERE user_id = :user_id"),
-                    {"user_id": member.user_id},
+                    text("UPDATE membership SET role = 'viewer' WHERE user_id = :user_id"),
+                    {"user_id": editor.user_id},
                 )
                 session.commit()
         finally:

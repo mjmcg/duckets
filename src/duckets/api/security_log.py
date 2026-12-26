@@ -41,8 +41,7 @@ def _page(database: Session | Connection, before: int) -> JSONResponse:
     return answer
 
 
-# WRITE on a read: Admins, Owners and Members see who did what here, and View Only doesn't.
-@router.get("/security-log", dependencies=[needs(Need.WRITE)])
+@router.get("/security-log", dependencies=[needs(Need.ADMIN)])
 def household_log(
     session: Annotated[Session, Depends(get_session)], before: Before = _LAST_ID
 ) -> JSONResponse:

@@ -405,7 +405,7 @@ def test_reset_nonadmin_ignores_unlinked_unreadable_household(
                 text(
                     """
                     INSERT INTO membership (user_id, role, viewer_until, created_at)
-                    VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                    VALUES (:user_id, 'editor', NULL, '2026-12-20T00:00:00+00:00')
                     """
                 ),
                 {"user_id": target_id},
@@ -452,7 +452,7 @@ def test_reset_ignores_an_unreadable_target_household(
                 text(
                     """
                     INSERT INTO membership (user_id, role, viewer_until, created_at)
-                    VALUES (:user_id, 'member', NULL, '2026-12-20T00:00:00+00:00')
+                    VALUES (:user_id, 'editor', NULL, '2026-12-20T00:00:00+00:00')
                     """
                 ),
                 {"user_id": target_id},
@@ -1320,7 +1320,7 @@ def test_household_password_invite_can_add_and_use_a_passkey(
 
     invited = signed_in_client.post(
         f"/api/households/{household_id}/access/invites",
-        json={"email": "password-invite@example.test", "role": "member"},
+        json={"email": "password-invite@example.test", "role": "editor"},
     )
     assert invited.status_code == 201
     token = invited.json()["link"].removeprefix("/invite/")
@@ -1386,7 +1386,7 @@ def test_invite_rejects_passkey_field(
     else:
         invited = signed_in_client.post(
             f"/api/households/{household_id}/access/invites",
-            json={"email": "household-passkey-field@example.test", "role": "member"},
+            json={"email": "household-passkey-field@example.test", "role": "editor"},
         )
     assert invited.status_code == 201
     token = invited.json()["link"].removeprefix("/invite/")

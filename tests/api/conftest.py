@@ -83,7 +83,7 @@ def client_as(api_app, household_id, admin_user_id):
             client.user_id = admin_user_id
             clients.append(client)
             return client
-        if role not in {"owner", "member", "view_only"}:
+        if role not in {"editor", "viewer"}:
             raise ValueError("unknown client role")
         sequence += 1
         user_id = api_app.state.directory.create_user(

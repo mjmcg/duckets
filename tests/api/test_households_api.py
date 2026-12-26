@@ -68,12 +68,12 @@ def test_list_and_create_households(api_client):
     }
 
 
-def test_household_list_omits_expired_view_only_access(
+def test_household_list_omits_expired_viewer_access(
     api_app,
     client_as,
     household_id,
 ):
-    viewer = client_as("view_only")
+    viewer = client_as("viewer")
     household = api_app.state.households.open(household_id)
     with household.factory() as session:
         session.execute(

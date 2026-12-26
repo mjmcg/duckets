@@ -45,15 +45,24 @@ def test_a_household_at_0010_opens_without_its_admin_list(settings):
             "'aaaaaaaaaaaaaaaa', '2026-12-24', NULL)",
             ("d" * 64,),
         )
-        before = _kept(conn)
     engine.dispose()
+    kept = [  # 0014 renames the roles.
+        [
+            ("aaaaaaaaaaaaaaaa", "editor", None, "2026-12-20"),
+            ("bbbbbbbbbbbbbbbb", "viewer", "2030-01-01", "2026-12-20"),
+        ],
+        [
+            ("cccccccccccccccc", "d" * 64, "new@example.test", "editor", None)
+            + ("aaaaaaaaaaaaaaaa", "2026-12-24", None)
+        ],
+    ]
 
     registry = HouseholdRegistry(settings)
     try:
         with registry.open(household_id).engine.connect() as conn:
-            assert conn.exec_driver_sql(_VERSION).scalar_one() == "0013"
+            assert conn.exec_driver_sql(_VERSION).scalar_one() == "0014"
             assert conn.exec_driver_sql(_TABLE).all() == []
-            assert _kept(conn) == before
+            assert _kept(conn) == kept
     finally:
         registry.close()
 

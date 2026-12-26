@@ -555,11 +555,9 @@ def create_invite(
         role = Role(role_value)
     except (InvalidEmail, ValueError):
         raise InvalidAccessInput("The request isn't valid.") from None
-    if role is Role.OWNER and not principal.is_admin:
-        raise NotAllowed()
-    if role is not Role.VIEW_ONLY and viewer_until is not None:
+    if role is not Role.VIEWER and viewer_until is not None:
         raise InvalidAccessInput("Viewer end dates apply only to View Only.")
-    if role is Role.VIEW_ONLY and viewer_until is not None:
+    if role is Role.VIEWER and viewer_until is not None:
         if viewer_until < household_today(session):
             raise InvalidAccessInput("The Viewer end date can't be in the past.")
 
@@ -772,23 +770,10 @@ def accept_household_invite(
                     session.commit()
                 link_added = directory.add_household(user_id, invite.household_id)
                 creator = directory.get(invite.created_by)
-                creator_authority = (
-                    effective_household_authority(
-                        session,
-                        directory,
-                        invite.household_id,
-                        creator,
-                    )
-                    if creator is not None
-                    else None
-                )
-                if creator_authority is None or (
-                    not creator_authority.is_admin
-                    and (invite.role is Role.OWNER or creator_authority.role is not Role.OWNER)
-                ):
+                if creator is None or not creator.is_admin:
                     raise NotAllowed()
                 if (
-                    invite.role is Role.VIEW_ONLY
+                    invite.role is Role.VIEWER
                     and invite.viewer_until is not None
                     and invite.viewer_until < household_today(session)
                 ):
@@ -859,7 +844,6 @@ def remove_invite(session: Session, invite_id: str) -> bool:
 def change_user(
     session: Session,
     directory: UserDirectory,
-    principal: Principal,
     user_id: str,
     *,
     role_value: str | None,
@@ -886,14 +870,6 @@ def change_user(
     target_is_admin = target is not None and target.is_admin
     if membership is None and not target_is_admin:
         raise UnknownPerson()
-    if not principal.is_admin:
-        if user_id == principal.user_id or target_is_admin:
-            raise UnknownPerson()
-        if membership is None or membership["role"] not in {
-            Role.MEMBER.value,
-            Role.VIEW_ONLY.value,
-        }:
-            raise UnknownPerson()
 
     current_role = Role(membership["role"]) if membership is not None else None
     if role_supplied:
@@ -901,14 +877,12 @@ def change_user(
             next_role = Role(role_value)
         except (TypeError, ValueError):
             raise InvalidAccessInput("The request isn't valid.") from None
-        if not principal.is_admin and next_role not in {Role.MEMBER, Role.VIEW_ONLY}:
-            raise NotAllowed()
     else:
         next_role = current_role
     if next_role is None:
         raise InvalidAccessInput("Choose a role for this person.")
 
-    if viewer_until_supplied and viewer_until is not None and next_role is not Role.VIEW_ONLY:
+    if viewer_until_supplied and viewer_until is not None and next_role is not Role.VIEWER:
         raise InvalidAccessInput("Viewer end dates apply only to View Only.")
     if (
         viewer_until_supplied
@@ -945,49 +919,22 @@ def change_user(
     return membership is not None, _day(next_date) != _day(current_date)
 
 
-def remove_household_user(
-    session: Session,
-    directory: UserDirectory,
-    principal: Principal,
-    user_id: str,
-) -> str:
-    membership = session.execute(
-        text("SELECT role FROM membership WHERE user_id = :user_id"),
-        {"user_id": user_id},
-    ).scalar_one_or_none()
-    if membership is None:
-        raise UnknownPerson()
-    if not principal.is_admin:
-        target = directory.get(user_id)
-        if user_id == principal.user_id or (target is not None and target.is_admin):
-            raise UnknownPerson()
-        if membership not in {Role.MEMBER.value, Role.VIEW_ONLY.value}:
-            raise UnknownPerson()
-    session.execute(
+def remove_household_user(session: Session, user_id: str) -> None:
+    removed = session.execute(
         text("DELETE FROM membership WHERE user_id = :user_id"),
         {"user_id": user_id},
     )
-    return user_id
+    if removed.rowcount != 1:
+        raise UnknownPerson()
 
 
-def ensure_household_user(
-    session: Session,
-    directory: UserDirectory,
-    principal: Principal,
-    user_id: str,
-) -> None:
+def ensure_household_user(session: Session, directory: UserDirectory, user_id: str) -> None:
     role = session.execute(
         text("SELECT role FROM membership WHERE user_id = :user_id"),
         {"user_id": user_id},
     ).scalar_one_or_none()
     user = directory.get(user_id)
     if user is None or (role is None and not user.is_admin):
-        raise UnknownPerson()
-    if not principal.is_admin and (
-        user_id == principal.user_id
-        or user.is_admin
-        or role not in {Role.MEMBER.value, Role.VIEW_ONLY.value}
-    ):
         raise UnknownPerson()
 
 

@@ -17,7 +17,7 @@ from duckets.api.errors import error_response
 from duckets.api.inputs import DateText
 from duckets.api.security_log import actor
 from duckets.auth.directory import DatabaseBusy, UnknownUser
-from duckets.models.access import Need, NotAllowed, Principal, Role
+from duckets.models.access import Need, Role
 from duckets.services.people_access import (
     AlreadyInHousehold,
     InvalidAccessInput,
@@ -52,27 +52,26 @@ class _UserChange(_Input):
     viewer_until: DateText | None = None
 
 
-@router.get("/users", dependencies=[needs(Need.READ)])
+@router.get("/users", dependencies=[needs(Need.ADMIN)])
 def get_users(request: Request, session: DbSession) -> JSONResponse:
     return respond({"users": list_people(session, request.app.state.directory)})
 
 
 @router.post(
     "/invites",
-    dependencies=[needs(Need.OWNER), requires_confirm()],
+    dependencies=[needs(Need.ADMIN), requires_confirm()],
 )
 def invite_user(
     request: Request,
     body: _Invite,
     session: DbSession,
 ) -> JSONResponse:
-    principal: Principal = request.state.principal
     try:
         grant = create_invite(
             session,
             request.app.state.directory,
             request.path_params["household_id"],
-            principal,
+            request.state.principal,
             body.email,
             body.role,
             body.viewer_until,
@@ -85,8 +84,6 @@ def invite_user(
         )
     except InvalidAccessInput as error:
         return error_response(422, error.code, error.message)
-    except NotAllowed:
-        return error_response(403, "not_allowed", "You can't do that.")
     record_household(
         session,
         actor(request),
@@ -105,7 +102,7 @@ def invite_user(
     )
 
 
-@router.delete("/invites/{invite_id}", dependencies=[needs(Need.OWNER)])
+@router.delete("/invites/{invite_id}", dependencies=[needs(Need.ADMIN)])
 def delete_invite(request: Request, invite_id: str, session: DbSession) -> Response:
     if not remove_invite(session, invite_id):
         return error_response(404, "unknown_invite", "No such invite.")
@@ -116,7 +113,7 @@ def delete_invite(request: Request, invite_id: str, session: DbSession) -> Respo
 
 @router.patch(
     "/users/{user_id}",
-    dependencies=[needs(Need.OWNER), requires_confirm()],
+    dependencies=[needs(Need.ADMIN), requires_confirm()],
 )
 def change_household_user(
     request: Request,
@@ -137,7 +134,6 @@ def change_household_user(
         had_membership, end_date_changed = change_user(
             session,
             request.app.state.directory,
-            request.state.principal,
             user_id,
             role_value=body.role,
             role_supplied=role_supplied,
@@ -157,7 +153,7 @@ def change_household_user(
                 subject_name=existing_user.display_name,
             )
             changed(detail=body.role if role_supplied else "viewer_until")
-            if role_supplied and body.role == Role.VIEW_ONLY and end_date_changed:
+            if role_supplied and body.role == Role.VIEWER and end_date_changed:
                 changed(detail="viewer_until")
             try:
                 linked_households = request.app.state.directory.household_ids(user_id)
@@ -190,8 +186,6 @@ def change_household_user(
         return error_response(404, "unknown_user", "No such person.")
     except InvalidAccessInput as error:
         return error_response(422, error.code, error.message)
-    except NotAllowed:
-        return error_response(403, "not_allowed", "You can't do that.")
     except BaseException as error:
         cleanup_errors = []
         try:
@@ -217,7 +211,7 @@ def change_household_user(
 
 @router.delete(
     "/users/{user_id}",
-    dependencies=[needs(Need.OWNER), requires_confirm()],
+    dependencies=[needs(Need.ADMIN), requires_confirm()],
 )
 def remove_user(
     request: Request,
@@ -225,16 +219,9 @@ def remove_user(
     session: DbSession,
 ) -> Response:
     try:
-        remove_household_user(
-            session,
-            request.app.state.directory,
-            request.state.principal,
-            user_id,
-        )
+        remove_household_user(session, user_id)
     except UnknownPerson:
         return error_response(404, "unknown_user", "No such person.")
-    except NotAllowed:
-        return error_response(403, "not_allowed", "You can't do that.")
     try:
         removed = request.app.state.directory.get(user_id)
     except Exception as error:
@@ -257,19 +244,14 @@ def remove_user(
     return Response(status_code=204)
 
 
-@router.get("/users/{user_id}/sessions", dependencies=[needs(Need.OWNER)])
+@router.get("/users/{user_id}/sessions", dependencies=[needs(Need.ADMIN)])
 def list_user_sessions(
     request: Request,
     user_id: str,
     session: DbSession,
 ) -> JSONResponse:
     try:
-        ensure_household_user(
-            session,
-            request.app.state.directory,
-            request.state.principal,
-            user_id,
-        )
+        ensure_household_user(session, request.app.state.directory, user_id)
     except UnknownPerson:
         return error_response(404, "unknown_user", "No such person.")
     return respond(
@@ -289,19 +271,14 @@ def list_user_sessions(
     )
 
 
-@router.delete("/users/{user_id}/sessions", dependencies=[needs(Need.OWNER)])
+@router.delete("/users/{user_id}/sessions", dependencies=[needs(Need.ADMIN)])
 def end_household_user_sessions(
     request: Request,
     user_id: str,
     session: DbSession,
 ) -> Response:
     try:
-        ensure_household_user(
-            session,
-            request.app.state.directory,
-            request.state.principal,
-            user_id,
-        )
+        ensure_household_user(session, request.app.state.directory, user_id)
         request.app.state.sessions.end_all(user_id, by=request.state.principal.session_id)
     except UnknownPerson:
         return error_response(404, "unknown_user", "No such person.")
@@ -319,7 +296,7 @@ def end_household_user_sessions(
     return response
 
 
-@router.delete("/sessions/{session_id}", dependencies=[needs(Need.OWNER)])
+@router.delete("/sessions/{session_id}", dependencies=[needs(Need.ADMIN)])
 def end_household_user_session(
     request: Request,
     session_id: str,
@@ -329,12 +306,7 @@ def end_household_user_session(
     if user_id is None:
         return error_response(404, "unknown_session", "No such session.")
     try:
-        ensure_household_user(
-            session,
-            request.app.state.directory,
-            request.state.principal,
-            user_id,
-        )
+        ensure_household_user(session, request.app.state.directory, user_id)
     except UnknownPerson:
         return error_response(404, "unknown_session", "No such session.")
     request.app.state.sessions.end(session_id, by=request.state.principal.session_id)
