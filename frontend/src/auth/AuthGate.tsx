@@ -316,12 +316,19 @@ export function AuthGate({ children }: Props) {
       {children}
       {value.user ? <ConfirmationProvider key={value.user.id} user={value.user} /> : null}
       {/* Its height is room at the end of the page, so the notice hides nothing. */}
-      <div className={showNotice ? "h-48" : undefined} role="status">
-        {showNotice ? (
-          <div className="fixed inset-x-0 bottom-0 z-30 flex flex-wrap items-center justify-center gap-3 border-t border-line bg-card p-4 shadow-popover">
-            <p className="text-small font-medium">
-              Can't check sign-in. Duckets will keep trying.
-            </p>
+      <div className={showNotice ? "h-48" : undefined}>
+        <div
+          className={
+            showNotice
+              ? "fixed inset-x-0 bottom-0 z-30 flex flex-wrap items-center justify-center gap-3 border-t border-line bg-card p-4 shadow-popover"
+              : undefined
+          }
+        >
+          {/* Only the words: the button's change with each check, and would be read out again. */}
+          <p className="text-small font-medium" role="status">
+            {showNotice ? "Can't check sign-in. Duckets will keep trying." : null}
+          </p>
+          {showNotice ? (
             <Button
               size="small"
               working={auth.isFetching}
@@ -329,8 +336,8 @@ export function AuthGate({ children }: Props) {
             >
               {auth.isFetching ? "Trying again…" : "Try again"}
             </Button>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
     </AuthContext.Provider>
   );

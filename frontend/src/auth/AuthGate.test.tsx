@@ -458,6 +458,45 @@ test("a failed recheck tries again every 30 seconds until it gets an answer", as
   expect(checks()).toBe(5);
 });
 
+test("an automatic check that fails again changes the button, not what's read out", async () => {
+  vi.useFakeTimers();
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  const { server, checks } = renderDraft();
+  await pass(0);
+  // There before the notice, so a screen reader reads out what it then says.
+  const region = screen.getByRole("status");
+  expect(region.textContent).toBe("");
+
+  server.state = unavailable;
+  returnToWindow();
+  await pass(0);
+  expect(screen.getByRole("status")).toBe(region);
+  expect(region.textContent).toBe(noticeText);
+  const retry = screen.getByRole("button", { name: "Try again" });
+  expect(region.contains(retry)).toBe(false);
+  const changed = vi.fn();
+  const watch = new MutationObserver(changed);
+  watch.observe(region, { attributes: true, characterData: true, childList: true, subtree: true });
+
+  let answer!: () => void;
+  server.state = () =>
+    new Promise((resolve) => {
+      answer = () => resolve(unavailable());
+    });
+  await pass(30_000);
+  expect(checks()).toBe(3);
+  await pass(1);
+  expect(retry.textContent).toBe("Trying again…");
+  expect(region.textContent).toBe(noticeText);
+
+  answer();
+  await pass(1);
+  expect(retry.textContent).toBe("Try again");
+  expect(region.textContent).toBe(noticeText);
+  expect(changed).not.toHaveBeenCalled();
+  watch.disconnect();
+});
+
 test.each<[string, (gate: ReturnType<typeof renderDraft>) => void, string]>([
   [
     "signed out",
