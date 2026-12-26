@@ -613,6 +613,21 @@ def test_propose_hsa(proposal_for: Callable[..., "AccountProposal"]) -> None:
     assert (result.bucket_key, result.source_kind) == ("tax_free", "whole")
 
 
+@pytest.mark.parametrize(
+    ("type_name", "name", "expected"),
+    [
+        ("BROKERAGENORMAL", "Synthetic 529", ("education_529", None, "tax_free", "whole")),
+        ("RETIREMENTPLAN", "Synthetic 409(a)", ("retirement", "409a", "tax_deferred", "pre_tax")),
+        ("MADEUP", "Synthetic Account", (None, None, "real_estate", "whole")),
+    ],
+)
+def test_propose_kind(
+    proposal_for: Callable[..., "AccountProposal"], type_name: str, name: str, expected: tuple
+) -> None:
+    result = proposal_for(type_name, name)
+    assert (result.kind, result.plan_type, result.bucket_key, result.source_kind) == expected
+
+
 def test_propose_closed_account_excluded(proposal_for: Callable[..., "AccountProposal"]) -> None:
     assert not proposal_for("CHECKING", closed=True).is_included
 

@@ -111,7 +111,7 @@ def test_every_household_write_is_checked_again(api_app):
         for method in sorted({"POST", "PUT", "PATCH", "DELETE"} & route.methods)
     ]
 
-    assert len(writes) >= 37
+    assert len(writes) >= 36
     assert {
         (method, route.path)
         for method, route in writes

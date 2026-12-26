@@ -1,10 +1,11 @@
 """Translate Quicken records into activities and account proposals without storing them."""
 
-import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, localcontext
+
+from duckets.account_kinds import propose
 
 from .reader import QAccount, QEntry, QLotAssignment, QTransaction, QuickenData, qdec
 
@@ -25,17 +26,6 @@ _REINVEST = {13, 14, 15, 16}
 _BASIS_REQUIRED = {2, *_REINVEST}
 _UNITS_REQUIRED = {17, *_BASIS_REQUIRED, *_BUYS, *_SALES}
 _AMOUNT_REQUIRED = {1, 6, 7, *_INCOME, *_BUYS, *_SALES}
-
-_TAX_DEFERRED = {
-    "RETIREMENTIRA",
-    "RETIREMENTSEP",
-    "RETIREMENTKEOGH",
-    "DEFERREDCOMPRETIREMENT401K",
-    "DEFERREDCOMPRETIREMENT403B",
-}
-_ROTH = {"RETIREMENTROTHIRA", "DEFERREDCOMPRETIREMENTROTH401K"}
-_LIABILITIES = {"CREDITCARD", "LIABILITY", "LOAN", "MORTGAGE", "HOMEEQUITY"}
-_HSA = re.compile(r"\bhsa\b", re.IGNORECASE)
 
 
 def _warning_code(code: object) -> str:
@@ -76,6 +66,8 @@ class AccountProposal:
     guid: str = field(repr=False)
     name: str = field(repr=False)
     account_type: str
+    kind: str | None
+    plan_type: str | None
     bucket_key: str
     source_kind: str
     tracking_mode: str
@@ -275,24 +267,10 @@ def map_transactions(data: QuickenData) -> tuple[list[ActivityDraft], list[str]]
     return drafts, [f"{message} ({count})" for message, count in warnings.items()]
 
 
-def _account_classification(account: QAccount) -> tuple[str, str]:
-    kind = account.type_name
-    if _HSA.search(account.name):
-        return "tax_free", "whole"
-    if kind in {"CHECKING", "SAVINGS", "CASH"} or kind.startswith("BROKERAGE"):
-        return "taxable", "whole"
-    if kind in _TAX_DEFERRED:
-        return "tax_deferred", "pre_tax"
-    if kind in _ROTH:
-        return "tax_free", "roth"
-    if kind in _LIABILITIES:
-        return "liabilities", "whole"
-    return "real_estate", "whole"
-
-
 def propose_account(account: QAccount, data: QuickenData) -> AccountProposal:
-    """Propose the account's classification and majority cost-basis method."""
-    bucket, source = _account_classification(account)
+    """Propose the account's kind, tax part and majority cost-basis method."""
+    guess = propose(account.type_name, account.name)
+    bucket, source = guess.part
     securities = {security.pk: security for security in data.securities}
     methods = []
     for position in data.positions:
@@ -311,6 +289,8 @@ def propose_account(account: QAccount, data: QuickenData) -> AccountProposal:
         guid=account.guid,
         name=account.name,
         account_type=account.type_name,
+        kind=guess.kind,
+        plan_type=guess.plan_type,
         bucket_key=bucket,
         source_kind=source,
         tracking_mode="transactions",

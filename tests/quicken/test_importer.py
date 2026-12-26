@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from duckets.db import make_engine, migrate, session_factory
 from duckets.importers.quicken import importer
 from duckets.importers.quicken.reader import QuickenData, open_readonly, read_quicken, snapshot_copy
-from duckets.models.household import Account, AccountSource, Bucket, Institution
+from duckets.models.household import Account, AccountSource, Bucket, Institution, Person
 from duckets.models.portfolio import (
     Activity,
     HoldingSnapshot,
@@ -27,7 +27,10 @@ from duckets.models.portfolio import (
     Price,
     Security,
 )
+from duckets.models.results import AccountValuation
+from duckets.portfolio.facts import build_facts
 from duckets.portfolio.runner import run_engine
+from duckets.services.accounts import list_accounts, update_account
 from tests.quicken.synth import (
     SAccount,
     SLot,
@@ -40,6 +43,7 @@ from tests.quicken.synth import (
     build_quicken,
 )
 
+_HOLDS_INVESTMENTS = r"^This account holds investments, so it can't be that kind\.$"
 _DAY = date(2025, 1, 2)
 _READ_AT = datetime(2025, 2, 2, 0, 30, tzinfo=timezone(timedelta(hours=2)))
 _IMPORT_TODAY = _READ_AT.date()
@@ -254,6 +258,174 @@ def test_existing_mapping_is_kept(session, tmp_path):
     )
     assert source.bucket_id == bucket.id
     assert account.institution_id == _by_ref(session, Institution)["name:Test Firm"].id
+
+
+def test_new_account_gets_kind(session, tmp_path):
+    expected = {
+        ("RETIREMENTIRA", "Example HSA"): ("hsa", None, "tax_free", "whole"),
+        ("BROKERAGENORMAL", "Example 529"): ("education_529", None, "tax_free", "whole"),
+        ("DEFERREDCOMPRETIREMENTROTH401K", "Example"): ("retirement", "401k", "tax_free", "roth"),
+        ("CREDITCARD", "Example card"): ("credit_card", None, "liabilities", "whole"),
+        ("MADEUP", "Example other"): (None, None, "real_estate", "whole"),
+    }
+    spec = SynthQuicken(
+        accounts=tuple(SAccount(f"{type_}|{name}", name, type_) for type_, name in expected)
+    )
+    _summary(_import(session, tmp_path, spec))
+    stored = {}
+    for row in session.scalars(select(Account)):
+        (part,) = row.sources
+        assert (part.source, part.source_ref, row.mapping_confirmed) == (
+            "quicken",
+            row.source_ref,
+            False,
+        )
+        stored[tuple(row.source_ref.split("|"))] = (
+            row.kind,
+            row.plan_type,
+            part.bucket.key,
+            part.kind,
+        )
+    assert stored == expected
+
+
+def _people(session):
+    alex = Person(household_id=1, name="Alex", birth_date=date(1970, 1, 1))
+    kit = Person(household_id=1, name="Kit", birth_date=date(2015, 1, 1), is_dependent=True)
+    session.add_all((alex, kit))
+    session.flush()
+    return alex.id, kit.id
+
+
+def _settings(session):
+    """What a person sets on each account, read again from the database."""
+    session.flush()
+    session.expire_all()
+    return {
+        account.source_ref: (
+            account.kind,
+            account.plan_type,
+            account.beneficiary_id,
+            account.mapping_confirmed,
+            [(owner.person_id, owner.share) for owner in account.owners],
+            [
+                (part.id, part.bucket.key, part.kind, part.balance, part.source)
+                for part in account.sources
+            ],
+        )
+        for account in session.scalars(select(Account))
+    }
+
+
+def test_reread_keeps_what_the_user_set(session, tmp_path):
+    _summary(_import(session, tmp_path / "first"))
+    alex, kit = _people(session)
+    accounts = _by_ref(session, Account)
+    owners = [(alex, Decimal(1))]
+    for ref, changes in (
+        ("acct", {"kind": "education_529", "beneficiary_id": kit}),
+        ("closed", {"kind": "retirement", "plan_type": "401k", "tax_part": "roth"}),
+    ):
+        changes |= {"owners": owners, "confirmed": True}
+        update_account(session, accounts[ref].id, changes, _IMPORT_TODAY)
+    before = _settings(session)
+    assert [row[:5] for row in before.values()] == [
+        ("education_529", None, kit, True, owners),
+        ("retirement", "401k", None, True, owners),
+    ]
+    assert [[part[1:] for part in row[5]] for row in before.values()] == [
+        [("tax_free", "whole", None, "manual")],
+        [("tax_free", "roth", None, "manual")],
+    ]
+
+    run = _import(session, tmp_path / "second")
+    _summary(run)
+    assert (run.added, run.changed, run.removed) == (0, 0, 0)
+    assert _settings(session) == before
+
+
+def test_reread_leaves_an_unknown_kind_unknown(session, tmp_path):
+    # An account from before kinds, whose type and tax part disagree.
+    _summary(_import(session, tmp_path / "first"))
+    _by_ref(session, Account)["acct"].kind = None
+    tax_free = session.scalars(select(Bucket).filter_by(key="tax_free")).one()
+    _by_ref(session, AccountSource)["acct"].bucket = tax_free
+    before = _settings(session)
+    _summary(_import(session, tmp_path / "second"))
+    assert _settings(session) == before
+
+
+def _to_check(session):
+    rows = list_accounts(session, _IMPORT_TODAY)
+    return {row.name: (row.kind, row.mapping_confirmed, row.to_check) for row in rows}
+
+
+def test_reread_that_adds_a_security_to_a_bank_account(session, tmp_path):
+    spec = SynthQuicken(
+        accounts=(SAccount("acct", "Example", "CHECKING"),),
+        securities=(_STOCK,),
+        transactions=(STxn("cash", "acct", 1, _DAY, 100),),
+    )
+    _summary(_import(session, tmp_path / "first", spec))
+    alex, _ = _people(session)
+    account_id = _by_ref(session, Account)["acct"].id
+    owners = [(alex, Decimal(1))]
+    update_account(session, account_id, {"owners": owners, "confirmed": True}, _IMPORT_TODAY)
+    before = _settings(session)
+    assert _to_check(session) == {"Example": ("bank", True, False)}
+
+    # The file is read and the person's choices stay, but the account needs a look.
+    with_stock = replace(spec, positions=(_POS,), transactions=(*spec.transactions, _BUY))
+    assert _import(session, tmp_path / "second", with_stock).status == "ok"
+    assert _settings(session) == before
+    assert _to_check(session) == {"Example": ("bank", True, True)}
+    with pytest.raises(ValueError, match=_HOLDS_INVESTMENTS):
+        update_account(session, account_id, {"confirmed": True}, _IMPORT_TODAY)
+
+
+def test_new_fsa_with_a_holding_cannot_be_confirmed(session, tmp_path):
+    spec = replace(_BUNDLE, accounts=(replace(_ACCOUNT, name="FSA", type_name="CHECKING"), _CLOSED))
+    _summary(_import(session, tmp_path, spec))
+    alex, _ = _people(session)
+    account_id = _by_ref(session, Account)["acct"].id
+    changes = {"owners": [(alex, Decimal(1))], "confirmed": True}
+    with pytest.raises(ValueError, match=_HOLDS_INVESTMENTS):
+        update_account(session, account_id, changes, _IMPORT_TODAY)
+    # `duckets accounts --confirm-all` confirms without these checks.
+    update_account(session, account_id, {"owners": changes["owners"]}, _IMPORT_TODAY)
+    _by_ref(session, Account)["acct"].mapping_confirmed = True
+    assert _to_check(session)["FSA"] == ("fsa", True, True)
+    # A request that also picks a kind is judged on that kind.
+    row = update_account(session, account_id, changes | {"kind": "hsa"}, _IMPORT_TODAY)
+    assert (row.kind, row.mapping_confirmed, row.to_check) == ("hsa", True, False)
+
+
+def test_engine_facts_ignore_kind(session, tmp_path):
+    _summary(_import(session, tmp_path))
+    # The engine leaves out an account with mixed lot methods.
+    session.execute(delete(PositionMethod))
+
+    def results():
+        run = run_engine(session, _IMPORT_TODAY, "UTC")
+        assert run.status == "ok", run.summary
+        values = session.scalars(select(AccountValuation).order_by(AccountValuation.id))
+        lots = session.scalars(select(Lot).filter_by(origin="engine").order_by(Lot.id))
+        return (
+            build_facts(session, _IMPORT_TODAY, "UTC"),
+            [(v.account_id, v.date, v.cash, v.market_value, v.cost_basis) for v in values],
+            [(t.account_id, t.acquired, t.open_quantity, t.cost_basis) for t in lots],
+        )
+
+    before = results()
+    assert before[1] and before[2]
+    account_id = _by_ref(session, Account)["acct"].id
+    for changes in (
+        {"kind": "retirement", "plan_type": "roth_ira"},
+        {"kind": "hsa"},
+        {"kind": "brokerage"},
+    ):
+        update_account(session, account_id, changes, _IMPORT_TODAY)
+        assert results() == before
 
 
 def test_refresh_fills_missing_institution_and_updates_only_quicken_fields(session, tmp_path):

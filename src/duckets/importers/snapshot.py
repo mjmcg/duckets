@@ -12,6 +12,7 @@ from heapq import heappush, heapreplace
 from sqlalchemy import func, inspect, select
 from sqlalchemy.orm import Session
 
+from duckets.account_kinds import propose
 from duckets.db.types import utcnow
 from duckets.households.settings import household_today
 from duckets.models.household import Account, AccountSource, Bucket
@@ -466,12 +467,15 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
             change.account for change in changes if inspect(change.account).transient
         )
         if new_accounts:
-            taxable = session.scalars(select(Bucket).where(Bucket.key == "taxable")).one()
+            buckets = {bucket.key: bucket.id for bucket in session.scalars(select(Bucket))}
             for account in new_accounts:
+                guess = propose(account.account_type, account.name)
+                account.kind, account.plan_type = guess.kind, guess.plan_type
+                bucket_key, source_kind = guess.part
                 account.sources.append(
                     AccountSource(
-                        bucket_id=taxable.id,
-                        kind="whole",
+                        bucket_id=buckets[bucket_key],
+                        kind=source_kind,
                         source="snapshot",
                         source_ref=account.source_ref,
                     )

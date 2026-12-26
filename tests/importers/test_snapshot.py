@@ -896,6 +896,80 @@ def _commit_named_holding(session, account, security, quantity):
     commit_snapshot(session, file, file_label="names.csv")
 
 
+def _kind_and_parts(session):
+    session.flush()
+    session.expire_all()
+    return {
+        account.imported_name: (
+            account.kind,
+            account.plan_type,
+            [(part.bucket.key, part.kind, part.source) for part in account.sources],
+        )
+        for account in session.scalars(select(Account))
+    }
+
+
+def test_new_account_gets_kind(session):
+    expected = {
+        "Example Plan": ("brokerage", None, [("taxable", "whole", "snapshot")]),
+        "Example Roth 401(k)": ("retirement", "401k", [("tax_free", "roth", "snapshot")]),
+        "Example HSA": ("hsa", None, [("tax_free", "whole", "snapshot")]),
+        # An FSA can't hold securities.
+        "Example FSA": ("brokerage", None, [("taxable", "whole", "snapshot")]),
+    }
+    for name in expected:
+        _commit_named_holding(session, name, "abc", 1)
+    assert _kind_and_parts(session) == expected
+
+
+def test_reread_keeps_what_the_user_set(session):
+    from duckets.models import Person
+    from duckets.services.accounts import update_account
+
+    _commit_named_holding(session, "Example Plan", "abc", 1)
+    account = session.scalars(select(Account)).one()
+    alex = Person(household_id=1, name="Alex", birth_date=date(1970, 1, 1))
+    kit = Person(household_id=1, name="Kit", birth_date=date(2015, 1, 1), is_dependent=True)
+    session.add_all((alex, kit))
+    session.flush()
+    alex_id, kit_id = alex.id, kit.id
+    for changes in (
+        {"kind": "education_529", "beneficiary_id": kit_id},
+        {"kind": "retirement", "plan_type": "401k", "tax_part": "roth"},
+    ):
+        changes |= {"owners": [(alex_id, Decimal(1))], "confirmed": True}
+        update_account(session, account.id, changes, AS_OF)
+        before = _kind_and_parts(session)
+        assert before["Example Plan"][0] == changes["kind"]
+        _commit_named_holding(session, "Example Plan", "abc", 1)
+        assert _kind_and_parts(session) == before
+        assert account.beneficiary_id == changes.get("beneficiary_id")
+        assert [owner.person_id for owner in account.owners] == [alex_id]
+        assert account.mapping_confirmed is True
+
+
+def test_second_file_that_adds_a_security_to_a_bank_account(session):
+    from duckets.models import Person
+    from duckets.services.accounts import list_accounts, update_account
+
+    _commit_named_holding(session, "Example Plan", "CASH", 1)
+    account = session.scalars(select(Account)).one()
+    alex = Person(household_id=1, name="Alex", birth_date=date(1970, 1, 1))
+    session.add(alex)
+    session.flush()
+    changes = {"kind": "bank", "owners": [(alex.id, Decimal(1))], "confirmed": True}
+    assert update_account(session, account.id, changes, AS_OF).to_check is False
+    before = _kind_and_parts(session)
+
+    # The file is read and the person's choices stay, but the account needs a look.
+    _commit_named_holding(session, "Example Plan", "abc", 1)
+    assert _kind_and_parts(session) == before
+    (row,) = list_accounts(session, AS_OF)
+    assert (row.kind, row.mapping_confirmed, row.to_check) == ("bank", True, True)
+    with pytest.raises(ValueError, match=r"^This account holds investments, so"):
+        update_account(session, account.id, {"confirmed": True}, AS_OF)
+
+
 def test_snapshot_matches_imported_name(session):
     _commit_named_holding(session, "Old Name", "CASH", 1)
     account = session.scalars(select(Account)).one()

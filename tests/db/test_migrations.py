@@ -79,7 +79,7 @@ def test_alembic_env_needs_a_db_argument(tmp_path, monkeypatch, capfd):
         lambda _self, text, *args: messages.append(text % args if args else str(text)),
     )
     alembic_main(["-x", f"db={scratch}", "current"])
-    assert messages[-1].startswith("0012")
+    assert messages[-1].startswith("0013")
 
 
 def test_upgrade_with_rows_present(settings):
@@ -327,5 +327,253 @@ def test_0012_down_and_up_again(settings):
             command.upgrade(cfg, "0012")
             assert conn.exec_driver_sql("SELECT * FROM security_event").all() == []
             assert conn.exec_driver_sql("SELECT * FROM membership").all() == before
+    finally:
+        engine.dispose()
+
+
+def test_migrated_accounts_to_check(settings):
+    """What 0013 fills, or leaves, shows as "to check" where a person must still decide."""
+    from datetime import date
+
+    from alembic import command
+
+    from duckets.db import make_engine
+    from duckets.db.engine import alembic_config
+    from duckets.services.accounts import list_accounts, update_account
+
+    today = date(2026, 1, 1)
+    cfg = alembic_config()
+    engine = make_engine(settings.data_dir / "test.sqlite3", os.urandom(32))
+    try:
+        with engine.begin() as conn:
+            cfg.attributes["connection"] = conn
+            command.upgrade(cfg, "0012")
+            run = conn.exec_driver_sql
+            run(
+                "INSERT INTO person (id, household_id, name, birth_date) "
+                "VALUES (1, 1, 'Alex', '1970-01-01')"
+            )
+            run(
+                "INSERT INTO security (id, name, imported_name, security_type, currency, source) "
+                "VALUES (1, 'Example', 'Example', 'stock', 'USD', 'manual')"
+            )
+            for id_, type_, name, part in (
+                (1, "CHECKING", "Cash only", ("taxable", "whole")),
+                (2, "CHECKING", "With a stock", ("taxable", "whole")),
+                (3, "CHECKING", "Without a part", None),
+                (4, "RETIREMENTPLAN", "Type not known", ("tax_deferred", "pre_tax")),
+            ):
+                run(
+                    "INSERT INTO account (id, name, imported_name, account_type, is_closed, "
+                    "is_included, tracking_mode, mapping_confirmed, source, created_at, "
+                    "updated_at) VALUES (?, ?, ?, ?, 0, 1, 'holdings', 1, 'quicken', "
+                    "'2026-01-01', '2026-01-01')",
+                    (id_, name, name, type_),
+                )
+                run("INSERT INTO account_owner VALUES (?, 1, '1')", (id_,))
+                if part is not None:
+                    run(
+                        "INSERT INTO account_source (account_id, bucket_id, kind, source) "
+                        "SELECT ?, id, ?, 'quicken' FROM bucket WHERE key = ?",
+                        (id_, part[1], part[0]),
+                    )
+            run(
+                "INSERT INTO holding_snapshot (account_id, security_id, date, quantity, origin) "
+                "VALUES (1, NULL, '2026-01-01', '1', 'quicken'), "
+                "(2, 1, '2026-01-01', '1', 'quicken')"
+            )
+        migrate(engine)
+        with session_factory(engine)() as session:
+            rows = list_accounts(session, today)
+            assert all(row.mapping_confirmed for row in rows)
+            assert [(row.name, row.kind, row.to_check, len(row.sources)) for row in rows] == [
+                ("Cash only", "bank", False, 1),
+                ("With a stock", "bank", True, 1),
+                ("Without a part", "bank", True, 0),
+                ("Type not known", None, True, 1),
+            ]
+            with pytest.raises(ValueError, match=r"^This account holds investments, so"):
+                update_account(session, 2, {"confirmed": True}, today)
+    finally:
+        engine.dispose()
+
+
+# (type, name, parts at 0012, kind and plan type after 0013)
+_ACCOUNTS_0013 = [
+    ("CREDITCARD", "Example", ["liabilities whole"], "credit_card", None),
+    ("MORTGAGE", "Example", ["liabilities whole"], "mortgage", None),
+    ("LOAN", "Example", ["liabilities whole"], "loan", None),
+    ("LIABILITY", "Example", ["liabilities whole"], "loan", None),
+    ("HOMEEQUITY", "Example", ["liabilities whole"], "loan", None),
+    ("ASSET", "Example", ["real_estate whole"], "asset", None),
+    ("RETIREMENTIRA", "Example", ["tax_deferred pre_tax"], "retirement", "traditional_ira"),
+    ("RETIREMENTROTHIRA", "Example", ["tax_free roth"], "retirement", "roth_ira"),
+    ("RETIREMENTSEP", "Example", ["tax_deferred pre_tax"], "retirement", "sep"),
+    ("RETIREMENTKEOGH", "Example", ["tax_deferred pre_tax"], "retirement", "keogh"),
+    (
+        "DEFERREDCOMPRETIREMENT401K",
+        "Example split",
+        ["tax_deferred pre_tax", "tax_free roth"],
+        "retirement",
+        "401k",
+    ),
+    ("DEFERREDCOMPRETIREMENTROTH401K", "Example", ["tax_free roth"], "retirement", "401k"),
+    ("DEFERREDCOMPRETIREMENT403B", "Example", ["tax_deferred after_tax"], "retirement", "403b"),
+    # A retirement type that doesn't name its plan isn't known, whatever its parts.
+    ("RETIREMENTOTHER", "Example", ["tax_deferred pre_tax"], None, None),
+    ("RETIREMENTOTHER", "Example without a part", [], None, None),
+    ("DEFERREDCOMP", "Example 409A", ["tax_deferred pre_tax"], None, None),
+    ("CHECKING", "Example", ["taxable whole"], "bank", None),
+    ("savings", "Example lower case", ["taxable whole"], "bank", None),
+    ("CASH", "Example without a part", [], "bank", None),
+    ("BROKERAGENORMAL", "Example", ["taxable whole"], "brokerage", None),
+    # The name is never read.
+    ("BROKERAGE", "Example 529", ["taxable whole"], "brokerage", None),
+    # The type and a part disagree, so the kind isn't known.
+    ("BROKERAGE", "Example, tax changed", ["tax_deferred pre_tax"], None, None),
+    ("RETIREMENTIRA", "Example HSA", ["tax_free whole"], None, None),
+    ("BROKERAGENORMAL", "Example HSA", ["tax_free whole"], None, None),
+    ("RETIREMENTPLAN", "Example, type not known", ["real_estate whole"], None, None),
+    (
+        "RETIREMENTROTHIRA",
+        "Example, one part of two",
+        ["tax_free roth", "tax_deferred pre_tax"],
+        None,
+        None,
+    ),
+    ("MADEUP", "Example", ["real_estate whole"], None, None),
+]
+
+
+def test_0013_down_and_up_again(settings):
+    from alembic import command
+    from sqlalchemy.exc import IntegrityError
+
+    from duckets.db import make_engine
+    from duckets.db.engine import alembic_config
+
+    engine = make_engine(settings.data_dir / "test.sqlite3", os.urandom(32))
+    cfg = alembic_config()
+
+    def fill(run):
+        """Every account is joint and has an activity, a lot and a holding; half are confirmed."""
+        run(
+            "INSERT INTO person (id, household_id, name, birth_date, planned_retirement) VALUES "
+            "(1, 1, 'Alex', '1970-01-01', '2030-01-01'), (2, 1, 'Sam', '1972-01-01', NULL)"
+        )
+        run("INSERT INTO employer (id, name) VALUES (1, 'Example employer')")
+        run(
+            "INSERT INTO security (id, name, imported_name, security_type, currency, source) "
+            "VALUES (1, 'Example', 'Example', 'stock', 'USD', 'manual')"
+        )
+        buckets = {key: id_ for key, id_ in run("SELECT key, id FROM bucket").all()}
+        for id_, (type_, name, parts, _kind, _plan) in enumerate(_ACCOUNTS_0013, 1):
+            run(
+                "INSERT INTO account (id, name, imported_name, name_set_by_user, account_type, "
+                "is_closed, is_included, tracking_mode, opening_mode, mapping_confirmed, "
+                "employer_id, notes, access_rule, source, source_ref, created_at, updated_at) "
+                "VALUES (?, ?, ?, 1, ?, 0, 1, 'holdings', 'quicken_lots', ?, 1, 'Example note', "
+                "'Example rule', 'quicken', ?, '2026-01-01', '2026-01-02')",
+                (id_, name, name, type_, id_ % 2, f"ref-{id_}"),
+            )
+            for part in parts:
+                bucket, source_kind = part.split()
+                balance = "100.10" if name == "Example split" else None
+                run(
+                    "INSERT INTO account_source (account_id, bucket_id, kind, balance, source) "
+                    "VALUES (?, ?, ?, ?, 'manual')",
+                    (id_, buckets[bucket], source_kind, balance),
+                )
+            for person_id in (1, 2):
+                run("INSERT INTO account_owner VALUES (?, ?, '0.5')", (id_, person_id))
+            run(
+                "INSERT INTO activity (account_id, security_id, date, activity_type, quantity, "
+                "amount, source, created_at, updated_at) VALUES (?, 1, '2026-01-01', 'buy', "
+                "'1', '10', 'manual', '2026-01-01', '2026-01-01')",
+                (id_,),
+            )
+            run(
+                "INSERT INTO lot (account_id, security_id, origin, acquired, quantity, "
+                "cost_basis, open_quantity, source) VALUES (?, 1, 'quicken', '2026-01-01', '1', "
+                "'10', '1', 'manual')",
+                (id_,),
+            )
+            run(
+                "INSERT INTO holding_snapshot (account_id, security_id, date, quantity, origin) "
+                "VALUES (?, 1, '2026-01-01', '1', 'quicken')",
+                (id_,),
+            )
+
+    try:
+        with engine.connect() as conn:
+            cfg.attributes["connection"] = conn
+            run = conn.exec_driver_sql
+            driver = conn.connection.driver_connection
+            driver.execute("PRAGMA foreign_keys=OFF")
+            try:
+                with conn.begin():
+                    command.upgrade(cfg, "0012")
+                    fill(run)
+                    columns = {
+                        table: ", ".join(f'"{c["name"]}"' for c in inspect(conn).get_columns(table))
+                        for table in inspect(conn).get_table_names()
+                        if table != "alembic_version"
+                    }
+
+                    def stored():
+                        return {
+                            table: run(f"SELECT {names} FROM {table} ORDER BY 1, 2").all()
+                            for table, names in columns.items()
+                        }
+
+                    def account_rules():
+                        found = inspect(conn)
+                        return (
+                            {c["name"] for c in found.get_check_constraints("account")},
+                            {
+                                tuple(k["constrained_columns"])
+                                for k in found.get_foreign_keys("account")
+                            },
+                            {
+                                tuple(u["column_names"])
+                                for u in found.get_unique_constraints("account")
+                            },
+                        )
+
+                    before, (checks, keys, uniques) = stored(), account_rules()
+                    assert len(before["account"]) == len(_ACCOUNTS_0013)
+                    assert len(before["account_owner"]) == 2 * len(_ACCOUNTS_0013)
+
+                    for _ in range(2):
+                        command.upgrade(cfg, "0013")
+                        filled = run("SELECT kind, plan_type FROM account ORDER BY id").all()
+                        assert filled == [(row[3], row[4]) for row in _ACCOUNTS_0013]
+                        assert run("SELECT DISTINCT beneficiary_id FROM account").all() == [(None,)]
+                        assert run("SELECT is_dependent FROM person").all() == [(0,), (0,)]
+                        assert stored() == before
+                        assert account_rules() == (
+                            checks | {"ck_account_kind", "ck_account_plan_type"},
+                            keys | {("beneficiary_id",)},
+                            uniques,
+                        )
+                        for column in ("kind", "plan_type"):
+                            with pytest.raises(IntegrityError, match=f"ck_account_{column}"):
+                                run(f"UPDATE account SET {column} = 'made_up' WHERE id = 1")
+                        with pytest.raises(IntegrityError, match="is_dependent"):
+                            run("UPDATE person SET is_dependent = NULL WHERE id = 1")
+                        assert run("PRAGMA foreign_key_check").all() == []
+
+                        command.downgrade(cfg, "0012")
+                        assert stored() == before
+                        assert account_rules() == (checks, keys, uniques)
+                        for table, gone in (
+                            ("account", {"kind", "plan_type", "beneficiary_id"}),
+                            ("person", {"is_dependent"}),
+                        ):
+                            left = {c["name"] for c in inspect(conn).get_columns(table)}
+                            assert gone.isdisjoint(left)
+                        assert run("PRAGMA foreign_key_check").all() == []
+            finally:
+                driver.execute("PRAGMA foreign_keys=ON")
     finally:
         engine.dispose()

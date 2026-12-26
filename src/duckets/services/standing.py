@@ -373,11 +373,15 @@ def _group_note(
             return f"Unrealized loss {whole_money_text(unrealized_gain.copy_abs())}"
         return f"Unrealized gain {whole_money_text(unrealized_gain)}"
     if key == "tax_deferred":
+        held = [accounts[item.account_id] for item in items if item.account_id is not None]
+        # A 409A has no 59½ rule and no required withdrawals.
+        ruled = [account for account in held if account.plan_type != "409a"]
+        if held and not ruled:
+            return ""
         ages = {
             rmd_age(owner.person.birth_date)
-            for item in items
-            if item.account_id is not None
-            for owner in accounts[item.account_id].owners
+            for account in ruled
+            for owner in account.owners
             if person_id is None or owner.person_id == person_id
         }
         if len(ages) == 1:
@@ -385,10 +389,17 @@ def _group_note(
             retirement_age = "70½" if age == Decimal("70.5") else str(int(age))
             return f"Penalty-free after 59½ · RMDs from {retirement_age}"
         return "Penalty-free after 59½ · RMDs by birth year"
+    if key == "tax_free":
+        roth_ids = {
+            source.id
+            for account in accounts.values()
+            for source in account.sources
+            if source.kind == "roth"
+        }
+        return "No RMDs on Roth accounts" if any(item.ref_id in roth_ids for item in items) else ""
     if key == "employer" and shown_not_counted != _ZERO:
         return f"{whole_money_text(shown_not_counted)} unvested shown, not counted"
     return {
-        "tax_free": "No RMDs on Roth accounts",
         "real_estate": "Net of mortgages",
         "liabilities": "Subtracted from net worth",
     }.get(key, "")
