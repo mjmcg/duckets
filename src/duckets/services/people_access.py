@@ -428,6 +428,7 @@ def list_people(session: Session, directory: UserDirectory) -> list[dict[str, ob
             continue
         people[user.id] = {
             "id": user.id,
+            "email": user.email,
             "display_name": user.display_name,
             "role": row["role"],
             "viewer_until": row["viewer_until"],
@@ -437,6 +438,7 @@ def list_people(session: Session, directory: UserDirectory) -> list[dict[str, ob
             continue
         people[user.id] = {
             "id": user.id,
+            "email": user.email,
             "display_name": user.display_name,
             "role": "admin",
             "viewer_until": None,
@@ -574,10 +576,10 @@ def create_invite(
     except (InvalidEmail, ValueError):
         raise InvalidAccessInput("The request isn't valid.") from None
     if role is not Role.VIEWER and viewer_until is not None:
-        raise InvalidAccessInput("Viewer end dates apply only to View Only.")
+        raise InvalidAccessInput("Only a Viewer can have a last day.")
     if role is Role.VIEWER and viewer_until is not None:
         if viewer_until < household_today(session):
-            raise InvalidAccessInput("The Viewer end date can't be in the past.")
+            raise InvalidAccessInput("The last day can't be in the past.")
 
     user = directory.find(email_value)
     if user is not None:
@@ -795,7 +797,7 @@ def accept_household_invite(
                     and invite.viewer_until is not None
                     and invite.viewer_until < household_today(session)
                 ):
-                    raise InvalidAccessInput("The Viewer end date can't be in the past.")
+                    raise InvalidAccessInput("The last day can't be in the past.")
                 consumed = session.execute(
                     text(
                         """
@@ -929,13 +931,13 @@ def change_user(
         raise InvalidAccessInput("Choose a role for this person.")
 
     if viewer_until_supplied and viewer_until is not None and next_role is not Role.VIEWER:
-        raise InvalidAccessInput("Viewer end dates apply only to View Only.")
+        raise InvalidAccessInput("Only a Viewer can have a last day.")
     if (
         viewer_until_supplied
         and viewer_until is not None
         and viewer_until < household_today(session)
     ):
-        raise InvalidAccessInput("The Viewer end date can't be in the past.")
+        raise InvalidAccessInput("The last day can't be in the past.")
 
     session.execute(
         text(

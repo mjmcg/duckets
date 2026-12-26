@@ -13,40 +13,39 @@ type Call = {
 
 type Person = {
   id: string;
+  email: string;
   display_name: string;
-  role: "admin" | "owner" | "member" | "view_only";
+  role: "admin" | "editor" | "viewer";
   viewer_until: string | null;
 };
 
 const basePeople: Person[] = [
   {
     id: "user-1",
+    email: "alex@example.test",
     display_name: "Alex",
-    role: "owner",
-    viewer_until: null,
-  },
-  {
-    id: "owner-2",
-    display_name: "Owner Two",
-    role: "owner",
+    role: "admin",
     viewer_until: null,
   },
   {
     id: "admin-1",
+    email: "admin-one@example.test",
     display_name: "Admin One",
     role: "admin",
     viewer_until: null,
   },
   {
-    id: "member-1",
-    display_name: "Member One",
-    role: "member",
+    id: "editor-1",
+    email: "editor@example.test",
+    display_name: "Editor One",
+    role: "editor",
     viewer_until: null,
   },
   {
     id: "viewer-1",
+    email: "viewer@example.test",
     display_name: "Viewer One",
-    role: "view_only",
+    role: "viewer",
     viewer_until: "2030-01-01",
   },
 ];
@@ -66,7 +65,7 @@ function installFetch({
     id: "user-1",
     email: "alex@example.test",
     display_name: "Alex",
-    is_admin: false,
+    is_admin: true,
     has_password: true,
     totp_on: false,
   },
@@ -125,27 +124,28 @@ afterEach(() => {
   sessionStorage.clear();
 });
 
-test.each(["admin", "owner", "member"] as const)(
-  "the security log link shows for a person whose role is %s",
-  async (role) => {
-    installFetch({
-      people: [{ id: "user-1", display_name: "Alex", role, viewer_until: null }],
-    });
-    mountPeople();
+test("the page links to the security log", async () => {
+  installFetch();
+  mountPeople();
 
-    const link = await screen.findByRole("link", { name: "Security log" });
-    expect(link.getAttribute("href")).toBe("/h/known/settings/log");
-  },
-);
+  const link = await screen.findByRole("link", { name: "Security log" });
+  expect(link.getAttribute("href")).toBe("/h/known/settings/log");
+});
 
-test("View Only gets no security log link", async () => {
-  installFetch({
-    people: [{ id: "user-1", display_name: "Alex", role: "view_only", viewer_until: null }],
+test("an Editor or a Viewer who opens the page is sent to the household's first page", async () => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const calls = installFetch({
+    me: { ...adminViewer, is_admin: false },
+    handle: (request) =>
+      request.path === peoplePath
+        ? Response.json({ error: { code: "not_allowed", message: "ignored" } }, { status: 403 })
+        : undefined,
   });
   mountPeople();
 
-  expect(await screen.findByRole("listitem")).not.toBeNull();
-  expect(screen.queryByRole("link", { name: "Security log" })).toBeNull();
+  await waitFor(() => expect(assign).toHaveBeenCalledExactlyOnceWith("/h/known"));
+  expect(peopleReads(calls)).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: "Invite person" })).toBeNull();
 });
 
 test("there is no security log link while the people load", async () => {
@@ -161,68 +161,50 @@ test("there is no security log link while the people load", async () => {
   expect(screen.queryByRole("link", { name: "Security log" })).toBeNull();
 });
 
-test("an Owner gets actions only for Members and View Only people", async () => {
+test("an Admin gets every action for an Editor and a Viewer", async () => {
   installFetch();
   mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
 
-  expect(await screen.findByRole("heading", { name: "People & roles" })).not.toBeNull();
-  expect(
-    await screen.findByRole("button", { name: "Invite person" }),
-  ).not.toBeNull();
-  const peopleList = screen.getByRole("list");
-
-  for (const name of ["Alex", "Owner Two", "Admin One"]) {
-    const row = (await within(peopleList).findByText(name)).closest("li");
-    expect(row).not.toBeNull();
-    expect(within(row!).queryByRole("button")).toBeNull();
-  }
-  for (const name of ["Member One", "Viewer One"]) {
-    const row = (await within(peopleList).findByText(name)).closest("li");
-    expect(row).not.toBeNull();
-    expect(
-      within(row!).getByRole("button", { name: `Change role for ${name}` }),
-    ).not.toBeNull();
-    expect(
-      within(row!).getByRole("button", { name: `Remove ${name}` }),
-    ).not.toBeNull();
-    expect(
-      within(row!).getByRole("button", { name: `Sign out ${name} everywhere` }),
-    ).not.toBeNull();
+  for (const name of ["Editor One", "Viewer One"]) {
+    expect(rowButtons(name)).toEqual([
+      `Change role for ${name}`,
+      `Remove ${name}`,
+      `Sign out ${name} everywhere`,
+    ]);
   }
 });
 
-test.each([
-  {
-    name: "a View Only person",
-    me: {
-      id: "viewer-1",
-      email: "viewer@example.test",
-      display_name: "Viewer One",
-      is_admin: false,
-      has_password: true,
-      totp_on: false,
-    },
-  },
-  {
-    name: "an install Admin with no matching local row",
-    me: {
-      id: "elsewhere-admin",
-      email: "admin@example.test",
-      display_name: "Other Admin",
-      is_admin: true,
-      has_password: true,
-      totp_on: false,
-    },
-  },
-])("$name sees no actions", async ({ me }) => {
-  installFetch({ me });
+test("each row shows the email, so two people with one name can be told apart", async () => {
+  const [alex, , editor, viewer] = basePeople;
+  installFetch({
+    people: [alex, { ...editor, display_name: "Pat" }, { ...viewer, display_name: "Pat" }],
+  });
   mountPeople();
 
-  expect(await screen.findByRole("heading", { name: "People & roles" })).not.toBeNull();
+  const names = await screen.findAllByText("Pat");
+  expect(names.map((name) => name.nextElementSibling?.textContent)).toEqual([
+    "editor@example.test",
+    "viewer@example.test",
+  ]);
+  const rows = names.map((name) => within(name.closest("li")!));
+  expect(rows[0].getByText("Editor")).not.toBeNull();
+  expect(rows[1].getByText("Viewer until 2030-01-01")).not.toBeNull();
+
+  // The confirmation says which of them it's for.
+  await userEvent.click(rows[1].getByRole("button", { name: "Remove Pat" }));
+  expect(await neededTo()).toBe(
+    "This is needed to remove viewer@example.test (Pat) from Known.",
+  );
+});
+
+test("someone missing from the list sees no actions", async () => {
+  installFetch({ me: adminViewer });
+  mountPeople();
+
+  expect(await screen.findByText("Editor One")).not.toBeNull();
   expect(screen.queryByRole("button", { name: "Invite person" })).toBeNull();
-  expect(screen.queryAllByRole("button").filter(({ textContent }) =>
-    /Change role|Remove |Sign out .* everywhere/.test(textContent ?? "")
-  )).toHaveLength(0);
+  expect(rowButtons("Editor One")).toEqual([]);
 });
 
 const adminViewer = {
@@ -237,20 +219,23 @@ const adminViewer = {
 const peopleWithTwoAdmins: Person[] = [
   {
     id: "admin-viewer",
+    email: "admin@example.test",
     display_name: "Admin Viewer",
     role: "admin",
     viewer_until: null,
   },
   {
     id: "admin-target",
+    email: "admin-target@example.test",
     display_name: "Admin Target",
     role: "admin",
     viewer_until: null,
   },
   {
-    id: "member-1",
-    display_name: "Member One",
-    role: "member",
+    id: "editor-1",
+    email: "editor@example.test",
+    display_name: "Editor One",
+    role: "editor",
     viewer_until: null,
   },
 ];
@@ -265,17 +250,15 @@ function rowButtons(name: string) {
   return within(row!).queryAllByRole("button").map(({ textContent }) => textContent);
 }
 
-test("a trusted Admin's row points management to the Admin page", async () => {
+test("another Admin's row points management to the Duckets Admin page", async () => {
   installFetch({ me: adminViewer, people: peopleWithTwoAdmins });
   mountPeople();
 
   const target = (await screen.findByText("Admin Target")).closest("li");
   expect(target).not.toBeNull();
-  expect(within(target!).getByText("Duckets Admin")).not.toBeNull();
+  expect(within(target!).getByText("Admin")).not.toBeNull();
   expect(
-    within(target!).getByText(
-      "Duckets Admins have full access. Change this on the Admin page.",
-    ),
+    within(target!).getByText("Admins have full access. Change this on the Duckets Admin page."),
   ).not.toBeNull();
   expect(rowButtons("Admin Target")).toEqual(["Sign out Admin Target everywhere"]);
 });
@@ -284,7 +267,7 @@ test("an Admin gets no button on their own row", async () => {
   installFetch({ me: adminViewer, people: peopleWithTwoAdmins });
   mountPeople();
 
-  await screen.findByRole("button", { name: "Sign out Member One everywhere" });
+  await screen.findByRole("button", { name: "Sign out Editor One everywhere" });
   expect(rowButtons("Admin Viewer")).toEqual([]);
 });
 
@@ -334,23 +317,17 @@ test("the sign-out button follows a role change in a refresh", async () => {
     `Remove ${name}`,
     `Sign out ${name} everywhere`,
   ];
-  await screen.findByRole("button", { name: "Sign out Member One everywhere" });
-  expect(rowButtons("Member One")).toEqual(memberActions("Member One"));
+  await screen.findByRole("button", { name: "Sign out Editor One everywhere" });
+  expect(rowButtons("Editor One")).toEqual(memberActions("Editor One"));
 
-  // The Member becomes an Admin.
-  await refreshWith(withRole(people, "member-1", "admin"));
+  // The Editor becomes an Admin.
+  await refreshWith(withRole(people, "editor-1", "admin"));
   await waitFor(() =>
-    expect(rowButtons("Member One")).toEqual(["Sign out Member One everywhere"]),
+    expect(rowButtons("Editor One")).toEqual(["Sign out Editor One everywhere"]),
   );
 
-  // The viewer becomes an Owner.
-  await refreshWith(withRole(people, "admin-viewer", "owner"));
-  await waitFor(() => expect(rowButtons("Member One")).toEqual([]));
-  expect(rowButtons("Admin Target")).toEqual([]);
-  expect(rowButtons("Admin Viewer")).toEqual([]);
-
-  // The other Admin becomes a Member.
-  await refreshWith(withRole(people, "admin-target", "member"));
+  // The other Admin becomes an Editor.
+  await refreshWith(withRole(people, "admin-target", "editor"));
   await waitFor(() =>
     expect(rowButtons("Admin Target")).toEqual(memberActions("Admin Target")),
   );
@@ -405,7 +382,7 @@ test("a role change on the People page loads the household home", async () => {
     },
   });
   const { queryClient } = mountPeople();
-  await screen.findByText("Member One");
+  await screen.findByText("Editor One");
 
   denied = true;
   await act(async () => {
@@ -439,15 +416,15 @@ test("a role recheck closes invite and role drafts that are no longer allowed", 
     await screen.findByRole("button", { name: "Invite person" }),
   );
   await browserUser.click(
-    screen.getByRole("button", { name: "Change role for Member One" }),
+    screen.getByRole("button", { name: "Change role for Editor One" }),
   );
   expect(
     screen.getByRole("heading", { name: "Invite someone to this household" }),
   ).not.toBeNull();
-  expect(screen.getByLabelText("Role for Member One")).not.toBeNull();
+  expect(screen.getByLabelText("Role for Editor One")).not.toBeNull();
 
   people = basePeople.map((person) =>
-    person.id === "user-1" ? { ...person, role: "member" } : person,
+    person.id === "user-1" ? { ...person, role: "editor" } : person,
   );
   await act(async () => {
     await queryClient.refetchQueries({
@@ -461,11 +438,11 @@ test("a role recheck closes invite and role drafts that are no longer allowed", 
   expect(
     screen.queryByRole("heading", { name: "Invite someone to this household" }),
   ).toBeNull();
-  expect(screen.queryByLabelText("Role for Member One")).toBeNull();
-  expect(screen.getByText("Member One")).not.toBeNull();
+  expect(screen.queryByLabelText("Role for Editor One")).toBeNull();
+  expect(screen.getByText("Editor One")).not.toBeNull();
 });
 
-test("a role recheck closes a target that becomes a Duckets Admin", async () => {
+test("a role recheck closes a target that becomes an Admin", async () => {
   const browserUser = userEvent.setup();
   let people = basePeople;
   installFetch({
@@ -479,10 +456,10 @@ test("a role recheck closes a target that becomes a Duckets Admin", async () => 
   const { queryClient } = mountPeople();
 
   await browserUser.click(
-    await screen.findByRole("button", { name: "Change role for Member One" }),
+    await screen.findByRole("button", { name: "Change role for Editor One" }),
   );
   people = basePeople.map((person) =>
-    person.id === "member-1" ? { ...person, role: "admin" } : person,
+    person.id === "editor-1" ? { ...person, role: "admin" } : person,
   );
   await act(async () => {
     await queryClient.refetchQueries({
@@ -491,15 +468,9 @@ test("a role recheck closes a target that becomes a Duckets Admin", async () => 
   });
 
   await waitFor(() =>
-    expect(screen.queryByLabelText("Role for Member One")).toBeNull(),
+    expect(screen.queryByLabelText("Role for Editor One")).toBeNull(),
   );
-  const memberRow = screen.getByText("Member One").closest("li");
-  expect(within(memberRow!).queryByRole("button")).toBeNull();
-  expect(
-    within(memberRow!).getByText(
-      "Duckets Admins have full access. Change this on the Admin page.",
-    ),
-  ).not.toBeNull();
+  expect(rowButtons("Editor One")).toEqual(["Sign out Editor One everywhere"]);
 });
 
 test("a 503 on the people list keeps an issued invite link", async () => {
@@ -542,7 +513,7 @@ test("a 503 on the people list keeps an issued invite link", async () => {
     await screen.findByRole("button", { name: "Invite person" }),
   );
   await browserUser.type(screen.getByLabelText("Email"), "new-person@example.test");
-  await browserUser.selectOptions(screen.getByLabelText("Role"), "member");
+  await browserUser.selectOptions(screen.getByLabelText("Role"), "editor");
   await browserUser.click(screen.getByRole("button", { name: "Create invite" }));
   const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
   await browserUser.type(
@@ -648,7 +619,7 @@ test.each([
     await waitFor(() =>
       expect(button("Invite person").getAttribute("aria-disabled")).toBe("false"),
     );
-    await askToInvite(browserUser, "member");
+    await askToInvite(browserUser, "editor");
     await confirmCurrent(browserUser);
     return screen.findByRole("dialog", { name: "Invite ready" });
   };
@@ -693,64 +664,137 @@ test.each([
   expect(button("Copy").disabled).toBe(false);
 });
 
-test("a confirmation for a person who became an Admin sends nothing", async () => {
+test.each([
+  {
+    status: 409,
+    code: "access_changed",
+    says: "This person's role or last day has changed. Nothing was saved.",
+    form: "closes",
+  },
+  {
+    status: 404,
+    code: "unknown_user",
+    says: "That person no longer exists.",
+    form: "closes",
+  },
+  { status: 422, code: "invalid", says: "Check the request and try again.", form: "stays open" },
+  {
+    status: 503,
+    code: "busy_try_again",
+    says: "Duckets is busy. Try again later.",
+    form: "stays open",
+  },
+])("a role change answered $code: the form $form and the list is read again", async (answer) => {
   const browserUser = userEvent.setup();
-  let people = basePeople;
   const calls = installFetch({
-    handle: (request) => {
-      if (request.path === "/api/households/known/access/users") {
-        return Response.json({ users: people });
-      }
-      if (
-        request.path === "/api/households/known/access/users/member-1" &&
-        request.method === "PATCH"
-      ) {
-        return new Response(null, { status: 204 });
-      }
-      return undefined;
-    },
+    handle: (request) =>
+      request.method === "PATCH"
+        ? Response.json(
+            { error: { code: answer.code, message: "ignored" } },
+            { status: answer.status },
+          )
+        : undefined,
   });
   mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
+  await askToChange(browserUser, "Editor One", "viewer");
+  await confirmCurrent(browserUser);
 
-  await browserUser.click(
-    await screen.findByRole("button", { name: "Change role for Member One" }),
+  expect((await screen.findByRole("alert")).textContent).toBe(answer.says);
+  await waitFor(() => expect(peopleReads(calls)).toHaveLength(2));
+  await settle();
+  expect(screen.queryByLabelText("Role for Editor One") !== null).toBe(
+    answer.form === "stays open",
   );
-  await browserUser.click(
-    screen.getByRole("button", { name: "Save role for Member One" }),
-  );
-  const confirmation = await screen.findByRole("dialog", {
-    name: "Confirm it's you",
-  });
-  people = basePeople.map((person) =>
-    person.id === "member-1" ? { ...person, role: "admin" } : person,
-  );
-  await browserUser.type(
-    within(confirmation).getByLabelText("Current password"),
-    "a-made-up-confirm-password",
-  );
-  await browserUser.click(within(confirmation).getByRole("button", { name: "Confirm" }));
-
-  expect((await screen.findByRole("alert")).textContent).toBe(
-    "This person's access changed. Nothing was sent.",
-  );
-  expect(
-    calls.filter(
-      ({ path, method }) =>
-        path === "/api/households/known/access/users/member-1" &&
-        method === "PATCH",
-    ),
-  ).toHaveLength(0);
+  expect(writes(calls)).toHaveLength(1);
 });
 
-test("changing a member to View Only includes the end date", async () => {
+test("a role change saves with one request and no extra read before it", async () => {
+  const browserUser = userEvent.setup();
+  const order: string[] = [];
+  const calls = installFetch({
+    handle: (request) => {
+      if (request.path === peoplePath) order.push("read");
+      if (request.method !== "PATCH") return undefined;
+      order.push("save");
+      return Response.json({ id: "editor-1" });
+    },
+  });
+  mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
+  await askToChange(browserUser, "Editor One", "viewer");
+  await confirmCurrent(browserUser);
+
+  await waitFor(() => expect(order).toEqual(["read", "save", "read"]));
+  await waitFor(() => expect(screen.queryByLabelText("Role for Editor One")).toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(writes(calls)).toHaveLength(1);
+});
+
+test("a second confirmation can't save over a newer change", async () => {
+  const browserUser = userEvent.setup();
+  const answers = [
+    { code: "confirm_required", status: 403 },
+    { code: "access_changed", status: 409 },
+  ];
+  const calls = installFetch({
+    handle: (request) => {
+      if (request.method !== "PATCH") return undefined;
+      const { code, status } = answers.shift()!;
+      return Response.json({ error: { code, message: "ignored" } }, { status });
+    },
+  });
+  mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
+  await askToChange(browserUser, "Viewer One", "viewer", "2031-05-06");
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  await confirmCurrent(browserUser);
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "This person's role or last day has changed. Nothing was saved.",
+  );
+  const asked = {
+    path: `${peoplePath}/viewer-1`,
+    method: "PATCH",
+    body: {
+      was: { role: "viewer", viewer_until: "2030-01-01" },
+      role: "viewer",
+      viewer_until: "2031-05-06",
+    },
+  };
+  expect(writes(calls)).toEqual([asked, asked]);
+  expect(screen.queryByLabelText("Role for Viewer One")).toBeNull();
+});
+
+test("leaving while confirming a role change sends nothing", async () => {
+  const browserUser = userEvent.setup();
+  const confirming = deferred<Response>();
+  const calls = installFetch({
+    handle: (request) =>
+      request.path === "/api/auth/confirm" ? confirming.promise : undefined,
+  });
+  const { view } = mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
+  await askToChange(browserUser, "Editor One", "viewer");
+  await confirmCurrent(browserUser);
+
+  view.unmount();
+  await act(async () => confirming.resolve(new Response(null, { status: 204 })));
+  await settle();
+
+  expect(writes(calls)).toEqual([]);
+});
+
+test("changing an Editor to a Viewer includes the last day", async () => {
   const browserUser = userEvent.setup();
   const calls = installFetch({
     handle: (request) => {
       if (
-        request.path === "/api/households/known/access/users/member-1" &&
+        request.path === "/api/households/known/access/users/editor-1" &&
         request.method === "PATCH"
       ) {
-        return Response.json({ id: "member-1" });
+        return Response.json({ id: "editor-1" });
       }
       return undefined;
     },
@@ -758,15 +802,15 @@ test("changing a member to View Only includes the end date", async () => {
   mountPeople();
 
   await browserUser.click(
-    await screen.findByRole("button", { name: "Change role for Member One" }),
+    await screen.findByRole("button", { name: "Change role for Editor One" }),
   );
   await browserUser.selectOptions(
-    screen.getByLabelText("Role for Member One"),
-    "view_only",
+    screen.getByLabelText("Role for Editor One"),
+    "viewer",
   );
-  await browserUser.type(screen.getByLabelText("View only until"), "2030-01-01");
+  await browserUser.type(screen.getByLabelText("Last day"), "2030-01-01");
   await browserUser.click(
-    screen.getByRole("button", { name: "Save role for Member One" }),
+    screen.getByRole("button", { name: "Save role for Editor One" }),
   );
   const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
   await browserUser.type(
@@ -779,10 +823,14 @@ test("changing a member to View Only includes the end date", async () => {
     expect(
       calls.find(
         ({ path, method }) =>
-          path === "/api/households/known/access/users/member-1" &&
+          path === "/api/households/known/access/users/editor-1" &&
           method === "PATCH",
       )?.body,
-    ).toEqual({ role: "view_only", viewer_until: "2030-01-01" }),
+    ).toEqual({
+      was: { role: "editor", viewer_until: null },
+      role: "viewer",
+      viewer_until: "2030-01-01",
+    }),
   );
 });
 
@@ -792,7 +840,7 @@ test("a role refusal stays on the page with fixed text and one write", async () 
   const calls = installFetch({
     handle: (request) => {
       if (
-        request.path === "/api/households/known/access/users/member-1" &&
+        request.path === "/api/households/known/access/users/editor-1" &&
         request.method === "PATCH"
       ) {
         return Response.json(
@@ -806,14 +854,14 @@ test("a role refusal stays on the page with fixed text and one write", async () 
   mountPeople();
 
   await browserUser.click(
-    await screen.findByRole("button", { name: "Change role for Member One" }),
+    await screen.findByRole("button", { name: "Change role for Editor One" }),
   );
   await browserUser.selectOptions(
-    screen.getByLabelText("Role for Member One"),
-    "member",
+    screen.getByLabelText("Role for Editor One"),
+    "editor",
   );
   await browserUser.click(
-    screen.getByRole("button", { name: "Save role for Member One" }),
+    screen.getByRole("button", { name: "Save role for Editor One" }),
   );
   const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
   await browserUser.type(
@@ -828,7 +876,7 @@ test("a role refusal stays on the page with fixed text and one write", async () 
   expect(
     calls.filter(
       ({ path, method }) =>
-        path === "/api/households/known/access/users/member-1" &&
+        path === "/api/households/known/access/users/editor-1" &&
         method === "PATCH",
     ),
   ).toHaveLength(1);
@@ -843,7 +891,7 @@ test("a remove confirmed for a person who became an Admin sends nothing", async 
         return Response.json({ users: people });
       }
       if (
-        request.path === "/api/households/known/access/users/member-1" &&
+        request.path === "/api/households/known/access/users/editor-1" &&
         request.method === "DELETE"
       ) {
         return new Response(null, { status: 204 });
@@ -854,13 +902,13 @@ test("a remove confirmed for a person who became an Admin sends nothing", async 
   mountPeople();
 
   await browserUser.click(
-    await screen.findByRole("button", { name: "Remove Member One" }),
+    await screen.findByRole("button", { name: "Remove Editor One" }),
   );
   const confirmation = await screen.findByRole("dialog", {
     name: "Confirm it's you",
   });
   people = basePeople.map((person) =>
-    person.id === "member-1" ? { ...person, role: "admin" } : person,
+    person.id === "editor-1" ? { ...person, role: "admin" } : person,
   );
   await browserUser.type(
     within(confirmation).getByLabelText("Current password"),
@@ -876,67 +924,44 @@ test("a remove confirmed for a person who became an Admin sends nothing", async 
   expect(
     calls.filter(
       ({ path, method }) =>
-        path === "/api/households/known/access/users/member-1" &&
+        path === "/api/households/known/access/users/editor-1" &&
         method === "DELETE",
     ),
   ).toHaveLength(0);
 });
 
-test.each([
-  [
-    "a role change",
-    ["Change role for Member One", "Save role for Member One"],
-  ],
-  ["a removal", ["Remove Member One"]],
-])(
-  "leaving during the check before %s sends nothing",
-  async (_action, buttons) => {
-    const browserUser = userEvent.setup();
-    let resolveCheck!: (response: Response) => void;
-    const check = new Promise<Response>((resolve) => {
-      resolveCheck = resolve;
-    });
-    let reads = 0;
-    const calls = installFetch({
-      handle: (request) => {
-        if (request.path === "/api/households/known/access/users") {
-          reads += 1;
-          return reads === 2 ? check : undefined;
-        }
-        if (request.path === "/api/households/known/access/users/member-1") {
-          return new Response(null, { status: 204 });
-        }
-        return undefined;
-      },
-    });
-    const { view } = mountPeople();
+test("leaving during the check before a removal sends nothing", async () => {
+  const browserUser = userEvent.setup();
+  const check = deferred<Response>();
+  let reads = 0;
+  const calls = installFetch({
+    handle: (request) => {
+      if (request.path === peoplePath) {
+        reads += 1;
+        return reads === 2 ? check.promise : undefined;
+      }
+      return undefined;
+    },
+  });
+  const { view } = mountPeople();
 
-    for (const name of buttons) {
-      await browserUser.click(await screen.findByRole("button", { name }));
-    }
-    await confirmCurrent(browserUser);
-    await waitFor(() => expect(reads).toBe(2));
+  await browserUser.click(await screen.findByRole("button", { name: "Remove Editor One" }));
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(reads).toBe(2));
 
-    view.unmount();
-    await act(async () => {
-      resolveCheck(Response.json({ users: basePeople }));
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
+  view.unmount();
+  await act(async () => check.resolve(Response.json({ users: basePeople })));
+  await settle();
 
-    expect(
-      calls.filter(
-        ({ path }) => path === "/api/households/known/access/users/member-1",
-      ),
-    ).toHaveLength(0);
-  },
-);
+  expect(writes(calls)).toEqual([]);
+});
 
 test("removes a person only after confirmation and refreshes the list", async () => {
   const browserUser = userEvent.setup();
   const calls = installFetch({
     handle: (request) => {
       if (
-        request.path === "/api/households/known/access/users/member-1" &&
+        request.path === "/api/households/known/access/users/editor-1" &&
         request.method === "DELETE"
       ) {
         return new Response(null, { status: 204 });
@@ -947,13 +972,13 @@ test("removes a person only after confirmation and refreshes the list", async ()
   mountPeople();
 
   await browserUser.click(
-    await screen.findByRole("button", { name: "Remove Member One" }),
+    await screen.findByRole("button", { name: "Remove Editor One" }),
   );
   const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
   expect(
     calls.filter(
       ({ path, method }) =>
-        path === "/api/households/known/access/users/member-1" &&
+        path === "/api/households/known/access/users/editor-1" &&
         method === "DELETE",
     ),
   ).toHaveLength(0);
@@ -967,7 +992,7 @@ test("removes a person only after confirmation and refreshes the list", async ()
     expect(
       calls.filter(
         ({ path, method }) =>
-          path === "/api/households/known/access/users/member-1" &&
+          path === "/api/households/known/access/users/editor-1" &&
           method === "DELETE",
       ),
     ).toHaveLength(1),
@@ -1000,7 +1025,7 @@ test("a removed person leaves the list when the list had not loaded yet", async 
           : Response.json({ users: roster });
       }
       if (
-        request.path === "/api/households/known/access/users/member-1" &&
+        request.path === "/api/households/known/access/users/editor-1" &&
         request.method === "DELETE"
       ) {
         return deleteWrite;
@@ -1011,14 +1036,14 @@ test("a removed person leaves the list when the list had not loaded yet", async 
   const { queryClient } = mountPeople();
 
   await browserUser.click(
-    await screen.findByRole("button", { name: "Remove Member One" }),
+    await screen.findByRole("button", { name: "Remove Editor One" }),
   );
   await confirmCurrent(browserUser);
   await waitFor(() =>
     expect(
       calls.filter(
         ({ path, method }) =>
-          path === "/api/households/known/access/users/member-1" &&
+          path === "/api/households/known/access/users/editor-1" &&
           method === "DELETE",
       ),
     ).toHaveLength(1),
@@ -1028,12 +1053,12 @@ test("a removed person leaves the list when the list had not loaded yet", async 
     exact: true,
   });
   await waitFor(() => expect(rosterReads).toBe(3));
-  roster = basePeople.filter(({ id }) => id !== "member-1");
+  roster = basePeople.filter(({ id }) => id !== "editor-1");
   resolveDelete(new Response(null, { status: 204 }));
 
   try {
     await waitFor(() => expect(rosterReads).toBe(4));
-    expect(screen.queryByText("Member One")).toBeNull();
+    expect(screen.queryByText("Editor One")).toBeNull();
   } finally {
     resolveBackground(Response.json({ users: basePeople }));
     await resetRead;
@@ -1041,7 +1066,7 @@ test("a removed person leaves the list when the list had not loaded yet", async 
 });
 
 const signOutEverywhereRequest: Call = {
-  path: "/api/households/known/access/users/member-1/sessions",
+  path: "/api/households/known/access/users/editor-1/sessions",
   method: "DELETE",
   body: undefined,
 };
@@ -1064,7 +1089,7 @@ test("signing out everywhere sends one request", async () => {
   });
   mountPeople();
 
-  const signOut = await screen.findByRole("button", { name: "Sign out Member One everywhere" });
+  const signOut = await screen.findByRole("button", { name: "Sign out Editor One everywhere" });
   // Beside the button it explains, and read out with it.
   const explains = within(signOut.closest("li")!).getByText(
     "This signs them out of every household.",
@@ -1074,7 +1099,7 @@ test("signing out everywhere sends one request", async () => {
 
   await waitFor(() => expect(peopleReads(calls)).toHaveLength(2));
   expect(
-    await screen.findByRole("button", { name: "Sign out Member One everywhere" }),
+    await screen.findByRole("button", { name: "Sign out Editor One everywhere" }),
   ).not.toBeNull();
   expect(sessionCalls(calls)).toEqual([signOutEverywhereRequest]);
   expect(screen.queryByRole("alert")).toBeNull();
@@ -1094,7 +1119,7 @@ test("leaving the page after signing out everywhere sends nothing more", async (
 
   await browserUser.click(
     await screen.findByRole("button", {
-      name: "Sign out Member One everywhere",
+      name: "Sign out Editor One everywhere",
     }),
   );
   await waitFor(() =>
@@ -1126,7 +1151,7 @@ test("a busy household is reported and signing out everywhere isn't retried", as
 
   await browserUser.click(
     await screen.findByRole("button", {
-      name: "Sign out Member One everywhere",
+      name: "Sign out Editor One everywhere",
     }),
   );
 
@@ -1135,7 +1160,7 @@ test("a busy household is reported and signing out everywhere isn't retried", as
   );
   await waitFor(() => expect(peopleReads(calls)).toHaveLength(2));
   expect(
-    await screen.findByRole("button", { name: "Sign out Member One everywhere" }),
+    await screen.findByRole("button", { name: "Sign out Editor One everywhere" }),
   ).not.toBeNull();
   expect(sessionCalls(calls)).toEqual([signOutEverywhereRequest]);
 });
@@ -1277,7 +1302,7 @@ async function askToInvite(browserUser: BrowserUser, role: string, until?: strin
   await browserUser.click(button("Invite person"));
   await browserUser.type(screen.getByLabelText("Email"), "sam@example.test");
   await browserUser.selectOptions(screen.getByLabelText("Role"), role);
-  if (until) await browserUser.type(screen.getByLabelText("View only until"), until);
+  if (until) await browserUser.type(screen.getByLabelText("Last day"), until);
   await browserUser.click(button("Create invite"));
 }
 
@@ -1285,7 +1310,7 @@ async function askToChange(browserUser: BrowserUser, name: string, role: string,
   await browserUser.click(button(`Change role for ${name}`));
   await browserUser.selectOptions(screen.getByLabelText(`Role for ${name}`), role);
   if (until !== undefined) {
-    const field = screen.getByLabelText("View only until");
+    const field = screen.getByLabelText("Last day");
     await browserUser.clear(field);
     if (until) await browserUser.type(field, until);
   }
@@ -1294,63 +1319,60 @@ async function askToChange(browserUser: BrowserUser, name: string, role: string,
 
 test.each([
   {
-    action: "inviting a Member",
-    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "member"),
-    line: "This is needed to invite sam@example.test to Known as a Member.",
+    action: "inviting an Editor",
+    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "editor"),
+    line: "This is needed to invite sam@example.test to Known as an Editor.",
   },
   {
-    action: "inviting an Owner",
-    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "owner"),
-    line: "This is needed to invite sam@example.test to Known as an Owner.",
+    action: "inviting a Viewer",
+    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "viewer"),
+    line: "This is needed to invite sam@example.test to Known as a Viewer.",
   },
   {
-    action: "inviting someone to view",
-    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "view_only"),
-    line: "This is needed to invite sam@example.test to Known as View only.",
+    action: "inviting a Viewer with a last day",
+    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "viewer", "2031-05-06"),
+    line: "This is needed to invite sam@example.test to Known as a Viewer until 2031-05-06.",
   },
   {
     action: "changing a role",
-    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Member One", "view_only"),
-    line: "This is needed to change Member One from Member to View only.",
+    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Editor One", "viewer"),
+    line: "This is needed to change editor@example.test (Editor One) from Editor to Viewer.",
   },
   {
-    action: "inviting someone to view until a date",
-    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "view_only", "2031-05-06"),
-    line: "This is needed to invite sam@example.test to Known as View only until 2031-05-06.",
-  },
-  {
-    action: "changing a role until a date",
+    action: "changing a role, with a last day",
     ask: (browserUser: BrowserUser) =>
-      askToChange(browserUser, "Member One", "view_only", "2031-05-06"),
-    line: "This is needed to change Member One from Member to View only until 2031-05-06.",
+      askToChange(browserUser, "Editor One", "viewer", "2031-05-06"),
+    line: "This is needed to change editor@example.test (Editor One) from Editor to Viewer until 2031-05-06.",
   },
   {
-    action: "ending a role that had an end date",
-    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Viewer One", "member"),
-    line: "This is needed to change Viewer One from View only to Member.",
+    action: "changing a role that had a last day",
+    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Viewer One", "editor"),
+    line: "This is needed to change viewer@example.test (Viewer One) from Viewer to Editor.",
   },
   {
-    action: "changing only when a role ends",
+    action: "changing only the last day",
     ask: (browserUser: BrowserUser) =>
-      askToChange(browserUser, "Viewer One", "view_only", "2031-05-06"),
-    line: "This is needed to change Viewer One's View only access to end on 2031-05-06.",
+      askToChange(browserUser, "Viewer One", "viewer", "2031-05-06"),
+    line: "This is needed to change the last day for viewer@example.test (Viewer One) to 2031-05-06.",
   },
   {
-    action: "taking away an end date",
-    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Viewer One", "view_only", ""),
-    line: "This is needed to change Viewer One's View only access to have no end date.",
+    action: "removing the last day",
+    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Viewer One", "viewer", ""),
+    line: "This is needed to remove the last day for viewer@example.test (Viewer One).",
+  },
+  {
+    action: "saving a Viewer as they were",
+    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Viewer One", "viewer"),
+    line: "This is needed to change viewer@example.test (Viewer One) from Viewer to Viewer until 2030-01-01.",
   },
   {
     action: "removing someone",
-    ask: (browserUser: BrowserUser) => browserUser.click(button("Remove Member One")),
-    line: "This is needed to remove Member One from Known.",
+    ask: (browserUser: BrowserUser) => browserUser.click(button("Remove Editor One")),
+    line: "This is needed to remove editor@example.test (Editor One) from Known.",
   },
 ])("the confirmation says what it's for ($action)", async ({ ask, line }) => {
   const browserUser = userEvent.setup();
-  // Only an Admin may invite an Owner.
-  installFetch({
-    me: { ...adminViewer, id: "admin-1" },
-  });
+  installFetch();
   mountPeople();
   await screen.findByRole("button", { name: "Invite person" });
 
@@ -1359,11 +1381,10 @@ test.each([
   expect(await neededTo()).toBe(line);
 });
 
-test("the confirmation names the role as it is now, not as it was when the form opened", async () => {
+test("what a role change started from is what the form opened with, not the list now", async () => {
   const browserUser = userEvent.setup();
   let people = basePeople;
   const calls = installFetch({
-    me: { ...adminViewer, id: "admin-1" },
     handle: (request) => {
       if (request.path === peoplePath) return Response.json({ users: people });
       if (request.method === "PATCH") return new Response(null, { status: 204 });
@@ -1372,46 +1393,33 @@ test("the confirmation names the role as it is now, not as it was when the form 
   });
   const { queryClient } = mountPeople();
   await browserUser.click(
-    await screen.findByRole("button", { name: "Change role for Member One" }),
+    await screen.findByRole("button", { name: "Change role for Editor One" }),
   );
-  await browserUser.selectOptions(screen.getByLabelText("Role for Member One"), "view_only");
+  await browserUser.selectOptions(screen.getByLabelText("Role for Editor One"), "viewer");
+  await browserUser.type(screen.getByLabelText("Last day"), "2031-05-06");
 
-  people = withRole(basePeople, "member-1", "owner");
+  people = basePeople.map((person) =>
+    person.id === "editor-1" ? { ...person, role: "viewer", viewer_until: "2029-06-01" } : person,
+  );
   await act(async () => {
     await queryClient.refetchQueries({ queryKey: peopleKey });
   });
-  await browserUser.click(button("Save role for Member One"));
-  expect(await neededTo()).toBe("This is needed to change Member One from Owner to View only.");
-
-  await confirmCurrent(browserUser);
-  await waitFor(() => expect(writes(calls)).toHaveLength(1));
-});
-
-test("a role that changed since the confirmation named it sends nothing", async () => {
-  const browserUser = userEvent.setup();
-  let people = basePeople;
-  const calls = installFetch({
-    me: { ...adminViewer, id: "admin-1" },
-    handle: (request) => {
-      if (request.path === peoplePath) return Response.json({ users: people });
-      if (request.method === "PATCH") return new Response(null, { status: 204 });
-      return undefined;
-    },
-  });
-  mountPeople();
-  await screen.findByRole("button", { name: "Invite person" });
-  await askToChange(browserUser, "Member One", "view_only");
+  expect(await screen.findByText("Viewer until 2029-06-01")).not.toBeNull();
+  await browserUser.click(button("Save role for Editor One"));
   expect(await neededTo()).toBe(
-    "This is needed to change Member One from Member to View only.",
+    "This is needed to change editor@example.test (Editor One) from Editor to Viewer until 2031-05-06.",
   );
-
-  people = withRole(basePeople, "member-1", "owner");
   await confirmCurrent(browserUser);
 
-  expect((await screen.findByRole("alert")).textContent).toBe(
-    "This person's access changed. Nothing was sent.",
+  await waitFor(() =>
+    expect(writes(calls).map(({ body }) => body)).toEqual([
+      {
+        was: { role: "editor", viewer_until: null },
+        role: "viewer",
+        viewer_until: "2031-05-06",
+      },
+    ]),
   );
-  expect(writes(calls)).toEqual([]);
 });
 
 function withEnd(viewer_until: string | null): Person[] {
@@ -1430,15 +1438,22 @@ test.each(
     { ...each, when: "while confirming" },
   ]),
 )(
-  "an end date someone else $change $when sends nothing, and the form then shows it",
+  "a last day someone else $change $when isn't saved over, and the form then shows it",
   async ({ before, after, when }) => {
     const browserUser = userEvent.setup();
     let people = withEnd(before);
     const calls = installFetch({
       handle: (request) => {
         if (request.path === peoplePath) return Response.json({ users: people });
-        if (request.method === "PATCH") return new Response(null, { status: 204 });
-        return undefined;
+        if (request.method !== "PATCH") return undefined;
+        // As the server does: `was` must be how the person is now.
+        const { role, viewer_until } = people.find(({ id }) => id === "viewer-1")!;
+        return JSON.stringify(request.body?.was) === JSON.stringify({ role, viewer_until })
+          ? new Response(null, { status: 204 })
+          : Response.json(
+              { error: { code: "access_changed", message: "ignored" } },
+              { status: 409 },
+            );
       },
     });
     const { queryClient } = mountPeople();
@@ -1457,21 +1472,29 @@ test.each(
     await confirmCurrent(browserUser);
 
     expect((await screen.findByRole("alert")).textContent).toBe(
-      "This person's access changed. Nothing was sent.",
+      "This person's role or last day has changed. Nothing was saved.",
     );
-    expect(writes(calls)).toEqual([]);
     expect(screen.queryByLabelText("Role for Viewer One")).toBeNull();
+    await waitFor(() =>
+      expect(button("Change role for Viewer One").getAttribute("aria-disabled")).toBe("false"),
+    );
 
     // Opened again, the form starts from the new date, and that can be saved.
     await browserUser.click(button("Change role for Viewer One"));
-    expect(screen.getByLabelText<HTMLInputElement>("View only until").value).toBe(after ?? "");
+    expect(screen.getByLabelText<HTMLInputElement>("Last day").value).toBe(after ?? "");
     await browserUser.click(button("Save role for Viewer One"));
     await confirmCurrent(browserUser);
     await waitFor(() =>
-      expect(writes(calls).map(({ body }) => body)).toEqual([
-        { role: "view_only", viewer_until: after },
-      ]),
+      expect(writes(calls).map(({ body }) => body)).toEqual(
+        [before, after].map((viewer_until) => ({
+          was: { role: "viewer", viewer_until },
+          role: "viewer",
+          viewer_until,
+        })),
+      ),
     );
+    await settle();
+    expect(screen.queryByRole("alert")).toBeNull();
   },
 );
 
@@ -1499,22 +1522,22 @@ test("a list refresh keeps a half-filled role form, its text and the cursor", as
   const read = refreshablePeople();
   const { queryClient } = mountPeople();
   await browserUser.click(
-    await screen.findByRole("button", { name: "Change role for Member One" }),
+    await screen.findByRole("button", { name: "Change role for Editor One" }),
   );
-  const role = screen.getByLabelText<HTMLSelectElement>("Role for Member One");
-  await browserUser.selectOptions(role, "view_only");
-  const until = screen.getByLabelText<HTMLInputElement>("View only until");
+  const role = screen.getByLabelText<HTMLSelectElement>("Role for Editor One");
+  await browserUser.selectOptions(role, "viewer");
+  const until = screen.getByLabelText<HTMLInputElement>("Last day");
   await browserUser.type(until, "2031-05-06");
 
   await read.hold(queryClient);
-  expect(screen.queryByLabelText("View only until")).toBe(until);
+  expect(screen.queryByLabelText("Last day")).toBe(until);
   expect(document.activeElement).toBe(until);
   await read.release();
 
-  expect(screen.getByLabelText("View only until")).toBe(until);
+  expect(screen.getByLabelText("Last day")).toBe(until);
   expect(document.activeElement).toBe(until);
   expect(until.value).toBe("2031-05-06");
-  expect(role.value).toBe("view_only");
+  expect(role.value).toBe("viewer");
 });
 
 test("a list refresh keeps the row buttons, which send nothing until it's done", async () => {
@@ -1523,9 +1546,9 @@ test("a list refresh keeps the row buttons, which send nothing until it's done",
   const { queryClient } = mountPeople();
   await screen.findByRole("button", { name: "Invite person" });
   const row = [
-    "Change role for Member One",
-    "Remove Member One",
-    "Sign out Member One everywhere",
+    "Change role for Editor One",
+    "Remove Editor One",
+    "Sign out Editor One everywhere",
   ].map(button);
   act(() => row[0].focus());
 
@@ -1539,7 +1562,7 @@ test("a list refresh keeps the row buttons, which send nothing until it's done",
   await settle();
 
   expect(screen.queryByRole("dialog")).toBeNull();
-  expect(screen.queryByLabelText("Role for Member One")).toBeNull();
+  expect(screen.queryByLabelText("Role for Editor One")).toBeNull();
   expect(writes(read.calls)).toEqual([]);
   await read.release();
   expect(row.map((kept) => kept.getAttribute("aria-disabled"))).toEqual([
@@ -1566,7 +1589,7 @@ test("a failed list refresh keeps the forms but sends nothing", async () => {
   );
   await browserUser.click(await screen.findByRole("button", { name: "Invite person" }));
   await browserUser.type(screen.getByLabelText("Email"), "new@example.test");
-  await browserUser.click(button("Change role for Member One"));
+  await browserUser.click(button("Change role for Editor One"));
 
   failing = true;
   await act(async () => {
@@ -1577,8 +1600,8 @@ test("a failed list refresh keeps the forms but sends nothing", async () => {
   );
 
   expect(screen.getByLabelText<HTMLInputElement>("Email").value).toBe("new@example.test");
-  expect(screen.getByLabelText("Role for Member One")).not.toBeNull();
-  for (const name of ["Create invite", "Save role for Member One"]) {
+  expect(screen.getByLabelText("Role for Editor One")).not.toBeNull();
+  for (const name of ["Create invite", "Save role for Editor One"]) {
     expect(button(name).getAttribute("aria-disabled")).toBe("true");
     await browserUser.click(button(name));
   }
@@ -1586,7 +1609,7 @@ test("a failed list refresh keeps the forms but sends nothing", async () => {
   await settle();
 
   expect(screen.getByLabelText<HTMLInputElement>("Email").value).toBe("new@example.test");
-  expect(screen.getByLabelText("Role for Member One")).not.toBeNull();
+  expect(screen.getByLabelText("Role for Editor One")).not.toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(writes(calls)).toEqual([]);
 });
@@ -1604,7 +1627,7 @@ test("signing out everywhere says it worked and keeps the cursor on the button",
   });
   mountPeople();
   const member = await screen.findByRole("button", {
-    name: "Sign out Member One everywhere",
+    name: "Sign out Editor One everywhere",
   });
   const regions = screen.getAllByRole("status");
 
@@ -1612,7 +1635,7 @@ test("signing out everywhere says it worked and keeps the cursor on the button",
   expect(screen.queryByText(saysSignedOut)).toBeNull();
   await act(async () => first.resolve(new Response(null, { status: 204 })));
 
-  const message = await screen.findByText("Member One is signed out everywhere.");
+  const message = await screen.findByText("Editor One is signed out everywhere.");
   expect(regions).toContain(message.closest('[role="status"]'));
   await settle();
   expect(document.activeElement).toBe(member);
@@ -1646,7 +1669,7 @@ test("a failed sign-out says nothing worked", async () => {
   await screen.findByText("Viewer One is signed out everywhere.");
   await settle();
 
-  await browserUser.click(button("Sign out Member One everywhere"));
+  await browserUser.click(button("Sign out Editor One everywhere"));
 
   expect((await screen.findByRole("alert")).textContent).toBe(
     "Duckets is busy. Try again later.",
@@ -1657,7 +1680,7 @@ test("a failed sign-out says nothing worked", async () => {
 
 test.each([
   "Change role for Viewer One",
-  "Remove Member One",
+  "Remove Editor One",
   "Create invite",
   "Save role for Viewer One",
 ])("starting the next action clears the signed-out message (%s)", async (next) => {
@@ -1674,8 +1697,8 @@ test.each([
   if (next === "Save role for Viewer One") {
     await browserUser.click(button("Change role for Viewer One"));
   }
-  await browserUser.click(button("Sign out Member One everywhere"));
-  await screen.findByText("Member One is signed out everywhere.");
+  await browserUser.click(button("Sign out Editor One everywhere"));
+  await screen.findByText("Editor One is signed out everywhere.");
   await settle();
 
   await browserUser.click(button(next));
@@ -1710,10 +1733,10 @@ test.each(
     } else if (asked.startsWith("Save role")) {
       await browserUser.click(button("Change role for Viewer One"));
       back = byEnter
-        ? screen.getByLabelText("View only until")
+        ? screen.getByLabelText("Last day")
         : button("Save role for Viewer One");
     } else {
-      back = button("Remove Member One");
+      back = button("Remove Editor One");
     }
     if (byEnter) await browserUser.type(back, "{Enter}");
     else await browserUser.click(back);
@@ -1729,7 +1752,7 @@ test.each(
   },
 );
 
-test.each(["Create invite", "Save role for Viewer One", "Remove Member One"])(
+test.each(["Create invite", "Save role for Viewer One", "Remove Editor One"])(
   "cancelling the confirmation shows no error (%s)",
   async (asked) => {
     const browserUser = userEvent.setup();
@@ -1753,40 +1776,33 @@ test.each(["Create invite", "Save role for Viewer One", "Remove Member One"])(
   },
 );
 
-test.each(["Save role for Viewer One", "Remove Member One"])(
-  "a list that can't be read after confirming still shows an error (%s)",
-  async (asked) => {
-    const browserUser = userEvent.setup();
-    let confirmed = false;
-    const calls = installFetch({
-      handle: (request) => {
-        if (request.path === "/api/auth/confirm") confirmed = true;
-        return confirmed && request.path === peoplePath
-          ? Response.json(
-              { error: { code: "household_busy", message: "ignored" } },
-              { status: 503 },
-            )
-          : undefined;
-      },
-    });
-    mountPeople(
-      new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } }),
-    );
-    await screen.findByRole("button", { name: "Invite person" });
-    if (asked === "Save role for Viewer One") {
-      await browserUser.click(button("Change role for Viewer One"));
-    }
-    await browserUser.click(button(asked));
-    await confirmCurrent(browserUser);
+test("a list that can't be read before a removal shows an error, and nothing is sent", async () => {
+  const browserUser = userEvent.setup();
+  let confirmed = false;
+  const calls = installFetch({
+    handle: (request) => {
+      if (request.path === "/api/auth/confirm") confirmed = true;
+      return confirmed && request.path === peoplePath
+        ? Response.json(
+            { error: { code: "household_busy", message: "ignored" } },
+            { status: 503 },
+          )
+        : undefined;
+    },
+  });
+  mountPeople(
+    new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } }),
+  );
+  await browserUser.click(await screen.findByRole("button", { name: "Remove Editor One" }));
+  await confirmCurrent(browserUser);
 
-    // The action's message is by the heading. The list shows one of its own lower down.
-    const heading = screen.getByRole("heading", { name: "People & roles" });
-    expect((await within(heading.parentElement!).findByRole("alert")).textContent).toBe(
-      "Duckets is busy. Try again later.",
-    );
-    expect(writes(calls)).toEqual([]);
-  },
-);
+  // The action's message is by the heading. The list shows one of its own lower down.
+  const heading = screen.getByRole("heading", { name: "People & roles" });
+  expect((await within(heading.parentElement!).findByRole("alert")).textContent).toBe(
+    "Duckets is busy. Try again later.",
+  );
+  expect(writes(calls)).toEqual([]);
+});
 
 // Leaves every change in this household unanswered.
 function unansweredChanges() {
@@ -1803,7 +1819,7 @@ const busyActions = [
   {
     action: "signing out",
     start: async (browserUser: BrowserUser) => {
-      const asked = button("Sign out Member One everywhere");
+      const asked = button("Sign out Editor One everywhere");
       await browserUser.click(asked);
       return asked;
     },
@@ -1811,7 +1827,7 @@ const busyActions = [
   {
     action: "removing",
     start: async (browserUser: BrowserUser) => {
-      const asked = button("Remove Member One");
+      const asked = button("Remove Editor One");
       await browserUser.click(asked);
       await confirmCurrent(browserUser);
       return asked;
@@ -1846,9 +1862,9 @@ test.each(busyActions)("a second click while busy sends nothing ($action)", asyn
   mountPeople();
   await screen.findByRole("button", { name: "Invite person" });
   const others = [
-    "Change role for Member One",
-    "Remove Member One",
-    "Sign out Member One everywhere",
+    "Change role for Editor One",
+    "Remove Editor One",
+    "Sign out Editor One everywhere",
   ].map(button);
 
   const asked = await start(browserUser);
@@ -1864,7 +1880,7 @@ test.each(busyActions)("a second click while busy sends nothing ($action)", asyn
 
   expect(writes(calls)).toHaveLength(1);
   expect(screen.queryByRole("dialog")).toBeNull();
-  expect(screen.queryByLabelText("Role for Member One")).toBeNull();
+  expect(screen.queryByLabelText("Role for Editor One")).toBeNull();
 });
 
 test.each([
@@ -1881,7 +1897,7 @@ test.each([
   await browserUser.click(await screen.findByRole("button", { name: opens }));
   const submit = button(name);
 
-  await browserUser.click(button("Sign out Member One everywhere"));
+  await browserUser.click(button("Sign out Editor One everywhere"));
   expect(submit.getAttribute("aria-disabled")).toBe("true");
 
   await act(async () => held.resolve(new Response(null, { status: 204 })));
@@ -1896,8 +1912,8 @@ test("an invite form's fields keep the cursor and can't be changed while it's se
   const email = screen.getByLabelText<HTMLInputElement>("Email");
   const role = screen.getByLabelText<HTMLSelectElement>("Role");
   await browserUser.type(email, "new@example.test");
-  await browserUser.selectOptions(role, "view_only");
-  const until = screen.getByLabelText<HTMLInputElement>("View only until");
+  await browserUser.selectOptions(role, "viewer");
+  const until = screen.getByLabelText<HTMLInputElement>("Last day");
   await browserUser.type(until, "2031-05-06");
   await browserUser.type(email, "{Enter}");
   await confirmCurrent(browserUser);
@@ -1905,7 +1921,7 @@ test("an invite form's fields keep the cursor and can't be changed while it's se
   expect(document.activeElement).toBe(email);
 
   await browserUser.type(email, "x{Enter}");
-  await browserUser.selectOptions(role, "member");
+  await browserUser.selectOptions(role, "editor");
   await browserUser.type(until, "2032-01-01");
   await settle();
 
@@ -1916,7 +1932,7 @@ test("an invite form's fields keep the cursor and can't be changed while it's se
   ]);
   expect([email.value, role.value, until.value]).toEqual([
     "new@example.test",
-    "view_only",
+    "viewer",
     "2031-05-06",
   ]);
   expect(writes(calls)).toHaveLength(1);
@@ -1931,18 +1947,18 @@ test("a role form's fields keep the cursor and can't be changed while it's sent"
     await screen.findByRole("button", { name: "Change role for Viewer One" }),
   );
   const role = screen.getByLabelText<HTMLSelectElement>("Role for Viewer One");
-  const until = screen.getByLabelText<HTMLInputElement>("View only until");
+  const until = screen.getByLabelText<HTMLInputElement>("Last day");
   await browserUser.type(until, "{Enter}");
   await confirmCurrent(browserUser);
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
   expect(document.activeElement).toBe(until);
 
-  await browserUser.selectOptions(role, "member");
+  await browserUser.selectOptions(role, "editor");
   await browserUser.type(until, "2032-01-01{Enter}");
   await settle();
 
   expect([until.readOnly, role.getAttribute("aria-disabled")]).toEqual([true, "true"]);
-  expect([role.value, until.value]).toEqual(["view_only", "2030-01-01"]);
+  expect([role.value, until.value]).toEqual(["viewer", "2030-01-01"]);
   expect(writes(calls)).toHaveLength(1);
   expect(screen.queryByRole("dialog")).toBeNull();
 });
@@ -1956,7 +1972,7 @@ test("the cursor stays where the person has since put it", async () => {
   });
   mountPeople();
   await browserUser.click(
-    await screen.findByRole("button", { name: "Sign out Member One everywhere" }),
+    await screen.findByRole("button", { name: "Sign out Editor One everywhere" }),
   );
   const elsewhere = button("Change role for Viewer One");
   act(() => elsewhere.focus());

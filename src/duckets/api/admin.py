@@ -1,4 +1,4 @@
-"""Install-wide Duckets Admin routes."""
+"""Install-wide Admin routes."""
 
 from functools import partial
 
@@ -77,7 +77,7 @@ def list_invites(request: Request) -> JSONResponse:
 )
 def invite_admin(request: Request, body: _AdminInvite) -> JSONResponse:
     if not body.admin:
-        return error_response(422, "invalid", "Choose Duckets Admin for an Admin invite.")
+        return error_response(422, "invalid", "Choose Admin for an Admin invite.")
     try:
         grant = create_admin_invite(
             request.app.state.directory,
@@ -89,7 +89,7 @@ def invite_admin(request: Request, body: _AdminInvite) -> JSONResponse:
         return error_response(
             409,
             "already_in_household",
-            "That person is already a Duckets Admin.",
+            "That person is already an Admin.",
         )
     except InvalidAccessInput as error:
         return error_response(422, error.code, error.message)
@@ -127,7 +127,7 @@ def change_admin(request: Request, user_id: str, body: _AdminUpdate) -> JSONResp
         return error_response(
             409,
             "cannot_demote_self",
-            "Only another Duckets Admin can stop you being one.",
+            "Only another Admin can stop you being one.",
         )
     try:
         set_admin(
@@ -141,7 +141,7 @@ def change_admin(request: Request, user_id: str, body: _AdminUpdate) -> JSONResp
     except UnknownUser:
         return error_response(404, "unknown_user", "No such person.")
     except LastAdmin:
-        return error_response(409, "last_admin", "Keep at least one Duckets Admin.")
+        return error_response(409, "last_admin", "Keep at least one Admin.")
     return respond({"id": user_id, "admin": body.admin})
 
 
@@ -168,7 +168,7 @@ def remove_user(request: Request, user_id: str) -> Response:
     except UnknownUser:
         return error_response(404, "unknown_user", "No such person.")
     except LastAdmin:
-        return error_response(409, "last_admin", "Keep at least one Duckets Admin.")
+        return error_response(409, "last_admin", "Keep at least one Admin.")
     return Response(status_code=204)
 
 
@@ -181,9 +181,9 @@ def reset_user(request: Request, user_id: str) -> JSONResponse:
         return error_response(
             409,
             "use_recovery",
-            "You can't reset your own sign-in here. Change your password, or ask another Duckets "
-            "Admin to reset it. If there isn't one, run duckets reset-admin on the computer that "
-            "runs Duckets.",
+            "You can't reset your own sign-in here. Change your password, or ask another Admin "
+            "to reset it. If there isn't one, run duckets reset-admin on the computer that runs "
+            "Duckets.",
         )
     try:
         grant = create_reset(

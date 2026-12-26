@@ -27,6 +27,7 @@ def test_get_users_lists_people_and_trusted_admin(api_client, hh, admin_user_id)
     assert response.json()["users"] == [
         {
             "id": admin_user_id,
+            "email": "admin@example.test",
             "display_name": "Admin",
             "role": "admin",
             "viewer_until": None,
@@ -34,8 +35,40 @@ def test_get_users_lists_people_and_trusted_admin(api_client, hh, admin_user_id)
     ]
 
 
+def test_people_with_one_name_are_told_apart_by_email(api_app, api_client, household_id, hh):
+    directory = api_app.state.directory
+    editor_id = _person_with(api_app, household_id, *EDITOR)
+    admin_id = directory.create_user("namesake@example.test", "Person")
+    directory.set_admin(admin_id, True)
+
+    people = api_client.get(f"{hh}/access/users").json()["users"]
+
+    assert {
+        person["id"]: person["email"] for person in people if person["display_name"] == "Person"
+    } == {editor_id: "person@example.test", admin_id: "namesake@example.test"}
+
+
+@pytest.mark.parametrize(
+    ("asked", "message"),
+    [
+        ({"role": "editor", "viewer_until": "2999-01-01"}, "Only a Viewer can have a last day."),
+        ({"role": "viewer", "viewer_until": "2000-01-01"}, "The last day can't be in the past."),
+    ],
+    ids=["not-a-viewer", "past"],
+)
+def test_a_refused_last_day_says_why(api_app, api_client, household_id, hh, asked, message):
+    user_id = _person_with(api_app, household_id, *EDITOR)
+
+    invited = api_client.post(f"{hh}/access/invites", json={"email": "sam@example.test", **asked})
+    changed = api_client.patch(f"{hh}/access/users/{user_id}", json={**asked, **was(*EDITOR)})
+
+    for refused in (invited, changed):
+        assert refused.status_code == 422
+        assert refused.json() == {"error": {"code": "invalid", "message": message}}
+
+
 def _admin_with_role(api_app, household_id, role):
-    """A second Duckets Admin, with a household role too when `role` is given."""
+    """A second Admin, with a household role too when `role` is given."""
     user_id = api_app.state.directory.create_user("second-admin@example.test", "Second Admin")
     api_app.state.directory.set_admin(user_id, True)
     if role is not None:
@@ -2150,7 +2183,9 @@ def test_viewer_invite_refuses_a_past_last_day_at_acceptance(
         },
     )
     assert accepted.status_code == 422
-    assert accepted.json()["error"]["code"] == "invalid"
+    assert accepted.json() == {
+        "error": {"code": "invalid", "message": "The last day can't be in the past."}
+    }
 
 
 def test_cannot_remove_the_last_admin_from_a_household(

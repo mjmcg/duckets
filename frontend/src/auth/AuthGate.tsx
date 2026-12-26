@@ -135,7 +135,7 @@ export function AuthGate({ children }: Props) {
     snapshot !== null &&
     activeUserId.current !== null &&
     activeUserId.current !== nextUserId;
-  // The same person lost Duckets Admin: load afresh, as for another person.
+  // The same person stopped being an Admin: load afresh, as for another person.
   const adminLost =
     !identityChanged &&
     activeUserIsAdmin.current &&

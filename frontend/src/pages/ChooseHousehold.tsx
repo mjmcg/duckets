@@ -34,7 +34,7 @@ export function ChooseHousehold() {
     if (!user?.is_admin) {
       return (
         <div>
-          <p>You're not in a household yet. Ask a Duckets Admin to invite you.</p>
+          <p>You're not in a household yet. Ask an Admin to invite you.</p>
           <SignOutButton />
         </div>
       );

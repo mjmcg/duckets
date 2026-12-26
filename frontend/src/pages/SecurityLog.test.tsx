@@ -118,11 +118,10 @@ beforeEach(() => {
 
 test.each([
   [{ action: "household_created" }, "Alex created this household."],
-  [{ action: "invite_created", detail: "member" }, "Alex created an invite. Role: Member."],
-  [{ action: "invite_created", detail: "owner" }, "Alex created an invite. Role: Owner."],
+  [{ action: "invite_created", detail: "editor" }, "Alex created an invite. Role: Editor."],
   [{ action: "invite_removed", subject_id: "invite-1" }, "Alex removed an invite."],
-  [{ action: "invite_accepted", detail: "view_only" }, "Alex accepted an invite. Role: View only."],
-  [{ action: "role_changed", detail: "member", ...blair }, "Alex set Blair's role to Member."],
+  [{ action: "invite_accepted", detail: "viewer" }, "Alex accepted an invite. Role: Viewer."],
+  [{ action: "role_changed", detail: "editor", ...blair }, "Alex set Blair's role to Editor."],
   [{ action: "role_changed", detail: "viewer_until", ...blair }, "Alex changed when Blair's access ends."],
   [{ action: "user_removed", ...blair }, "Alex removed Blair."],
   [{ action: "setting_changed", detail: "quicken_file_set" }, "Alex set the Quicken file."],
@@ -202,7 +201,7 @@ test.each([
   [{ action: "code_turned_off" }, "alex@example.test turned authenticator codes off."],
   [
     { action: "admin_invite_created", ...blairEmail },
-    "alex@example.test invited blair@example.test to be a Duckets Admin.",
+    "alex@example.test invited blair@example.test to be an Admin.",
   ],
   [
     { action: "admin_invite_removed", ...blairEmail },
@@ -210,15 +209,15 @@ test.each([
   ],
   [
     { action: "admin_added", ...blairEmail },
-    "alex@example.test made blair@example.test a Duckets Admin.",
+    "alex@example.test made blair@example.test an Admin.",
   ],
   [
     { action: "admin_added", detail: "invite", subject_id: "user-1" },
-    "alex@example.test became a Duckets Admin by invite.",
+    "alex@example.test became an Admin by invite.",
   ],
   [
     { action: "admin_removed", ...blairEmail },
-    "alex@example.test stopped blair@example.test being a Duckets Admin.",
+    "alex@example.test stopped blair@example.test being an Admin.",
   ],
   [
     { action: "reset_link_created", actor_email: null, ...command, ...blairEmail },
@@ -245,6 +244,10 @@ test.each([
   ["household", { action: "household_renamed", detail: "new name" }, "Alex: household renamed (new name)"],
   ["household", { action: "setting_changed", detail: "time_zone_set" }, "Alex: setting changed (time_zone_set)"],
   ["household", { action: "role_changed", detail: "bookkeeper" }, "Alex: role changed (bookkeeper)"],
+  // Logged before there were three roles.
+  ["household", { action: "invite_created", detail: "owner" }, "Alex: invite created (owner)"],
+  ["household", { action: "invite_accepted", detail: "view_only" }, "Alex: invite accepted (view_only)"],
+  ["household", { action: "role_changed", detail: "member", ...blair }, "Alex: role changed (member)"],
   ["household", { action: "user_removed", detail: "by_date" }, "Alex: user removed (by_date)"],
   ["household", { action: "toString" }, "Alex: toString"],
   ["install", { action: "signed_in", detail: "sms" }, "alex@example.test: signed in (sms)"],
@@ -487,13 +490,13 @@ test.each([
   [
     "household",
     "Security log",
-    "Who changed what in this household. Sign-ins are in the Duckets Admin's log.",
+    "Who changed what in this household. Sign-ins are in the Admin's log.",
     "/api/households/known/security-log",
   ],
   [
     "install",
     "Sign-in log",
-    "Sign-ins, and changes to accounts and Duckets Admins.",
+    "Sign-ins, and changes to accounts and Admins.",
     "/api/admin/security-log",
   ],
 ] as const)("nothing recorded yet: %s", async (kind, heading, subtitle, path) => {

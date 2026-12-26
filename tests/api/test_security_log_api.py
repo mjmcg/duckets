@@ -87,7 +87,7 @@ def _browser(app):
 
 
 def _person(app, email=ADMIN_EMAIL, *, password=None, admin=False):
-    """A signed-in, confirmed person. The first one made is a Duckets Admin."""
+    """A signed-in, confirmed person. The first one made is an Admin."""
     directory = app.state.directory
     user_id = directory.create_user(email, f"{email.split('@')[0]} name", password)
     if admin:

@@ -278,7 +278,7 @@ export function AdminUsers() {
             Duckets Admin
           </h1>
           <p className="mt-2 text-small text-ink-muted">
-            Manage accounts and install-wide Duckets Admin access.
+            Manage accounts and install-wide Admin access.
           </p>
           <p className="mt-1">
             <Link className={linkClasses} to="/admin/log">
@@ -296,7 +296,7 @@ export function AdminUsers() {
               if (directoryCurrent) setInviteOpen(true);
             }}
           >
-            Invite Duckets Admin
+            Invite Admin
           </Button>
         ) : null}
       </div>
@@ -318,7 +318,7 @@ export function AdminUsers() {
                   <p className="font-medium">{account.display_name}</p>
                   {account.is_admin ? (
                     <span className="rounded-full bg-sunk px-2 py-1 text-micro font-medium">
-                      Duckets Admin
+                      Admin
                     </span>
                   ) : null}
                 </div>
@@ -341,8 +341,8 @@ export function AdminUsers() {
                     {changingAdmin === account.id
                       ? "Saving…"
                       : account.is_admin
-                        ? `Stop ${account.display_name} being a Duckets Admin`
-                        : `Make ${account.display_name} a Duckets Admin`}
+                        ? `Stop ${account.display_name} being an Admin`
+                        : `Make ${account.display_name} an Admin`}
                   </Button>
                   <Button
                     aria-disabled={rowOff}
@@ -377,7 +377,7 @@ export function AdminUsers() {
 
       {inviteOpen ? (
         <section className="rounded-card border border-line bg-card p-5">
-          <h2 className="text-title font-semibold">Invite a Duckets Admin</h2>
+          <h2 className="text-title font-semibold">Invite an Admin</h2>
           <form className="mt-4 space-y-4" onSubmit={createAdminInvite}>
             <TextField
               id="admin-invite-email"

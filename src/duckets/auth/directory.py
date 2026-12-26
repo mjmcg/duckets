@@ -726,7 +726,7 @@ class UserDirectory:
 
     @staticmethod
     def _require_another_admin(connection: Connection, user_id: str) -> None:
-        """Refuse to go on if this person doesn't exist or is the last Duckets Admin."""
+        """Refuse to go on if this person doesn't exist or is the last Admin."""
         is_admin = connection.exec_driver_sql(
             "SELECT is_admin FROM user WHERE id = ?", (user_id,)
         ).scalar_one_or_none()

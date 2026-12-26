@@ -18,10 +18,9 @@ const refreshFailedMessage =
   "Invite accepted, but Duckets couldn't refresh your session. Try again.";
 
 function roleName(role: string): string {
-  if (role === "admin") return "Duckets Admin";
-  if (role === "owner") return "Owner";
-  if (role === "member") return "Member";
-  if (role === "view_only") return "View only";
+  if (role === "admin") return "Admin";
+  if (role === "editor") return "Editor";
+  if (role === "viewer") return "Viewer";
   return "Invited person";
 }
 

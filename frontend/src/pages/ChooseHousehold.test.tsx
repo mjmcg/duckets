@@ -128,7 +128,7 @@ test("a non-Admin with no households sees an invite message", async () => {
   renderChooser();
 
   expect(await screen.findByText(
-    "You're not in a household yet. Ask a Duckets Admin to invite you.",
+    "You're not in a household yet. Ask an Admin to invite you.",
   )).not.toBeNull();
   expect(window.location.pathname).not.toBe("/households/new");
   // The gate is the only reader of /me.

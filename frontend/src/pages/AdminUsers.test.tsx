@@ -141,11 +141,11 @@ test("lists emails and households but never offers account deletion for self", a
   ).toBeNull();
 });
 
-test("your own row has no way to stop being a Duckets Admin", async () => {
+test("your own row has no way to stop being an Admin", async () => {
   installFetch();
   mountAdmin();
 
-  await screen.findByRole("button", { name: "Stop Admin Two being a Duckets Admin" });
+  await screen.findByRole("button", { name: "Stop Admin Two being an Admin" });
   const self = screen.getByText("alex@example.test", { selector: "li *" }).closest("li");
   expect(within(self!).queryAllByRole("button")).toEqual([]);
 });
@@ -269,7 +269,7 @@ test.each([
 
 test.each([
   ["household_busy", 503, "Duckets is busy. Try again later."],
-  ["last_admin", 409, "Keep at least one Duckets Admin."],
+  ["last_admin", 409, "Keep at least one Admin."],
 ])(
   "a promotion refusal %s is fixed, refreshed and not repeated",
   async (code, status, expected) => {
@@ -290,7 +290,7 @@ test.each([
 
     await browserUser.click(
       await screen.findByRole("button", {
-        name: "Make Target Person a Duckets Admin",
+        name: "Make Target Person an Admin",
       }),
     );
     await confirmCurrent(browserUser);
@@ -323,12 +323,12 @@ test("a refused demotion says why", async () => {
   mountAdmin();
 
   await browserUser.click(
-    await screen.findByRole("button", { name: "Stop Admin Two being a Duckets Admin" }),
+    await screen.findByRole("button", { name: "Stop Admin Two being an Admin" }),
   );
   await confirmCurrent(browserUser);
 
   expect((await screen.findByRole("alert")).textContent).toBe(
-    "Keep at least one Duckets Admin.",
+    "Keep at least one Admin.",
   );
   const write = calls.find(
     ({ path, method }) =>
@@ -453,7 +453,7 @@ test("a direct non-Admin visit loads My security without the Admin directory", a
   expect(calls.filter(({ path }) => path === "/api/admin/users")).toHaveLength(0);
 });
 
-test("losing Duckets Admin access loads My security", async () => {
+test("losing Admin access loads My security", async () => {
   const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   let denied = false;
   const calls = installFetch((request) => {
@@ -595,7 +595,7 @@ function installFetchHoldingRefresh() {
 }
 
 async function renderDirectoryRefresh(queryClient: QueryClient) {
-  const invite = screen.getByRole("button", { name: "Invite Duckets Admin" });
+  const invite = screen.getByRole("button", { name: "Invite Admin" });
   act(() => {
     void queryClient.refetchQueries({ queryKey: ["admin", "users"] });
   });
@@ -892,10 +892,10 @@ function writes(calls: Call[]) {
 }
 
 const rowButtons = [
-  "Make Target Person a Duckets Admin",
+  "Make Target Person an Admin",
   "Reset sign-in for Target Person",
   "Delete account for Target Person",
-  "Stop Admin Two being a Duckets Admin",
+  "Stop Admin Two being an Admin",
 ];
 
 test("a directory refresh keeps the buttons, which send nothing until it's done", async () => {
@@ -910,7 +910,7 @@ test("a directory refresh keeps the buttons, which send nothing until it's done"
   );
   const { queryClient } = mountAdmin();
   await screen.findByText("Target Person");
-  const kept = ["Invite Duckets Admin", ...rowButtons].map(button);
+  const kept = ["Invite Admin", ...rowButtons].map(button);
   act(() => kept[1].focus());
 
   holding = true;
@@ -924,7 +924,7 @@ test("a directory refresh keeps the buttons, which send nothing until it's done"
   await settle();
 
   expect(screen.queryByRole("dialog")).toBeNull();
-  expect(screen.queryByRole("heading", { name: "Invite a Duckets Admin" })).toBeNull();
+  expect(screen.queryByRole("heading", { name: "Invite an Admin" })).toBeNull();
   expect(writes(calls)).toEqual([]);
   await act(async () => release(Response.json({ users })));
   await settle();
@@ -935,7 +935,7 @@ test("an Admin invite sends nothing while the directory refreshes", async () => 
   const browserUser = userEvent.setup();
   const calls = installFetchHoldingRefresh();
   const { queryClient } = mountAdmin();
-  await browserUser.click(await screen.findByRole("button", { name: "Invite Duckets Admin" }));
+  await browserUser.click(await screen.findByRole("button", { name: "Invite Admin" }));
   await browserUser.type(screen.getByLabelText("Admin email"), "new@example.test");
 
   await renderDirectoryRefresh(queryClient);
@@ -954,10 +954,10 @@ test("a form's button looks off while another action is under way", async () => 
   });
   installFetch((request) => (request.method === "PATCH" ? held : undefined));
   mountAdmin();
-  await browserUser.click(await screen.findByRole("button", { name: "Invite Duckets Admin" }));
+  await browserUser.click(await screen.findByRole("button", { name: "Invite Admin" }));
   const submit = button("Create Admin invite");
 
-  await browserUser.click(button("Make Target Person a Duckets Admin"));
+  await browserUser.click(button("Make Target Person an Admin"));
   await confirmCurrent(browserUser);
   expect(submit.getAttribute("aria-disabled")).toBe("true");
 
@@ -976,7 +976,7 @@ test("Create Admin invite looks off while the list refreshes", async () => {
     holding && request.path === "/api/admin/users" ? held : undefined,
   );
   const { queryClient } = mountAdmin();
-  await browserUser.click(await screen.findByRole("button", { name: "Invite Duckets Admin" }));
+  await browserUser.click(await screen.findByRole("button", { name: "Invite Admin" }));
   const submit = button("Create Admin invite");
 
   holding = true;
@@ -997,7 +997,7 @@ function unansweredChanges() {
 }
 
 test.each([
-  ["changing an Admin", "Make Target Person a Duckets Admin"],
+  ["changing an Admin", "Make Target Person an Admin"],
   ["resetting a sign-in", "Reset sign-in for Target Person"],
   ["inviting an Admin", "Create Admin invite"],
 ])("a second click while busy sends nothing (%s)", async (_action, asks) => {
@@ -1007,7 +1007,7 @@ test.each([
   await screen.findByText("Target Person");
   const rows = rowButtons.map(button);
   if (asks === "Create Admin invite") {
-    await browserUser.click(button("Invite Duckets Admin"));
+    await browserUser.click(button("Invite Admin"));
     await browserUser.type(screen.getByLabelText("Admin email"), "new@example.test");
   }
   const asked = button(asks);
@@ -1031,7 +1031,7 @@ test("an Admin invite's email keeps the cursor and can't be changed while it's s
   const browserUser = userEvent.setup();
   const calls = unansweredChanges();
   mountAdmin();
-  await browserUser.click(await screen.findByRole("button", { name: "Invite Duckets Admin" }));
+  await browserUser.click(await screen.findByRole("button", { name: "Invite Admin" }));
   const email = screen.getByLabelText<HTMLInputElement>("Admin email");
   await browserUser.type(email, "new@example.test{Enter}");
   await confirmCurrent(browserUser);
@@ -1049,8 +1049,8 @@ test("an Admin invite's email keeps the cursor and can't be changed while it's s
 
 test.each(
   [
-    "Make Target Person a Duckets Admin",
-    "Stop Admin Two being a Duckets Admin",
+    "Make Target Person an Admin",
+    "Stop Admin Two being an Admin",
     "Reset sign-in for Target Person",
     "Create Admin invite",
     "Create Admin invite, by Enter",
@@ -1068,7 +1068,7 @@ test.each(
     const byEnter = asked.endsWith("by Enter");
     let back: HTMLElement;
     if (asked.startsWith("Create Admin invite")) {
-      await browserUser.click(button("Invite Duckets Admin"));
+      await browserUser.click(button("Invite Admin"));
       await browserUser.type(screen.getByLabelText("Admin email"), "new@example.test");
       back = byEnter ? screen.getByLabelText("Admin email") : button("Create Admin invite");
     } else {
@@ -1089,7 +1089,7 @@ test.each(
 );
 
 test.each([
-  "Make Target Person a Duckets Admin",
+  "Make Target Person an Admin",
   "Reset sign-in for Target Person",
   "Create Admin invite",
 ])("cancelling the confirmation shows no error (%s)", async (asked) => {
@@ -1098,7 +1098,7 @@ test.each([
   mountAdmin();
   await screen.findByText("Target Person");
   if (asked === "Create Admin invite") {
-    await browserUser.click(button("Invite Duckets Admin"));
+    await browserUser.click(button("Invite Admin"));
     await browserUser.type(screen.getByLabelText("Admin email"), "new@example.test");
   }
   await browserUser.click(button(asked));
@@ -1122,7 +1122,7 @@ async function neededTo() {
 }
 
 async function askToInvite(browserUser: ReturnType<typeof userEvent.setup>, email: string) {
-  await browserUser.click(button("Invite Duckets Admin"));
+  await browserUser.click(button("Invite Admin"));
   await browserUser.type(screen.getByLabelText("Admin email"), email);
   await browserUser.click(button("Create Admin invite"));
 }
@@ -1142,13 +1142,13 @@ test.each([
   {
     action: "making an Admin",
     ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
-      browserUser.click(button("Make Target Person a Duckets Admin")),
+      browserUser.click(button("Make Target Person an Admin")),
     line: "This is needed to make target@example.test (Target Person) an Admin, who can open every household on this server.",
   },
   {
     action: "stopping an Admin",
     ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
-      browserUser.click(button("Stop Admin Two being a Duckets Admin")),
+      browserUser.click(button("Stop Admin Two being an Admin")),
     line: "This is needed to stop admin-two@example.test (Admin Two) being an Admin.",
   },
   {
@@ -1202,7 +1202,7 @@ test("two people with the same name show their own emails", async () => {
   mountAdmin();
 
   for (const [row, email] of pats.entries()) {
-    const makes = await screen.findAllByRole("button", { name: "Make Pat a Duckets Admin" });
+    const makes = await screen.findAllByRole("button", { name: "Make Pat an Admin" });
     await browserUser.click(makes[row]);
     expect(await neededTo()).toBe(
       `This is needed to make ${email} (Pat) an Admin, who can open every household on this server.`,
@@ -1245,8 +1245,8 @@ test("the confirmation still names what it sends after a list refresh and a seco
   });
   const { queryClient } = mountAdmin();
   await screen.findByText("Target Person");
-  const other = button("Stop Admin Two being a Duckets Admin");
-  await browserUser.click(button("Make Target Person a Duckets Admin"));
+  const other = button("Stop Admin Two being an Admin");
+  await browserUser.click(button("Make Target Person an Admin"));
   const line =
     "This is needed to make target@example.test (Target Person) an Admin, who can open every household on this server.";
   expect(await neededTo()).toBe(line);
@@ -1426,7 +1426,7 @@ test("an Admin invite link stays local and clears on close", async () => {
   const { queryClient } = mountAdmin();
 
   await browserUser.click(
-    await screen.findByRole("button", { name: "Invite Duckets Admin" }),
+    await screen.findByRole("button", { name: "Invite Admin" }),
   );
   await browserUser.type(screen.getByLabelText("Admin email"), "new-admin@example.test");
   await browserUser.click(screen.getByRole("button", { name: "Create Admin invite" }));

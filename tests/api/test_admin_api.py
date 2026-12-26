@@ -436,7 +436,7 @@ def test_admin_cannot_demote_self(api_app, api_client, admin_user_id, admins):
     assert response.status_code == 409
     assert response.json()["error"] == {
         "code": "cannot_demote_self",
-        "message": "Only another Duckets Admin can stop you being one.",
+        "message": "Only another Admin can stop you being one.",
     }
     assert api_app.state.directory.get(admin_user_id).is_admin is True
 
@@ -507,7 +507,7 @@ def test_admin_user_list_names_households(api_app, api_client, client_as, monkey
     assert len(reads) == 1
     for private in ("123456789", *ids.values()):
         assert private not in response.text
-    # Only a Duckets Admin sees which households there are.
+    # Only an Admin sees which households there are.
     assert client_as("editor").get("/api/admin/users").status_code == 403
 
 
@@ -2109,7 +2109,7 @@ def test_admin_cannot_reset_their_own_sign_in(api_client, admin_user_id):
             "code": "use_recovery",
             "message": (
                 "You can't reset your own sign-in here. Change your password, or ask another "
-                "Duckets Admin to reset it. If there isn't one, run duckets reset-admin on the "
+                "Admin to reset it. If there isn't one, run duckets reset-admin on the "
                 "computer that runs Duckets."
             ),
         }

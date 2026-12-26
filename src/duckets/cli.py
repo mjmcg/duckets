@@ -53,7 +53,7 @@ HOUSEHOLD_LIST_UNREADABLE = "The household list can't be read."
 HOUSEHOLD_CREATE_FAILED = "The household couldn't be created."
 DATA_FOLDER_UNUSABLE = "The data folder can't be used."
 NOT_SET_UP = "No one has set up sign-in in this data folder. Check DUCKETS_DATA_DIR."
-NO_SUCH_ADMIN = "No Duckets Admin has that email address."
+NO_SUCH_ADMIN = "No Admin has that email address."
 _MAX_ACCOUNT_ID = 2**63 - 1
 _ARGUMENT_HEAD = re.compile(r"argument (?:-{1,2})?[A-Za-z][\w-]*(?=: )")
 _KNOWN_USAGE_MESSAGE = re.compile(
@@ -670,7 +670,7 @@ def main(argv: list[str] | None = None) -> int:
     household_set.add_argument("--no-price-key", action="store_true")
     reset = sub.add_parser(
         "reset-admin",
-        help="print a link that resets a Duckets Admin's sign-in",
+        help="print a link that resets an Admin's sign-in",
         allow_abbrev=False,
     )
     reset.add_argument("email")

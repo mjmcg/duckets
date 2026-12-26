@@ -756,7 +756,7 @@ export function MySecurity() {
       {loneAdmin ? (
         <section className="rounded-card border border-line bg-card p-5">
           <p className="text-small">
-            You're the only Duckets Admin. If you lose your way in, you can only reset it on the
+            You're the only Admin. If you lose your way in, you can only reset it on the
             computer that runs Duckets, with the command duckets reset-admin.
           </p>
           <Link className={linkClasses} to="/admin/users">

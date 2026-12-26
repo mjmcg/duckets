@@ -34,7 +34,7 @@ type Sentence = (who: string, whom: string, event: SecurityEvent) => string;
 const householdSentences = new Map<string, Sentence>([
   ["household_created", (who) => `${who} created this household.`],
   ["invite_removed", (who) => `${who} removed an invite.`],
-  ...(["owner", "member", "view_only"] as const).flatMap((role): [string, Sentence][] => [
+  ...(["editor", "viewer"] as const).flatMap((role): [string, Sentence][] => [
     [`invite_created:${role}`, (who) => `${who} created an invite. Role: ${roleName(role)}.`],
     [`invite_accepted:${role}`, (who) => `${who} accepted an invite. Role: ${roleName(role)}.`],
     [`role_changed:${role}`, (who, whom) => `${who} set ${whom}'s role to ${roleName(role)}.`],
@@ -101,11 +101,11 @@ const installSentences = new Map<string, Sentence>([
   ["passkey_removed", (who) => `${who} removed a passkey.`],
   ["code_turned_on", (who) => `${who} turned authenticator codes on.`],
   ["code_turned_off", (who) => `${who} turned authenticator codes off.`],
-  ["admin_invite_created", (who, whom) => `${who} invited ${whom} to be a Duckets Admin.`],
+  ["admin_invite_created", (who, whom) => `${who} invited ${whom} to be an Admin.`],
   ["admin_invite_removed", (who, whom) => `${who} removed the Admin invite for ${whom}.`],
-  ["admin_added", (who, whom) => `${who} made ${whom} a Duckets Admin.`],
-  ["admin_added:invite", (who) => `${who} became a Duckets Admin by invite.`],
-  ["admin_removed", (who, whom) => `${who} stopped ${whom} being a Duckets Admin.`],
+  ["admin_added", (who, whom) => `${who} made ${whom} an Admin.`],
+  ["admin_added:invite", (who) => `${who} became an Admin by invite.`],
+  ["admin_removed", (who, whom) => `${who} stopped ${whom} being an Admin.`],
   ["reset_link_created", (who, whom) => `${who} made a reset link for ${whom}.`],
   ["account_deleted", (who, whom) => `${who} deleted ${whom}'s account.`],
   [
@@ -237,7 +237,7 @@ export function HouseholdLog() {
   return (
     <SecurityLog
       heading="Security log"
-      subtitle="Who changed what in this household. Sign-ins are in the Duckets Admin's log."
+      subtitle="Who changed what in this household. Sign-ins are in the Admin's log."
       address={`/api/households/${encodeURIComponent(householdId)}/security-log`}
       queryKey={householdKey(householdId, "security-log")}
       sentences={householdSentences}
@@ -254,7 +254,7 @@ export function InstallLog() {
   return (
     <SecurityLog
       heading="Sign-in log"
-      subtitle="Sign-ins, and changes to accounts and Duckets Admins."
+      subtitle="Sign-ins, and changes to accounts and Admins."
       address="/api/admin/security-log"
       queryKey={["admin", "security-log"]}
       sentences={installSentences}
