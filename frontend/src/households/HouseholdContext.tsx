@@ -6,7 +6,7 @@ import { api, ApiError, containedPath, pageNavigation } from "../api/client";
 import { AppShell } from "../components/shell/AppShell";
 import { Button } from "../components/ui/button";
 
-export type Household = { id: string; name: string };
+export type Household = { id: string; name: string; role?: string };
 export type AdminDirectoryUser = {
   id: string;
   email: string;
@@ -102,6 +102,13 @@ export function useHouseholds() {
     queryKey: ["households"],
     queryFn: () => api.get<HouseholdList>("/api/households"),
   });
+}
+
+// For what to show: the server checks every request. A missing or unknown role is a Viewer's.
+export function useCanImport(): boolean {
+  const householdId = useOptionalHouseholdId();
+  const role = useHouseholds().data?.households.find(({ id }) => id === householdId)?.role;
+  return role === "admin" || role === "editor";
 }
 
 export function HouseholdLayout() {

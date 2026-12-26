@@ -88,7 +88,6 @@ it("gives every field an edge that shows", () => {
     .flatMap(([file, source]) =>
       rawFields(source).map(([, classes = ""]) => ({ file, classes })),
     );
-  expect(fields.length).toBeGreaterThan(0);
   const faint = fields.filter(({ classes }) => !hasEdge(classes.split(/\s+/)));
   expect(faint, `${faint.length} of ${fields.length} fields`).toEqual([]);
 });

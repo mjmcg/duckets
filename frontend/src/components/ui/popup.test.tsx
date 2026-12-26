@@ -109,6 +109,38 @@ test.each([
   expect(isOpen()).toBe(false);
 });
 
+test("a question asked over it doesn't close it, so the cursor can come back", async () => {
+  const user = userEvent.setup();
+  render(
+    <>
+      <Example />
+      <section aria-modal="true" role="dialog">
+        <button>Answer</button>
+      </section>
+    </>,
+  );
+  await user.click(opener());
+  screen.getByRole("button", { name: "Inside" }).focus();
+
+  await user.click(screen.getByRole("button", { name: "Answer" }));
+
+  expect(isOpen()).toBe(true);
+});
+
+test("inside a dialog, leaving it for the dialog's own controls closes it", async () => {
+  const user = userEvent.setup();
+  render(
+    <section aria-modal="true" role="dialog">
+      <Example />
+    </section>,
+  );
+  await user.click(opener());
+
+  await user.click(screen.getByRole("button", { name: "After" }));
+
+  expect(isOpen()).toBe(false);
+});
+
 test("nothing closes it while what's in it is working", async () => {
   const user = userEvent.setup();
   const { rerender } = render(<Example />);

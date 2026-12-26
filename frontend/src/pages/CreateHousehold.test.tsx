@@ -5,6 +5,7 @@ import { StrictMode } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
+import { SignOutProvider } from "../auth/SignOutButton";
 import { HouseholdLayout } from "../households/HouseholdContext";
 import { CreateHousehold } from "./CreateHousehold";
 
@@ -68,12 +69,14 @@ function renderCreateWithLayout() {
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={["/households/new"]}>
         <LocationPage />
-        <Routes>
-          <Route path="/households/new" element={<CreateHousehold />} />
-          <Route path="/h/:householdId" element={<HouseholdLayout />}>
-            <Route index element={<h1>Household ready</h1>} />
-          </Route>
-        </Routes>
+        <SignOutProvider>
+          <Routes>
+            <Route path="/households/new" element={<CreateHousehold />} />
+            <Route path="/h/:householdId" element={<HouseholdLayout />}>
+              <Route index element={<h1>Household ready</h1>} />
+            </Route>
+          </Routes>
+        </SignOutProvider>
       </MemoryRouter>
     </QueryClientProvider>,
   );

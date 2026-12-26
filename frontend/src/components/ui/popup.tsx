@@ -35,10 +35,17 @@ export function Popup({
   const changeRef = useRef(change);
   changeRef.current = change;
 
+  // A question asked over it isn't outside: the cursor comes back here once it's answered.
+  function isOutside(target: Element) {
+    const root = rootRef.current;
+    const question = target.closest('[aria-modal="true"]');
+    return !root?.contains(target) && (!question || question.contains(root));
+  }
+
   useEffect(() => {
     if (!open) return;
     const pressed = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) changeRef.current(false, false);
+      if (isOutside(event.target as Element)) changeRef.current(false, false);
     };
     document.addEventListener("pointerdown", pressed, true);
     return () => document.removeEventListener("pointerdown", pressed, true);
@@ -49,7 +56,7 @@ export function Popup({
       className="relative"
       ref={rootRef}
       onBlur={({ relatedTarget }) => {
-        if (open && relatedTarget && !rootRef.current?.contains(relatedTarget)) change(false, true);
+        if (open && relatedTarget && isOutside(relatedTarget)) change(false, true);
       }}
       onKeyDown={(event) => {
         if (event.key !== "Escape" || !open) return;

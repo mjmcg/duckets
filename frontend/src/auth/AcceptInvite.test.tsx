@@ -36,7 +36,9 @@ function installInviteFetch({
   invite,
   signedIn = false,
   signedInAs = appUser().email,
-  households = invite.household_name ? [{ id: "known", name: invite.household_name }] : [],
+  households = invite.household_name
+    ? [{ id: "known", name: invite.household_name, role: "editor" }]
+    : [],
   accept = () => Response.json({ id: "user-1" }, { status: signedIn ? 200 : 201 }),
   refreshFailures = 0,
   invitesByPath = {},
@@ -47,7 +49,7 @@ function installInviteFetch({
   invite: Invite;
   signedIn?: boolean;
   signedInAs?: string;
-  households?: Array<{ id: string; name: string }>;
+  households?: Array<{ id: string; name: string; role?: string }>;
   accept?: (call: Call) => Promise<Response> | Response;
   refreshFailures?: number;
   invitesByPath?: Record<string, Invite>;

@@ -1,5 +1,4 @@
-import { Placeholder } from "./Placeholder";
-
+// Empty until p4-40.
 export function CheckAccounts() {
-  return <Placeholder title="Check accounts" />;
+  return null;
 }

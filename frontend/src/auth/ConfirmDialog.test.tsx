@@ -59,7 +59,9 @@ function installConfirmFetch({
       });
     }
     if (path === "/api/households") {
-      return Response.json({ households: [{ id: "known", name: "Known household" }] });
+      return Response.json({
+        households: [{ id: "known", name: "Known household", role: "admin" }],
+      });
     }
     if (path === "/api/auth/confirm") return confirm(call);
     if (path === "/api/auth/confirm/options") return confirmOptions();
@@ -90,6 +92,9 @@ async function openWithHistory(previous = "/h/known/imports") {
   render(<App />);
   await screen.findByRole("heading", { name: "Home" });
 }
+
+const openPersonMenu = () =>
+  userEvent.click(screen.getByRole("button", { name: "Alex: your menu" }));
 
 async function traverse(go: () => void) {
   await act(async () => {
@@ -434,6 +439,7 @@ test("traps confirmation focus and restores the invoking control", async () => {
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
   await screen.findByRole("heading", { name: "Home" });
+  await openPersonMenu();
   const trigger = screen.getByRole("button", { name: "Sign out" });
   trigger.focus();
 
@@ -459,6 +465,7 @@ test("focuses the passkey action when password confirmation is unavailable", asy
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
   await screen.findByRole("heading", { name: "Home" });
+  await openPersonMenu();
   const trigger = screen.getByRole("button", { name: "Sign out" });
   trigger.focus();
 
@@ -688,6 +695,7 @@ test("an explicit sign-out discards the open confirmation", async () => {
   const action = api.send("POST", "/api/protected", { value: 1 });
   action.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await openPersonMenu();
   await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
 
   await expect(action).rejects.toMatchObject({ code: "confirm_required" });
@@ -997,7 +1005,10 @@ test.each([
   ["going Back", goBack],
   [
     "signing out",
-    () => userEvent.click(screen.getByRole("button", { name: "Sign out" })),
+    async () => {
+      await openPersonMenu();
+      await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    },
   ],
   [
     "a sign-out in another tab",

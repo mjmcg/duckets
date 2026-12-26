@@ -1,5 +1,4 @@
-import { Placeholder } from "./Placeholder";
-
+// Empty until p4-38.
 export function Imports() {
-  return <Placeholder title="Imports" />;
+  return null;
 }

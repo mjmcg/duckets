@@ -1,15 +1,21 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect, useState, type ReactNode } from "react";
-import { BrowserRouter, Navigate, Route, Routes, useParams } from "react-router";
+import { BrowserRouter, Navigate, Outlet, Route, Routes, useParams } from "react-router";
 import { AcceptInvite } from "./auth/AcceptInvite";
 import { AuthGate, useAuth } from "./auth/AuthGate";
 import { isDecodablePath } from "./auth/navigation";
 import { ResetSignIn } from "./auth/ResetSignIn";
 import { SignIn } from "./auth/SignIn";
+import { SignOutProvider } from "./auth/SignOutButton";
 import { Setup } from "./auth/Setup";
 import { ApiError, pageNavigation } from "./api/client";
 import { AppShell } from "./components/shell/AppShell";
-import { HouseholdLayout } from "./households/HouseholdContext";
+import {
+  HouseholdLayout,
+  householdPath,
+  useCanImport,
+  useHouseholdId,
+} from "./households/HouseholdContext";
 import { AdminUsers } from "./pages/AdminUsers";
 import { CheckAccounts } from "./pages/CheckAccounts";
 import { ChooseHousehold } from "./pages/ChooseHousehold";
@@ -50,44 +56,48 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
     <QueryClientProvider client={client}>
       <BrowserRouter>
         <AuthGate>
-          <Routes>
-            <Route path="/setup" element={<Setup />} />
-            <Route path="/sign-in" element={<SignIn />} />
-            <Route path="/invite/:token" element={<InviteRoute />} />
-            <Route path="/reset/:token" element={<ResetSignIn />} />
-            <Route path="/" element={<ChooseHousehold />} />
-            <Route path="/households/new" element={<CreateHousehold />} />
-            <Route element={<AppShell />}>
-              <Route path="/settings" element={<Settings />} />
-              <Route path="/me/security" element={<MySecurity />} />
-              <Route
-                path="/admin/users"
-                element={
-                  <AdminRoute>
-                    <AdminUsers />
-                  </AdminRoute>
-                }
-              />
-              <Route
-                path="/admin/log"
-                element={
-                  <AdminRoute>
-                    <InstallLog />
-                  </AdminRoute>
-                }
-              />
-            </Route>
-            <Route path="/h/:householdId" element={<HouseholdLayout />}>
-              <Route index element={<Placeholder title="Home" />} />
-              <Route path="imports" element={<Imports />} />
-              <Route path="imports/check" element={<CheckAccounts />} />
-              <Route path="settings/*" element={<Settings />} />
-              <Route path="settings/people" element={<PeopleAccess />} />
-              <Route path="settings/log" element={<HouseholdLog />} />
-              <Route path="settings/security" element={<MySecurity />} />
-            </Route>
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
+          <SignOutProvider>
+            <Routes>
+              <Route path="/setup" element={<Setup />} />
+              <Route path="/sign-in" element={<SignIn />} />
+              <Route path="/invite/:token" element={<InviteRoute />} />
+              <Route path="/reset/:token" element={<ResetSignIn />} />
+              <Route path="/" element={<ChooseHousehold />} />
+              <Route path="/households/new" element={<CreateHousehold />} />
+              <Route element={<AppShell />}>
+                <Route path="/settings" element={<Settings />} />
+                <Route path="/me/security" element={<MySecurity />} />
+                <Route
+                  path="/admin/users"
+                  element={
+                    <AdminRoute>
+                      <AdminUsers />
+                    </AdminRoute>
+                  }
+                />
+                <Route
+                  path="/admin/log"
+                  element={
+                    <AdminRoute>
+                      <InstallLog />
+                    </AdminRoute>
+                  }
+                />
+              </Route>
+              <Route path="/h/:householdId" element={<HouseholdLayout />}>
+                <Route index element={<Placeholder />} />
+                <Route element={<ImportersOnly />}>
+                  <Route path="imports" element={<Imports />} />
+                  <Route path="imports/check" element={<CheckAccounts />} />
+                </Route>
+                <Route path="settings/*" element={<Settings />} />
+                <Route path="settings/people" element={<PeopleAccess />} />
+                <Route path="settings/log" element={<HouseholdLog />} />
+                <Route path="settings/security" element={<MySecurity />} />
+              </Route>
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </SignOutProvider>
         </AuthGate>
       </BrowserRouter>
     </QueryClientProvider>
@@ -98,6 +108,11 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
 function InviteRoute() {
   const { token } = useParams();
   return <AcceptInvite key={token} />;
+}
+
+function ImportersOnly() {
+  const householdId = useHouseholdId();
+  return useCanImport() ? <Outlet /> : <Navigate to={householdPath(householdId)} replace />;
 }
 
 function AdminRoute({ children }: { children: ReactNode }) {

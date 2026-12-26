@@ -1,0 +1,124 @@
+import { ChevronRight, Import, Menu, Settings, type LucideIcon } from "lucide-react";
+import type { RefObject } from "react";
+import { Link, matchPath, useLocation } from "react-router";
+import {
+  householdPath,
+  useCanImport,
+  useOptionalHouseholdId,
+} from "../../households/HouseholdContext";
+
+export function usePageTitle() {
+  const { pathname } = useLocation();
+  const at = (path: string) => matchPath(path, pathname) !== null;
+  if (at("/h/:householdId/imports/check")) return "Check accounts";
+  if (at("/h/:householdId/imports")) return "Imports";
+  if (at("/") || at("/h/:householdId")) return "Home";
+  return "Settings";
+}
+
+// 40px to press, with a 36px outline drawn inside; on a phone 44px tall.
+const barButton =
+  "relative isolate grid size-10 shrink-0 place-items-center rounded-control max-tablet:min-h-11 pointer-coarse:min-h-11 pointer-coarse:tablet:min-w-11";
+const outline =
+  "before:absolute before:inset-0.5 before:-z-10 before:rounded-control before:border before:shadow-btn max-tablet:before:inset-y-1";
+
+// Opens a page, and once it's open, closes it. F5 has nowhere to go back to but Home.
+function PageButton({
+  current,
+  home,
+  icon: Icon,
+  name,
+  to,
+}: {
+  current: boolean;
+  home: string;
+  icon: LucideIcon;
+  name: string;
+  to: string;
+}) {
+  const label = current ? `Close ${name}` : name;
+  return (
+    <Link
+      aria-current={current ? "page" : undefined}
+      aria-label={label}
+      className={`${barButton} ${outline} ${
+        current
+          ? "text-on-ink before:border-nav-current before:bg-nav-current"
+          : "text-ink-muted before:border-btn-edge before:bg-card hover:text-ink hover:before:bg-sunk"
+      }`}
+      title={label}
+      to={current ? home : to}
+      onClick={(event) => {
+        // A double-click would open the page and close it again.
+        if (event.detail > 1) event.preventDefault();
+      }}
+    >
+      <Icon aria-hidden="true" size={20} strokeWidth={1.9} />
+    </Link>
+  );
+}
+
+export function TopBar({
+  menuLabel,
+  menuOpen,
+  menuRef,
+  onMenu,
+}: {
+  menuLabel: string;
+  menuOpen: boolean;
+  menuRef: RefObject<HTMLButtonElement | null>;
+  onMenu: () => void;
+}) {
+  const householdId = useOptionalHouseholdId();
+  const canImport = useCanImport();
+  const title = usePageTitle();
+  const home = householdId ? householdPath(householdId) : "/";
+  const imports = householdId ? householdPath(householdId, "/imports") : "/";
+  const checking = title === "Check accounts";
+
+  return (
+    <header className="sticky top-0 z-10 flex min-h-12 items-center gap-1 border-b border-line bg-ground pr-4 pl-3 max-tablet:pr-1.5 max-tablet:pl-1">
+      <button
+        aria-expanded={menuOpen}
+        aria-label={menuLabel}
+        className={`${barButton} text-ink-muted hover:bg-sunk hover:text-ink`}
+        ref={menuRef}
+        title={menuLabel}
+        type="button"
+        onClick={onMenu}
+      >
+        <Menu aria-hidden="true" size={20} strokeWidth={1.9} />
+      </button>
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 px-1.5">
+        {checking ? (
+          <>
+            <Link
+              className="-ml-1.5 inline-flex min-h-control items-center rounded-thumb px-1.5 font-medium text-link hover:bg-sunk"
+              to={imports}
+            >
+              Imports
+            </Link>
+            <ChevronRight aria-hidden="true" className="shrink-0 text-ink-muted" size={16} />
+          </>
+        ) : null}
+        <h1 className="min-w-0 text-heading font-bold wrap-anywhere">{title}</h1>
+      </div>
+      {canImport ? (
+        <PageButton
+          current={checking || title === "Imports"}
+          home={home}
+          icon={Import}
+          name="Imports"
+          to={imports}
+        />
+      ) : null}
+      <PageButton
+        current={title === "Settings"}
+        home={home}
+        icon={Settings}
+        name="Settings"
+        to={householdId ? householdPath(householdId, "/settings") : "/settings"}
+      />
+    </header>
+  );
+}

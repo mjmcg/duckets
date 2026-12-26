@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { Link, MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { SignOutProvider } from "../auth/SignOutButton";
 import {
   HouseholdLayout,
   householdKey,
@@ -40,11 +41,13 @@ function renderLayout(
   render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={[path]}>
-        <Routes>
-          <Route path="/h/:householdId" element={<HouseholdLayout />}>
-            <Route index element={page} />
-          </Route>
-        </Routes>
+        <SignOutProvider>
+          <Routes>
+            <Route path="/h/:householdId" element={<HouseholdLayout />}>
+              <Route index element={page} />
+            </Route>
+          </Routes>
+        </SignOutProvider>
       </MemoryRouter>
     </QueryClientProvider>,
   );

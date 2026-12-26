@@ -1,72 +1,60 @@
-import { useEffect, useId, useRef } from "react";
-import { Link, useLocation, useNavigate } from "react-router";
-import {
-  householdPath,
-  useHouseholdId,
-  useHouseholds,
-} from "./HouseholdContext";
+import { Check, ChevronsUpDown } from "lucide-react";
+import { useRef, useState } from "react";
+import { Link } from "react-router";
+import { menuName, menuRow, menuTile } from "../components/shell/Nav";
+import { Popup, popupRow } from "../components/ui/popup";
+import { householdPath, useHouseholdId, useHouseholds } from "./HouseholdContext";
 
-export function HouseholdSwitcher() {
-  const controlId = useId();
-  const controlRef = useRef<HTMLSelectElement>(null);
+export function HouseholdSwitcher({ icons }: { icons: boolean }) {
   const householdId = useHouseholdId();
-  const query = useHouseholds();
-  const location = useLocation();
-  const navigate = useNavigate();
-  const households = query.data?.households;
+  const households = useHouseholds().data?.households;
+  const [open, setOpen] = useState(false);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const name = households?.find(({ id }) => id === householdId)?.name;
 
-  useEffect(() => {
-    const shouldFocus =
-      typeof location.state === "object" &&
-      location.state !== null &&
-      "focusSwitcher" in location.state &&
-      location.state.focusSwitcher === true;
-    if (!households || !shouldFocus || !controlRef.current) return;
-
-    controlRef.current.focus();
-    navigate(`${location.pathname}${location.search}${location.hash}`, {
-      replace: true,
-      state: null,
-    });
-  }, [
-    households,
-    location.hash,
-    location.pathname,
-    location.search,
-    location.state,
-    navigate,
-  ]);
-
-  if (!households) return null;
-
-  function switchHousehold(nextId: string) {
-    const tail = location.pathname.split("/").slice(3).join("/");
-    navigate(householdPath(nextId, tail ? `/${tail}` : "/"), {
-      state: { focusSwitcher: true },
-    });
-  }
+  if (!households || households.length < 2 || name === undefined) return null;
 
   return (
-    <div className="space-y-2 border-b border-line p-3">
-      <label htmlFor={controlId} className="block text-small font-semibold">
-        Household
-      </label>
-      <select
-        ref={controlRef}
-        id={controlId}
-        value={householdId}
-        onChange={(event) => switchHousehold(event.target.value)}
-        className="w-full rounded-md border border-field-line bg-card px-2 py-2 text-small text-ink"
+    <div className="mx-3 mb-2" data-household>
+      <Popup
+        button={{
+          "aria-label": `Household: ${name}. Switch household`,
+          className: menuRow(false),
+          title: name,
+          children: (
+            <>
+              <span aria-hidden="true" className={`${menuTile} rounded-tag`}>
+                {[...name][0]}
+              </span>
+              <span className={menuName(icons)}>{name}</span>
+              {icons ? null : <ChevronsUpDown aria-hidden="true" className="size-4 shrink-0" />}
+            </>
+          ),
+        }}
+        buttonRef={buttonRef}
+        label="Households"
+        open={open}
+        place="top-full left-0 mt-1.5 origin-top-left"
+        onOpenChange={setOpen}
       >
-        {households.map(({ id, name }) => (
-          <option key={id} value={id}>
-            {name}
-          </option>
+        {households.map((household) => (
+          <Link
+            aria-current={household.id === householdId || undefined}
+            className={popupRow}
+            key={household.id}
+            to={householdPath(household.id)}
+            onClick={() => {
+              setOpen(false);
+              buttonRef.current?.focus();
+            }}
+          >
+            <span className="min-w-0 flex-1 wrap-anywhere">{household.name}</span>
+            {household.id === householdId ? (
+              <Check aria-hidden="true" className="shrink-0" size={18} strokeWidth={1.9} />
+            ) : null}
+          </Link>
         ))}
-      </select>
-      <Link to="/households/new" className="block text-small text-ink-muted hover:text-ink">
-        New household
-      </Link>
+      </Popup>
     </div>
   );
 }
