@@ -62,9 +62,57 @@ def test_list_and_create_households(api_client):
     assert response.status_code == 200
     assert response.json() == {
         "households": [
-            {"id": first_id, "name": "North …3456"},
-            {"id": second_id, "name": "South"},
+            {"id": first_id, "name": "North …3456", "role": "admin"},
+            {"id": second_id, "name": "South", "role": "admin"},
         ]
+    }
+
+
+def _give_role(app, household_id, user_id, role):
+    with app.state.households.open(household_id).factory() as session:
+        session.execute(
+            text(
+                "INSERT INTO membership (user_id, role, viewer_until, created_at)"
+                " VALUES (:user_id, :role, NULL, '2026-12-20T00:00:00+00:00')"
+            ),
+            {"user_id": user_id, "role": role},
+        )
+        session.commit()
+
+
+@pytest.mark.parametrize("role", ["admin", "editor", "viewer"])
+def test_household_list_gives_the_persons_own_role(client_as, household_id, role):
+    # Someone else's role there, which the answer must not hold.
+    client_as("viewer" if role == "editor" else "editor")
+
+    listed = client_as(role).get("/api/households")
+
+    assert listed.json() == {
+        "households": [{"id": household_id, "name": "Example household", "role": role}]
+    }
+
+
+def test_household_list_calls_an_admin_who_is_also_a_viewer_an_admin(
+    api_app, api_client, admin_user_id, household_id
+):
+    _give_role(api_app, household_id, admin_user_id, "viewer")
+
+    listed = api_client.get("/api/households").json()["households"]
+
+    assert [household["role"] for household in listed] == ["admin"]
+
+
+def test_household_list_gives_a_role_for_each_household(api_app, client_as, household_id):
+    second_id = api_app.state.households.create("Second household")
+    person = client_as("editor")
+    api_app.state.directory.add_household(person.user_id, second_id)
+    _give_role(api_app, second_id, person.user_id, "viewer")
+
+    listed = person.get("/api/households").json()["households"]
+
+    assert {household["id"]: household["role"] for household in listed} == {
+        household_id: "editor",
+        second_id: "viewer",
     }
 
 
@@ -115,7 +163,7 @@ def test_household_list_omits_unreadable(
     assert listed.status_code == 200
     assert listed.json() == {
         "households": [
-            {"id": readable_id, "name": "Readable"},
+            {"id": readable_id, "name": "Readable", "role": "admin"},
         ]
     }
     assert opened.status_code == 503
@@ -237,9 +285,8 @@ def test_create_household_name_taken(api_client):
             "message": "A household with that name already exists.",
         }
     }
-    assert api_client.get("/api/households").json()["households"] == [
-        {"id": api_client.get("/api/households").json()["households"][0]["id"], "name": "Example"}
-    ]
+    listed = api_client.get("/api/households").json()["households"]
+    assert listed == [{"id": listed[0]["id"], "name": "Example", "role": "admin"}]
 
 
 def test_two_households_never_mix(

@@ -39,7 +39,7 @@ def list_households(request: Request) -> JSONResponse:
     households = []
     for household in request.app.state.households.households():
         try:
-            household_read_authority(
+            authority = household_read_authority(
                 request.app.state.households,
                 request.app.state.directory,
                 household.id,
@@ -53,15 +53,15 @@ def list_households(request: Request) -> JSONResponse:
             logger.warning("Skipped unreadable household while listing: %s", type(error).__name__)
             continue
         else:
-            households.append(household)
-    return respond(
-        {
-            "households": [
-                {"id": household.id, "name": mask_numbers(household.name)}
-                for household in households
-            ]
-        }
-    )
+            households.append(
+                {
+                    "id": household.id,
+                    "name": mask_numbers(household.name),
+                    # The person's own. An Admin is one everywhere, whatever their membership says.
+                    "role": "admin" if authority.is_admin else authority.role,
+                }
+            )
+    return respond({"households": households})
 
 
 @router.post(
