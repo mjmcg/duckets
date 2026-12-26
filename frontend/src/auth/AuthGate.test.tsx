@@ -336,7 +336,7 @@ const unreachable: Answer = () => Promise.reject(new TypeError("Failed to fetch"
 function renderDraft({
   path = "/h/known",
   ...first
-}: { path?: string; signedIn?: boolean; state?: Answer } = {}) {
+}: { path?: string; signedIn?: boolean; state?: Answer; me?: Answer } = {}) {
   const account = { id: "user-1", is_admin: true };
   const server: { signedIn: boolean; state?: Answer; me?: Answer } = {
     signedIn: true,
@@ -458,6 +458,45 @@ test("a failed recheck tries again every 30 seconds until it gets an answer", as
   expect(checks()).toBe(5);
 });
 
+test("an automatic check that fails again changes the button, not what's read out", async () => {
+  vi.useFakeTimers();
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  const { server, checks } = renderDraft();
+  await pass(0);
+  // There before the notice, so a screen reader reads out what it then says.
+  const region = screen.getByRole("status");
+  expect(region.textContent).toBe("");
+
+  server.state = unavailable;
+  returnToWindow();
+  await pass(0);
+  expect(screen.getByRole("status")).toBe(region);
+  expect(region.textContent).toBe(noticeText);
+  const retry = screen.getByRole("button", { name: "Try again" });
+  expect(region.contains(retry)).toBe(false);
+  const changed = vi.fn();
+  const watch = new MutationObserver(changed);
+  watch.observe(region, { attributes: true, characterData: true, childList: true, subtree: true });
+
+  let answer!: () => void;
+  server.state = () =>
+    new Promise((resolve) => {
+      answer = () => resolve(unavailable());
+    });
+  await pass(30_000);
+  expect(checks()).toBe(3);
+  await pass(1);
+  expect(retry.textContent).toBe("Trying again…");
+  expect(region.textContent).toBe(noticeText);
+
+  answer();
+  await pass(1);
+  expect(retry.textContent).toBe("Try again");
+  expect(region.textContent).toBe(noticeText);
+  expect(changed).not.toHaveBeenCalled();
+  watch.disconnect();
+});
+
 test.each<[string, (gate: ReturnType<typeof renderDraft>) => void, string]>([
   [
     "signed out",
@@ -525,6 +564,53 @@ test("a failed recheck while offline shows the notice, and Try again asks again"
   await settle();
   expect(screen.getByText(noticeText)).not.toBeNull();
   expectSameDraft(draft);
+});
+
+test.each([
+  [
+    "the notice",
+    async () => {
+      const { server } = renderDraft();
+      await typeDraft();
+      server.state = unavailable;
+      returnToWindow();
+      await screen.findByText(noticeText);
+      return server;
+    },
+  ],
+  [
+    "Can't read your account",
+    async () => {
+      const { server } = renderDraft({
+        me: () => Promise.resolve(new Response(null, { status: 204 })),
+      });
+      await screen.findByRole("heading", { name: "Can't read your account" });
+      return server;
+    },
+  ],
+])("Try again on %s says it's working until the answer comes", async (_name, open) => {
+  const server = await open();
+  const retry = await screen.findByRole("button", { name: "Try again" });
+  expect(retry.querySelector("svg")).toBeNull();
+
+  let answer!: () => void;
+  server.state = () =>
+    new Promise((resolve) => {
+      answer = () => resolve(Response.json({ setup_needed: false, signed_in: true }));
+    });
+  await userEvent.click(retry);
+
+  expect(retry.isConnected).toBe(true);
+  expect(retry.textContent).toBe("Trying again…");
+  expect(retry.querySelector("svg")).not.toBeNull();
+  // As before: it can still be pressed, and keeps the cursor.
+  expect(retry).toHaveProperty("disabled", false);
+  expect(document.activeElement).toBe(retry);
+
+  Object.assign(server, { state: undefined, me: undefined });
+  await act(async () => answer());
+  await waitFor(() => expect(retry.isConnected).toBe(false));
+  expect(screen.getByLabelText("Draft work")).not.toBeNull();
 });
 
 test("reconnecting checks at once", async () => {

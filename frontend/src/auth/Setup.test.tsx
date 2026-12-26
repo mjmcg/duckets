@@ -319,7 +319,83 @@ test("renders a fixed setup error instead of server text", async () => {
   expect((await screen.findByRole("alert")).textContent).toBe(
     "The setup code isn't correct.",
   );
+  expect(screen.getByLabelText("Password").getAttribute("aria-invalid")).toBeNull();
   expect(screen.queryByText("<strong>printed secret-looking text</strong>")).toBeNull();
+});
+
+test.each([
+  ["too_short", "Use at least 12 characters."],
+  ["too_long", "Use no more than 1024 characters."],
+  ["too_common", "Choose a less common password."],
+])("a refused password (%s) says so under its field", async (code, message) => {
+  const user = userEvent.setup();
+  vi.stubGlobal("PublicKeyCredential", class {});
+  vi.stubGlobal("navigator", { credentials: { create: vi.fn() } });
+  installSetupFetch({
+    setup: () => Response.json({ error: { code, message: "server text" } }, { status: 422 }),
+  });
+  window.history.replaceState({}, "", "/setup");
+
+  render(<App />);
+  await user.type(await screen.findByLabelText("Setup code"), "ABCDEFGH1234");
+  await user.type(screen.getByLabelText("Email"), "alex@example.test");
+  await user.type(screen.getByLabelText("Display name"), "Alex");
+  await user.click(screen.getByRole("button", { name: "Use a password instead" }));
+  await user.type(screen.getByLabelText("Password"), "made-up{Enter}");
+
+  expect((await screen.findByRole("alert")).textContent).toBe(message);
+  const password = screen.getByLabelText<HTMLInputElement>("Password");
+  expect(password.getAttribute("aria-invalid")).toBe("true");
+  expect(password.getAttribute("aria-describedby")).toBe(screen.getByRole("alert").id);
+  expect(password.value).toBe("made-up");
+
+  // The field goes, the message doesn't.
+  await user.click(screen.getByRole("button", { name: "Use a passkey instead" }));
+  expect(screen.queryByLabelText("Password")).toBeNull();
+  expect(screen.getByRole("alert").textContent).toBe(message);
+
+  // Typing in the field takes it away, for good.
+  await user.click(screen.getByRole("button", { name: "Use a password instead" }));
+  await user.type(screen.getByLabelText("Password"), "2");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByLabelText("Password").getAttribute("aria-invalid")).toBeNull();
+  expect(screen.getByLabelText("Password")).toHaveProperty("value", "made-up2");
+  await user.click(screen.getByRole("button", { name: "Use a passkey instead" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("the fields can't be changed while set-up checks them", async () => {
+  const user = userEvent.setup();
+  let answer!: (response: Response) => void;
+  const calls = installSetupFetch({
+    setup: () =>
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+  });
+  window.history.replaceState({}, "", "/setup");
+  render(<App />);
+  const typed = [
+    ["Setup code", "ABCDEFGH1234"],
+    ["Email", "alex@example.test"],
+    ["Display name", "Alex"],
+    ["Password", "made-up"],
+  ];
+  await screen.findByLabelText("Setup code");
+  for (const [label, value] of typed) await user.type(screen.getByLabelText(label), value);
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(calls.some(({ path }) => path === "/api/auth/setup")).toBe(true));
+
+  for (const [label, value] of typed) {
+    const field = screen.getByLabelText<HTMLInputElement>(label);
+    await user.type(field, "x");
+    expect(field).toMatchObject({ readOnly: true, value });
+  }
+
+  await act(async () =>
+    answer(Response.json({ error: { code: "too_short", message: "ignored" } }, { status: 422 })),
+  );
+  expect(screen.getByLabelText("Password")).toHaveProperty("readOnly", false);
 });
 
 test("keeps password setup when the server refuses passkeys", async () => {

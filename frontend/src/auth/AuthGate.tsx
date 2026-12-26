@@ -26,6 +26,7 @@ import {
   publishAuthChange,
   subscribeToPageLeaving,
 } from "../api/client";
+import { Button } from "../components/ui/button";
 import { ConfirmationProvider } from "./ConfirmDialog";
 import { isPublicAuthPath, signInPath } from "./navigation";
 
@@ -271,9 +272,9 @@ export function AuthGate({ children }: Props) {
       <div>
         <h1>Can't check sign-in</h1>
         <p>Duckets couldn't check sign-in. Try again.</p>
-        <button type="button" onClick={() => void refresh().catch(() => undefined)}>
+        <Button className="mt-2" onClick={() => void refresh().catch(() => undefined)}>
           Try again
-        </button>
+        </Button>
       </div>
     );
   }
@@ -285,9 +286,13 @@ export function AuthGate({ children }: Props) {
       <div>
         <h1>Can't read your account</h1>
         <p>Duckets couldn't read your account. Try again.</p>
-        <button type="button" onClick={() => void refresh().catch(() => undefined)}>
-          Try again
-        </button>
+        <Button
+          className="mt-2"
+          working={auth.isFetching}
+          onClick={() => void refresh().catch(() => undefined)}
+        >
+          {auth.isFetching ? "Trying again…" : "Try again"}
+        </Button>
       </div>
     );
   }
@@ -311,21 +316,28 @@ export function AuthGate({ children }: Props) {
       {children}
       {value.user ? <ConfirmationProvider key={value.user.id} user={value.user} /> : null}
       {/* Its height is room at the end of the page, so the notice hides nothing. */}
-      <div className={showNotice ? "h-48" : undefined} role="status">
-        {showNotice ? (
-          <div className="fixed inset-x-0 bottom-0 z-30 flex flex-wrap items-center justify-center gap-3 border-t border-line bg-card p-4 shadow-popover">
-            <p className="text-small font-medium">
-              Can't check sign-in. Duckets will keep trying.
-            </p>
-            <button
-              className="rounded-lg border border-line bg-card px-4 py-2 text-small font-medium"
-              type="button"
+      <div className={showNotice ? "h-48" : undefined}>
+        <div
+          className={
+            showNotice
+              ? "fixed inset-x-0 bottom-0 z-30 flex flex-wrap items-center justify-center gap-3 border-t border-line bg-card p-4 shadow-popover"
+              : undefined
+          }
+        >
+          {/* Only the words: the button's change with each check, and would be read out again. */}
+          <p className="text-small font-medium" role="status">
+            {showNotice ? "Can't check sign-in. Duckets will keep trying." : null}
+          </p>
+          {showNotice ? (
+            <Button
+              size="small"
+              working={auth.isFetching}
               onClick={() => void refresh().catch(() => undefined)}
             >
-              Try again
-            </button>
-          </div>
-        ) : null}
+              {auth.isFetching ? "Trying again…" : "Try again"}
+            </Button>
+          ) : null}
+        </div>
       </div>
     </AuthContext.Provider>
   );

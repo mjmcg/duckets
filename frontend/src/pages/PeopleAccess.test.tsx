@@ -569,8 +569,11 @@ test("a 503 on the people list keeps an issued invite link", async () => {
   expect(JSON.stringify(sessionStorage)).not.toContain(token);
   expect(JSON.stringify(window.history.state)).not.toContain(token);
 
+  const copied = within(dialog).getByRole("status");
+  expect(copied.textContent).toBe("");
   await browserUser.click(within(dialog).getByRole("button", { name: "Copy" }));
   expect(writeText).toHaveBeenCalledWith(link.value);
+  await waitFor(() => expect(copied.textContent).toBe("Link copied."));
 
   await act(async () => {
     await queryClient.refetchQueries({ queryKey: ["auth", "snapshot"] });
@@ -608,6 +611,86 @@ test("a 503 on the people list keeps an issued invite link", async () => {
         path === "/api/households/known/access/invites" && method === "POST",
     ),
   ).toHaveLength(1);
+});
+
+test.each([
+  { result: "works", says: "Link copied.", way: "Close" },
+  { result: "works", says: "Link copied.", way: "Escape" },
+  { result: "fails", says: "Couldn't copy. Select the link and copy it.", way: "Close" },
+  { result: "fails", says: "Couldn't copy. Select the link and copy it.", way: "Escape" },
+])("a link's box stays open until its copy $result, then $way closes it", async (outcome) => {
+  const { result, says, way } = outcome;
+  const browserUser = userEvent.setup();
+  let finish!: () => void;
+  const copy = new Promise<void>((resolve, reject) => {
+    finish = result === "works" ? resolve : () => reject(new Error("not allowed"));
+  });
+  const writeText = vi.fn(() => copy);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  let invites = 0;
+  installFetch({
+    handle: (request) => {
+      if (request.method !== "POST" || !request.path.endsWith("/access/invites")) return undefined;
+      invites += 1;
+      return Response.json(
+        {
+          id: `invite-${invites}`,
+          link: `/invite/token-${invites}`,
+          expires_at: "2026-12-22T17:00:00+00:00",
+        },
+        { status: 201 },
+      );
+    },
+  });
+  mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
+  const invite = async () => {
+    await waitFor(() =>
+      expect(button("Invite person").getAttribute("aria-disabled")).toBe("false"),
+    );
+    await askToInvite(browserUser, "member");
+    await confirmCurrent(browserUser);
+    return screen.findByRole("dialog", { name: "Invite ready" });
+  };
+
+  const first = await invite();
+  const link = within(first).getByLabelText<HTMLInputElement>("Invite link");
+  await browserUser.click(within(first).getByRole("button", { name: "Copy" }));
+  expect(button("Copying…").disabled).toBe(true);
+  // The cursor is on the link, all of it selected.
+  expect(document.activeElement).toBe(link);
+  expect([link.disabled, link.selectionStart, link.selectionEnd]).toEqual([
+    false,
+    0,
+    link.value.length,
+  ]);
+  await browserUser.click(button("Close invite"));
+  await browserUser.keyboard("{Escape}");
+  await settle();
+
+  expect(screen.getAllByRole("dialog")).toEqual([first]);
+  expect(button("Close invite").disabled).toBe(true);
+  expect(link.value).toContain("token-1");
+  // Tab can't take the cursor to the page behind.
+  await browserUser.tab();
+  expect(document.activeElement).toBe(link);
+  await browserUser.tab({ shift: true });
+  expect(document.activeElement).toBe(link);
+
+  await act(async () => finish());
+  expect(within(first).getByRole("status").textContent).toBe(says);
+  expect(button("Copy").disabled).toBe(false);
+  expect(document.activeElement).toBe(link);
+  expect(writeText).toHaveBeenCalledTimes(1);
+  if (way === "Escape") await browserUser.keyboard("{Escape}");
+  else await browserUser.click(button("Close invite"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  // The next link's box says nothing about the last one.
+  const next = await invite();
+  expect(within(next).getByLabelText<HTMLInputElement>("Invite link").value).toContain("token-2");
+  expect(within(next).getByRole("status").textContent).toBe("");
+  expect(button("Copy").disabled).toBe(false);
 });
 
 test("a confirmation for a person who became an Admin sends nothing", async () => {
@@ -981,12 +1064,13 @@ test("signing out everywhere sends one request", async () => {
   });
   mountPeople();
 
-  expect(
-    await screen.findByText("This signs them out of every household."),
-  ).not.toBeNull();
-  await browserUser.click(
-    screen.getByRole("button", { name: "Sign out Member One everywhere" }),
+  const signOut = await screen.findByRole("button", { name: "Sign out Member One everywhere" });
+  // Beside the button it explains, and read out with it.
+  const explains = within(signOut.closest("li")!).getByText(
+    "This signs them out of every household.",
   );
+  expect(signOut.getAttribute("aria-describedby")).toBe(explains.id);
+  await browserUser.click(signOut);
 
   await waitFor(() => expect(peopleReads(calls)).toHaveLength(2));
   expect(
@@ -1182,6 +1266,214 @@ function refreshablePeople() {
     },
   };
 }
+
+async function neededTo() {
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  const line = within(dialog).getByText(/^This is needed to/).textContent;
+  return line?.replace(/[\u2068\u2069]/g, ""); // the invisible marks around each name
+}
+
+async function askToInvite(browserUser: BrowserUser, role: string, until?: string) {
+  await browserUser.click(button("Invite person"));
+  await browserUser.type(screen.getByLabelText("Email"), "sam@example.test");
+  await browserUser.selectOptions(screen.getByLabelText("Role"), role);
+  if (until) await browserUser.type(screen.getByLabelText("View only until"), until);
+  await browserUser.click(button("Create invite"));
+}
+
+async function askToChange(browserUser: BrowserUser, name: string, role: string, until?: string) {
+  await browserUser.click(button(`Change role for ${name}`));
+  await browserUser.selectOptions(screen.getByLabelText(`Role for ${name}`), role);
+  if (until !== undefined) {
+    const field = screen.getByLabelText("View only until");
+    await browserUser.clear(field);
+    if (until) await browserUser.type(field, until);
+  }
+  await browserUser.click(button(`Save role for ${name}`));
+}
+
+test.each([
+  {
+    action: "inviting a Member",
+    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "member"),
+    line: "This is needed to invite sam@example.test to Known as a Member.",
+  },
+  {
+    action: "inviting an Owner",
+    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "owner"),
+    line: "This is needed to invite sam@example.test to Known as an Owner.",
+  },
+  {
+    action: "inviting someone to view",
+    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "view_only"),
+    line: "This is needed to invite sam@example.test to Known as View only.",
+  },
+  {
+    action: "changing a role",
+    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Member One", "view_only"),
+    line: "This is needed to change Member One from Member to View only.",
+  },
+  {
+    action: "inviting someone to view until a date",
+    ask: (browserUser: BrowserUser) => askToInvite(browserUser, "view_only", "2031-05-06"),
+    line: "This is needed to invite sam@example.test to Known as View only until 2031-05-06.",
+  },
+  {
+    action: "changing a role until a date",
+    ask: (browserUser: BrowserUser) =>
+      askToChange(browserUser, "Member One", "view_only", "2031-05-06"),
+    line: "This is needed to change Member One from Member to View only until 2031-05-06.",
+  },
+  {
+    action: "ending a role that had an end date",
+    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Viewer One", "member"),
+    line: "This is needed to change Viewer One from View only to Member.",
+  },
+  {
+    action: "changing only when a role ends",
+    ask: (browserUser: BrowserUser) =>
+      askToChange(browserUser, "Viewer One", "view_only", "2031-05-06"),
+    line: "This is needed to change Viewer One's View only access to end on 2031-05-06.",
+  },
+  {
+    action: "taking away an end date",
+    ask: (browserUser: BrowserUser) => askToChange(browserUser, "Viewer One", "view_only", ""),
+    line: "This is needed to change Viewer One's View only access to have no end date.",
+  },
+  {
+    action: "removing someone",
+    ask: (browserUser: BrowserUser) => browserUser.click(button("Remove Member One")),
+    line: "This is needed to remove Member One from Known.",
+  },
+])("the confirmation says what it's for ($action)", async ({ ask, line }) => {
+  const browserUser = userEvent.setup();
+  // Only an Admin may invite an Owner.
+  installFetch({
+    me: { ...adminViewer, id: "admin-1" },
+  });
+  mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
+
+  await ask(browserUser);
+
+  expect(await neededTo()).toBe(line);
+});
+
+test("the confirmation names the role as it is now, not as it was when the form opened", async () => {
+  const browserUser = userEvent.setup();
+  let people = basePeople;
+  const calls = installFetch({
+    me: { ...adminViewer, id: "admin-1" },
+    handle: (request) => {
+      if (request.path === peoplePath) return Response.json({ users: people });
+      if (request.method === "PATCH") return new Response(null, { status: 204 });
+      return undefined;
+    },
+  });
+  const { queryClient } = mountPeople();
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Change role for Member One" }),
+  );
+  await browserUser.selectOptions(screen.getByLabelText("Role for Member One"), "view_only");
+
+  people = withRole(basePeople, "member-1", "owner");
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: peopleKey });
+  });
+  await browserUser.click(button("Save role for Member One"));
+  expect(await neededTo()).toBe("This is needed to change Member One from Owner to View only.");
+
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
+});
+
+test("a role that changed since the confirmation named it sends nothing", async () => {
+  const browserUser = userEvent.setup();
+  let people = basePeople;
+  const calls = installFetch({
+    me: { ...adminViewer, id: "admin-1" },
+    handle: (request) => {
+      if (request.path === peoplePath) return Response.json({ users: people });
+      if (request.method === "PATCH") return new Response(null, { status: 204 });
+      return undefined;
+    },
+  });
+  mountPeople();
+  await screen.findByRole("button", { name: "Invite person" });
+  await askToChange(browserUser, "Member One", "view_only");
+  expect(await neededTo()).toBe(
+    "This is needed to change Member One from Member to View only.",
+  );
+
+  people = withRole(basePeople, "member-1", "owner");
+  await confirmCurrent(browserUser);
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "This person's access changed. Nothing was sent.",
+  );
+  expect(writes(calls)).toEqual([]);
+});
+
+function withEnd(viewer_until: string | null): Person[] {
+  return basePeople.map((person) =>
+    person.id === "viewer-1" ? { ...person, viewer_until } : person,
+  );
+}
+
+test.each(
+  [
+    { change: "added", before: null, after: "2029-06-01" },
+    { change: "removed", before: "2030-01-01", after: null },
+    { change: "moved", before: "2030-01-01", after: "2029-06-01" },
+  ].flatMap((each) => [
+    { ...each, when: "before Save" },
+    { ...each, when: "while confirming" },
+  ]),
+)(
+  "an end date someone else $change $when sends nothing, and the form then shows it",
+  async ({ before, after, when }) => {
+    const browserUser = userEvent.setup();
+    let people = withEnd(before);
+    const calls = installFetch({
+      handle: (request) => {
+        if (request.path === peoplePath) return Response.json({ users: people });
+        if (request.method === "PATCH") return new Response(null, { status: 204 });
+        return undefined;
+      },
+    });
+    const { queryClient } = mountPeople();
+    await browserUser.click(
+      await screen.findByRole("button", { name: "Change role for Viewer One" }),
+    );
+    if (when === "before Save") {
+      people = withEnd(after);
+      await act(async () => {
+        await queryClient.refetchQueries({ queryKey: peopleKey });
+      });
+    }
+    await browserUser.click(button("Save role for Viewer One"));
+    await screen.findByRole("dialog", { name: "Confirm it's you" });
+    people = withEnd(after);
+    await confirmCurrent(browserUser);
+
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "This person's access changed. Nothing was sent.",
+    );
+    expect(writes(calls)).toEqual([]);
+    expect(screen.queryByLabelText("Role for Viewer One")).toBeNull();
+
+    // Opened again, the form starts from the new date, and that can be saved.
+    await browserUser.click(button("Change role for Viewer One"));
+    expect(screen.getByLabelText<HTMLInputElement>("View only until").value).toBe(after ?? "");
+    await browserUser.click(button("Save role for Viewer One"));
+    await confirmCurrent(browserUser);
+    await waitFor(() =>
+      expect(writes(calls).map(({ body }) => body)).toEqual([
+        { role: "view_only", viewer_until: after },
+      ]),
+    );
+  },
+);
 
 test("a list refresh keeps a half-filled invite form, its text and the cursor", async () => {
   const browserUser = userEvent.setup();

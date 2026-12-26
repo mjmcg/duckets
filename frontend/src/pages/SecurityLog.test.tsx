@@ -364,6 +364,9 @@ test("two clicks on try again after a failed show more ask once", async () => {
 
   await clickTwice("Try again");
 
+  const working = await screen.findByRole("button", { name: "Trying again…" });
+  expect(working).toHaveProperty("disabled", true);
+  expect(working.querySelector("svg")).not.toBeNull();
   expect(requests.slice(3)).toEqual(["/api/admin/security-log?before=102"]);
   next.release(answer([{ ...installEvent, id: 101, action: "password_set" }]));
   await waitFor(async () =>

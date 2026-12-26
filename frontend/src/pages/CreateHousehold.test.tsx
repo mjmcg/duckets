@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { App } from "../App";
 import { HouseholdLayout } from "../households/HouseholdContext";
 import { CreateHousehold } from "./CreateHousehold";
 
@@ -147,6 +148,52 @@ test("the name is trimmed before sending", async () => {
   expect(postCalls(fetch)[0]?.[1]?.body).toBe(JSON.stringify({ name: "Everyday" }));
 });
 
+test("the confirmation says which household it creates", async () => {
+  const user = userEvent.setup();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/auth/state") {
+        return Response.json({ setup_needed: false, signed_in: true });
+      }
+      if (path === "/api/auth/me") {
+        return Response.json({
+          id: "user-1",
+          email: "alex@example.test",
+          display_name: "Alex",
+          is_admin: false,
+          has_password: true,
+          totp_on: false,
+        });
+      }
+      if (init?.method === "POST") {
+        return Response.json(
+          { error: { code: "confirm_required", message: "ignored" } },
+          { status: 403 },
+        );
+      }
+      return householdResponse([]);
+    }),
+  );
+  window.history.replaceState({}, "", "/households/new");
+  render(<App />);
+
+  fireEvent.change(await screen.findByLabelText("Name"), {
+    target: { value: " Maple\u2028Street " },
+  });
+  await user.click(screen.getByRole("button", { name: "Create" }));
+
+  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  expect(screen.getByText(/^This is needed to/).textContent).toBe(
+    'This is needed to create the household "\u2068Maple Street\u2069".',
+  );
+  // Only the words change, not what's sent.
+  expect(postCalls(vi.mocked(fetch))[0]?.[1]?.body).toBe(
+    JSON.stringify({ name: "Maple\u2028Street" }),
+  );
+});
+
 test("create still navigates after StrictMode replays its effect", async () => {
   const user = userEvent.setup();
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -165,6 +212,36 @@ test("create still navigates after StrictMode replays its effect", async () => {
   expect(
     await screen.findByRole("heading", { name: "/h/3333333333333333" }),
   ).not.toBeNull();
+});
+
+test("while a household is created, its name can't change and the button says so", async () => {
+  const user = userEvent.setup();
+  const answer = deferred<Response>();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+      init?.method === "POST" ? answer.promise : householdResponse([]),
+    ),
+  );
+  renderCreate();
+  const name = screen.getByLabelText<HTMLInputElement>("Name");
+  const create = screen.getByRole<HTMLButtonElement>("button", { name: "Create" });
+  await user.type(name, "Everyday{Enter}");
+
+  await waitFor(() => expect(create.textContent).toBe("Creating…"));
+  expect(create.disabled).toBe(true);
+  expect(create.querySelector("svg")).not.toBeNull();
+  await user.type(name, "x");
+  expect(name).toMatchObject({ readOnly: true, value: "Everyday" });
+
+  await act(async () =>
+    answer.resolve(
+      Response.json({ error: { code: "household_name_taken", message: "" } }, { status: 409 }),
+    ),
+  );
+  expect(create.textContent).toBe("Create");
+  expect(create.disabled).toBe(false);
+  expect(name.readOnly).toBe(false);
 });
 
 test("a taken name shows the fixed message", async () => {

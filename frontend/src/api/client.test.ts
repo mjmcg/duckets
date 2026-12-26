@@ -1,4 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
+import { needed } from "../auth/ConfirmDialog";
 import { api, ApiError, pageNavigation, requestConfirmation } from "./client";
 import * as client from "./client";
 
@@ -284,6 +285,36 @@ test("confirm_required opens one confirmation and retries the same request once"
 
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(fetch.mock.calls[1]).toEqual(fetch.mock.calls[0]);
+});
+
+test.each([
+  ["the words it was given", needed`create the household "${"Maple Street"}"`],
+  ["no words when it was given none", undefined],
+])("the retry asks with %s", async (_name, what) => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValue(
+      Response.json(
+        { error: { code: "confirm_required", message: "confirm" } },
+        { status: 403 },
+      ),
+    ),
+  );
+  const asked: unknown[] = [];
+  window.addEventListener(
+    "duckets:confirm-required",
+    ((event: CustomEvent<{ handled: boolean; what?: string; reject: (error: unknown) => void }>) => {
+      event.detail.handled = true;
+      asked.push(event.detail.what);
+      event.detail.reject(new Error("cancelled"));
+    }) as EventListener,
+    { once: true },
+  );
+
+  await expect(api.send("POST", "/api/x", { value: 1 }, what)).rejects.toMatchObject({
+    code: "confirm_required",
+  });
+  expect(asked).toEqual([what]);
 });
 
 test("a second confirm_required is returned without a second confirmation or retry", async () => {

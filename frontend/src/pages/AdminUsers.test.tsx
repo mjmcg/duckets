@@ -183,16 +183,16 @@ test.each([
         name: "Delete account for Target Person",
       }),
     );
-    const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+    const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
     expect(
-      within(deletion).getByRole("button", { name: "Confirm deletion" }),
+      within(deletion).getByRole("button", { name: "Delete account" }),
     ).toHaveProperty("disabled", true);
     await browserUser.type(
       within(deletion).getByLabelText("Type the account email"),
       "target@example.test",
     );
     await browserUser.click(
-      within(deletion).getByRole("button", { name: "Confirm deletion" }),
+      within(deletion).getByRole("button", { name: "Delete account" }),
     );
     expect(
       calls.filter(
@@ -244,13 +244,13 @@ test.each([
         name: "Delete account for Target Person",
       }),
     );
-    const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+    const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
     await browserUser.type(
       within(deletion).getByLabelText("Type the account email"),
       "target@example.test",
     );
     await browserUser.click(
-      within(deletion).getByRole("button", { name: "Confirm deletion" }),
+      within(deletion).getByRole("button", { name: "Delete account" }),
     );
     await confirmCurrent(browserUser);
 
@@ -359,13 +359,13 @@ test("a confirmation for an account that changed sends nothing", async () => {
       name: "Delete account for Target Person",
     }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   const confirmation = await screen.findByRole("dialog", {
     name: "Confirm it's you",
@@ -412,13 +412,13 @@ test("leaving during the check before a delete sends nothing", async () => {
       name: "Delete account for Target Person",
     }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   await confirmCurrent(browserUser);
   await waitFor(() => expect(directoryReads).toBe(2));
@@ -491,18 +491,23 @@ test("the delete dialog contains focus, closes on Escape and restores it", async
   trigger.focus();
 
   await browserUser.click(trigger);
-  const dialog = await screen.findByRole("dialog", { name: "Delete account" });
+  const dialog = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   const input = within(dialog).getByLabelText("Type the account email");
   expect(document.activeElement).toBe(input);
+  // The safe answer comes first.
+  expect(within(dialog).getAllByRole("button").map(({ textContent }) => textContent)).toEqual([
+    "Keep account",
+    "Delete account",
+  ]);
   await browserUser.tab({ shift: true });
   expect(document.activeElement).toBe(
-    within(dialog).getByRole("button", { name: "Cancel" }),
+    within(dialog).getByRole("button", { name: "Keep account" }),
   );
   await browserUser.tab();
   expect(document.activeElement).toBe(input);
   await browserUser.keyboard("{Escape}");
 
-  expect(screen.queryByRole("dialog", { name: "Delete account" })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "Delete account for Target Person?" })).toBeNull();
   expect(document.activeElement).toBe(trigger);
 });
 
@@ -523,10 +528,10 @@ test.each([
     await browserUser.click(
       await screen.findByRole("button", { name: "Delete account for Target Person" }),
     );
-    const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+    const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
     const input = within(deletion).getByLabelText("Type the account email");
     await browserUser.type(input, "target@example.test");
-    const confirmDeletion = within(deletion).getByRole("button", { name: "Confirm deletion" });
+    const confirmDeletion = within(deletion).getByRole("button", { name: "Delete account" });
     if (submit === "Enter") {
       await browserUser.keyboard("{Enter}");
     } else if (submit === "a click") {
@@ -555,13 +560,13 @@ test("with the confirmation over the delete dialog, Tab cycles password, Confirm
       name: "Delete account for Target Person",
     }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   const confirmation = await screen.findByRole("dialog", {
     name: "Confirm it's you",
@@ -606,12 +611,12 @@ test("a directory refresh leaves the cursor in the confirmation", async () => {
   await browserUser.click(
     await screen.findByRole("button", { name: "Delete account for Target Person" }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
-  await browserUser.click(within(deletion).getByRole("button", { name: "Confirm deletion" }));
+  await browserUser.click(within(deletion).getByRole("button", { name: "Delete account" }));
   const confirmation = await screen.findByRole("dialog", { name: "Confirm it's you" });
   const password = within(confirmation).getByLabelText("Current password");
 
@@ -628,14 +633,193 @@ test("a directory refresh leaves the cursor where it was put in the delete dialo
   await browserUser.click(
     await screen.findByRole("button", { name: "Delete account for Target Person" }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.tab({ shift: true });
-  const cancel = within(deletion).getByRole("button", { name: "Cancel" });
-  expect(document.activeElement).toBe(cancel);
+  const keep = within(deletion).getByRole("button", { name: "Keep account" });
+  expect(document.activeElement).toBe(keep);
 
   await renderDirectoryRefresh(queryClient);
 
-  expect(document.activeElement).toBe(cancel);
+  expect(document.activeElement).toBe(keep);
+});
+
+test("a delete that couldn't be checked says so in its question, which stays open", async () => {
+  const browserUser = userEvent.setup();
+  let reads = 0;
+  const calls = installFetch((request) => {
+    if (request.path !== "/api/admin/users") return undefined;
+    reads += 1;
+    return reads === 1
+      ? undefined
+      : Response.json({ error: { code: "household_busy", message: "ignored" } }, { status: 503 });
+  });
+  mountAdmin();
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Delete account for Target Person" }),
+  );
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
+  const input = within(deletion).getByLabelText<HTMLInputElement>("Type the account email");
+  await browserUser.type(input, "target@example.test");
+  await browserUser.click(within(deletion).getByRole("button", { name: "Delete account" }));
+  await confirmCurrent(browserUser);
+
+  // The list is read twice, a second apart, before it counts as failed.
+  const alert = await within(deletion).findByRole("alert", {}, { timeout: 3_000 });
+  expect(alert.textContent).toBe("Duckets is busy. Try again later.");
+  expect(input.value).toBe("target@example.test");
+  expect(calls.some(({ method }) => method === "DELETE")).toBe(false);
+  // The page behind doesn't say it too.
+  expect(screen.getAllByRole("alert")).toEqual([alert]);
+
+  // Only the list's own message is left once the question is answered.
+  await browserUser.click(within(deletion).getByRole("button", { name: "Keep account" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getAllByRole("alert").map(({ textContent }) => textContent)).toEqual([
+    "Duckets is busy. Try again later.",
+  ]);
+});
+
+test("a list that fails behind the delete question still says so when the question doesn't", async () => {
+  const browserUser = userEvent.setup();
+  let reads = 0;
+  installFetch((request) => {
+    if (request.path !== "/api/admin/users") return undefined;
+    reads += 1;
+    return reads === 1
+      ? undefined
+      : Response.json({ error: { code: "household_busy", message: "ignored" } }, { status: 503 });
+  });
+  const { queryClient } = mountAdmin();
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Delete account for Target Person" }),
+  );
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: ["admin", "users"] });
+  });
+
+  expect((await screen.findByRole("alert")).textContent).toBe("Duckets is busy. Try again later.");
+  expect(within(screen.getByRole("dialog")).queryByRole("alert")).toBeNull();
+});
+
+const withoutTarget = users.filter(({ id }) => id !== "target-1");
+const serverError = () =>
+  Response.json({ error: { code: "server_error", message: "ignored" } }, { status: 500 });
+
+test.each([
+  {
+    how: "deleted",
+    answer: () => new Response(null, { status: 204 }),
+    left: withoutTarget,
+    line: null,
+  },
+  {
+    how: "deleted, though the answer was an error",
+    answer: serverError,
+    left: withoutTarget,
+    line: /^Duckets couldn't finish deleting this account\..* The list below is current\.$/,
+  },
+])("once an account is $how, the cursor goes to the list's heading", async (outcome) => {
+  const browserUser = userEvent.setup();
+  let directory = users;
+  installFetch((request) => {
+    if (request.path === "/api/admin/users") return Response.json({ users: directory });
+    if (request.method !== "DELETE") return undefined;
+    directory = outcome.left;
+    return outcome.answer();
+  });
+  mountAdmin();
+  await screen.findByText("Target Person");
+  await askToDelete(browserUser, "Target Person", "target@example.test");
+  await confirmCurrent(browserUser);
+
+  await waitFor(() => expect(screen.queryByText("Target Person")).toBeNull());
+  await settle();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Duckets Admin" }));
+  if (outcome.line) expect(screen.getByRole("alert").textContent).toMatch(outcome.line);
+  else expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("a deleted account's row that can't be cleared yet doesn't keep the cursor", async () => {
+  const browserUser = userEvent.setup();
+  let deleted = false;
+  installFetch((request) => {
+    if (request.method === "DELETE") {
+      deleted = true;
+      return new Response(null, { status: 204 });
+    }
+    return request.path === "/api/admin/users" && deleted
+      ? Response.json({ error: { code: "household_busy", message: "ignored" } }, { status: 503 })
+      : undefined;
+  });
+  mountAdmin();
+  await screen.findByText("Target Person");
+  await askToDelete(browserUser, "Target Person", "target@example.test");
+  await confirmCurrent(browserUser);
+
+  await screen.findByRole("alert", {}, { timeout: 3_000 });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Duckets Admin" }));
+});
+
+test("when the account had already gone, the cursor goes to the list's heading", async () => {
+  const browserUser = userEvent.setup();
+  let directory = users;
+  const calls = installFetch((request) =>
+    request.path === "/api/admin/users" ? Response.json({ users: directory }) : undefined,
+  );
+  mountAdmin();
+  await screen.findByText("Target Person");
+  await askToDelete(browserUser, "Target Person", "target@example.test");
+  directory = withoutTarget;
+  await confirmCurrent(browserUser);
+
+  await screen.findByText("This person's access changed. Nothing was sent.");
+  await settle();
+  expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Duckets Admin" }));
+  expect(calls.some(({ method }) => method === "DELETE")).toBe(false);
+});
+
+test("a delete that failed returns the cursor to its button", async () => {
+  const browserUser = userEvent.setup();
+  installFetch((request) => (request.method === "DELETE" ? serverError() : undefined));
+  mountAdmin();
+  await screen.findByText("Target Person");
+  await askToDelete(browserUser, "Target Person", "target@example.test");
+  await confirmCurrent(browserUser);
+
+  await screen.findByText(/^Duckets couldn't finish deleting this account\./);
+  await settle();
+  expect(document.activeElement).toBe(button("Delete account for Target Person"));
+});
+
+test("after a delete, a cursor moved while the list is read again stays where it was put", async () => {
+  const browserUser = userEvent.setup();
+  let release!: (response: Response) => void;
+  let deleted = false;
+  installFetch((request) => {
+    if (request.method === "DELETE") {
+      deleted = true;
+      return serverError();
+    }
+    return request.path === "/api/admin/users" && deleted
+      ? new Promise<Response>((resolve) => {
+          release = resolve;
+        })
+      : undefined;
+  });
+  mountAdmin();
+  await screen.findByText("Target Person");
+  await askToDelete(browserUser, "Target Person", "target@example.test");
+  await confirmCurrent(browserUser);
+  await waitFor(() => expect(release).toBeDefined());
+  const link = screen.getByRole("link", { name: "Sign-in log" });
+  act(() => link.focus());
+
+  await act(async () => release(Response.json({ users: withoutTarget })));
+  await waitFor(() => expect(screen.queryByText("Target Person")).toBeNull());
+  await settle();
+  expect(document.activeElement).toBe(link);
 });
 
 test("the refresh after a delete is a new read", async () => {
@@ -668,7 +852,7 @@ test("the refresh after a delete is a new read", async () => {
   await browserUser.click(
     screen.getByRole("button", { name: "Delete account for Target Person" }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
@@ -679,7 +863,7 @@ test("the refresh after a delete is a new read", async () => {
   });
   await waitFor(() => expect(directoryReads).toBe(2));
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   await confirmCurrent(browserUser);
 
@@ -927,6 +1111,165 @@ test.each([
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+async function rawNeededTo() {
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  return within(dialog).getByText(/^This is needed to/).textContent;
+}
+
+// Without the invisible marks around each name.
+async function neededTo() {
+  return (await rawNeededTo())?.replace(/[\u2068\u2069]/g, "");
+}
+
+async function askToInvite(browserUser: ReturnType<typeof userEvent.setup>, email: string) {
+  await browserUser.click(button("Invite Duckets Admin"));
+  await browserUser.type(screen.getByLabelText("Admin email"), email);
+  await browserUser.click(button("Create Admin invite"));
+}
+
+async function askToDelete(
+  browserUser: ReturnType<typeof userEvent.setup>,
+  name: string,
+  email: string,
+) {
+  await browserUser.click(button(`Delete account for ${name}`));
+  const deletion = screen.getByRole("dialog");
+  await browserUser.type(within(deletion).getByLabelText("Type the account email"), email);
+  await browserUser.keyboard("{Enter}");
+}
+
+test.each([
+  {
+    action: "making an Admin",
+    ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
+      browserUser.click(button("Make Target Person a Duckets Admin")),
+    line: "This is needed to make target@example.test (Target Person) an Admin, who can open every household on this server.",
+  },
+  {
+    action: "stopping an Admin",
+    ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
+      browserUser.click(button("Stop Admin Two being a Duckets Admin")),
+    line: "This is needed to stop admin-two@example.test (Admin Two) being an Admin.",
+  },
+  {
+    action: "inviting an Admin",
+    ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
+      askToInvite(browserUser, "new@example.test"),
+    line: "This is needed to invite new@example.test as an Admin, who can open every household on this server.",
+  },
+  {
+    action: "resetting a sign-in",
+    ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
+      browserUser.click(button("Reset sign-in for Target Person")),
+    line: "This is needed to make a link that resets sign-in for target@example.test (Target Person).",
+  },
+  {
+    action: "deleting an account",
+    ask: (browserUser: ReturnType<typeof userEvent.setup>) =>
+      askToDelete(browserUser, "Target Person", "target@example.test"),
+    line: "This is needed to delete the account for target@example.test (Target Person).",
+  },
+])("the confirmation says what it's for ($action)", async ({ ask, line }) => {
+  const browserUser = userEvent.setup();
+  installFetch();
+  mountAdmin();
+  await screen.findByText("Target Person");
+
+  await ask(browserUser);
+
+  expect(await neededTo()).toBe(line);
+});
+
+test("two people with the same name show their own emails", async () => {
+  const browserUser = userEvent.setup();
+  const pats = ["pat@example.test", "pat-two@example.test"];
+  installFetch((request) =>
+    request.path === "/api/admin/users"
+      ? Response.json({
+          users: [
+            users[0],
+            ...pats.map((email) => ({
+              id: email,
+              email,
+              display_name: "Pat",
+              is_admin: false,
+              households: [],
+            })),
+          ],
+        })
+      : undefined,
+  );
+  mountAdmin();
+
+  for (const [row, email] of pats.entries()) {
+    const makes = await screen.findAllByRole("button", { name: "Make Pat a Duckets Admin" });
+    await browserUser.click(makes[row]);
+    expect(await neededTo()).toBe(
+      `This is needed to make ${email} (Pat) an Admin, who can open every household on this server.`,
+    );
+    await browserUser.click(button("Cancel"));
+    await settle();
+  }
+});
+
+test("a name that looks like another person's email comes after the real one, each on its own", async () => {
+  const browserUser = userEvent.setup();
+  const name = "pat@example.test (\u05d3\u05e0\u05d4\u2028\u2069";
+  installFetch((request) =>
+    request.path === "/api/admin/users"
+      ? Response.json({
+          users: users.map((each) =>
+            each.id === "target-1" ? { ...each, display_name: name } : each,
+          ),
+        })
+      : undefined,
+  );
+  mountAdmin();
+  const row = (await screen.findByText("target@example.test")).closest("li")!;
+
+  await browserUser.click(within(row).getByRole("button", { name: /^Reset sign-in/ }));
+
+  expect(await rawNeededTo()).toBe(
+    "This is needed to make a link that resets sign-in for \u2068target@example.test\u2069 (\u2068pat@example.test (\u05d3\u05e0\u05d4 \u2069).",
+  );
+});
+
+// The words are read once: what's sent is what they said, whatever happens on the page behind.
+test("the confirmation still names what it sends after a list refresh and a second click", async () => {
+  const browserUser = userEvent.setup();
+  let directory = users;
+  const calls = installFetch((request) => {
+    if (request.path === "/api/admin/users") return Response.json({ users: directory });
+    if (request.method === "PATCH") return new Response(null, { status: 204 });
+    return undefined;
+  });
+  const { queryClient } = mountAdmin();
+  await screen.findByText("Target Person");
+  const other = button("Stop Admin Two being a Duckets Admin");
+  await browserUser.click(button("Make Target Person a Duckets Admin"));
+  const line =
+    "This is needed to make target@example.test (Target Person) an Admin, who can open every household on this server.";
+  expect(await neededTo()).toBe(line);
+
+  // Someone else makes them an Admin meanwhile, under another name.
+  directory = users.map((each) =>
+    each.id === "target-1" ? { ...each, display_name: "Renamed", is_admin: true } : each,
+  );
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: ["admin", "users"] });
+  });
+  await screen.findByText("Renamed");
+  fireEvent.click(other);
+  expect(await neededTo()).toBe(line);
+
+  await confirmCurrent(browserUser);
+  await waitFor(() =>
+    expect(writes(calls)).toEqual([
+      { path: "/api/admin/users/target-1", method: "PATCH", body: { admin: true } },
+    ]),
+  );
+});
+
 test("an uncertain delete reports a refresh failure instead of calling it current", async () => {
   const browserUser = userEvent.setup();
   let directoryReads = 0;
@@ -959,13 +1302,13 @@ test("an uncertain delete reports a refresh failure instead of calling it curren
       name: "Delete account for Target Person",
     }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   await confirmCurrent(browserUser);
 
@@ -997,13 +1340,13 @@ test("offline after a lost delete response, the page doesn't call the list curre
       name: "Delete account for Target Person",
     }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   await confirmCurrent(browserUser);
 
@@ -1036,13 +1379,13 @@ test("a pending delete keeps focus in its dialog", async () => {
       name: "Delete account for Target Person",
     }),
   );
-  const deletion = await screen.findByRole("dialog", { name: "Delete account" });
+  const deletion = await screen.findByRole("dialog", { name: "Delete account for Target Person?" });
   await browserUser.type(
     within(deletion).getByLabelText("Type the account email"),
     "target@example.test",
   );
   await browserUser.click(
-    within(deletion).getByRole("button", { name: "Confirm deletion" }),
+    within(deletion).getByRole("button", { name: "Delete account" }),
   );
   await confirmCurrent(browserUser);
   await waitFor(() =>
@@ -1146,9 +1489,13 @@ test("a reset link survives a same-account recheck and copies only on request", 
   expect(document.activeElement).toBe(input);
   expect(input.value).toContain(token);
   expect(writeText).not.toHaveBeenCalled();
+  // On the page before it says anything, so a screen reader reads out what it then says.
+  const copied = within(dialog).getByRole("status");
+  expect(copied.textContent).toBe("");
 
   await browserUser.click(within(dialog).getByRole("button", { name: "Copy" }));
   expect(writeText).toHaveBeenCalledWith(input.value);
+  await waitFor(() => expect(copied.textContent).toBe("Link copied."));
 
   await act(async () => {
     await queryClient.refetchQueries({ queryKey: ["auth", "snapshot"] });
@@ -1166,6 +1513,113 @@ test("a reset link survives a same-account recheck and copies only on request", 
   expect(screen.queryByRole("dialog", { name: "Reset link ready" })).toBeNull();
   expect(document.activeElement).toBe(
     screen.getByRole("button", { name: "Reset sign-in for Target Person" }),
+  );
+});
+
+test.each([
+  { result: "works", says: "Link copied.", way: "Close" },
+  { result: "works", says: "Link copied.", way: "Escape" },
+  { result: "fails", says: "Couldn't copy. Select the link and copy it.", way: "Close" },
+  { result: "fails", says: "Couldn't copy. Select the link and copy it.", way: "Escape" },
+])("a link's box stays open until its copy $result, then $way closes it", async (outcome) => {
+  const { result, says, way } = outcome;
+  const browserUser = userEvent.setup();
+  let finish!: () => void;
+  const copy = new Promise<void>((resolve, reject) => {
+    finish = result === "works" ? resolve : () => reject(new Error("not allowed"));
+  });
+  const writeText = vi.fn(() => copy);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  installFetch((request) =>
+    request.path.endsWith("/reset")
+      ? Response.json(
+          {
+            link: `/reset/for-${request.path.split("/").at(-2)}`,
+            expires_at: "2026-12-22T17:00:00+00:00",
+          },
+          { status: 201 },
+        )
+      : undefined,
+  );
+  mountAdmin();
+  await screen.findByText("Target Person");
+  const reset = async (name: string) => {
+    await browserUser.click(button(`Reset sign-in for ${name}`));
+    await confirmCurrent(browserUser);
+    return screen.findByRole("dialog", { name: "Reset link ready" });
+  };
+
+  const first = await reset("Target Person");
+  const link = within(first).getByLabelText<HTMLInputElement>("Reset link");
+  await browserUser.click(within(first).getByRole("button", { name: "Copy" }));
+  expect(button("Copying…").disabled).toBe(true);
+  // The cursor is on the link, all of it selected.
+  expect(document.activeElement).toBe(link);
+  expect([link.disabled, link.selectionStart, link.selectionEnd]).toEqual([
+    false,
+    0,
+    link.value.length,
+  ]);
+  await browserUser.click(button("Close reset link"));
+  await browserUser.keyboard("{Escape}");
+  await settle();
+
+  expect(screen.getAllByRole("dialog")).toEqual([first]);
+  expect(button("Close reset link").disabled).toBe(true);
+  expect(link.value).toContain("for-target-1");
+  // Tab can't take the cursor to the page behind.
+  await browserUser.tab();
+  expect(document.activeElement).toBe(link);
+  await browserUser.tab({ shift: true });
+  expect(document.activeElement).toBe(link);
+
+  await act(async () => finish());
+  expect(within(first).getByRole("status").textContent).toBe(says);
+  expect(button("Copy").disabled).toBe(false);
+  expect(document.activeElement).toBe(link);
+  expect(writeText).toHaveBeenCalledTimes(1);
+  if (way === "Escape") await browserUser.keyboard("{Escape}");
+  else await browserUser.click(button("Close reset link"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  // The next link's box says nothing about the last one.
+  const next = await reset("Admin Two");
+  expect(within(next).getByLabelText<HTMLInputElement>("Reset link").value).toContain(
+    "for-admin-2",
+  );
+  expect(within(next).getByRole("status").textContent).toBe("");
+  expect(button("Copy").disabled).toBe(false);
+});
+
+test("a copy that fails says how to copy the link", async () => {
+  const browserUser = userEvent.setup();
+  vi.stubGlobal("navigator", {
+    clipboard: { writeText: () => Promise.reject(new Error("not allowed")) },
+  });
+  installFetch((request) =>
+    request.path.endsWith("/reset")
+      ? Response.json(
+          { link: "/reset/made-up", expires_at: "2026-12-22T17:00:00+00:00" },
+          { status: 201 },
+        )
+      : undefined,
+  );
+  mountAdmin();
+  await browserUser.click(
+    await screen.findByRole("button", { name: "Reset sign-in for Target Person" }),
+  );
+  await confirmCurrent(browserUser);
+  const dialog = await screen.findByRole("dialog", { name: "Reset link ready" });
+
+  await browserUser.click(within(dialog).getByRole("button", { name: "Copy" }));
+
+  await waitFor(() =>
+    expect(within(dialog).getByRole("status").textContent).toBe(
+      "Couldn't copy. Select the link and copy it.",
+    ),
+  );
+  expect(within(dialog).getByRole<HTMLButtonElement>("button", { name: "Copy" }).disabled).toBe(
+    false,
   );
 });
 

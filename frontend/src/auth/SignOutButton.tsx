@@ -2,11 +2,13 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useLocation } from "react-router";
 import { api, pageNavigation, publishAuthChange, watchPage } from "../api/client";
+import { Button } from "../components/ui/button";
+import { ErrorMessage } from "../components/ui/field";
 import { authErrorMessage } from "./messages";
 import { isPublicAuthPath, signInPath } from "./navigation";
 
 type Props = {
-  className?: string;
+  main?: boolean; // the page's main button, as wide as its card
   label?: string;
   // Loaded after signing out, in place of the sign-in page, if the person hasn't left.
   destination?: string;
@@ -14,7 +16,7 @@ type Props = {
 };
 
 export function SignOutButton({
-  className = "mt-2 text-small font-medium text-ink-muted underline disabled:opacity-60",
+  main = false,
   label = "Sign out",
   destination,
   onPendingChange,
@@ -55,18 +57,20 @@ export function SignOutButton({
 
   return (
     <>
-      <button
-        className={className}
+      <Button
+        className={main ? "w-full" : "mt-2"}
         disabled={pending}
-        type="button"
+        kind={main ? "main" : "standard"}
+        size={main ? "normal" : "small"}
+        working={pending}
         onClick={() => void signOut()}
       >
         {pending ? "Signing out…" : label}
-      </button>
+      </Button>
       {error ? (
-        <p className="mt-2 text-micro font-medium" role="alert">
-          {error}
-        </p>
+        <div className="mt-2">
+          <ErrorMessage>{error}</ErrorMessage>
+        </div>
       ) : null}
     </>
   );

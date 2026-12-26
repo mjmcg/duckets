@@ -338,6 +338,62 @@ test("signs up through a household invite without persisting its token", async (
   expect(JSON.stringify(window.history.state)).not.toContain(token);
 });
 
+test.each([
+  ["too_short", "Use at least 12 characters.", true],
+  ["too_long", "Use no more than 1024 characters.", true],
+  ["too_common", "Choose a less common password.", true],
+  ["household_busy", "Duckets is busy. Try again later.", false],
+])("a refused signup (%s) marks the password only when it's about it", async (code, message, marked) => {
+  const user = userEvent.setup();
+  installInviteFetch({
+    invite: memberInvite,
+    accept: () => Response.json({ error: { code, message: "server text" } }, { status: 422 }),
+  });
+  window.history.replaceState({}, "", invitePath("household-token"));
+  render(<App />);
+
+  await user.type(await screen.findByLabelText("Display name"), "Invited person");
+  await user.type(screen.getByLabelText("Password"), "made-up{Enter}");
+
+  expect((await screen.findByRole("alert")).textContent).toBe(message);
+  const password = screen.getByLabelText<HTMLInputElement>("Password");
+  expect(password.getAttribute("aria-invalid")).toBe(marked ? "true" : null);
+  expect(password.getAttribute("aria-describedby")).toBe(
+    marked ? screen.getByRole("alert").id : null,
+  );
+  expect(password.value).toBe("made-up");
+  if (!marked) return;
+
+  await user.type(password, "2");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(password.getAttribute("aria-invalid")).toBeNull();
+  expect(password.value).toBe("made-up2");
+});
+
+test("a new account's fields can't be changed while the invite is accepted", async () => {
+  const user = userEvent.setup();
+  const answer = held<Response>();
+  const calls = installInviteFetch({ invite: memberInvite, accept: () => answer.promise });
+  window.history.replaceState({}, "", invitePath("household-token"));
+  render(<App />);
+  await user.type(await screen.findByLabelText("Display name"), "Invited person");
+  await user.type(screen.getByLabelText("Password"), "made-up{Enter}");
+  await waitFor(() => expect(calls.some(({ method }) => method === "POST")).toBe(true));
+
+  for (const [label, value] of [["Display name", "Invited person"], ["Password", "made-up"]]) {
+    const field = screen.getByLabelText<HTMLInputElement>(label);
+    await user.type(field, "x");
+    expect(field).toMatchObject({ readOnly: true, value });
+  }
+
+  await act(async () =>
+    answer.release(
+      Response.json({ error: { code: "too_short", message: "ignored" } }, { status: 422 }),
+    ),
+  );
+  expect(screen.getByLabelText("Password")).toHaveProperty("readOnly", false);
+});
+
 test("accepts an Admin invite and creates the first Admin membership", async () => {
   const user = userEvent.setup();
   const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);

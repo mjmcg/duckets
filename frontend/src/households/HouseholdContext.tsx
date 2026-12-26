@@ -4,6 +4,7 @@ import { Link, useParams } from "react-router";
 import { useAuth } from "../auth/AuthGate";
 import { api, ApiError, containedPath, pageNavigation } from "../api/client";
 import { AppShell } from "../components/shell/AppShell";
+import { Button } from "../components/ui/button";
 
 export type Household = { id: string; name: string };
 export type AdminDirectoryUser = {
@@ -127,13 +128,14 @@ export function HouseholdLayout() {
     return (
       <div>
         <p>Duckets can't read the household list.</p>
-        <button
-          type="button"
+        <Button
+          className="mt-2"
           disabled={query.fetchStatus !== "idle"}
+          working={query.fetchStatus === "fetching"}
           onClick={() => void query.refetch({ cancelRefetch: false })}
         >
-          Try again
-        </button>
+          {query.fetchStatus === "fetching" ? "Trying again…" : "Try again"}
+        </Button>
       </div>
     );
   }

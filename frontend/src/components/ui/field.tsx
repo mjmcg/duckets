@@ -1,0 +1,107 @@
+import { CircleAlert } from "lucide-react";
+import type { ComponentProps, ReactNode } from "react";
+import { ApiError } from "../../api/client";
+
+type FrameProps = { id: string; label: string; help?: ReactNode; error?: string | null };
+
+// A message is about the value that was sent, so it goes at the first change: the field calls
+// `clearError`, which every field with an `error` must have.
+type FieldProps = FrameProps &
+  ({ error?: null; clearError?: undefined } | { clearError: () => void });
+
+// 16px at least: a phone zooms the page into a field with smaller words.
+const look =
+  "block min-h-field w-full min-w-0 rounded-control border border-field-line bg-card px-3 text-[length:max(1rem,16px)] text-ink " +
+  "focus:border-focus-ring focus:outline-1 focus:outline-offset-0 focus:outline-focus-ring " +
+  "aria-invalid:border-danger aria-invalid:outline-1 aria-invalid:outline-offset-0 aria-invalid:outline-danger aria-invalid:focus:outline-2 " +
+  "disabled:bg-sunk disabled:text-ink-muted aria-disabled:bg-sunk aria-disabled:text-ink-muted";
+
+function describe({ id, help, error }: FrameProps) {
+  return {
+    "aria-invalid": error ? true : undefined,
+    "aria-describedby":
+      [help && `${id}-help`, error && `${id}-error`].filter(Boolean).join(" ") || undefined,
+  };
+}
+
+function Frame({ id, label, help, error, children }: FrameProps & { children: ReactNode }) {
+  return (
+    <div className="min-w-0 space-y-1">
+      <label className="block text-small font-semibold wrap-anywhere" htmlFor={id}>
+        {label}
+      </label>
+      {children}
+      {help && (
+        <p className="text-small text-ink-muted" id={`${id}-help`}>
+          {help}
+        </p>
+      )}
+      {error && <ErrorMessage id={`${id}-error`}>{error}</ErrorMessage>}
+    </div>
+  );
+}
+
+export function TextField({
+  label,
+  help,
+  error,
+  clearError,
+  onChange,
+  ...input
+}: Omit<ComponentProps<"input">, "className"> & FieldProps) {
+  const field = { id: input.id, label, help, error };
+  return (
+    <Frame {...field}>
+      <input
+        {...input}
+        {...describe(field)}
+        className={look}
+        onChange={(event) => {
+          if (error) clearError?.();
+          onChange?.(event);
+        }}
+      />
+    </Frame>
+  );
+}
+
+export function ListField({
+  label,
+  help,
+  error,
+  clearError,
+  onChange,
+  ...select
+}: Omit<ComponentProps<"select">, "className"> & FieldProps) {
+  const field = { id: select.id, label, help, error };
+  return (
+    <Frame {...field}>
+      <select
+        {...select}
+        {...describe(field)}
+        className={look}
+        onChange={(event) => {
+          if (error) clearError?.();
+          onChange?.(event);
+        }}
+      />
+    </Frame>
+  );
+}
+
+// What went wrong: under its field, or on its own where it's about more than one.
+export function ErrorMessage({ id, children }: { id?: string; children: ReactNode }) {
+  return (
+    <p className="flex gap-1.5 text-small font-semibold text-danger" id={id} role="alert">
+      <CircleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+      <span className="min-w-0 wrap-anywhere">{children}</span>
+    </p>
+  );
+}
+
+// The server's codes for a new password it won't take: the message goes under that field.
+export function isNewPasswordError(error: unknown) {
+  return (
+    error instanceof ApiError && ["too_short", "too_long", "too_common"].includes(error.code)
+  );
+}

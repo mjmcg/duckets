@@ -2,6 +2,8 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { api, ApiError, pageNavigation } from "../api/client";
 import { authErrorMessage } from "../auth/messages";
+import { Button } from "../components/ui/button";
+import { ErrorMessage } from "../components/ui/field";
 import { householdKey, householdPath, useHouseholdId } from "../households/HouseholdContext";
 import { formatDateTime } from "../lib/format";
 import { accessDenied, roleName } from "./PeopleAccess";
@@ -177,8 +179,6 @@ function SecurityLog({
   if (destination !== undefined) return null;
 
   const events = log.data?.pages.flatMap((page) => page.events) ?? [];
-  const button =
-    "rounded-lg border border-line bg-card px-4 py-2 font-medium disabled:opacity-60";
 
   return (
     <div className="mx-auto w-full max-w-4xl space-y-6">
@@ -204,31 +204,29 @@ function SecurityLog({
       ) : null}
       {log.isError ? (
         <div className="space-y-2">
-          <p role="alert">{authErrorMessage(log.error)}</p>
-          <button
-            className={button}
+          <ErrorMessage>{authErrorMessage(log.error)}</ErrorMessage>
+          <Button
             disabled={log.isFetching}
-            type="button"
+            working={log.isFetching}
             onClick={() =>
               void (log.isFetchNextPageError
                 ? log.fetchNextPage({ cancelRefetch: false })
                 : log.refetch({ cancelRefetch: false }))
             }
           >
-            Try again
-          </button>
+            {log.isFetching ? "Trying again…" : "Try again"}
+          </Button>
         </div>
       ) : null}
       {log.hasNextPage ? (
-        <button
-          className={button}
+        <Button
           disabled={log.isFetching}
-          type="button"
+          working={log.isFetchingNextPage}
           // A second click joins the request already running; here and in "Try again".
           onClick={() => void log.fetchNextPage({ cancelRefetch: false })}
         >
           Show more
-        </button>
+        </Button>
       ) : null}
     </div>
   );

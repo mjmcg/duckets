@@ -6,7 +6,16 @@ import {
   type FormEvent,
 } from "react";
 import { useLocation } from "react-router";
-import { api, ApiError, requestConfirmation, type ConfirmationRequest } from "../api/client";
+import {
+  api,
+  ApiError,
+  requestConfirmation,
+  type ConfirmationRequest,
+  type ConfirmationWords,
+} from "../api/client";
+import { Button } from "../components/ui/button";
+import { ErrorMessage, TextField } from "../components/ui/field";
+import { questionBackdrop, questionCard } from "../components/ui/question";
 import type { AuthUser } from "./AuthGate";
 import { authErrorMessage } from "./messages";
 import { getPasskey } from "./webauthn";
@@ -24,8 +33,24 @@ function passkeysAvailable(): boolean {
   );
 }
 
-export async function confirmAction<T>(action: () => Promise<T>): Promise<T> {
-  await requestConfirmation();
+// Writes a confirmation's words, the only way to: needed`remove ${name}`. Each value stays on one
+// line and in its place, whatever it holds: U+2068 to U+2069 keeps its direction to itself.
+export function needed(words: TemplateStringsArray, ...values: string[]): ConfirmationWords {
+  const kept = values.map((value) => {
+    const plain = value
+      .replace(/\p{Bidi_Control}/gu, "")
+      .replace(/[\p{White_Space}\u001c-\u001e]+/gu, " ");
+    return `\u2068${plain}\u2069`;
+  });
+  return String.raw({ raw: words }, ...kept) as ConfirmationWords;
+}
+
+// `what` completes "This is needed to …". Read it once, from what `action` will send.
+export async function confirmAction<T>(
+  what: ConfirmationWords,
+  action: () => Promise<T>,
+): Promise<T> {
+  await requestConfirmation(what);
   return action();
 }
 
@@ -38,6 +63,8 @@ export function ConfirmationProvider({ user }: Props) {
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [passwordRefused, setPasswordRefused] = useState(false);
+  const passwordError = passwordRefused && user.has_password ? error : null;
   const [pending, setPending] = useState(false);
   const inFlight = useRef<ConfirmationRequest | null>(null);
   // Ends the browser's passkey prompt, which would otherwise outlive the dialog.
@@ -160,6 +187,7 @@ export function ConfirmationProvider({ user }: Props) {
         requestRef.current = null;
         setRequest(null);
       } else {
+        setPasswordRefused(caught instanceof ApiError && caught.code === "confirm_failed");
         setError(authErrorMessage(caught));
       }
     } finally {
@@ -192,11 +220,12 @@ export function ConfirmationProvider({ user }: Props) {
   return (
     <>
       {request ? (
-        <div className="fixed inset-0 z-50 grid place-items-center bg-[rgb(var(--tint)/0.35)] p-6">
+        <div className={`${questionBackdrop} z-50`}>
           <section
+            aria-describedby="confirm-what"
             aria-labelledby="confirm-title"
             aria-modal="true"
-            className="w-full max-w-sm rounded-card border border-line bg-card p-6 shadow-popover"
+            className={questionCard}
             ref={dialogRef}
             role="dialog"
             tabIndex={-1}
@@ -204,34 +233,34 @@ export function ConfirmationProvider({ user }: Props) {
             <h2 className="text-heading font-semibold" id="confirm-title">
               Confirm it's you
             </h2>
-            <p className="mt-2 text-small text-ink-muted">
-              Confirm before Duckets continues this action.
+            <p className="mt-2" id="confirm-what">
+              {`This is needed to ${request.what ?? "finish what you just started"}.`}
             </p>
 
             {user.has_password ? (
               <form className="mt-5 space-y-4" onSubmit={submitPassword}>
-                <div>
-                  <label className="block text-small font-medium" htmlFor="confirm-password">
-                    Current password
-                  </label>
-                  <input
-                    id="confirm-password"
-                    className="mt-1 w-full rounded-lg border border-field-line bg-card px-3 py-2"
-                    type="password"
-                    autoComplete="current-password"
-                    data-confirm-initial-focus
-                    required
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                  />
-                </div>
-                <button
-                  className="w-full rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink disabled:opacity-60"
+                <TextField
+                  id="confirm-password"
+                  label="Current password"
+                  error={passwordError}
+                  clearError={() => setError(null)}
+                  type="password"
+                  autoComplete="current-password"
+                  data-confirm-initial-focus
+                  readOnly={pending}
+                  required
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                />
+                <Button
+                  className="w-full"
                   disabled={pending}
+                  kind="main"
                   type="submit"
+                  working={pending}
                 >
                   {pending ? "Confirming…" : "Confirm"}
-                </button>
+                </Button>
               </form>
             ) : (
               <p className="mt-5 text-small text-ink-muted">
@@ -240,30 +269,25 @@ export function ConfirmationProvider({ user }: Props) {
             )}
 
             {canUsePasskey ? (
-              <button
-                className="mt-3 w-full rounded-lg border border-line bg-card px-4 py-2 font-medium disabled:opacity-60"
+              <Button
+                className="mt-3 w-full"
                 disabled={pending}
                 data-confirm-initial-focus
-                type="button"
+                working={pending}
                 onClick={() => void confirmWithPasskey()}
               >
                 {pending ? "Confirming…" : "Use a passkey"}
-              </button>
+              </Button>
             ) : null}
 
-            {error ? (
-              <p className="mt-4 text-small font-medium" role="alert">
-                {error}
-              </p>
+            {error && !passwordError ? (
+              <div className="mt-4">
+                <ErrorMessage>{error}</ErrorMessage>
+              </div>
             ) : null}
-            <button
-              className="mt-4 text-small font-medium text-ink-muted underline disabled:opacity-60"
-              disabled={pending}
-              type="button"
-              onClick={cancel}
-            >
+            <Button className="mt-3 w-full" disabled={pending} kind="quiet" onClick={cancel}>
               Cancel
-            </button>
+            </Button>
           </section>
         </div>
       ) : null}

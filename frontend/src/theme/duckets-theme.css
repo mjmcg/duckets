@@ -390,11 +390,12 @@
   }
 }
 
-/* Text size setting (per device): everything is rem, so this scales the whole app */
-html { font-size: 16px; }
-html[data-text-size="sm"] { font-size: 15px; }
-html[data-text-size="lg"] { font-size: 17px; }
-html[data-text-size="xl"] { font-size: 18px; }
+/* Text size setting (per device): everything is rem, so this scales the whole app.
+   Percentages, so a text size set in the browser counts too */
+html { font-size: 100%; }
+html[data-text-size="sm"] { font-size: 93.75%; }
+html[data-text-size="lg"] { font-size: 106.25%; }
+html[data-text-size="xl"] { font-size: 112.5%; }
 
 @media (prefers-reduced-motion: reduce) {
   :root {

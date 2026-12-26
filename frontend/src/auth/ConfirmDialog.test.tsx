@@ -7,7 +7,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { api, authChangeStorageKey, pageNavigation } from "../api/client";
 import { AuthGate } from "./AuthGate";
-import { confirmAction } from "./ConfirmDialog";
+import { confirmAction, needed } from "./ConfirmDialog";
 
 type Call = {
   path: string;
@@ -203,11 +203,17 @@ test("one confirmation approves one action: a second confirmAction is cancelled"
   render(<App />);
   await screen.findByRole("heading", { name: "Where You Stand" });
   const run = (name: string) =>
-    confirmAction(() => api.send("POST", "/api/protected", { name }));
+    confirmAction(needed`save the ${name} change`, () =>
+      api.send("POST", "/api/protected", { name }),
+    );
 
   const outcomes = Promise.allSettled([run("first"), run("second")]);
   const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
   expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  // It still names the one it approves, not the one that was refused.
+  expect(screen.getByText(/^This is needed to/).textContent).toBe(
+    "This is needed to save the \u2068first\u2069 change.",
+  );
   await user.type(dialog.querySelector("input")!, "a-made-up-password");
   await user.click(screen.getByRole("button", { name: "Confirm" }));
 
@@ -224,6 +230,69 @@ test("one confirmation approves one action: a second confirmAction is cancelled"
   await user.click(screen.getByRole("button", { name: "Confirm" }));
   await expect(again).resolves.toEqual({ saved: "second" });
   expect(calls.filter(({ path }) => path === "/api/auth/confirm")).toHaveLength(2);
+});
+
+test.each([
+  [
+    "what an action says it's for",
+    () => confirmAction(needed`make a made-up change`, async () => "saved"),
+    "This is needed to make a made-up change.",
+  ],
+  [
+    "the words sent with a request",
+    () => api.send("POST", "/api/protected", { value: 1 }, needed`send a made-up change`),
+    "This is needed to send a made-up change.",
+  ],
+  [
+    "a plain line when a request has no words",
+    () => api.send("POST", "/api/protected", { value: 1 }),
+    "This is needed to finish what you just started.",
+  ],
+])("the confirmation says %s", async (_name, act, line) => {
+  installConfirmFetch();
+  window.history.replaceState({}, "", "/h/known");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Where You Stand" });
+
+  act().catch(() => undefined);
+  const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
+  expect(screen.getByText(/^This is needed to/).textContent).toBe(line);
+  // Read out with the title, as the cursor starts in the field below it.
+  expect(
+    document.getElementById(dialog.getAttribute("aria-describedby") ?? "")?.textContent,
+  ).toBe(line);
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+});
+
+test.each([
+  ["with right-to-left letters", "\u05d3\u05e0\u05d4 3", "\u05d3\u05e0\u05d4 3"],
+  ["with a line separator", "Pat\u2028 \u2029Lee", "Pat Lee"],
+  ["with tabs, line ends and wide spaces", "Pat\t\r\n\u00a0\u3000Lee", "Pat Lee"],
+  ["with a control character that ends a line", "Pat\u001c\u0085Lee", "Pat Lee"],
+  ["with an end mark of its own", "Pat\u2069 Lee", "Pat Lee"],
+  ["with marks that turn the text around", "\u202ePat\u2067\u200f\u061c Lee\u202c", "Pat Lee"],
+])("a name %s stays in its place in the words", async (_name, name, shown) => {
+  installConfirmFetch();
+  window.history.replaceState({}, "", "/h/known");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Where You Stand" });
+
+  confirmAction(needed`remove ${name} from ${"Maple Street"}`, async () => "saved").catch(
+    () => undefined,
+  );
+  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  expect(screen.getByText(/^This is needed to/).textContent).toBe(
+    `This is needed to remove \u2068${shown}\u2069 from \u2068Maple Street\u2069.`,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+});
+
+// Never run: the typecheck fails if words can be made without `needed`.
+void (() => {
+  // @ts-expect-error plain words
+  void confirmAction(`remove ${"Pat"}`, async () => undefined);
+  // @ts-expect-error plain words
+  void api.send("DELETE", "/api/protected", undefined, `remove ${"Pat"}`);
 });
 
 test("a second confirm_required ends after one retry", async () => {
@@ -271,8 +340,61 @@ test("confirm_failed stays local and the protected request is not replayed", asy
   expect((await screen.findByRole("alert")).textContent).toBe(
     "That password doesn't match.",
   );
+  const password = screen.getByLabelText<HTMLInputElement>("Current password");
+  expect(password.getAttribute("aria-invalid")).toBe("true");
+  expect(password.getAttribute("aria-describedby")).toBe(screen.getByRole("alert").id);
+  expect(password.value).toBe("wrong-password");
   expect(calls.filter(({ path }) => path === "/api/protected")).toHaveLength(1);
   expect(window.location.pathname).toBe("/h/known");
+
+  // The message was about that password, not the next one.
+  await user.type(password, "2");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(password.getAttribute("aria-invalid")).toBeNull();
+  expect(password.value).toBe("wrong-password2");
+});
+
+test("the confirmation's password can't be changed while it's checked", async () => {
+  const user = userEvent.setup();
+  const answer = held<Response>();
+  installConfirmFetch({ confirm: () => answer.promise });
+  window.history.replaceState({}, "", "/h/known");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Where You Stand" });
+  confirmAction(needed`save the change`, async () => "saved").catch(() => undefined);
+  const password = await screen.findByLabelText<HTMLInputElement>("Current password");
+  await user.type(password, "wrong-password{Enter}");
+  await screen.findByRole("button", { name: "Confirming…" });
+
+  await user.type(password, "2");
+  expect(password).toMatchObject({ readOnly: true, value: "wrong-password" });
+
+  await act(async () =>
+    answer.release(
+      Response.json({ error: { code: "confirm_failed", message: "ignored" } }, { status: 401 }),
+    ),
+  );
+  expect(password.readOnly).toBe(false);
+  expect(password.getAttribute("aria-invalid")).toBe("true");
+});
+
+test("a confirmation that failed for another reason doesn't mark the password", async () => {
+  const user = userEvent.setup();
+  installConfirmFetch({
+    confirm: () =>
+      Response.json({ error: { code: "busy_try_again", message: "ignored" } }, { status: 503 }),
+  });
+  window.history.replaceState({}, "", "/h/known");
+  render(<App />);
+  await screen.findByRole("heading", { name: "Where You Stand" });
+
+  confirmAction(needed`save the change`, async () => "saved").catch(() => undefined);
+  await user.type(await screen.findByLabelText("Current password"), "a-made-up-password{Enter}");
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Duckets is busy. Try again later.",
+  );
+  expect(screen.getByLabelText("Current password").getAttribute("aria-invalid")).toBeNull();
 });
 
 test("cancelling an intercepted confirmation does not replay the protected request", async () => {
@@ -297,7 +419,7 @@ test("explicit confirm cancellation does not run its protected action", async ()
   await screen.findByRole("heading", { name: "Where You Stand" });
   const action = vi.fn(async () => "saved");
 
-  const confirmation = confirmAction(action);
+  const confirmation = confirmAction(needed`save the change`,action);
   confirmation.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -428,14 +550,14 @@ test("an explicit confirmation prompts again after the previous confirmation", a
   await screen.findByRole("heading", { name: "Where You Stand" });
   const action = vi.fn(async () => "saved");
 
-  const first = confirmAction(action);
+  const first = confirmAction(needed`save the change`,action);
   first.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await user.type(screen.getByLabelText("Current password"), "a-made-up-password");
   await user.click(screen.getByRole("button", { name: "Confirm" }));
   await expect(first).resolves.toBe("saved");
 
-  const second = confirmAction(action);
+  const second = confirmAction(needed`save the change`,action);
   second.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await user.type(screen.getByLabelText("Current password"), "a-made-up-password");
@@ -577,7 +699,9 @@ test("leaving the page closes the confirmation and sends nothing", async () => {
   const calls = installConfirmFetch({ protectedAction: () => Response.json({ saved: true }) });
   await openWithHistory();
 
-  const action = confirmAction(() => api.send("POST", "/api/protected", { value: 1 }));
+  const action = confirmAction(needed`save the change`, () =>
+    api.send("POST", "/api/protected", { value: 1 }),
+  );
   action.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await goBack();
@@ -596,7 +720,9 @@ test("a confirmation in flight when the page changes sends nothing", async () =>
   });
   await openWithHistory();
 
-  const action = confirmAction(() => api.send("POST", "/api/protected", { value: 1 }));
+  const action = confirmAction(needed`save the change`, () =>
+    api.send("POST", "/api/protected", { value: 1 }),
+  );
   action.catch(() => undefined);
   await user.type(await screen.findByLabelText("Current password"), "a-made-up-password");
   await user.click(screen.getByRole("button", { name: "Confirm" }));
@@ -614,7 +740,7 @@ test("a search change keeps the confirmation open", async () => {
   installConfirmFetch();
   await openWithHistory("/h/known?view=earlier#details");
 
-  const action = confirmAction(async () => "saved");
+  const action = confirmAction(needed`save the change`, async () => "saved");
   action.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await goBack();
@@ -754,14 +880,14 @@ test.each([
       },
     });
     await openWithHistory();
-    const abandoned = confirmAction(async () => "first");
+    const abandoned = confirmAction(needed`save the change`, async () => "first");
     abandoned.catch(() => undefined);
     await user.type(await screen.findByLabelText("Current password"), "a-made-up-password");
     await user.click(screen.getByRole("button", { name: "Confirm" }));
     await goBack();
 
     const send = vi.fn(async () => "second");
-    const next = confirmAction(send);
+    const next = confirmAction(needed`save the change`,send);
     next.catch(() => undefined);
     await screen.findByRole("dialog", { name: "Confirm it's you" });
     first.release(lateAnswer());
@@ -819,7 +945,7 @@ test.each(["options", "credential"] as const)(
     });
     const calls = installConfirmFetch({ hasPassword: false, confirmOptions: options });
     await openWithHistory();
-    const action = confirmAction(async () => "saved");
+    const action = confirmAction(needed`save the change`, async () => "saved");
     action.catch(() => undefined);
     await user.click(await screen.findByRole("button", { name: "Use a passkey" }));
     await waitFor(() => expect(awaited === "options" ? options : get).toHaveBeenCalled());
@@ -889,7 +1015,7 @@ test.each([
   const prompt = installPasskeyPrompt();
   const calls = installConfirmFetch({ hasPassword: false });
   await openWithHistory();
-  const action = confirmAction(async () => "saved");
+  const action = confirmAction(needed`save the change`, async () => "saved");
   action.catch(() => undefined);
   await userEvent.click(await screen.findByRole("button", { name: "Use a passkey" }));
   await waitFor(() => expect(prompt.get).toHaveBeenCalledTimes(1));
@@ -908,13 +1034,13 @@ test("after leaving a passkey prompt, the next page can open its own", async () 
   const prompt = installPasskeyPrompt();
   const calls = installConfirmFetch({ hasPassword: false });
   await openWithHistory();
-  const abandoned = confirmAction(async () => "first");
+  const abandoned = confirmAction(needed`save the change`, async () => "first");
   abandoned.catch(() => undefined);
   await userEvent.click(await screen.findByRole("button", { name: "Use a passkey" }));
   await waitFor(() => expect(prompt.get).toHaveBeenCalledTimes(1));
   await goBack();
 
-  const next = confirmAction(async () => "second");
+  const next = confirmAction(needed`save the change`, async () => "second");
   next.catch(() => undefined);
   await userEvent.click(await screen.findByRole("button", { name: "Use a passkey" }));
   await waitFor(() => expect(prompt.get).toHaveBeenCalledTimes(2));

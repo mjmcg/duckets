@@ -1,6 +1,7 @@
 import { Navigate } from "react-router";
 import { useAuth } from "../auth/AuthGate";
 import { SignOutButton } from "../auth/SignOutButton";
+import { Button } from "../components/ui/button";
 import { householdPath, useHouseholds } from "../households/HouseholdContext";
 
 function storedHouseholdId(): string | null {
@@ -21,9 +22,9 @@ export function ChooseHousehold() {
     return (
       <div>
         <p>Duckets can't read the household list.</p>
-        <button type="button" onClick={() => void query.refetch()}>
+        <Button className="mt-2" onClick={() => void query.refetch()}>
           Try again
-        </button>
+        </Button>
       </div>
     );
   }
