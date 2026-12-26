@@ -648,20 +648,53 @@ def test_pages_and_files_keep_their_own_headers(settings, tmp_path):
             assert "etag" in answer.headers
 
 
+# Every household route an Editor may write to. Adding or moving one is a decision about roles.
+_EDITOR_WRITES = {
+    ("PATCH", "/accounts/{account_id}"),
+    ("PUT", "/accounts/{account_id}/sources"),
+    ("DELETE", "/accounts/{account_id}/snapshots/{day}"),
+    ("PATCH", "/securities/{security_id}"),
+    ("PUT", "/buckets/order"),
+    ("POST", "/people"),
+    ("PUT", "/people/{person_id}"),
+    ("DELETE", "/people/{person_id}"),
+    ("POST", "/employers"),
+    ("PUT", "/employers/{employer_id}"),
+    ("DELETE", "/employers/{employer_id}"),
+    ("POST", "/awards"),
+    ("PUT", "/awards/{award_id}"),
+    ("DELETE", "/awards/{award_id}"),
+    ("POST", "/deferred-comp"),
+    ("PUT", "/deferred-comp/{plan_id}"),
+    ("DELETE", "/deferred-comp/{plan_id}"),
+    ("POST", "/income-streams"),
+    ("PUT", "/income-streams/{stream_id}"),
+    ("DELETE", "/income-streams/{stream_id}"),
+    ("POST", "/real-estate"),
+    ("PUT", "/real-estate/{real_estate_id}"),
+    ("DELETE", "/real-estate/{real_estate_id}"),
+    ("POST", "/key-dates"),
+    ("PUT", "/key-dates/{key_date_id}"),
+    ("DELETE", "/key-dates/{key_date_id}"),
+    ("POST", "/imports/quicken"),
+    ("POST", "/imports/snapshot"),
+    ("POST", "/prices/refresh"),
+}
+
+
 def test_editors_keep_every_other_write(api_app, client_as, household_id):
     """Every household route that needs WRITE lets in an Editor and an Admin, and no Viewer."""
     clients = {role: client_as(role) for role in ("editor", "admin", "viewer")}
-    routes = {
-        (method, route.path)
+    declared = {
+        (method, route.path.removeprefix("/api/households/{household_id}"))
         for route in _effective_api_routes(api_app)
         for method in route.methods
         if _declared_levels(route) == ["write"]
     }
-    assert ("PUT", "/api/households/{household_id}/buckets/order") in routes
-    assert len(routes) >= 27
-    for method, path in sorted(routes):
+    assert declared == _EDITOR_WRITES
+    for method, path in sorted(_EDITOR_WRITES):
         # No such row, and a body no route takes: nothing is changed, and only the role matters.
-        url = path.replace("{household_id}", household_id).replace("{day}", "2026-01-01")
+        url = f"/api/households/{household_id}{path}".replace("{day}", "2026-01-01")
         url = url.replace("{", "").replace("_id}", "")
         for role, client in clients.items():
             answer = client.request(method, url, json=["not", "a", "body"])
