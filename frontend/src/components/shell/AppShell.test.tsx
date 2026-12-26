@@ -438,8 +438,7 @@ describe("the menu on a phone", () => {
 
   test("moves only for a tap", async () => {
     const user = userEvent.setup();
-    const answers = [busy()];
-    stubServer({ signOut: () => answers.pop()! });
+    stubServer();
     await open("/h/maple", 375);
     const moves = () =>
       screen
@@ -461,13 +460,6 @@ describe("the menu on a phone", () => {
     await user.click(menuButton());
     await user.click(menu().getByRole("link", { name: "Home" }));
     expect(sliding()).toBeNull();
-    expect(moves()).toBe(false);
-
-    await user.click(menuButton());
-    expect(moves()).toBe(true);
-    await user.click(person());
-    await user.click(screen.getByRole("button", { name: "Sign out" }));
-    await waitFor(() => expect(sliding()).toBeNull());
     expect(moves()).toBe(false);
   });
 
@@ -665,24 +657,33 @@ describe("the person's menu", () => {
 });
 
 describe("signing out", () => {
-  const failure =
-    "Sign-out didn't finish, so you may still be signed in. Duckets is busy. Try again later.";
-  const scrolled = vi.fn();
+  const working = "Signing out…";
+  const busyWords = "Duckets is busy. Try again later.";
+  const signedOut = () => new Response(null, { status: 204 });
+  const press = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  const heading = () => screen.getByRole("heading");
 
-  beforeEach(() => {
-    // jsdom has none.
-    Element.prototype.scrollIntoView = function (this: Element) {
-      scrolled(this.textContent);
-    };
-    scrolled.mockClear();
-  });
-  afterEach(() => {
-    delete (Element.prototype as Partial<Element>).scrollIntoView;
-  });
+  afterEach(() => vi.useRealTimers());
 
   async function signOut() {
-    if (!personMenu()) await userEvent.click(person());
+    await userEvent.click(person());
     await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  }
+
+  // The card is all there is: no frame, page, question or notice.
+  function expectCard(says: string, buttons: string[]) {
+    expect(document.body.textContent).toBe(screen.getByRole("main").textContent);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(heading().tagName).toBe("H1");
+    expect(heading().textContent).toBe(says);
+    expect(names(screen.queryAllByRole("button"))).toEqual(buttons);
+    expect(screen.queryAllByRole("link")).toEqual([]);
+  }
+  const expectWorking = () => expectCard(working, []);
+  function expectFailed(reason: string) {
+    expectCard("You may still be signed in", ["Try again", "Back to Duckets"]);
+    expect(screen.getByText("Sign-out didn't finish.")).not.toBeNull();
+    expect(screen.getByRole("alert").textContent).toBe(reason);
   }
 
   test("clears cached data and leaves protected routes", async () => {
@@ -708,279 +709,242 @@ describe("signing out", () => {
     );
   });
 
-  test("comes back to the page the person had gone to", async () => {
-    const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
-    const answer = held<Response>();
-    stubServer({ signOut: () => answer.promise });
-    await open("/h/maple");
-    await signOut();
-    await userEvent.click(bar().getByRole("link", { name: "Settings" }));
-
-    answer.release(new Response(null, { status: 204 }));
-
-    await waitFor(() =>
-      expect(assign).toHaveBeenCalledWith("/sign-in?next=%2Fh%2Fmaple%2Fsettings"),
-    );
-  });
-
-  test("keeps the menu open and sends one request while it works", async () => {
-    const user = userEvent.setup();
-    const answer = held<Response>();
-    const { signOuts } = stubServer({ signOut: () => answer.promise });
-    await open("/h/maple");
-    await signOut();
-
-    const working = screen.getByRole("button", { name: "Signing out…" });
-    expect(document.activeElement).toBe(working);
-    await user.click(working);
-    await user.keyboard("{Enter}");
-    await user.keyboard("{Escape}");
-    await user.click(document.body);
-    await user.tab();
-    await user.click(menuButton());
-
-    expect(personMenu()).not.toBeNull();
-    expect(screen.getByRole("button", { name: "Signing out…" })).toBe(working);
-    expect(signOuts()).toBe(1);
-    await act(async () => answer.release(busy()));
-  });
-
-  test("failing closes the menu and says so at the top, in Duckets' own words", async () => {
-    stubServer({ signOut: busy });
-    await open("/h/maple");
-
-    await signOut();
-
-    const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toBe(failure);
-    expect(personMenu()).toBeNull();
-    expect(document.activeElement).toBe(person());
-    expect(scrolled.mock.calls).toEqual([[failure]]);
-    expect(window.location.pathname).toBe("/h/maple");
-    // Between the menu and the top bar: beside the person's button, not above it.
-    const position = (element: Element) => alert.compareDocumentPosition(element);
-    expect(position(screen.getByRole("navigation"))).toBe(Node.DOCUMENT_POSITION_PRECEDING);
-    expect(position(screen.getByRole("banner"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-  });
-
-  test("on a phone, the failure stays in reach behind the menu", async () => {
-    stubServer({ signOut: busy });
-    await open("/h/maple", 375);
-    await userEvent.click(menuButton());
-    await signOut();
-    const alert = await screen.findByRole("alert");
-
-    await userEvent.click(menuButton());
-
-    expect(screen.getByRole("banner", { hidden: true }).closest("[inert]")).not.toBeNull();
-    expect(alert.isConnected).toBe(true);
-    expect(alert.closest("[inert]")).toBeNull();
-  });
-
-  test("failing after going to a page without the frame is still seen", async () => {
-    const answer = held<Response>();
-    stubServer({ signOut: () => answer.promise });
-    visits("/reset/made-up", "/h/maple");
-    render(<App />);
-    await drawn();
-    await signOut();
-    await goBack();
-    expect(await screen.findByRole("heading", { name: "Reset sign-in" })).not.toBeNull();
-
-    await act(async () => answer.release(busy()));
-
-    expect(screen.getAllByText(failure)).toHaveLength(1);
-    expect(scrolled.mock.calls).toEqual([[failure]]);
-  });
-
-  test("the page's own button and the menu's are one sign-out", async () => {
-    const user = userEvent.setup();
+  test.each([
+    ["the person's menu", "/h/maple", [maple], signOut],
+    ["the page's own button", "/", [], async () => press("Sign out")],
+  ])("from %s, a card takes the place of everything, from the press", async (_name, path, households, start) => {
     const answer = held<Response>();
     const { signOuts } = stubServer({
       isAdmin: false,
-      households: [],
+      households,
       signOut: () => answer.promise,
     });
-    await open("/");
-    const page = within(screen.getByRole("main"));
-    await user.click(page.getByRole("button", { name: "Sign out" }));
+    await open(path);
+    await start();
 
-    // The menu opens only for the person, and then stays.
-    const working = page.getByRole("button", { name: "Signing out…" });
-    expect(document.activeElement).toBe(working);
-    expect(personMenu()).toBeNull();
-    await user.click(person());
-    const mine = within(personMenu()!).getByRole("button", { name: "Signing out…" });
-    await user.click(mine);
-    await user.click(working);
-    await user.click(person());
-    expect(personMenu()).not.toBeNull();
+    expectWorking();
+    expect(document.activeElement).toBe(heading());
+    await userEvent.keyboard("{Enter}{Escape}");
+    expectWorking();
     expect(signOuts()).toBe(1);
 
     await act(async () => answer.release(busy()));
 
-    expect(screen.getByRole("alert").textContent).toBe(failure);
-    expect(page.queryByRole("alert")).toBeNull();
-    expect(page.getByRole("button", { name: "Sign out" })).not.toBeNull();
-    expect(personMenu()).toBeNull();
+    expectFailed(busyWords);
+    expect(document.activeElement).toBe(heading());
+    expect(window.location.pathname).toBe(path);
   });
 
-  test("choosing Duckets Admin doesn't close the menu while it works", async () => {
-    const answer = held<Response>();
-    stubServer({ signOut: () => answer.promise });
+  test("Back to Duckets loads it afresh", async () => {
+    const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+    stubServer({ signOut: busy });
+    await open("/h/maple");
+    await signOut();
+    expect(reload).not.toHaveBeenCalled();
+
+    press("Back to Duckets");
+
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).toBe("");
+  });
+
+  test("Try again asks again, and can fail or work", async () => {
+    const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+    const answers = [held<Response>(), held<Response>(), held<Response>()];
+    let sent = 0;
+    stubServer({ signOut: () => answers[sent++].promise });
     await open("/h/maple");
     await signOut();
 
-    await userEvent.click(screen.getByRole("link", { name: "Duckets Admin" }));
+    for (const answer of answers.slice(0, 2)) {
+      await act(async () => answer.release(busy()));
+      expectFailed(busyWords);
+      expect(document.activeElement).toBe(heading());
+      press("Try again");
+      expectWorking();
+      expect(document.activeElement).toBe(heading());
+    }
+    expect(sent).toBe(3);
+    await act(async () => answers[2].release(signedOut()));
 
-    expect(window.location.pathname).toBe("/admin/users");
-    expect(personMenu()).not.toBeNull();
-    await act(async () => answer.release(busy()));
-    expect(personMenu()).toBeNull();
+    expect(assign.mock.calls).toEqual([["/sign-in?next=%2Fh%2Fmaple"]]);
   });
 
-  test("doesn't take the cursor back from someone who has moved on", async () => {
-    const answer = held<Response>();
-    stubServer({ signOut: () => answer.promise });
+  test("no answer in 15 seconds is a failure, and a late one still counts", async () => {
+    const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+    const answers = [held<Response>(), held<Response>()];
+    let sent = 0;
+    stubServer({ signOut: () => answers[sent++].promise });
     await open("/h/maple");
-    await signOut();
-    const gear = bar().getByRole("link", { name: "Settings" });
-    gear.focus();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    press("Alex: your menu");
+    press("Sign out");
 
-    await act(async () => answer.release(busy()));
+    act(() => void vi.advanceTimersByTime(14_999));
+    expectWorking();
+    act(() => void vi.advanceTimersByTime(1));
+    expectFailed("Duckets didn't answer.");
+    expect(document.activeElement).toBe(heading());
 
-    expect(screen.getByRole("alert").textContent).toBe(failure);
-    expect(personMenu()).toBeNull();
-    expect(document.activeElement).toBe(gear);
+    // The first request can still work while the second waits.
+    press("Try again");
+    expectWorking();
+    await act(async () => answers[0].release(signedOut()));
+
+    expect(assign.mock.calls).toEqual([["/sign-in?next=%2Fh%2Fmaple"]]);
+    expect(document.body.textContent).toBe("");
+    act(() => void vi.advanceTimersByTime(15_000));
+    await act(async () => answers[1].release(busy()));
+    expect(document.body.textContent).toBe("");
   });
 
-  test("failing after going to another household is still seen", async () => {
-    const answer = held<Response>();
-    const { signOuts } = stubServer({
-      households: [maple, cedar],
-      signOut: () => answer.promise,
-    });
-    await open("/h/maple/settings");
-    await signOut();
-    await userEvent.click(screen.getByRole("button", { name: /^Household/ }));
-    await userEvent.click(screen.getByRole("link", { name: "Cedar Lane" }));
-    expect(window.location.pathname).toBe("/h/cedar/settings");
+  test("an old try's late refusal doesn't end the new one, or move the cursor", async () => {
+    const answers = [held<Response>(), held<Response>()];
+    let sent = 0;
+    stubServer({ signOut: () => answers[sent++].promise });
+    await open("/h/maple");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    press("Alex: your menu");
+    press("Sign out");
+    act(() => void vi.advanceTimersByTime(15_000));
+    press("Try again");
 
-    // It still knows it's working, and sends no second request.
-    await userEvent.click(screen.getByRole("button", { name: "Signing out…" }));
-    expect(signOuts()).toBe(1);
-    await act(async () => answer.release(busy()));
+    await act(async () => answers[0].release(busy()));
+    expectWorking();
 
-    expect(screen.getByRole("alert").textContent).toBe(failure);
-    expect(personMenu()).toBeNull();
-    expect(window.location.pathname).toBe("/h/cedar/settings");
+    act(() => void vi.advanceTimersByTime(15_000));
+    const back = screen.getByRole("button", { name: "Back to Duckets" });
+    back.focus();
+    await act(async () => answers[1].release(busy()));
+    expectFailed(busyWords);
+    expect(document.activeElement).toBe(back);
   });
 
-  test("failing after going to /me/security is still seen", async () => {
-    const answer = held<Response>();
-    stubServer({ signOut: () => answer.promise });
-    window.history.replaceState({}, "", "/me/security");
-    window.history.pushState({}, "", "/h/maple");
-    render(<App />);
-    await drawn();
-    await signOut();
-    await goBack();
-    expect(await screen.findByRole("heading", { name: "My security" })).not.toBeNull();
-
-    await act(async () => answer.release(busy()));
-
-    expect(screen.getByRole("alert").textContent).toBe(failure);
-    expect(personMenu()).toBeNull();
-  });
-
-  test("a failure is read out once, and stays until they try again", async () => {
-    const answers = [busy(), held<Response>(), busy()] as const;
+  test("when a lost answer had worked, Try again leads to sign-in and shows no failure", async () => {
+    const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
     let sent = 0;
     stubServer({
       signOut: () => {
         sent += 1;
-        return sent === 1 ? answers[0] : answers[1].promise;
+        if (sent === 1) return Promise.reject(new TypeError("Failed to fetch"));
+        return Response.json({ error: { code: "signed_out", message: "x" } }, { status: 401 });
       },
     });
     await open("/h/maple");
     await signOut();
-    const alert = await screen.findByRole("alert");
-    await userEvent.click(menuButton());
-    await userEvent.click(person());
-    expect(screen.getAllByRole("alert")).toEqual([alert]);
+    expectFailed("Something went wrong. Try again.");
 
-    await signOut();
-    expect(screen.queryByRole("alert")).toBeNull();
-    await act(async () => answers[1].release(answers[2]));
-    expect(screen.getByRole("alert").textContent).toBe(failure);
-    expect(personMenu()).toBeNull();
+    press("Try again");
+
+    await waitFor(() => expect(assign.mock.calls).toEqual([["/sign-in?next=%2Fh%2Fmaple"]]));
+    await settle();
+    expect(document.body.textContent).toBe("");
   });
 
-  test("a failure goes when they go to another page", async () => {
+  test.each([
+    ["a reset link", "while it works"],
+    ["a reset link", "after it failed"],
+    ["an invite link", "while it works"],
+    ["an invite link", "after it failed"],
+  ])("%s that arrives %s is never drawn", async (what, when) => {
+    const user = userEvent.setup();
+    const link = held<Response>();
+    const answer = held<Response>();
+    const riley = { id: "user-2", email: "riley@example.test", display_name: "Riley", is_admin: false, households: [] };
+    stubServer({
+      signOut: () => answer.promise,
+      other: (path) => {
+        if (path === "/api/admin/users") return Response.json({ users: [riley] });
+        if (path === "/api/auth/confirm") return signedOut();
+        if (/\/(reset|invites)$/.test(path)) return link.promise;
+      },
+    });
+    await open("/admin/users");
+    if (what === "a reset link") {
+      await user.click(await screen.findByRole("button", { name: "Reset sign-in for Riley" }));
+    } else {
+      await screen.findByText("Riley");
+      await user.click(screen.getByRole("button", { name: "Invite Admin" }));
+      await user.type(screen.getByLabelText("Admin email"), "new@example.test{Enter}");
+    }
+    await user.type(await screen.findByLabelText("Current password"), "a-made-up-password{Enter}");
+    await waitFor(() => expect(screen.queryByLabelText("Current password")).toBeNull());
+    await signOut();
+    const arrives = () =>
+      act(async () => {
+        link.release(
+          Response.json({ link: what === "a reset link" ? "/reset/made-up" : "/invite/made-up" }),
+        );
+      });
+
+    if (when === "while it works") {
+      await arrives();
+      expectWorking();
+    }
+    await act(async () => answer.release(busy()));
+    if (when === "after it failed") await arrives();
+    await settle();
+
+    expectFailed(busyWords);
+    expect(document.body.innerHTML).not.toContain("made-up");
+  });
+
+  test("a request that then needs confirming is refused, and opens nothing", async () => {
+    const save = held<Response>();
+    stubServer({
+      signOut: () => new Promise(() => undefined),
+      other: (path) => (path === "/api/protected" ? save.promise : undefined),
+    });
+    await open("/h/maple");
+    const saving = api.send("POST", "/api/protected", { value: 1 });
+    saving.catch(() => undefined);
+    await signOut();
+
+    await act(async () =>
+      save.release(
+        Response.json({ error: { code: "confirm_required", message: "x" } }, { status: 403 }),
+      ),
+    );
+
+    expectWorking();
+    await expect(saving).rejects.toMatchObject({ code: "confirm_required" });
+  });
+
+  test("browser Back doesn't take the card away or move the cursor", async () => {
+    const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+    const answers = [held<Response>(), held<Response>()];
+    let sent = 0;
+    stubServer({ signOut: () => answers[sent++].promise });
+    visits("/me/security", "/h/maple/settings", "/h/maple");
+    render(<App />);
+    await drawn();
+    await signOut();
+
+    await goBack();
+    expect(window.location.pathname).toBe("/h/maple/settings");
+    expectWorking();
+    await act(async () => answers[0].release(busy()));
+    const again = screen.getByRole("button", { name: "Try again" });
+    again.focus();
+    await goBack();
+    expect(window.location.pathname).toBe("/me/security");
+    expectFailed(busyWords);
+    expect(document.activeElement).toBe(again);
+
+    press("Try again");
+    await act(async () => answers[1].release(signedOut()));
+    expect(assign.mock.calls).toEqual([["/sign-in?next=%2Fme%2Fsecurity"]]);
+  });
+
+  test("a card the browser kept is loaded afresh when they come back to it", async () => {
+    const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
     stubServer({ signOut: busy });
     await open("/h/maple");
     await signOut();
-    await screen.findByRole("alert");
 
-    await userEvent.click(bar().getByRole("link", { name: "Settings" }));
+    const shown = Object.assign(new Event("pageshow"), { persisted: true });
+    act(() => void window.dispatchEvent(shown));
 
-    expect(window.location.pathname).toBe("/h/maple/settings");
-    expect(screen.queryByRole("alert")).toBeNull();
-  });
-
-  test("a page that only passes them on doesn't take the failure away", async () => {
-    const list = held<Response>();
-    const answer = held<Response>();
-    stubServer({ list: () => list.promise, signOut: () => answer.promise });
-    await open("/me/security");
-    await signOut();
-    await userEvent.click(menu().getByRole("link", { name: "Home" }));
-    expect(window.location.pathname).toBe("/");
-    await act(async () => answer.release(busy()));
-    const alert = screen.getByRole("alert");
-
-    list.release(Response.json({ households: [maple] }));
-
-    await waitFor(() => expect(window.location.pathname).toBe("/h/maple"));
-    await drawn();
-    expect(screen.getByRole("alert")).toBe(alert);
-  });
-
-  test("on a phone, the menu stays while it works, then closes on a failure", async () => {
-    const user = userEvent.setup();
-    const answer = held<Response>();
-    stubServer({ signOut: () => answer.promise });
-    await open("/h/maple", 375);
-    await user.click(menuButton());
-    await signOut();
-
-    await user.keyboard("{Escape}");
-    await user.click(screen.getByTestId("menu-backdrop"));
-    await user.click(screen.getByRole("link", { name: "Duckets Admin" }));
-    expect(window.location.pathname).toBe("/admin/users");
-    expect(screen.getByRole("dialog", { name: "Menu" })).not.toBeNull();
-    expect(screen.getByRole("button", { name: "Signing out…" })).not.toBeNull();
-
-    await act(async () => answer.release(busy()));
-
-    expect(screen.getByRole("alert").textContent).toBe(failure);
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(document.activeElement).toBe(menuButton());
-  });
-
-  test("on a phone, so does a menu opened after the page's own button", async () => {
-    const answer = held<Response>();
-    stubServer({ isAdmin: false, households: [], signOut: () => answer.promise });
-    await open("/", 375);
-    await userEvent.click(
-      within(screen.getByRole("main")).getByRole("button", { name: "Sign out" }),
-    );
-    await userEvent.click(menuButton());
-
-    await userEvent.click(menu().getByRole("link", { name: "Duckets, go to Home" }));
-
-    expect(screen.getByRole("dialog", { name: "Menu" })).not.toBeNull();
-    await act(async () => answer.release(busy()));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 });

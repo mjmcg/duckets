@@ -38,16 +38,16 @@ function renderChooser() {
   render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={["/"]}>
-        <AuthGate>
-          <SignOutProvider>
+        <SignOutProvider>
+          <AuthGate>
             <Routes>
               <Route path="/" element={<ChooseHousehold />} />
               <Route path="/h/:householdId" element={<LocationPage />} />
               <Route path="/households/new" element={<LocationPage />} />
               <Route path="/sign-in" element={<LocationPage />} />
             </Routes>
-          </SignOutProvider>
-        </AuthGate>
+          </AuthGate>
+        </SignOutProvider>
       </MemoryRouter>
     </QueryClientProvider>,
   );

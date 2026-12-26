@@ -55,8 +55,8 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
   return (
     <QueryClientProvider client={client}>
       <BrowserRouter>
-        <AuthGate>
-          <SignOutProvider>
+        <SignOutProvider>
+          <AuthGate>
             <Routes>
               <Route path="/setup" element={<Setup />} />
               <Route path="/sign-in" element={<SignIn />} />
@@ -101,8 +101,8 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
               </Route>
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
-          </SignOutProvider>
-        </AuthGate>
+          </AuthGate>
+        </SignOutProvider>
       </BrowserRouter>
     </QueryClientProvider>
   );

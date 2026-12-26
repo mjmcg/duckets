@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import { expect, test, vi } from "vitest";
 import { Popup } from "./popup";
 
-function Example({ busy = false, onKeyDown }: { busy?: boolean; onKeyDown?: () => void }) {
+function Example({ onKeyDown }: { onKeyDown?: () => void }) {
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   return (
@@ -13,7 +13,6 @@ function Example({ busy = false, onKeyDown }: { busy?: boolean; onKeyDown?: () =
       <Popup
         button={{ children: "Alex", className: "row" }}
         buttonRef={buttonRef}
-        busy={busy}
         label="You"
         open={open}
         place="top-full left-0"
@@ -138,25 +137,5 @@ test("inside a dialog, leaving it for the dialog's own controls closes it", asyn
 
   await user.click(screen.getByRole("button", { name: "After" }));
 
-  expect(isOpen()).toBe(false);
-});
-
-test("while what's in it is working, it opens, and then nothing closes it", async () => {
-  const user = userEvent.setup();
-  const { rerender } = render(<Example busy />);
-  await user.click(opener());
-  expect(isOpen()).toBe(true);
-
-  await user.keyboard("{Escape}");
-  expect(isOpen()).toBe(true);
-  await user.click(opener());
-  expect(isOpen()).toBe(true);
-  await user.pointer({ keys: "[MouseLeft]", target: document.body });
-  expect(isOpen()).toBe(true);
-  await user.click(screen.getByRole("button", { name: "After" }));
-  expect(isOpen()).toBe(true);
-
-  rerender(<Example />);
-  await user.click(opener());
   expect(isOpen()).toBe(false);
 });

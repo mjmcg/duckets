@@ -18,7 +18,6 @@ export function Popup({
   as: Opener = "button",
   button,
   buttonRef,
-  busy = false,
   label,
   open,
   place,
@@ -28,7 +27,6 @@ export function Popup({
   as?: ElementType<ComponentProps<"button">>; // `Button`, for its look
   button: Omit<ComponentProps<"button">, "ref" | "onClick">;
   buttonRef: RefObject<HTMLButtonElement | null>;
-  busy?: boolean; // what's in it is working, so nothing closes it
   label: string;
   open: boolean;
   place: string; // classes: which side of the button it's on, and where it grows from
@@ -39,7 +37,6 @@ export function Popup({
   const [still, setStill] = useState(false); // from the keyboard, it opens and closes at once
 
   function change(next: boolean, fromKeyboard: boolean) {
-    if (busy && !next) return;
     setStill(fromKeyboard);
     onOpenChange(next);
   }
@@ -72,7 +69,6 @@ export function Popup({
       onKeyDown={(event) => {
         if (event.key !== "Escape" || !open) return;
         event.stopPropagation();
-        if (busy) return;
         change(false, true);
         buttonRef.current?.focus();
       }}

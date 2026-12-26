@@ -7,9 +7,17 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
-import { useLocation, useNavigationType } from "react-router";
-import { api, pageNavigation, publishAuthChange, watchPage } from "../api/client";
+import { useLocation } from "react-router";
+import {
+  api,
+  isPageLeaving,
+  pageNavigation,
+  publishAuthChange,
+  subscribeToPageLeaving,
+  watchPage,
+} from "../api/client";
 import { Button } from "../components/ui/button";
 import { ErrorMessage } from "../components/ui/field";
 import { authErrorMessage } from "./messages";
@@ -23,14 +31,124 @@ type Props = {
   onPendingChange?: (pending: boolean) => void;
 };
 
-function useSigningOut({
-  destination,
-  onPendingChange,
-}: Pick<Props, "destination" | "onPendingChange"> = {}) {
+// Asks the server, then leaves the page. Rejects if it didn't work.
+function useSignOutRequest(destination?: string) {
   const queryClient = useQueryClient();
   const location = useLocation();
   const here = useRef(location);
   here.current = location;
+
+  return async () => {
+    const stillThere = watchPage();
+    await api.send<void>("POST", "/api/auth/sign-out");
+    publishAuthChange();
+    window.dispatchEvent(new CustomEvent("duckets:signed-out"));
+    queryClient.clear();
+    if (destination && stillThere()) {
+      pageNavigation.load(destination);
+      return;
+    }
+    // Someone who left the page that named a destination signs out from the one open now.
+    const { pathname, search, hash } = destination ? window.location : here.current;
+    const currentPath = `${pathname}${search}${hash}`;
+    pageNavigation.load(
+      isPublicAuthPath(pathname) ? currentPath : signInPath(currentPath, window.location.origin),
+    );
+  };
+}
+
+const answerWithin = 15_000;
+
+const SignOutContext = createContext<(() => Promise<void>) | null>(null);
+
+// The one sign-out for every button but the invite's. From the press, a card is drawn in place of
+// everything else, so nothing can be pressed, and nothing that arrives late is shown to whoever is
+// at the screen by then. Only a page load takes the card away.
+export function SignOutProvider({ children }: { children: ReactNode }) {
+  const request = useSignOutRequest();
+  const [card, setCard] = useState<{ error: string | null } | null>(null);
+  const latest = useRef(0);
+  const leaving = useSyncExternalStore(subscribeToPageLeaving, isPageLeaving);
+  const shown = card !== null;
+
+  async function signOut() {
+    const attempt = (latest.current += 1);
+    const fail = (error: string) => {
+      if (attempt === latest.current) setCard({ error });
+    };
+    setCard({ error: null });
+    // The request goes on: an answer that comes later and worked still signs out.
+    const timer = setTimeout(() => fail("Duckets didn't answer."), answerWithin);
+    try {
+      await request();
+    } catch (caught) {
+      fail(authErrorMessage(caught));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // AuthGate does this for the pages, and isn't there now.
+  useEffect(() => {
+    if (!shown) return;
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) pageNavigation.reload();
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, [shown]);
+
+  if (card && leaving) return null;
+  if (card) {
+    // Drawn afresh as it starts and as it fails, so a screen reader says the new heading.
+    return (
+      <SignOutCard error={card.error} key={card.error ? "failed" : "working"} onRetry={signOut} />
+    );
+  }
+  return <SignOutContext.Provider value={signOut}>{children}</SignOutContext.Provider>;
+}
+
+function SignOutCard({ error, onRetry }: { error: string | null; onRetry: () => void }) {
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => headingRef.current?.focus(), []);
+
+  return (
+    <main className="mx-auto flex min-h-dvh max-w-md items-center px-6 py-12">
+      <section className="w-full rounded-card border border-line bg-card p-6 shadow-card">
+        {/* "May": when only the answer was lost, the server has signed them out. */}
+        <h1 className="text-headline font-semibold outline-none" ref={headingRef} tabIndex={-1}>
+          {error ? "You may still be signed in" : "Signing out…"}
+        </h1>
+        {error ? (
+          <>
+            <p className="mt-2 mb-1 text-small text-ink-muted">Sign-out didn't finish.</p>
+            <ErrorMessage>{error}</ErrorMessage>
+            <Button className="mt-6 w-full" kind="main" onClick={onRetry}>
+              Try again
+            </Button>
+            <Button className="mt-3 w-full" onClick={() => pageNavigation.load()}>
+              Back to Duckets
+            </Button>
+          </>
+        ) : null}
+      </section>
+    </main>
+  );
+}
+
+export function useSignOut() {
+  const signOut = useContext(SignOutContext);
+  if (!signOut) throw new Error("useSignOut requires SignOutProvider");
+  return signOut;
+}
+
+export function SignOutButton({
+  main = false,
+  label = "Sign out",
+  destination,
+  onPendingChange,
+}: Props) {
+  const request = useSignOutRequest(destination);
   const running = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -41,22 +159,8 @@ function useSigningOut({
     setPending(true);
     onPendingChange?.(true);
     setError(null);
-    const stillThere = watchPage();
     try {
-      await api.send<void>("POST", "/api/auth/sign-out");
-      publishAuthChange();
-      window.dispatchEvent(new CustomEvent("duckets:signed-out"));
-      queryClient.clear();
-      if (destination && stillThere()) {
-        pageNavigation.load(destination);
-        return;
-      }
-      // Someone who left the page that named a destination signs out from the one open now.
-      const { pathname, search, hash } = destination ? window.location : here.current;
-      const currentPath = `${pathname}${search}${hash}`;
-      pageNavigation.load(
-        isPublicAuthPath(pathname) ? currentPath : signInPath(currentPath, window.location.origin),
-      );
+      await request();
     } catch (caught) {
       setError(authErrorMessage(caught));
     } finally {
@@ -65,66 +169,6 @@ function useSigningOut({
       onPendingChange?.(false);
     }
   }
-
-  return { error, pending, signOut, clearError: () => setError(null) };
-}
-
-type SigningOut = { error: string | null; pending: boolean; signOut: () => Promise<void> };
-
-const SignOutContext = createContext<SigningOut | null>(null);
-
-// The one sign-out for every button but the invite's. An invite or a reset has no frame, so whether
-// it's working or has failed is kept here, above every page. The frame shows the failure itself.
-export function SignOutProvider({ children }: { children: ReactNode }) {
-  const { clearError, ...signingOut } = useSigningOut();
-  const { pathname } = useLocation();
-  const how = useNavigationType();
-
-  // A redirect isn't the person going to another page.
-  useLayoutEffect(() => {
-    if (how !== "REPLACE") clearError();
-  }, [pathname]);
-
-  return (
-    <SignOutContext.Provider value={signingOut}>
-      {isPublicAuthPath(pathname) ? <SignOutFailure /> : null}
-      {children}
-    </SignOutContext.Provider>
-  );
-}
-
-export function SignOutFailure() {
-  const { error } = useSignOut();
-  const messageRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (error) messageRef.current?.scrollIntoView?.({ block: "nearest" });
-  }, [error]);
-
-  if (!error) return null;
-  // "May": when only the answer was lost, the server has signed them out.
-  return (
-    <div className="border-b border-line bg-card px-4 py-3" ref={messageRef}>
-      <ErrorMessage>
-        {`Sign-out didn't finish, so you may still be signed in. ${error}`}
-      </ErrorMessage>
-    </div>
-  );
-}
-
-export function useSignOut(): SigningOut {
-  const signingOut = useContext(SignOutContext);
-  if (!signingOut) throw new Error("useSignOut requires SignOutProvider");
-  return signingOut;
-}
-
-export function SignOutButton({
-  main = false,
-  label = "Sign out",
-  destination,
-  onPendingChange,
-}: Props) {
-  const { error, pending, signOut } = useSigningOut({ destination, onPendingChange });
 
   return (
     <>

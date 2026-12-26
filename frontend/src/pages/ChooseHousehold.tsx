@@ -15,7 +15,7 @@ function storedHouseholdId(): string | null {
 export function ChooseHousehold() {
   const query = useHouseholds();
   const { user } = useAuth();
-  const { pending, signOut } = useSignOut();
+  const signOut = useSignOut();
 
   if (query.isPending) return <p>Loading…</p>;
 
@@ -37,14 +37,8 @@ export function ChooseHousehold() {
       return (
         <div>
           <p>You're not in a household yet. Ask an Admin to invite you.</p>
-          <Button
-            aria-disabled={pending}
-            className="mt-2"
-            size="small"
-            working={pending}
-            onClick={() => void signOut()}
-          >
-            {pending ? "Signing out…" : "Sign out"}
+          <Button className="mt-2" size="small" onClick={() => void signOut()}>
+            Sign out
           </Button>
         </div>
       );

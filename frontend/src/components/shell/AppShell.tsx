@@ -8,7 +8,6 @@ import {
   useSyncExternalStore,
 } from "react";
 import { Outlet } from "react-router";
-import { SignOutFailure, useSignOut } from "../../auth/SignOutButton";
 import { questionsId } from "../ui/question";
 import { Nav } from "./Nav";
 import { TopBar } from "./TopBar";
@@ -47,7 +46,6 @@ function useMedia(query: string): boolean {
 }
 
 export function AppShell() {
-  const { error, pending } = useSignOut();
   const phone = useMedia("(width < 45rem)"); // the theme's tablet: and desktop:
   const wide = useMedia("(width >= 62.5rem)");
   const [choice, setChoice] = useState(storedMenu);
@@ -75,8 +73,8 @@ export function AppShell() {
   }
 
   useEffect(() => {
-    if (!phone || error) slide(false);
-  }, [error, phone]);
+    if (!phone) slide(false);
+  }, [phone]);
 
   useLayoutEffect(() => {
     if (sliding) menuRef.current?.querySelector("a")?.focus();
@@ -86,7 +84,7 @@ export function AppShell() {
 
   function onMenuKeyDown(event: KeyboardEvent) {
     if (!sliding) return;
-    if (event.key === "Escape" && !pending) slide(false);
+    if (event.key === "Escape") slide(false);
     if (event.key !== "Tab") return;
     const controls = [
       ...event.currentTarget.querySelectorAll<HTMLElement>("a, button:not(:disabled)"),
@@ -111,9 +109,7 @@ export function AppShell() {
           aria-hidden="true"
           className="fixed inset-0 z-35 touch-none bg-[rgb(var(--tint)/0.35)]"
           data-testid="menu-backdrop"
-          onClick={() => {
-            if (!pending) slide(false, true);
-          }}
+          onClick={() => slide(false, true)}
         />
       ) : null}
       <div
@@ -135,28 +131,24 @@ export function AppShell() {
         role={sliding ? "dialog" : undefined}
         tabIndex={sliding ? -1 : undefined}
         onClick={(event) => {
-          if (!pending && (event.target as Element).closest("a")) slide(false);
+          if ((event.target as Element).closest("a")) slide(false);
         }}
         onKeyDown={onMenuKeyDown}
       >
         <Nav icons={icons} />
       </div>
-      <div className="min-w-0 flex-1">
-        {/* Never inert, or a screen reader may not say it. */}
-        <SignOutFailure />
-        <div inert={sliding}>
-          <TopBar
-            menuLabel={menuLabel}
-            menuOpen={phone ? sliding : !icons}
-            menuRef={menuButtonRef}
-            onMenu={toggleMenu}
-          />
-          <main className="px-4 py-4 tablet:px-[clamp(20px,3vw,36px)] tablet:py-3">
-            <div className="mx-auto max-w-[67.5rem]">
-              <Outlet />
-            </div>
-          </main>
-        </div>
+      <div className="min-w-0 flex-1" inert={sliding}>
+        <TopBar
+          menuLabel={menuLabel}
+          menuOpen={phone ? sliding : !icons}
+          menuRef={menuButtonRef}
+          onMenu={toggleMenu}
+        />
+        <main className="px-4 py-4 tablet:px-[clamp(20px,3vw,36px)] tablet:py-3">
+          <div className="mx-auto max-w-[67.5rem]">
+            <Outlet />
+          </div>
+        </main>
       </div>
       <div id={questionsId} />
     </div>
