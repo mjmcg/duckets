@@ -398,8 +398,8 @@ def refresh_prices_now(
 
 def summary_lines(household: OpenHousehold, result: ReadResult) -> list[str]:
     lines = [result.message]
-    if result.import_run_id is None and result.engine_run_id is None:
-        return lines
+    if not result.ok and result.engine_run_id is None:
+        return lines  # The message already says why it failed, and there's nothing to add.
     with household.factory() as session:
         if result.engine_run_id is not None:
             engine_run = session.get(EngineRun, result.engine_run_id)

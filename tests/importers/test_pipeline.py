@@ -17,6 +17,7 @@ from sqlalchemy import func, select, text
 
 from duckets.engine.errors import EngineError
 from duckets.households import settings as household_settings
+from duckets.households.errors import HouseholdUnavailable
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import set_quicken_path
 from duckets.importers import pipeline
@@ -862,6 +863,20 @@ def test_summary_lines_show_warnings_and_counts(configured, tmp_path, household)
         "warning: transactions without a date skipped (1)",
         "lot assignments dropped: 1",
     ]
+
+
+def test_summary_lines_of_a_failed_read_need_no_household(settings, tmp_path):
+    registry = HouseholdRegistry(settings)
+    try:
+        household = registry.open(registry.create("Example"))
+        result = read_quicken_now(household, settings, bundle=tmp_path / "Absent.quicken")
+    finally:
+        registry.close()
+    assert result.import_run_id is not None
+    with pytest.raises(HouseholdUnavailable), household.factory() as session:
+        session.scalars(select(ImportRun)).all()
+
+    assert summary_lines(household, result) == [FAILURE_WORDS["file_missing"]]
 
 
 def test_summary_lines_show_stored_quicken_counts_without_engine(factory, household):
