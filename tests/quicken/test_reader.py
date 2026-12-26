@@ -62,7 +62,7 @@ def test_qdec_rejects_nonfinite_float(value: float) -> None:
 
     with pytest.raises(QuickenError) as error:
         qdec(value)
-    assert str(error.value) == "This isn't a Quicken file."
+    assert str(error.value) == "Could not read the Quicken file."
 
 
 def test_qdate_is_the_utc_date() -> None:
@@ -809,7 +809,7 @@ def test_snapshot_retries_checkpoint_during_copy(
         ("keeps-changing", "changing"),
         ("no-accounts-table", "not_quicken"),
         ("no-entity", "not_quicken"),
-        ("endless-amount", "not_quicken"),
+        ("endless-amount", "unreadable"),
         ("denied", "unreadable"),
         ("used-destination", "unreadable"),
     ],

@@ -209,7 +209,7 @@ def qdec(value: _Number) -> Decimal | None:
         return None
     number = Decimal(repr(value) if isinstance(value, float) else value)
     if not number.is_finite():
-        raise NotQuicken("This isn't a Quicken file.")
+        raise QuickenError("Could not read the Quicken file.")
     return _rounded(number, Decimal("1e-9"))
 
 
