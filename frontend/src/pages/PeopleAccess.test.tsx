@@ -614,17 +614,19 @@ test("a 503 on the people list keeps an issued invite link", async () => {
 });
 
 test.each([
-  { result: "works", when: "after the link is closed" },
-  { result: "fails", when: "after the link is closed" },
-  { result: "works", when: "with the next link open" },
-  { result: "fails", when: "with the next link open" },
-])("a slow copy that $result $when says nothing", async ({ result, when }) => {
+  { result: "works", says: "Link copied.", way: "Close" },
+  { result: "works", says: "Link copied.", way: "Escape" },
+  { result: "fails", says: "Couldn't copy. Select the link and copy it.", way: "Close" },
+  { result: "fails", says: "Couldn't copy. Select the link and copy it.", way: "Escape" },
+])("a link's box stays open until its copy $result, then $way closes it", async (outcome) => {
+  const { result, says, way } = outcome;
   const browserUser = userEvent.setup();
   let finish!: () => void;
   const copy = new Promise<void>((resolve, reject) => {
     finish = result === "works" ? resolve : () => reject(new Error("not allowed"));
   });
-  vi.stubGlobal("navigator", { clipboard: { writeText: () => copy } });
+  const writeText = vi.fn(() => copy);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
   let invites = 0;
   installFetch({
     handle: (request) => {
@@ -651,20 +653,44 @@ test.each([
     return screen.findByRole("dialog", { name: "Invite ready" });
   };
 
-  await browserUser.click(within(await invite()).getByRole("button", { name: "Copy" }));
+  const first = await invite();
+  const link = within(first).getByLabelText<HTMLInputElement>("Invite link");
+  await browserUser.click(within(first).getByRole("button", { name: "Copy" }));
   expect(button("Copying…").disabled).toBe(true);
-  await browserUser.click(button("Close invite"));
-  if (when === "after the link is closed") await act(async () => finish());
-  const next = await invite();
-  expect(within(next).getByLabelText<HTMLInputElement>("Invite link").value).toContain("token-2");
-  expect(within(next).getByRole<HTMLButtonElement>("button", { name: "Copy" }).disabled).toBe(
+  // The cursor is on the link, all of it selected.
+  expect(document.activeElement).toBe(link);
+  expect([link.disabled, link.selectionStart, link.selectionEnd]).toEqual([
     false,
-  );
-  if (when === "with the next link open") await act(async () => finish());
+    0,
+    link.value.length,
+  ]);
+  await browserUser.click(button("Close invite"));
+  await browserUser.keyboard("{Escape}");
   await settle();
 
+  expect(screen.getAllByRole("dialog")).toEqual([first]);
+  expect(button("Close invite").disabled).toBe(true);
+  expect(link.value).toContain("token-1");
+  // Tab can't take the cursor to the page behind.
+  await browserUser.tab();
+  expect(document.activeElement).toBe(link);
+  await browserUser.tab({ shift: true });
+  expect(document.activeElement).toBe(link);
+
+  await act(async () => finish());
+  expect(within(first).getByRole("status").textContent).toBe(says);
+  expect(button("Copy").disabled).toBe(false);
+  expect(document.activeElement).toBe(link);
+  expect(writeText).toHaveBeenCalledTimes(1);
+  if (way === "Escape") await browserUser.keyboard("{Escape}");
+  else await browserUser.click(button("Close invite"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  // The next link's box says nothing about the last one.
+  const next = await invite();
+  expect(within(next).getByLabelText<HTMLInputElement>("Invite link").value).toContain("token-2");
   expect(within(next).getByRole("status").textContent).toBe("");
-  expect(within(next).getByRole("button", { name: "Copy" })).not.toBeNull();
+  expect(button("Copy").disabled).toBe(false);
 });
 
 test("a confirmation for a person who became an Admin sends nothing", async () => {

@@ -1517,17 +1517,19 @@ test("a reset link survives a same-account recheck and copies only on request", 
 });
 
 test.each([
-  { result: "works", when: "after its link is closed" },
-  { result: "fails", when: "after its link is closed" },
-  { result: "works", when: "with another person's link open" },
-  { result: "fails", when: "with another person's link open" },
-])("a slow copy that $result $when says nothing", async ({ result, when }) => {
+  { result: "works", says: "Link copied.", way: "Close" },
+  { result: "works", says: "Link copied.", way: "Escape" },
+  { result: "fails", says: "Couldn't copy. Select the link and copy it.", way: "Close" },
+  { result: "fails", says: "Couldn't copy. Select the link and copy it.", way: "Escape" },
+])("a link's box stays open until its copy $result, then $way closes it", async (outcome) => {
+  const { result, says, way } = outcome;
   const browserUser = userEvent.setup();
   let finish!: () => void;
   const copy = new Promise<void>((resolve, reject) => {
     finish = result === "works" ? resolve : () => reject(new Error("not allowed"));
   });
-  vi.stubGlobal("navigator", { clipboard: { writeText: () => copy } });
+  const writeText = vi.fn(() => copy);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
   installFetch((request) =>
     request.path.endsWith("/reset")
       ? Response.json(
@@ -1548,22 +1550,45 @@ test.each([
   };
 
   const first = await reset("Target Person");
+  const link = within(first).getByLabelText<HTMLInputElement>("Reset link");
   await browserUser.click(within(first).getByRole("button", { name: "Copy" }));
   expect(button("Copying…").disabled).toBe(true);
+  // The cursor is on the link, all of it selected.
+  expect(document.activeElement).toBe(link);
+  expect([link.disabled, link.selectionStart, link.selectionEnd]).toEqual([
+    false,
+    0,
+    link.value.length,
+  ]);
   await browserUser.click(button("Close reset link"));
-  if (when === "after its link is closed") await act(async () => finish());
+  await browserUser.keyboard("{Escape}");
+  await settle();
+
+  expect(screen.getAllByRole("dialog")).toEqual([first]);
+  expect(button("Close reset link").disabled).toBe(true);
+  expect(link.value).toContain("for-target-1");
+  // Tab can't take the cursor to the page behind.
+  await browserUser.tab();
+  expect(document.activeElement).toBe(link);
+  await browserUser.tab({ shift: true });
+  expect(document.activeElement).toBe(link);
+
+  await act(async () => finish());
+  expect(within(first).getByRole("status").textContent).toBe(says);
+  expect(button("Copy").disabled).toBe(false);
+  expect(document.activeElement).toBe(link);
+  expect(writeText).toHaveBeenCalledTimes(1);
+  if (way === "Escape") await browserUser.keyboard("{Escape}");
+  else await browserUser.click(button("Close reset link"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  // The next link's box says nothing about the last one.
   const next = await reset("Admin Two");
   expect(within(next).getByLabelText<HTMLInputElement>("Reset link").value).toContain(
     "for-admin-2",
   );
-  expect(within(next).getByRole<HTMLButtonElement>("button", { name: "Copy" }).disabled).toBe(
-    false,
-  );
-  if (when === "with another person's link open") await act(async () => finish());
-  await settle();
-
   expect(within(next).getByRole("status").textContent).toBe("");
-  expect(within(next).getByRole("button", { name: "Copy" })).not.toBeNull();
+  expect(button("Copy").disabled).toBe(false);
 });
 
 test("a copy that fails says how to copy the link", async () => {

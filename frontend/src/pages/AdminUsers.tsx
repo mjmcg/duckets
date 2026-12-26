@@ -534,7 +534,8 @@ export function OneTimeDialog({
   }
 
   return (
-    <Question returnFocusRef={returnFocusRef} title={title} onClose={onClose}>
+    // Open until the copy ends: a second link's copy could finish first, and lose to this one.
+    <Question pending={copying} returnFocusRef={returnFocusRef} title={title} onClose={onClose}>
       <p className="mt-2 mb-5 text-small text-ink-muted">
         This link is shown here once. Copy it before closing.
       </p>
@@ -550,7 +551,9 @@ export function OneTimeDialog({
         <Button disabled={copying} kind="main" working={copying} onClick={() => void copy()}>
           {copying ? "Copying…" : "Copy"}
         </Button>
-        <Button onClick={onClose}>{closeLabel}</Button>
+        <Button disabled={copying} onClick={onClose}>
+          {closeLabel}
+        </Button>
       </div>
       {/* Always here, so what it says is read out. */}
       <p className="mt-3 text-small" role="status">
