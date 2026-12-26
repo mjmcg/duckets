@@ -327,7 +327,8 @@ def test_kind_sets_tax_part(api_client, api_db, demo_ids, kind, plan_type, part,
     assert [(s["bucket_key"], s["kind"], s["balance"]) for s in row["sources"]] == [(*part, None)]
     saved = _saved(api_db, account_id)
     assert saved["type"] == (kind, plan_type)
-    assert [part[1:] for part in saved["parts"]] == [(*part, None, "manual")]
+    # The account's only part is changed where it is, so it still says where it came from.
+    assert [part[1:] for part in saved["parts"]] == [(*part, None, "quicken")]
     # Its one owner and its confirmation stay.
     assert (saved["owners"], saved["confirmed"]) == ([(demo_ids.alex, Decimal(1))], True)
 
@@ -439,6 +440,52 @@ def test_tax_part(api_client, api_db, demo_ids, hh):
     )
     _patch(api_client, hh, account_id, kind="brokerage", tax_part="whole")
     assert _parts(_saved(api_db, account_id)) == [("taxable", "whole")]
+
+
+@pytest.mark.parametrize(
+    ("fields", "part"),
+    [
+        ({"tax_part": "roth"}, ("tax_free", "roth")),
+        ({"kind": "brokerage"}, ("taxable", "whole")),
+        ({"plan_type": "roth_ira"}, ("tax_free", "roth")),
+    ],
+)
+def test_only_part_keeps_its_details(api_client, api_db, demo_ids, hh, fields, part):
+    details = {
+        "balance": Decimal("70000"),
+        "source": "quicken",
+        "source_ref": "example",
+        "source_note": "From the plan's statement",
+        "as_of": date(2026, 1, 2),
+        "last_checked": date(2026, 2, 1),
+    }
+
+    def stored(account_id):
+        api_db.expire_all()
+        rows = [
+            (row.id, (row.bucket.key, row.kind), {name: getattr(row, name) for name in details})
+            for row in api_db.get_one(Account, account_id).sources
+        ]
+        api_db.rollback()
+        return rows
+
+    account_id = demo_ids.checking
+    _store(api_db, account_id, "retirement", "401k", owners=[demo_ids.alex])
+    (only,) = api_db.get_one(Account, account_id).sources
+    for name, value in details.items():
+        setattr(only, name, value)
+    api_db.commit()
+    ((part_id, before, _),) = stored(account_id)
+    assert before == ("tax_deferred", "pre_tax")
+
+    _patch(api_client, hh, account_id, **fields)
+    assert stored(account_id) == [(part_id, part, details)]
+
+    # A split has no one part to keep, so it becomes one new part without its details.
+    assert len(stored(demo_ids.alex_401k)) == 2
+    _patch(api_client, hh, demo_ids.alex_401k, **fields)
+    ((_, new_part, new_details),) = stored(demo_ids.alex_401k)
+    assert (new_part, new_details) == (part, dict.fromkeys(details) | {"source": "manual"})
 
 
 def test_same_type_sent_again_changes_nothing(api_client, api_db, demo_ids, hh):

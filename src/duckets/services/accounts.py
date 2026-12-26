@@ -308,7 +308,11 @@ def _apply_kind(session: Session, account: Account, changes: Mapping[str, object
         part = allowed[0]  # An account with no part isn't counted in net worth.
     if part is not None and parts != [part]:
         bucket = session.scalars(select(Bucket).where(Bucket.key == part[0])).one()
-        account.sources = [AccountSource(kind=part[1], bucket=bucket, source="manual")]
+        if len(account.sources) == 1:
+            # The same money under another tax type: its balance, note and dates still hold.
+            account.sources[0].bucket, account.sources[0].kind = bucket, part[1]
+        else:
+            account.sources = [AccountSource(kind=part[1], bucket=bucket, source="manual")]
 
     beneficiary_id = changes.get("beneficiary_id", account.beneficiary_id)
     if kind != "education_529":
