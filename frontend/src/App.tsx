@@ -25,7 +25,7 @@ import { MySecurity } from "./pages/MySecurity";
 import { PeopleAccess } from "./pages/PeopleAccess";
 import { Placeholder } from "./pages/Placeholder";
 import { HouseholdLog, InstallLog } from "./pages/SecurityLog";
-import { Settings } from "./pages/Settings";
+import { Settings, SettingsPage } from "./pages/Settings";
 
 type Props = {
   queryClient?: QueryClient;
@@ -62,27 +62,29 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
               <Route path="/sign-in" element={<SignIn />} />
               <Route path="/invite/:token" element={<InviteRoute />} />
               <Route path="/reset/:token" element={<ResetSignIn />} />
-              <Route path="/" element={<ChooseHousehold />} />
-              <Route path="/households/new" element={<CreateHousehold />} />
               <Route element={<AppShell />}>
+                <Route path="/" element={<ChooseHousehold />} />
                 <Route path="/settings" element={<Settings />} />
-                <Route path="/me/security" element={<MySecurity />} />
-                <Route
-                  path="/admin/users"
-                  element={
-                    <AdminRoute>
-                      <AdminUsers />
-                    </AdminRoute>
-                  }
-                />
-                <Route
-                  path="/admin/log"
-                  element={
-                    <AdminRoute>
-                      <InstallLog />
-                    </AdminRoute>
-                  }
-                />
+                <Route element={<SettingsPage />}>
+                  <Route path="/households/new" element={<CreateHousehold />} />
+                  <Route path="/me/security" element={<MySecurity />} />
+                  <Route
+                    path="/admin/users"
+                    element={
+                      <AdminRoute>
+                        <AdminUsers />
+                      </AdminRoute>
+                    }
+                  />
+                  <Route
+                    path="/admin/log"
+                    element={
+                      <AdminRoute>
+                        <InstallLog />
+                      </AdminRoute>
+                    }
+                  />
+                </Route>
               </Route>
               <Route path="/h/:householdId" element={<HouseholdLayout />}>
                 <Route index element={<Placeholder />} />
@@ -91,9 +93,11 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
                   <Route path="imports/check" element={<CheckAccounts />} />
                 </Route>
                 <Route path="settings/*" element={<Settings />} />
-                <Route path="settings/people" element={<PeopleAccess />} />
-                <Route path="settings/log" element={<HouseholdLog />} />
-                <Route path="settings/security" element={<MySecurity />} />
+                <Route element={<SettingsPage />}>
+                  <Route path="settings/people" element={<PeopleAccess />} />
+                  <Route path="settings/log" element={<HouseholdLog />} />
+                  <Route path="settings/security" element={<MySecurity />} />
+                </Route>
               </Route>
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>

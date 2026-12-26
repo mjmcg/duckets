@@ -46,8 +46,8 @@ test("/ goes to the last household", async () => {
 
   render(<App />);
 
+  await waitFor(() => expect(window.location.pathname).toBe("/h/b"));
   expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
-  expect(window.location.pathname).toBe("/h/b");
 });
 
 test("/ goes to the first household when none was stored", async () => {
@@ -59,8 +59,8 @@ test("/ goes to the first household when none was stored", async () => {
 
   render(<App />);
 
+  await waitFor(() => expect(window.location.pathname).toBe("/h/a"));
   expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
-  expect(window.location.pathname).toBe("/h/a");
 });
 
 test("/ goes to create when there are no households", async () => {
@@ -80,8 +80,8 @@ test("a stored household that is not listed is ignored", async () => {
 
   render(<App />);
 
+  await waitFor(() => expect(window.location.pathname).toBe("/h/current"));
   expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
-  expect(window.location.pathname).toBe("/h/current");
 });
 
 test("an unknown path goes to / and chooses a household", async () => {
@@ -90,8 +90,8 @@ test("an unknown path goes to / and chooses a household", async () => {
 
   render(<App />);
 
+  await waitFor(() => expect(window.location.pathname).toBe("/h/first"));
   expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
-  expect(window.location.pathname).toBe("/h/first");
 });
 
 test("the old Accounts & Imports address is gone", async () => {
@@ -100,8 +100,8 @@ test("the old Accounts & Imports address is gone", async () => {
 
   render(<App />);
 
+  await waitFor(() => expect(window.location.pathname).toBe("/h/first"));
   expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
-  expect(window.location.pathname).toBe("/h/first");
 });
 
 test("waits for auth state before mounting household routes", async () => {
