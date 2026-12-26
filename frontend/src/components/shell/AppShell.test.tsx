@@ -364,6 +364,21 @@ describe("the menu on a phone", () => {
     expect(localStorage.getItem("duckets.menu")).toBe("open");
   });
 
+  // A question that Escape closed can be gone by the time the menu hears the same key.
+  test("ignores a key that's already handled", async () => {
+    stubServer();
+    await openMenu("/h/maple");
+    const handle = (event: Event) => event.preventDefault();
+    document.addEventListener("keydown", handle, true);
+
+    await userEvent.keyboard("{Escape}");
+    document.removeEventListener("keydown", handle, true);
+
+    expect(sliding()).not.toBeNull();
+    await userEvent.keyboard("{Escape}");
+    expectClosed();
+  });
+
   test("Escape closes a menu in it first, then the menu", async () => {
     const user = userEvent.setup();
     stubServer();
@@ -818,6 +833,8 @@ describe("signing out", () => {
     await userEvent.keyboard("{Enter}{Escape}");
     expectWorking();
     expect(signOuts()).toBe(1);
+    await userEvent.click(document.body);
+    expect(document.activeElement).toBe(document.body);
 
     await act(async () => answer.release(busy()));
 
@@ -851,7 +868,9 @@ describe("signing out", () => {
       await act(async () => answer.release(busy()));
       expectFailed(busyWords);
       expect(document.activeElement).toBe(heading());
-      press("Try again");
+      await userEvent.tab();
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Try again" }));
+      await userEvent.keyboard("{Enter}");
       expectWorking();
       expect(document.activeElement).toBe(heading());
     }
