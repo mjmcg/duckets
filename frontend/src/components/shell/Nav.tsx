@@ -34,7 +34,7 @@ export function Nav({ icons }: { icons: boolean }) {
     <nav aria-label="Main" className="flex h-full flex-col">
       <Link
         aria-label="Duckets, go to Home"
-        className="mx-3 flex min-h-12 items-center rounded-thumb px-3 text-heading font-bold"
+        className={`mx-3 flex min-h-12 items-center rounded-thumb px-3 text-heading font-bold ${icons ? "justify-center" : ""}`}
         title="Home"
         to={home}
       >

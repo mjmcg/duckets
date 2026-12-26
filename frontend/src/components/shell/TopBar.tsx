@@ -89,7 +89,7 @@ export function TopBar({
       >
         <Menu aria-hidden="true" size={20} strokeWidth={1.9} />
       </button>
-      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 px-1.5">
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 px-1.5 py-1">
         {checking ? (
           <>
             <Link
