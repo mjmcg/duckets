@@ -49,6 +49,9 @@ test("the tab list has a name, and the panel has its tab's", () => {
   const panel = screen.getByRole("tabpanel", { name: "Pear" });
   expect(panel.textContent).toContain("About pear");
   expect(tab("Pear").getAttribute("aria-controls")).toBe(panel.id);
+  // The others' panels aren't in the page.
+  expect(tab("Apple").getAttribute("aria-controls")).toBeNull();
+  expect(tab("Plum").getAttribute("aria-controls")).toBeNull();
   expect(screen.getAllByRole("tab").map(({ textContent }) => textContent)).toEqual([
     "Apple",
     "Pear",

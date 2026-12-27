@@ -670,6 +670,71 @@ test("the server is asked again only for the 101st, and only once", async () => 
   expect(requests).toHaveLength(2);
 });
 
+test.each(["Show more", "Try again"])(
+  "after a failed next page, %s shows ten more, with the cursor on the first",
+  async (name) => {
+    const requests = serve(
+      answer(many(125, 100), 26),
+      refusal(503, "household_busy"),
+      refusal(503, "household_busy"),
+      answer(many(25, 25)),
+    );
+    mount("install", retrying());
+    const user = userEvent.setup();
+    await entries();
+    for (let shown = 20; shown <= 100; shown += 10) await user.click(showMore()!);
+    await user.click(showMore()!);
+    expect((await screen.findByRole("alert")).textContent).toBe(unreadable);
+    expect(await entries()).toHaveLength(100);
+
+    await user.click(screen.getByRole("button", { name }));
+
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(await entries()).toHaveLength(110);
+    expect(document.activeElement?.firstElementChild?.textContent).toBe(sentence(25));
+    expect(requests).toHaveLength(4);
+  },
+);
+
+test.each([
+  { where: "on another entry", move: () => screen.getAllByRole("listitem")[3].focus(), at: 122 },
+  { where: "nowhere", move: () => showMore()!.blur(), at: 25 },
+])("a slow Show more finds the cursor $where", async ({ move, at }) => {
+  const next = held();
+  serve(answer(many(125, 100), 26), next.response);
+  mount("install");
+  const user = userEvent.setup();
+  await entries();
+  for (let shown = 20; shown <= 110; shown += 10) await user.click(showMore()!);
+
+  act(move);
+  next.release(answer(many(25, 25)));
+
+  await waitFor(async () => expect(await entries()).toHaveLength(110));
+  expect(document.activeElement?.firstElementChild?.textContent).toBe(sentence(at));
+});
+
+test("a slow Try again leaves a cursor that's been moved", async () => {
+  const next = held();
+  serve(
+    answer(many(3, 3)),
+    refusal(503, "household_busy"),
+    refusal(503, "household_busy"),
+    next.response,
+  );
+  const queryClient = retrying();
+  mount("install", queryClient);
+  await entries();
+  await act(() => queryClient.invalidateQueries());
+  await userEvent.setup().click(await screen.findByRole("button", { name: "Try again" }));
+
+  act(() => screen.getAllByRole("listitem")[2].focus());
+  next.release(answer(many(3, 3)));
+
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  expect(document.activeElement?.firstElementChild?.textContent).toBe(sentence(1));
+});
+
 test("a refused entry is marked in words, and only that one", async () => {
   serve(
     answer([

@@ -106,25 +106,28 @@ function Log({
   const emptyRef = useRef<HTMLParagraphElement>(null);
 
   // The entry the cursor goes to once it's drawn: the first new one after Show more, the first of
-  // all after Try again, which goes away.
-  const goTo = useRef<number | null>(null);
+  // all after Try again, which goes away. Only from the button that was pressed, or from nowhere: a
+  // cursor that's been moved stays.
+  const goTo = useRef<{ entry: number; from: HTMLElement } | null>(null);
   useEffect(() => {
     if (goTo.current === null || log.isFetching) return;
-    if (goTo.current === 0 && log.isError) return;
-    const place =
-      listRef.current?.children[goTo.current] ?? (goTo.current === 0 ? emptyRef.current : null);
+    const { entry, from } = goTo.current;
+    if (entry === 0 && log.isError) return;
+    const place = listRef.current?.children[entry] ?? (entry === 0 ? emptyRef.current : null);
     if (!place) return;
     goTo.current = null;
-    (place as HTMLElement).focus();
+    const cursor = document.activeElement ?? document.body;
+    if (cursor === from || cursor === document.body) (place as HTMLElement).focus();
   });
 
   if (turnedAway) return null;
 
   const events = log.data?.pages.flatMap((page) => page.events) ?? [];
 
-  function showMore() {
+  function showMore(from: HTMLElement) {
     if (log.isFetching) return;
-    goTo.current = Math.min(shown, events.length);
+    if (log.isFetchNextPageError) return tryAgain(from); // these ten were asked for already
+    goTo.current = { entry: Math.min(shown, events.length), from };
     setShown(shown + AT_A_TIME);
     // A second press joins the request already running; here and in Try again.
     if (events.length < shown + AT_A_TIME && log.hasNextPage) {
@@ -132,12 +135,13 @@ function Log({
     }
   }
 
-  function tryAgain() {
+  function tryAgain(from: HTMLElement) {
     if (log.isFetchNextPageError) {
+      goTo.current = { entry: events.length, from };
       void log.fetchNextPage({ cancelRefetch: false });
       return;
     }
-    goTo.current = 0;
+    goTo.current = { entry: 0, from };
     void log.refetch({ cancelRefetch: false });
   }
 
@@ -185,7 +189,11 @@ function Log({
       {log.isError ? (
         <div className="space-y-2">
           <ErrorMessage>Duckets can't read this log right now.</ErrorMessage>
-          <Button aria-disabled={log.isFetching} working={log.isFetching} onClick={tryAgain}>
+          <Button
+            aria-disabled={log.isFetching}
+            working={log.isFetching}
+            onClick={(event) => tryAgain(event.currentTarget)}
+          >
             {log.isFetching ? "Trying again…" : "Try again"}
           </Button>
         </div>
@@ -196,7 +204,7 @@ function Log({
           className="-ml-2.5"
           kind="quiet"
           working={log.isFetchingNextPage}
-          onClick={showMore}
+          onClick={(event) => showMore(event.currentTarget)}
         >
           Show more
         </Button>

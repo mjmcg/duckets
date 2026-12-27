@@ -51,7 +51,7 @@ export function Tabs<T extends string>({
       >
         {tabs.map(({ value, label }) => (
           <button
-            aria-controls={`${id}-panel`}
+            aria-controls={value === open ? `${id}-panel` : undefined}
             aria-selected={value === open}
             className={`-mb-px min-h-control rounded-t-thumb border-b-3 px-3 font-semibold ${
               value === open
