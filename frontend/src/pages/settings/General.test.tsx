@@ -207,6 +207,25 @@ test("says when the figures weren't worked out, and Try again sends the same zon
   expect(page().queryByRole("alert")).toBeNull();
 });
 
+test("Try again for the figures goes while another zone is picked, and the message stays", async () => {
+  const { sent } = serve({
+    answer: (method, _path, body) =>
+      method === "PUT" ? Response.json({ ...body, recalculated: false }) : undefined,
+  });
+  await open(GENERAL);
+  save(CENTRAL);
+  await page().findByRole("alert");
+  expect(button("Try again")).not.toBeNull();
+
+  choose(PACIFIC);
+  expect(button("Try again")).toBeNull();
+  expect(page().getByRole("alert").textContent).toBe(STALE);
+  press("Discard");
+  expect(shown()).toBe("Central Time");
+  expect(button("Try again")).not.toBeNull();
+  expect(sent).toHaveLength(1);
+});
+
 test("a later choice that's refused doesn't hide that the figures weren't worked out", async () => {
   let puts = 0;
   serve({

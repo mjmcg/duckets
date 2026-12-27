@@ -182,7 +182,7 @@ function TimeZone({ saved }: { saved: string }) {
         errors={waiting ? [] : [refusal, figures].filter((words) => words !== null)}
         text={said}
       >
-        {!waiting && figures ? (
+        {!waiting && figures && shown === saved ? (
           <Button size="small" onClick={() => press(saved)}>
             Try again
           </Button>
