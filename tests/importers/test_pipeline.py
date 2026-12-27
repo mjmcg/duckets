@@ -952,7 +952,7 @@ def test_summary_lines_show_warnings_and_counts(configured, tmp_path, household)
 
     assert result.ok is True
     assert summary_lines(household, result)[-2:] == [
-        "warning: transactions without a date skipped (1)",
+        "warning: Transactions left out, with no date (1)",
         "lot assignments dropped: 1",
     ]
 

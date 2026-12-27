@@ -230,7 +230,10 @@ def test_ztype_23_split(tmp_path: Path) -> None:
 @pytest.mark.parametrize("code", [12, 22, 99])
 def test_ztype_12_other(tmp_path: Path, code: int) -> None:
     data = _investments(tmp_path, STxn("txn", "acct", code, _DAY, -20, -4, "pos"))
-    assert _map(data) == ([_draft("other")], [f"ztype {code}: mapped to other (1)"])
+    assert _map(data) == (
+        [_draft("other")],
+        [f"Transactions kept as Other: Quicken type {code} (1)"],
+    )
 
 
 def test_cash_transfer_pairs_point_at_each_other(tmp_path: Path) -> None:
@@ -283,7 +286,7 @@ def test_unpaired_transfer_is_a_plain_deposit(tmp_path: Path) -> None:
             _draft("withdrawal", guid="plain", security_guid=None, amount="20"),
             _draft("deposit", guid="scrubbed", security_guid=None, amount="30"),
         ],
-        ["transfers without a partner kept as deposits or withdrawals (1)"],
+        ["Transfers with no other side, kept as deposits or withdrawals (1)"],
     )
 
 
@@ -293,7 +296,7 @@ def test_negative_income_is_other(tmp_path: Path, code: int) -> None:
     data = _investments(tmp_path, txn, replace(txn, guid="second", amount=-10))
     assert _map(data) == (
         [_draft("other"), _draft("other", guid="second")],
-        [f"ztype {code}: negative income mapped to other (2)"],
+        [f"Transactions kept as Other, with income below zero: Quicken type {code} (2)"],
     )
 
 
@@ -303,7 +306,7 @@ def test_missing_units_is_other(tmp_path: Path, code: int) -> None:
     data = _investments(tmp_path, txn, replace(txn, guid="zero", units=0))
     assert _map(data) == (
         [_draft("other"), _draft("other", guid="zero")],
-        [f"ztype {code}: missing units mapped to other (2)"],
+        [f"Transactions kept as Other, with no number of units: Quicken type {code} (2)"],
     )
 
 
@@ -313,7 +316,7 @@ def test_missing_cost_basis_is_other(tmp_path: Path, code: int) -> None:
     data = _investments(tmp_path, txn, replace(txn, guid="second"))
     assert _map(data) == (
         [_draft("other"), _draft("other", guid="second")],
-        [f"ztype {code}: missing cost basis mapped to other (2)"],
+        [f"Transactions kept as Other, with no cost basis: Quicken type {code} (2)"],
     )
 
 
@@ -321,7 +324,10 @@ def test_missing_cost_basis_is_other(tmp_path: Path, code: int) -> None:
 def test_missing_required_amount_is_other(tmp_path: Path, code: int) -> None:
     data = _investments(tmp_path, STxn("txn", "acct", code, _DAY, units=4, position="pos"))
     data = replace(data, transactions=(replace(data.transactions[0], amount=None),))
-    assert _map(data) == ([_draft("other")], [f"ztype {code}: missing amount mapped to other (1)"])
+    assert _map(data) == (
+        [_draft("other")],
+        [f"Transactions kept as Other, with no amount: Quicken type {code} (1)"],
+    )
 
 
 def test_transaction_without_date_skipped(tmp_path: Path) -> None:
@@ -334,7 +340,7 @@ def test_transaction_without_date_skipped(tmp_path: Path) -> None:
             _draft("deposit", security_guid=None, amount="10"),
             _draft("deposit", guid="last", security_guid=None, amount="10"),
         ],
-        ["transactions without a date skipped (1)"],
+        ["Transactions left out, with no date (1)"],
     )
 
 
@@ -371,7 +377,7 @@ def test_sell_carries_quicken_lot_assignments(tmp_path: Path) -> None:
         fee="0",
         lot_assignments=(("buy-two", Decimal(2)), ("buy-one", Decimal(1))),
     )
-    assert warnings == ["lot assignments without units dropped (1)"]
+    assert warnings == ["Tax lot choices left out, with no number of units (1)"]
 
 
 def test_split_ratio_from_security_split(tmp_path: Path) -> None:
@@ -383,7 +389,7 @@ def test_split_ratio_from_security_split(tmp_path: Path) -> None:
     )
     assert _map(data) == (
         [_draft("split", amount="2.5"), _draft("other", guid="no-ratio", day=date(2001, 3, 1))],
-        ["split without a ratio mapped to other (1)"],
+        ["Stock splits kept as Other, with no ratio (1)"],
     )
 
 
@@ -427,11 +433,11 @@ def test_unknown_ztype_warns_once_per_code(tmp_path: Path) -> None:
     )
     _, warnings = _map(data)
     assert warnings == [
-        "ztype 99: mapped to other (2)",
-        "ztype 10: negative income mapped to other (1)",
-        "ztype 40: mapped to other (1)",
-        "security type 41 mapped to other (2)",
-        "security type 42 mapped to other (1)",
+        "Transactions kept as Other: Quicken type 99 (2)",
+        "Transactions kept as Other, with income below zero: Quicken type 10 (1)",
+        "Transactions kept as Other: Quicken type 40 (1)",
+        "Securities kept as Other: Quicken type 41 (2)",
+        "Securities kept as Other: Quicken type 42 (1)",
     ]
 
 
@@ -451,9 +457,9 @@ def test_warning_text_never_carries_file_text(tmp_path: Path) -> None:
 
     _, warnings = _map(data)
 
-    assert "ztype unknown: mapped to other (2)" in warnings
-    assert "security type unknown mapped to other (1)" in warnings
-    assert "ztype 99: mapped to other (1)" in warnings
+    assert "Transactions kept as Other: Quicken type unknown (2)" in warnings
+    assert "Securities kept as Other: Quicken type unknown (1)" in warnings
+    assert "Transactions kept as Other: Quicken type 99 (1)" in warnings
     assert "Not public" not in "\n".join(warnings)
     assert "1234" not in "\n".join(warnings)
     assert "1234567" not in "\n".join(warnings)
@@ -525,7 +531,10 @@ def _assert_no_markers(texts: list[str]) -> None:
 
 def test_warnings_carry_no_household_data(identifiable_synthetic_data: QuickenData) -> None:
     _, warnings = _map(identifiable_synthetic_data)
-    assert warnings == ["ztype 90: mapped to other (1)", "security type 75 mapped to other (1)"]
+    assert warnings == [
+        "Transactions kept as Other: Quicken type 90 (1)",
+        "Securities kept as Other: Quicken type 75 (1)",
+    ]
     _assert_no_markers(warnings)
 
 

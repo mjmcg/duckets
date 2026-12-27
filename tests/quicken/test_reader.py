@@ -994,7 +994,7 @@ def test_no_tag_table(tmp_path, shape):
     assert data.tags == () and all(entry.tag_pks == () for entry in data.entries)
     assert data.transactions[0].payee == "Corner Market"
     assert [category.name for category in data.categories] == ["Food", "Groceries"]
-    assert "tags not found in this file (1)" in map_transactions(data)[1]
+    assert "Tags left out, not found in the file (1)" in map_transactions(data)[1]
 
 
 def test_deleted_payee_and_category_ignored(tmp_path):
@@ -1010,7 +1010,7 @@ def test_deleted_payee_and_category_ignored(tmp_path):
     assert [category.name for category in data.categories] == ["Food"]
     assert [tag.name for tag in data.tags] == ["Reimbursable"]
     assert data.entries[0].category_pk is None
-    assert "lines with a deleted category left uncategorized (1)" in map_transactions(data)[1]
+    assert "Lines with a deleted category, left with none (1)" in map_transactions(data)[1]
 
 
 def test_split_metadata_does_not_read_scheduled_transactions(tmp_path):
