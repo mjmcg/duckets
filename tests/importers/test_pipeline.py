@@ -710,20 +710,21 @@ def test_a_read_is_recorded_by_itself_before_the_file_is_opened(
 
 
 def test_a_read_that_never_starts_records_nothing(settings, household, bundle):
-    def unexpected(_session):
-        raise AssertionError("recorded")
+    recorded = []  # Not an exception: a read catches those, and says only that it failed.
+    record = recorded.append
 
     with pytest.raises(pipeline.QuickenPathNotSet):
-        read_quicken_now(household, settings, today=TODAY, record=unexpected)
+        read_quicken_now(household, settings, today=TODAY, record=record)
     stop = threading.Event()
     stop.set()
-    stopped = read_quicken_now(household, settings, bundle=bundle, stop=stop, record=unexpected)
-    assert stopped.ok is False
+    stopped = read_quicken_now(household, settings, bundle=bundle, stop=stop, record=record)
+    assert (stopped.ok, stopped.reason) == (False, None)
     with household.writing(), ThreadPoolExecutor() as executor:
         busy = executor.submit(
-            read_quicken_now, household, settings, bundle=bundle, record=unexpected
+            read_quicken_now, household, settings, bundle=bundle, record=record
         ).result(timeout=5)
     assert busy.reason == "busy"
+    assert recorded == []
 
 
 def test_fault_in_duckets_during_a_read_is_not_listed(configured, factory, household, monkeypatch):
