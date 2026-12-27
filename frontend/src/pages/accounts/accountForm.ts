@@ -12,7 +12,6 @@ import {
   mixParts,
   mixProblem,
   noMix,
-  type Owner,
   type OwnerChoice,
   ownerOf,
   type OwnerProblem,
@@ -59,8 +58,8 @@ export function typedFrom(account: Account, adults: Person[]): Typed {
   };
 }
 
-// `start` is what the window opened with, or what Discard put back. What isn't typed isn't sent, so
-// what someone else changed meanwhile isn't put back.
+// `start` is what the window opened with, what Discard loaded, or what a save of theirs left. What
+// isn't typed isn't sent, so what someone else changed meanwhile isn't put back.
 function changes(typed: Typed, start: Typed, half: boolean) {
   return {
     name: typed.name.trim() !== start.name.trim(),
@@ -83,17 +82,14 @@ const sendsMix = (typed: Typed, start: Typed, half: boolean, account: Account) =
   return changed.mix || isNew;
 };
 
-const problemOf = (tax: Choice | null, owners: number[], people: Person[]) =>
-  ownerProblem(tax !== null && hasOneOwner(tax), tax === "529", owners, (id) =>
-    people.some((person) => person.id === id && person.is_dependent),
-  );
-
 export function ownerWrong(typed: Typed, account: Account, people: Person[]): OwnerProblem {
   const { owner, tax } = typed;
   let owners = typeof owner === "number" ? [owner] : [];
   if (owner === "both") owners = people.filter((one) => !one.is_dependent).map(({ id }) => id);
   if (owner === "several") owners = account.owners.map(({ person_id }) => person_id);
-  return problemOf(tax, owners, people);
+  return ownerProblem(tax !== null && hasOneOwner(tax), tax === "529", owners, (id) =>
+    people.some((person) => person.id === id && person.is_dependent),
+  );
 }
 
 const today = () => {
@@ -135,7 +131,8 @@ export function mistakes(
   return wrong;
 }
 
-// For what has no mistakes. `had` is the plan the account had when the page opened.
+// For what has no mistakes, and an account whose owners and tax type are still `start`'s. `had` is
+// the plan the account had when the page opened.
 export function toSend(
   typed: Typed,
   start: Typed,
@@ -146,26 +143,20 @@ export function toSend(
   const changed = changes(typed, start, false);
   const adults = people.filter((person) => !person.is_dependent);
   const sent: Sent = {};
-  const withMix = sendsMix(typed, start, false, account);
-  const setsTax = changed.tax || withMix;
-  const tax = setsTax ? typed.tax : choiceOf(account); // what it will have
-  const canOwn = (owners: Owner[]) =>
-    owners.length > 0 && !problemOf(tax, owners.map(({ person_id }) => person_id), people);
 
   const name = typed.name.trim();
   if (changed.name && !name && account.name_set_by_user) sent.name = null;
   if (changed.name && name && name !== account.name) sent.name = name;
 
-  // The server clears owners the new type can't have, so the one shown here goes with it.
-  const owned = changed.owner || (setsTax && !canOwn(account.owners));
-  if (owned && typed.owner !== null && typed.owner !== "several") {
+  if (changed.owner && typed.owner !== null && typed.owner !== "several") {
     const owners = ownersFor(typed.owner, adults, typed.shares.map(fractionOf));
     if (!sameOwners(owners, account.owners)) sent.owners = owners;
   }
 
   if (typed.tax === "mix") {
     const parts = mixParts(typed.mix);
-    if (setsTax) {
+    const withMix = sendsMix(typed, start, false, account);
+    if (changed.tax || withMix) {
       const plan = planFor(parts.map(({ kind }) => kind as Part), account.plan_type, had);
       if (account.kind !== "retirement" || plan !== account.plan_type) {
         Object.assign(sent, { kind: "retirement", plan_type: plan });
@@ -174,7 +165,7 @@ export function toSend(
     if (withMix) {
       sent.sources = { sources: parts, source_note: "From a statement", as_of: typed.asOf };
     }
-  } else if (changed.tax && typed.tax !== choiceOf(account)) {
+  } else if (changed.tax) {
     Object.assign(sent, taxChange(account, typed.tax!, had));
   }
 
@@ -183,9 +174,11 @@ export function toSend(
     sent.beneficiary_id = typed.beneficiary;
   }
 
-  // They've looked at all of it, so what's complete is checked off. That goes by what the account
-  // will have: the server refuses the rest too when it can't check it off.
-  const complete = canBeChecked(account, tax) && canOwn(sent.owners ?? account.owners);
+  // They've looked at all of it, so what's complete is checked off.
+  const complete =
+    typed.owner !== null &&
+    canBeChecked(account, typed.tax) &&
+    !ownerWrong(typed, account, people);
   if (complete && (account.to_check || !account.mapping_confirmed)) sent.confirmed = true;
   return sent;
 }

@@ -39,6 +39,7 @@ class NotSaved extends Error {
   constructor(
     message: string,
     readonly unsure: Sent | null = null, // what the list may yet show was saved
+    readonly isRefused = false, // Duckets answered, so nothing of it was kept
   ) {
     super(message);
   }
@@ -81,7 +82,7 @@ export function useAccountSaves() {
     } catch (error) {
       if (!noAnswer(error)) {
         readAgain();
-        throw new NotSaved(serverWords(error));
+        throw new NotSaved(serverWords(error), null, true);
       }
       // Its own reading: another account's save can cancel the page's.
       const list = await household.get<Accounts>("/accounts").catch(() => null);
@@ -100,8 +101,9 @@ export function useAccountSaves() {
     }
   }
 
-  // Saves an account, unless it's being saved. Never throws: how it went is in `of`.
-  async function save(account: Account, sent: Sent): Promise<boolean> {
+  // Saves an account, unless it's being saved. Never throws: how it went is in `of`. Null is that
+  // no answer came, so it may be saved yet.
+  async function save(account: Account, sent: Sent): Promise<boolean | null> {
     const { id, owners } = account;
     if (going.current.has(id)) return false;
     going.current.add(id);
@@ -123,7 +125,7 @@ export function useAccountSaves() {
       failure: failed?.message ?? null,
       unsure: failed?.unsure ?? null,
     });
-    return !failed;
+    return failed ? (failed.isRefused ? false : null) : true;
   }
 
   return {

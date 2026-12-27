@@ -15,9 +15,14 @@ import {
   type Account,
   cardOf,
   type Choice,
+  choiceOf,
   hasOneOwner,
+  holds,
   offered,
+  type Owner,
   type Part,
+  sameOwners,
+  type Sent,
   storedMix,
   wrongAmounts,
   wrongShares,
@@ -47,6 +52,11 @@ const openings = [
   },
 ];
 
+// What an account's fields said, with its owners themselves: "both" doesn't tell their shares.
+type Base = { typed: Typed; owners: Owner[] };
+const THEIRS =
+  "Someone changed this account's owner or tax type while you had it open. Discard your changes to see what it has now.";
+
 // Everything about one account that isn't the usual quick answer.
 export function AccountWindow({
   account,
@@ -67,7 +77,19 @@ export function AccountWindow({
   const [people] = useState(peopleNow); // as it opened: shares typed for two can't go to two others
   const adults = people.filter((person) => !person.is_dependent);
   const dependents = people.filter((person) => person.is_dependent);
-  const [start, setStart] = useState(() => typedFrom(account, adults));
+  // The account as it opened, or as Discard loaded it, or as a lost save of theirs turned out.
+  const [base, setBase] = useState<Base>(() => ({
+    typed: typedFrom(account, adults),
+    owners: account.owners,
+  }));
+  // The last save nobody answered, and what it would leave.
+  const [lost, setLost] = useState<(Base & { sent: Sent }) | null>(null);
+  const isStill = ({ typed, owners }: Base) =>
+    sameOwners(account.owners, owners) && choiceOf(account) === typed.tax;
+  const isLanded = lost !== null && holds(account, lost.sent) && isStill(lost);
+  const isTheirs = !isLanded && !isStill(base);
+  const start = isLanded ? lost.typed : base.typed;
+  const [isStopped, setStopped] = useState(false); // by someone else's change, at the last Save
   const [typed, setTyped] = useState<Typed>({ ...start, ...(asMix ? { tax: "mix" } : {}) });
   const [half, setHalf] = useState(false); // the date is only begun
   const [told, setTold] = useState<Partial<Record<Field, boolean>>>({}); // of what's wrong there
@@ -92,6 +114,8 @@ export function AccountWindow({
   const { tax } = typed;
   const oneOwner = tax !== null && hasOneOwner(tax);
   const calls = account.source_label === "Quicken" ? "Quicken" : "the file";
+  // Once a lost save turns out saved, Save stays on: it sends what's left, if anything, and closes.
+  const hasChanges = (half: boolean) => isLanded || isChanged(typed, start, half);
 
   // Read when it matters: a browser sends no event for a date that's only begun.
   const readHalf = () => {
@@ -127,14 +151,18 @@ export function AccountWindow({
 
   function discard() {
     const now = typedFrom(account, adults);
-    setStart(now);
+    setBase({ typed: now, owners: account.owners });
+    setLost(null);
     setTyped(now);
     setHalf(false);
     setTold({});
+    setStopped(false);
     saves.forget(account.id);
   }
 
   async function save() {
+    setStopped(isTheirs);
+    if (isTheirs) return;
     const now = readHalf();
     const found = mistakes(typed, start, now, account, people);
     setHalf(now);
@@ -148,7 +176,12 @@ export function AccountWindow({
       inputs?.[about[first]?.indexOf(true) ?? 0]?.focus();
       return;
     }
-    const saved = await saves.save(account, toSend(typed, start, account, people, plan));
+    const sent = toSend(typed, start, account, people, plan);
+    const saved = await saves.save(account, sent);
+    if (saved === null) {
+      if (isLanded) setBase(lost); // or the one before would be taken for someone else's
+      setLost({ typed, sent, owners: sent.owners ?? account.owners });
+    }
     if (saved && openRef.current) onClose();
   }
 
@@ -172,15 +205,15 @@ export function AccountWindow({
   return (
     <>
       <FormWindow
-        changed={isChanged(typed, start, half)}
-        failure={failure}
+        changed={hasChanges(half)}
+        failure={isStopped && isTheirs ? THEIRS : failure}
         formRef={formRef}
         late={late}
         title="Edit account"
         unsaved={`You changed “${account.name}” and haven't saved it.`}
         waiting={waiting}
         working={waiting && "Saving…"}
-        wouldLose={() => isChanged(typed, start, readHalf())}
+        wouldLose={() => hasChanges(readHalf())}
         onClose={() => {
           if (!waiting) saves.forget(account.id);
           onClose();

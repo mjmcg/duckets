@@ -2,7 +2,7 @@ import { focusManager } from "@tanstack/react-query";
 import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { held, lost, NOT_YET, refused, settle, waitTooLong } from "../settings/testing";
+import { held, lost, NOT_YET, refused, type Row, settle, waitTooLong } from "../settings/testing";
 import type { Account } from "./accountRules";
 import {
   account,
@@ -445,6 +445,171 @@ describe("the rest of it", () => {
   });
 });
 
+describe("changed by someone else while it's open", () => {
+  const THEIRS =
+    "Someone changed this account's owner or tax type while you had it open. Discard your changes to see what it has now.";
+  const uneven = [{ person_id: 1, share: "0.6" }, { person_id: 2, share: "0.4" }];
+  const readAgain = async () => {
+    act(() => void window.dispatchEvent(new Event("visibilitychange")));
+    await settle();
+  };
+
+  test.each<[string, Partial<Account>, string | null, Partial<Account>]>([
+    ["the same type, which took the owners", { owners: owns(1) }, "HSA", { kind: "hsa", owners: [] }],
+    ["a second owner", { owners: owns(1) }, "HSA", { owners: owns(1, 2) }],
+    ["other shares", { owners: owns(1, 2) }, null, { owners: uneven }],
+    ["an owner and a type, where there were none", { kind: null }, null, { kind: "brokerage", owners: owns(2) }],
+    ["the type alone", checked, null, { kind: "hsa" }],
+    ["no owner any more", { ...checked, owners: owns(1, 2) }, null, { kind: "hsa", owners: [], mapping_confirmed: false }],
+  ])("%s: nothing's sent, it says so, and what's typed stays", async (_what, before, choice, theirs) => {
+    const it = account("Fund", before);
+    const { bodies, change, store } = await start("Fund", { accounts: [it] });
+    await type("Name", "Mine");
+    if (choice) await choose("How it's taxed", choice);
+    change(it.id, theirs);
+    await readAgain();
+    expect(wrong()).toEqual([]); // not until Save
+    await save();
+    expect(wrong()).toEqual([THEIRS]);
+    expect(bodies()).toEqual([]);
+    expect(store.accounts[0]).toMatchObject({ name: "Fund", ...theirs });
+    expect(field("Name").value).toBe("Mine");
+    if (choice) expect(shown("How it's taxed")).toBe(choice);
+  });
+
+  test("Discard shows what it has now, and Save works again", async () => {
+    const it = account("Fund", { owners: owns(1) });
+    const { bodies, change } = await start("Fund", { accounts: [it] });
+    await type("Name", "Mine");
+    change(it.id, { kind: "hsa", owners: owns(2) });
+    await readAgain();
+    await save();
+    await userEvent.click(box().getByRole("button", { name: "Discard" }));
+    expect(wrong()).toEqual([]);
+    expect([field("Name").value, shown("How it's taxed"), ownersThere()]).toEqual(
+      ["Fund", "HSA", ["Alex", "Sam*"]],
+    );
+    await type("Name", "Mine");
+    await save();
+    expect(bodies()).toEqual([{ name: "Mine", confirmed: true }]);
+    expect(shut()).toBe(true);
+  });
+
+  test.each<[string, Partial<Account>]>([
+    ["name", { name: "Theirs" }],
+    ["history", { opening_mode: "quicken_lots" }],
+    ["beneficiary", { beneficiary_id: null }],
+  ])("their new %s doesn't stop a save, and isn't put back", async (_what, theirs) => {
+    const it = account("Fund", { ...checked, kind: "education_529", beneficiary_id: 9 });
+    const { bodies, change, store } = await start("Fund", { accounts: [it], people: family });
+    await own("Sam");
+    change(it.id, theirs);
+    await readAgain();
+    await save();
+    expect(bodies()).toEqual([{ owners: owns(2) }]);
+    expect(store.accounts[0]).toMatchObject(theirs);
+    expect(shut()).toBe(true);
+  });
+
+  test("their new amounts don't stop one either", async () => {
+    const it = account("Fund", { ...checked, ...retirement(null, source("pre_tax", "7"), source("roth", "3")) });
+    const { bodies, change } = await start("Fund", { accounts: [it] });
+    await type("Name", "Mine");
+    change(it.id, { sources: [source("pre_tax", "8"), source("roth", "2")] });
+    await readAgain();
+    await save();
+    expect(bodies()).toEqual([{ name: "Mine" }]);
+  });
+
+  // Their own save, saved without an answer. The list can't be read at first, or is read too early.
+  async function lostSave(how: "unread" | "early") {
+    let answers = false;
+    let down = false;
+    let again = false;
+    const it = account("Fund", { owners: owns(1) });
+    const made = serveAccounts({
+      accounts: [it],
+      answer: (method, path, body) => {
+        if (answers) return again && method === "PATCH" ? lost() : undefined;
+        if (down && method === "GET" && path.endsWith("/accounts")) return lost();
+        if (method !== "PATCH") return undefined;
+        if (how === "unread") made.carryOut(method, path, body);
+        down = how === "unread";
+        return lost();
+      },
+    });
+    await openPage();
+    await edit("Fund");
+    await type("Name", "Mine");
+    await own("Sam");
+    await choose("How it's taxed", "HSA");
+    await save();
+    await waitFor(() => expect(wrong()).toEqual([how === "unread" ? MAYBE : DIDNT]));
+    answers = true;
+    const bodies = () => made.sent().map(([, , body]) => body);
+    if (how === "early") made.carryOut("PATCH", `/accounts/${it.id}`, bodies()[0] as Row);
+    await readAgain();
+    await waitFor(() => expect(owners("Mine")).toContain("Sam*"));
+    return { ...made, bodies, lose: (on: boolean) => (again = on) };
+  }
+
+  test.each(["unread", "early"] as const)("their own, %s: Save again has nothing to send, and it closes", async (how) => {
+    const { bodies } = await lostSave(how);
+    if (how === "unread") expect(wrong()).toEqual([]);
+    await save();
+    expect(bodies()).toEqual([{ name: "Mine", owners: owns(2), kind: "hsa", confirmed: true }]);
+    expect(shut()).toBe(true);
+  });
+
+  test("their own, then back to what it was: that's sent", async () => {
+    const { bodies } = await lostSave("unread");
+    await type("Name", "Fund");
+    await own("Alex");
+    await choose("How it's taxed", "Taxable");
+    await save();
+    expect(bodies()[1]).toEqual({ name: "Fund", owners: owns(1), kind: "brokerage" });
+    expect(shut()).toBe(true);
+  });
+
+  test("their own, then another that's lost: neither is called someone else's", async () => {
+    const { bodies, lose } = await lostSave("unread");
+    await type("Name", "Other");
+    lose(true);
+    await save();
+    await waitFor(() => expect(wrong()).toEqual([DIDNT]));
+    lose(false);
+    await save();
+    expect(bodies().slice(1)).toEqual([{ name: "Other" }, { name: "Other" }]);
+    expect(shut()).toBe(true);
+  });
+
+  test("their own, and then someone else's: it's stopped", async () => {
+    const { bodies, change, store } = await lostSave("unread");
+    change(store.accounts[0].id, { owners: owns(1) });
+    await readAgain();
+    await save();
+    expect(wrong()).toEqual([THEIRS]);
+    expect(bodies()).toHaveLength(1);
+  });
+
+  // Nothing of a refused save was kept, so the same change is someone else's.
+  test("refused, and then someone else makes the same change: it's stopped", async () => {
+    const it = account("Fund", checked);
+    const { bodies, change } = await start("Fund", {
+      accounts: [it],
+      answer: (method) => (method === "PATCH" ? refused(503, "busy", "Busy.") : undefined),
+    });
+    await own("Sam");
+    await save();
+    expect(wrong()).toEqual(["Busy."]);
+    change(it.id, { owners: owns(2) });
+    await readAgain();
+    await save();
+    expect(wrong()).toEqual([THEIRS]);
+    expect(bodies()).toHaveLength(1);
+  });
+});
+
 describe("a window that isn't saved", () => {
   test("refused: it stays with what's typed, and the row says nothing", async () => {
     let no = true;
@@ -708,9 +873,9 @@ describe("a mix", () => {
     expect(shut()).toBe(true);
   });
 
-  // The new type can't have the two owners someone else picked, so the server clears them, and then
-  // there's nobody to check it off with. The one shown here can own it.
-  test("an owner the new type takes away: Save again sends the one that's shown", async () => {
+  // The page hasn't seen the second owner at the first Save, so the server refuses it. By the next
+  // one the page has, and nobody is picked in their place.
+  test("a second owner the new type can't have: Save again is stopped, and both stay", async () => {
     const it = account("Work", { owners: owns(1) });
     const { bodies, change } = await start("Work", { accounts: [it] });
     await choose("How it's taxed", "A mix…");
@@ -719,25 +884,10 @@ describe("a mix", () => {
     await save();
     expect(wrong()).toEqual(["Pick an owner first."]);
     await save();
-    const mine = { kind: "retirement", plan_type: null, ...amounts(), confirmed: true };
-    expect(bodies()).toEqual([mine, { ...mine, owners: owns(1) }]);
-    expect(shut()).toBe(true);
-    expect(owners("Work")).toEqual(["Alex*", "Sam"]);
-    expect(heading()).toBe("All accounts are checked");
-  });
-
-  // Someone else gave it a type that took its owners away: this window still shows them.
-  test("no owner any more: a new name is saved, and it stays to check", async () => {
-    const it = account("Fund", { ...checked, owners: owns(1, 2) });
-    const { bodies, change } = await start("Fund", { accounts: [it] });
-    await type("Name", "Mine");
-    change(it.id, { kind: "hsa", owners: [], mapping_confirmed: false });
-    act(() => void window.dispatchEvent(new Event("visibilitychange")));
-    await waitFor(() => expect(heading()).toBe("1 account to check"));
-    await save();
-    expect(bodies()).toEqual([{ name: "Mine" }]);
-    expect(shut()).toBe(true);
-    expect(heading()).toBe("1 account to check");
+    expect(wrong()).toEqual([expect.stringMatching(/^Someone changed this account's owner or tax type/)]);
+    expect(bodies()).toEqual([{ kind: "retirement", plan_type: null, ...amounts(), confirmed: true }]);
+    expect(owners("Work")).toEqual(["Alex", "Sam", "Both*"]);
+    expect([field("Pre-tax ($)").value, date().value]).toEqual(["1,250.50", "2026-12-01"]);
   });
 
   test("Discard after a refusal shows what Duckets has, with nothing to save", async () => {
