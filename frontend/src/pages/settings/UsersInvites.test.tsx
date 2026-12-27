@@ -271,7 +271,11 @@ test.each(sides)("a refused invite says why in its window, which keeps what's ty
   await confirmIt(user);
 
   const alert = await box(side.window).findByRole("alert");
-  expect(alert.textContent).toBe("This person already belongs to that household.");
+  expect(alert.textContent).toBe(
+    side.at === "household"
+      ? "This person already belongs to that household."
+      : "That person is already an Admin.",
+  );
   await settle();
   expect(email().value).toBe("sam@example.test");
   expect(writes(calls)).toHaveLength(1);
@@ -365,7 +369,28 @@ test.each(sides)("a list refresh keeps what's typed, and nothing is sent until i
   expect(field.value).toBe("half@example");
 });
 
-test("an invite's fields keep the cursor and can't be changed while it's sent", async () => {
+test.each(sides)("an invite's email keeps the cursor and can't be changed while it's sent (%s)", async (_at, side) => {
+  const { user, calls } = await mount(side, {
+    handle: (call) => (writes([call]).length ? new Promise<Response>(() => undefined) : undefined),
+  });
+  await user.click(button(side.opens));
+  await user.type(email(), "sam@example.test{Enter}");
+  await confirmIt(user);
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  expect(document.activeElement).toBe(email());
+
+  await user.keyboard("x{Enter}");
+  await user.click(button("Creating…"));
+  await user.keyboard("{Escape}");
+  await settle();
+
+  expect(email().readOnly).toBe(true);
+  expect(email().value).toBe("sam@example.test");
+  expect(writes(calls)).toHaveLength(1);
+  expect(screen.getAllByRole("dialog")).toHaveLength(1);
+});
+
+test("an invite's role and last day can't be changed while it's sent", async () => {
   const { user, calls } = await mount(household, {
     handle: (call) => (writes([call]).length ? new Promise<Response>(() => undefined) : undefined),
   });
@@ -378,33 +403,34 @@ test("an invite's fields keep the cursor and can't be changed while it's sent", 
   await user.type(email(), "{Enter}");
   await confirmIt(user);
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
-  expect(document.activeElement).toBe(email());
 
-  await user.type(email(), "x{Enter}");
   await user.selectOptions(role, "editor");
   await user.type(until, "2032-01-01");
   await user.click(button("Creating…"));
   await user.keyboard("{Escape}");
   await settle();
 
-  expect([email().readOnly, until.readOnly, isOff(role)]).toEqual([true, true, true]);
-  expect([email().value, role.value, until.value]).toEqual([
-    "sam@example.test",
-    "viewer",
-    "2031-05-06",
-  ]);
+  expect([until.readOnly, isOff(role)]).toEqual([true, true]);
+  expect([role.value, until.value]).toEqual(["viewer", "2031-05-06"]);
   expect(writes(calls)).toHaveLength(1);
   expect(screen.getAllByRole("dialog")).toHaveLength(1);
 });
 
 test.each(sides.flatMap(([at, side]) => [
-  [at, "Cancel", side],
-  [at, "Escape", side],
-] as [string, string, Side][]))(
-  "cancelling the confirmation keeps the window and the cursor, and shows no error (%s, %s)",
-  async (_at, way, side) => {
+  [at, "a click", "Cancel", side],
+  [at, "a click", "Escape", side],
+  [at, "Enter", "Cancel", side],
+  [at, "Enter", "Escape", side],
+] as [string, string, string, Side][]))(
+  "cancelling the confirmation keeps the window and the cursor, and shows no error (%s, %s, %s)",
+  async (_at, asks, way, side) => {
     const { user, calls } = await mount(side);
-    await askToInvite(user, side);
+    if (asks === "a click") {
+      await askToInvite(user, side);
+    } else {
+      await user.click(button(side.opens));
+      await user.type(email(), "sam@example.test{Enter}");
+    }
     const confirmation = within(await screen.findByRole("dialog", { name: "Confirm it's you" }));
     if (way === "Escape") await user.keyboard("{Escape}");
     else await user.click(confirmation.getByRole("button", { name: "Cancel" }));

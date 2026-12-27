@@ -381,10 +381,14 @@ function UsersPage({ household }: { household?: Household }) {
       failed: (error) => {
         if (isUnsure(error)) setOpen(null); // it's the list that says what to do next
       },
-      words: (error) =>
-        isUnsure(error)
-          ? "Duckets didn't answer, so the invite may have been made. If it's under Waiting invites, revoke it and make a new one."
-          : userErrorMessage(error),
+      words: (error) => {
+        if (isUnsure(error)) {
+          return "Duckets didn't answer, so the invite may have been made. If it's under Waiting invites, revoke it and make a new one.";
+        }
+        // The server has one code for both kinds of invite.
+        const already = error instanceof ApiError && error.code === "already_in_household";
+        return asAdmin && already ? "That person is already an Admin." : userErrorMessage(error);
+      },
     });
   }
 
