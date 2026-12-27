@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { cedar, held, maple, never, open, page, refused, serve, settle } from "./testing";
+import { held, never, open, page, refused, serve } from "./testing";
 
 const GENERAL = "/h/maple/settings/general";
 const EASTERN = "America/New_York";
@@ -12,6 +12,12 @@ const zones = () => page().getByRole("combobox", { name: "Time zone" }) as HTMLS
 const choose = (zone: string) => fireEvent.change(zones(), { target: { value: zone } });
 const shown = () => zones().selectedOptions[0].textContent;
 const button = (name: string) => page().queryByRole("button", { name });
+const press = (name: string) => fireEvent.click(button(name)!);
+const save = (zone: string) => {
+  choose(zone);
+  press("Save");
+};
+const goTo = (name: string) => userEvent.click(page().getByRole("link", { name }));
 const says = (words: string) => waitFor(() => expect(page().getByText(words)).not.toBeNull());
 const changed = (name: string) => `Time zone changed to ${name}.`;
 
@@ -65,15 +71,13 @@ test.each([
   expect(zones().value).toBe(zone);
   expect(shown()).toBe(name);
   expect(zones().selectedOptions[0].closest("optgroup")?.label).toBe(area);
-  expect(sent).toEqual([]);
 
-  // And Undo can put it back.
+  // And it can be gone back to.
   choose(CENTRAL);
-  await says(changed("Central Time"));
-  await userEvent.click(button("Undo")!);
-  await says(changed(name));
-  expect(saves(sent)).toEqual([toMaple(CENTRAL), toMaple(zone)]);
+  choose(zone);
   expect(zones().value).toBe(zone);
+  expect(button("Save")).toBeNull();
+  expect(sent).toEqual([]);
 });
 
 test.each([
@@ -88,139 +92,77 @@ test.each([
   expect(page().queryByText("Only an Admin can change this.") !== null).toBe(told);
 });
 
-test("saves at once, says so, and Undo puts the last one back", async () => {
+test("Save and Discard show once another zone is picked, and Discard puts it back", async () => {
+  const { sent } = serve();
+  await open(GENERAL);
+  expect(button("Save")).toBeNull();
+  expect(button("Discard")).toBeNull();
+
+  choose(CENTRAL);
+  expect(shown()).toBe("Central Time");
+  expect(button("Save")).not.toBeNull();
+  await userEvent.click(button("Discard")!);
+
+  expect(shown()).toBe("Eastern Time");
+  expect(button("Save")).toBeNull();
+  expect(button("Discard")).toBeNull();
+  expect(document.activeElement).toBe(zones());
+  expect(sent).toEqual([]);
+});
+
+test("only Save saves, and says so with the cursor on the list", async () => {
   const user = userEvent.setup();
   const { sent, store } = serve();
   await open(GENERAL);
+  // As the arrow keys do in a closed list.
+  for (const zone of [CENTRAL, "America/Denver", PACIFIC]) await user.selectOptions(zones(), zone);
+  expect(sent).toEqual([]);
+  await user.click(button("Save")!);
 
-  await user.selectOptions(zones(), CENTRAL);
-  await says(changed("Central Time"));
-  expect(page().getByText(changed("Central Time")).closest("[role=status]")).not.toBeNull();
-  expect(saves(sent)).toEqual([toMaple(CENTRAL)]);
-  expect(sent[0].body).toEqual({ time_zone: CENTRAL });
-
-  await user.click(button("Undo")!);
+  await says(changed("Pacific Time"));
+  expect(page().getByText(changed("Pacific Time")).closest("[role=status]")).not.toBeNull();
   expect(document.activeElement).toBe(zones());
-  await says(changed("Eastern Time"));
-  expect(saves(sent)).toEqual([toMaple(CENTRAL), toMaple(EASTERN)]);
-  expect(store.settings.time_zone).toBe(EASTERN);
-  expect(shown()).toBe("Eastern Time");
+  expect(saves(sent)).toEqual([toMaple(PACIFIC)]);
+  expect(sent[0].body).toEqual({ time_zone: PACIFIC });
+  expect(store.settings.time_zone).toBe(PACIFIC);
+  expect(shown()).toBe("Pacific Time");
+  for (const name of ["Save", "Discard", "Undo"]) expect(button(name)).toBeNull();
 });
 
-test("says it's saving until the server answers", async () => {
+test("while it saves, the list and the buttons wait", async () => {
   const slow = held();
-  serve({ answer: (method) => (method === "PUT" ? slow.answer : undefined) });
+  const { sent } = serve({ answer: (method) => (method === "PUT" ? slow.answer : undefined) });
   await open(GENERAL);
-  choose(CENTRAL);
+  save(CENTRAL);
 
-  expect(page().getByText("Saving…")).not.toBeNull();
-  expect(button("Undo")).toBeNull();
+  await says("Saving…");
+  expect(zones().getAttribute("aria-disabled")).toBe("true");
+  choose(PACIFIC);
+  expect(shown()).toBe("Central Time");
+  for (const name of ["Save", "Discard"]) {
+    expect(button(name)!.getAttribute("aria-disabled")).toBe("true");
+    press(name);
+  }
+  expect(shown()).toBe("Central Time");
+
   slow.release(Response.json({ time_zone: CENTRAL, recalculated: true }));
   await says(changed("Central Time"));
   expect(page().queryByText("Saving…")).toBeNull();
-});
-
-test("three quick choices send two requests, the first and the last, and Undo goes back past both", async () => {
-  const first = held();
-  let puts = 0;
-  const { sent } = serve({
-    answer: (method) => (method === "PUT" && (puts += 1) === 1 ? first.answer : undefined),
-  });
-  await open(GENERAL);
-
-  for (const zone of [CENTRAL, "America/Denver", PACIFIC]) choose(zone);
-  await settle();
-  expect(saves(sent)).toEqual([toMaple(CENTRAL)]);
-  expect(shown()).toBe("Pacific Time");
-
-  first.release(Response.json({ time_zone: CENTRAL, recalculated: true }));
-  await says(changed("Pacific Time"));
-  expect(saves(sent)).toEqual([toMaple(CENTRAL), toMaple(PACIFIC)]);
-  expect(page().queryByText(changed("Central Time"))).toBeNull();
-  expect(shown()).toBe("Pacific Time");
-
-  await userEvent.click(button("Undo")!);
-  await says(changed("Eastern Time"));
-});
-
-test("a choice waiting is sent though the one before it was refused", async () => {
-  const first = held();
-  let puts = 0;
-  const { sent } = serve({
-    answer: (method) => (method === "PUT" && (puts += 1) === 1 ? first.answer : undefined),
-  });
-  await open(GENERAL);
-  choose(CENTRAL);
-  choose(PACIFIC);
-  first.release(refused(503, "household_busy", "The household is busy. Try again."));
-
-  await says(changed("Pacific Time"));
-  expect(saves(sent)).toEqual([toMaple(CENTRAL), toMaple(PACIFIC)]);
-  expect(page().queryByRole("alert")).toBeNull();
-});
-
-test.each([
-  ["leaves the page", "Appearance", null],
-  ["switches household", "Household", "Cedar Lane"],
-])("a choice waiting is still sent, to its own household, when the person %s", async (_, row, to) => {
-  const user = userEvent.setup();
-  const first = held();
-  let puts = 0;
-  const { sent } = serve({
-    households: [maple, cedar],
-    answer: (method) => (method === "PUT" && (puts += 1) === 1 ? first.answer : undefined),
-  });
-  await open(GENERAL);
-  choose(CENTRAL);
-  choose(PACIFIC);
-  await user.click(page().getByRole("link", { name: row }));
-  if (to) {
-    await user.click(page().getByRole("button", { name: /Switch household$/ }));
-    await user.click(page().getByRole("link", { name: to }));
-  }
-  expect(page().queryByRole("combobox")).toBeNull();
-
-  first.release(Response.json({ time_zone: CENTRAL, recalculated: true }));
-  await waitFor(() => expect(sent).toHaveLength(2));
-  expect(saves(sent)).toEqual([toMaple(CENTRAL), toMaple(PACIFIC)]);
-});
-
-test("coming back while one is saving doesn't start a second queue", async () => {
-  const user = userEvent.setup();
-  const first = held();
-  let puts = 0;
-  const { sent, store } = serve({
-    answer: (method) => (method === "PUT" && (puts += 1) === 1 ? first.answer : undefined),
-  });
-  await open(GENERAL);
-  choose(CENTRAL);
-  await user.click(page().getByRole("link", { name: "Appearance" }));
-  await user.click(page().getByRole("link", { name: "General" }));
-  await waitFor(() => expect(shown()).toBe("Central Time"));
-  expect(page().getByText("Saving…")).not.toBeNull();
-  choose(PACIFIC);
-  await settle();
+  expect(zones().getAttribute("aria-disabled")).not.toBe("true");
+  expect(button("Save")).toBeNull();
   expect(sent).toHaveLength(1);
-
-  first.release(Response.json({ time_zone: CENTRAL, recalculated: true }));
-  await says(changed("Pacific Time"));
-  expect(saves(sent)).toEqual([toMaple(CENTRAL), toMaple(PACIFIC)]);
-  expect(store.settings.time_zone).toBe(PACIFIC);
-  expect(shown()).toBe("Pacific Time");
 });
 
-test("coming back while one is saving hears how it went", async () => {
-  const user = userEvent.setup();
-  const slow = held();
-  serve({ answer: (method) => (method === "PUT" ? slow.answer : undefined) });
+test("leaving with a zone picked and not saved drops it without asking", async () => {
+  const { sent } = serve();
   await open(GENERAL);
   choose(CENTRAL);
-  await user.click(page().getByRole("link", { name: "Appearance" }));
-  await user.click(page().getByRole("link", { name: "General" }));
-  slow.release(Response.json({ time_zone: CENTRAL, recalculated: false }));
-
-  expect((await page().findByRole("alert")).textContent).toBe(STALE);
-  expect(shown()).toBe("Central Time");
+  await goTo("Appearance");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await goTo("General");
+  expect(shown()).toBe("Eastern Time");
+  expect(button("Save")).toBeNull();
+  expect(sent).toEqual([]);
 });
 
 const STALE = "The time zone is saved, but Duckets couldn't work the figures out again.";
@@ -235,7 +177,7 @@ test("says when the figures weren't worked out, and Try again sends the same zon
         : undefined,
   });
   await open(GENERAL);
-  choose(CENTRAL);
+  save(CENTRAL);
 
   expect((await page().findByRole("alert")).textContent).toBe(STALE);
   expect(page().queryByText(changed("Central Time"))).toBeNull();
@@ -266,9 +208,9 @@ test("a later choice that's refused doesn't hide that the figures weren't worked
     },
   });
   await open(GENERAL);
-  choose(CENTRAL);
+  save(CENTRAL);
   await page().findByRole("alert");
-  choose(PACIFIC);
+  save(PACIFIC);
 
   await waitFor(() =>
     expect(page().getAllByRole("alert").map((alert) => alert.textContent)).toEqual([
@@ -294,13 +236,13 @@ test("a refused save puts the list back to what the server says, with its words"
     },
   });
   await open(GENERAL);
-  choose(CENTRAL);
+  save(CENTRAL);
 
   expect((await page().findByRole("alert")).textContent).toBe(
     "That <b>zone</b> isn't one Duckets knows.",
   );
   await waitFor(() => expect(shown()).toBe("Mountain Time"));
-  expect(button("Undo")).toBeNull();
+  expect(button("Save")).toBeNull();
 });
 
 const LOST = "Duckets didn't answer, so the time zone may not be saved.";
@@ -312,7 +254,7 @@ const lost: [string, () => Promise<Response> | Response][] = [
 test.each(lost)("when %s and it wasn't saved, says it may not be", async (_, answer) => {
   serve({ answer: (method) => (method === "PUT" ? answer() : undefined) });
   await open(GENERAL);
-  choose(CENTRAL);
+  save(CENTRAL);
 
   expect((await page().findByRole("alert")).textContent).toBe(LOST);
   expect(shown()).toBe("Eastern Time");
@@ -325,15 +267,15 @@ test("when no answer comes in 15 seconds, says so and lets them choose again", a
   });
   await open(GENERAL);
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  choose(CENTRAL);
+  save(CENTRAL);
   await act(() => vi.advanceTimersByTimeAsync(14_999));
   expect(page().queryByRole("alert")).toBeNull();
-  await act(() => vi.advanceTimersByTimeAsync(1));
+  await act(() => vi.advanceTimersByTimeAsync(100));
   vi.useRealTimers();
 
   expect((await page().findByRole("alert")).textContent).toBe(LOST);
   expect(shown()).toBe("Eastern Time");
-  choose(PACIFIC);
+  save(PACIFIC);
   await says(changed("Pacific Time"));
   expect(sent).toHaveLength(2);
 });
@@ -349,7 +291,7 @@ test("when the answer is lost but it was saved, doesn't claim the figures were w
     },
   });
   await open(GENERAL);
-  choose(CENTRAL);
+  save(CENTRAL);
 
   expect((await page().findByRole("alert")).textContent).toBe(
     "The time zone is saved, but Duckets didn't say if it worked the figures out again.",

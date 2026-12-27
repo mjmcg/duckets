@@ -1,5 +1,5 @@
-import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useRef, useState } from "react";
 import { api } from "../../api/client";
 import { Button } from "../../components/ui/button";
 import { ListField } from "../../components/ui/field";
@@ -35,17 +35,6 @@ function zonesByArea(also: string[]): [string, string[]][] {
   return [...areas];
 }
 
-type Choice = { zone: string; before: string }; // `before` is what Undo puts back
-
-// How the last save went. `figures` is what's wrong with them, null for nothing, and left out when a
-// save didn't get as far.
-type Outcome = { done: Choice | null; refusal: string | null; figures?: string | null };
-
-// A household's saves going on: one request, and the last choice made since. Not in the page, so
-// it's sent though they leave, and is still the only queue when they come back.
-type Queue = { latest: Choice; waiting: boolean; ended: Promise<Outcome> };
-const queues = new Map<string, Queue>();
-
 const NOT_WORKED_OUT =
   "The time zone is saved, but Duckets couldn't work the figures out again.";
 const NOT_KNOWN =
@@ -80,15 +69,14 @@ export function General() {
   );
 }
 
-function TimeZone({ saved }: { saved: string }) {
+// Saves a zone, and answers with what's wrong with the figures, or null. When no answer comes the
+// settings are read again, and decide: it throws only if the zone isn't there.
+function useSaveZone() {
   const householdId = useHouseholdId();
   const queryClient = useQueryClient();
-  const [chosen, setChosen] = useState<string | null>(null); // until the server has answered
-  const [{ done, refusal, figures }, setOutcome] = useState<Outcome>({ done: null, refusal: null });
-  const listRef = useRef<HTMLDivElement>(null);
+  const key = settingsKey(householdId);
 
-  async function send(queue: Queue): Promise<Outcome> {
-    const { zone, before } = queue.latest;
+  return async (zone: string): Promise<string | null> => {
     try {
       const { recalculated, ...settings } = await answered(
         api
@@ -97,83 +85,58 @@ function TimeZone({ saved }: { saved: string }) {
             time_zone: zone,
           }),
       );
-      await queryClient.cancelQueries({ queryKey: settingsKey(householdId) });
-      queryClient.setQueryData<HouseholdSettings>(settingsKey(householdId), (now) => ({
-        ...now,
-        ...settings,
-      }));
-      return recalculated
-        ? { done: { zone, before }, refusal: null, figures: null }
-        : { done: null, refusal: null, figures: NOT_WORKED_OUT };
+      await queryClient.cancelQueries({ queryKey: key });
+      queryClient.setQueryData<HouseholdSettings>(key, (now) => ({ ...now, ...settings }));
+      return recalculated ? null : NOT_WORKED_OUT;
     } catch (error) {
-      const failed = { done: null, refusal: serverWords(error) };
-      if (queue.waiting) return failed; // the newer one says how it went
-      const key = settingsKey(householdId);
       const read = await answered(refetchAfterWrite(queryClient, key)).catch(() => false);
-      if (!noAnswer(error)) return failed;
-      if (read && queryClient.getQueryData<HouseholdSettings>(key)?.time_zone === zone) {
-        return { done: null, refusal: null, figures: NOT_KNOWN };
-      }
-      return {
-        done: null,
-        refusal: "Duckets didn't answer, so the time zone may not be saved.",
-      };
+      const now = queryClient.getQueryData<HouseholdSettings>(key);
+      if (noAnswer(error) && read && now?.time_zone === zone) return NOT_KNOWN;
+      throw error;
     }
-  }
+  };
+}
 
-  async function run(queue: Queue): Promise<Outcome> {
-    let outcome: Outcome = { done: null, refusal: null };
-    do {
-      queue.waiting = false;
-      outcome = { ...outcome, ...(await send(queue)) };
-    } while (queue.waiting);
-    queues.delete(householdId);
-    return outcome;
-  }
-
-  async function follow({ latest, ended }: Queue) {
-    setChosen(latest.zone);
-    const outcome = await ended;
-    setOutcome((before) => ({ ...before, ...outcome }));
-    setChosen(null);
-  }
-
-  function choose(choice: Choice) {
-    let queue = queues.get(householdId);
-    if (queue) {
-      queue.latest = choice;
-      queue.waiting = true;
-    } else {
-      queue = { latest: choice, waiting: false } as Queue;
-      queue.ended = run(queue);
-      queues.set(householdId, queue);
-    }
-    void follow(queue);
-  }
-
-  useEffect(() => {
-    const queue = queues.get(householdId);
-    if (queue) void follow(queue);
-  }, []);
+function TimeZone({ saved }: { saved: string }) {
+  const [picked, setPicked] = useState<string | null>(null); // and not saved
+  const [figures, setFigures] = useState<string | null>(null); // since the last save that worked
+  const listRef = useRef<HTMLDivElement>(null);
+  const saving = useMutation({
+    mutationFn: useSaveZone(),
+    networkMode: "always",
+    onSuccess: setFigures,
+  });
+  const waiting = saving.isPending;
+  const shown = (waiting ? saving.variables : picked) ?? saved;
 
   // The button pressed goes, and the cursor with it.
-  function press(choice: Choice) {
+  function press(zone: string | null) {
+    if (waiting) return;
     listRef.current?.querySelector("select")?.focus();
-    choose(choice);
+    setPicked(null);
+    if (zone) saving.mutate(zone);
   }
 
+  const refusal = !saving.error
+    ? null
+    : noAnswer(saving.error)
+      ? "Duckets didn't answer, so the time zone may not be saved."
+      : serverWords(saving.error);
   return (
     <>
       <Card>
         <div className="max-w-sm" ref={listRef}>
           <ListField
+            aria-disabled={waiting}
             help="Decides when a new day starts for balances and prices."
             id="time-zone"
             label="Time zone"
-            value={chosen ?? saved}
-            onChange={(event) => choose({ zone: event.target.value, before: saved })}
+            value={shown}
+            onChange={(event) => {
+              if (!waiting) setPicked(event.target.value);
+            }}
           >
-            {zonesByArea([saved, chosen ?? saved]).map(([area, zones]) => (
+            {zonesByArea([saved, shown]).map(([area, zones]) => (
               <optgroup key={area} label={area}>
                 {zones.map((zone) => (
                   <option key={zone} value={zone}>
@@ -184,22 +147,35 @@ function TimeZone({ saved }: { saved: string }) {
             ))}
           </ListField>
         </div>
+        {shown !== saved ? (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <Button
+              aria-disabled={waiting}
+              kind="main"
+              working={waiting}
+              onClick={() => press(shown)}
+            >
+              Save
+            </Button>
+            <Button aria-disabled={waiting} onClick={() => press(null)}>
+              Discard
+            </Button>
+          </div>
+        ) : null}
       </Card>
       <Said
-        errors={chosen ? [] : [refusal, figures].filter((words) => typeof words === "string")}
-        text={chosen ? "Saving…" : done ? `Time zone changed to ${zoneName(done.zone)}.` : null}
+        errors={waiting ? [] : [refusal, figures].filter((words) => words !== null)}
+        text={
+          waiting
+            ? "Saving…"
+            : saving.isSuccess && !figures
+              ? `Time zone changed to ${zoneName(saving.variables)}.`
+              : null
+        }
       >
-        {chosen ? null : figures ? (
-          <Button size="small" onClick={() => press({ zone: saved, before: saved })}>
+        {!waiting && figures ? (
+          <Button size="small" onClick={() => press(saved)}>
             Try again
-          </Button>
-        ) : done && done.before !== done.zone ? (
-          <Button
-            kind="quiet"
-            size="small"
-            onClick={() => press({ zone: done.before, before: done.zone })}
-          >
-            Undo
           </Button>
         ) : null}
       </Said>
