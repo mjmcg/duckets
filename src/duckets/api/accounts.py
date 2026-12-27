@@ -12,12 +12,13 @@ from duckets.api.access import needs
 from duckets.api.deps import get_session, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
+from duckets.api.hand_entry import _Sources
 from duckets.api.inputs import DecimalText
 from duckets.households.settings import read_settings
 from duckets.importers.pipeline import change_time_zone, remove_snapshot_now
 from duckets.models.access import Need
 from duckets.models.household import reorder_buckets
-from duckets.services import accounts
+from duckets.services import accounts, hand_entry
 from duckets.services.accounts import _sqlite_id
 
 router = APIRouter()
@@ -46,6 +47,7 @@ class _AccountPatch(_Input):
     tax_part: str | None = None
     beneficiary_id: int | None = None
     confirmed: bool | None = None
+    sources: _Sources = Field(default=None)
 
 
 class _SecurityPatch(_Input):
@@ -68,7 +70,7 @@ def list_accounts(session: DbSession) -> JSONResponse:
 
 @router.patch("/accounts/{account_id}", dependencies=[needs(Need.WRITE)])
 def update_account(account_id: int, patch: _AccountPatch, session: DbSession) -> JSONResponse:
-    changes = patch.model_dump(exclude_unset=True, exclude={"name", "owners"})
+    changes = patch.model_dump(exclude_unset=True, exclude={"name", "owners", "sources"})
     if "name" in patch.model_fields_set:
         changes["name"] = patch.name
     if "owners" in patch.model_fields_set:
@@ -77,7 +79,21 @@ def update_account(account_id: int, patch: _AccountPatch, session: DbSession) ->
             if patch.owners is not None
             else None
         )
+    mix = patch.sources
+    if mix is not None and "tax_part" in changes:
+        raise ValueError("Send either a tax type or the amounts, not both.")
     try:
+        if mix is not None:
+            # The type first, because it decides which parts fit, and the check last. All or none.
+            last = {"confirmed": changes.pop("confirmed")} if "confirmed" in changes else {}
+            if changes:
+                accounts.update_account(session, account_id, changes, today(session))
+            parts = [
+                hand_entry.SourceInput(part.kind, part.bucket_key, part.balance)
+                for part in mix.sources
+            ]
+            hand_entry.replace_sources(session, account_id, parts, mix.provenance(), today(session))
+            changes = last
         row = accounts.update_account(session, account_id, changes, today(session))
     except LookupError as error:
         raise HTTPException(404, "Account not found.") from error

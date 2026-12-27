@@ -4,7 +4,7 @@ from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, event, select
+from sqlalchemy import delete, event, select, text
 
 from duckets.account_kinds import KINDS
 from duckets.dev.demo import DEMO_TODAY
@@ -1267,6 +1267,188 @@ def test_account_source_labels(api_db):
     assert {row.id: row.source_label for row in accounts.list_accounts(api_db, DEMO_TODAY)} == (
         expected
     )
+
+
+PRE_TAX, ROTH = ("tax_deferred", "pre_tax", "1250.50"), ("tax_free", "roth", "300")
+
+
+def _mix(*parts, **fields):
+    """A mix's amounts, as PUT .../sources takes them."""
+    return {
+        "sources": [
+            {"bucket_key": bucket_key, "kind": kind, "balance": balance}
+            for bucket_key, kind, balance in parts
+        ],
+        "source_note": "From a made-up statement",
+        "as_of": "2026-01-02",
+    } | fields
+
+
+def test_mix_in_one_request(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.checking
+    child = _child(api_db)
+    _store(api_db, account_id, "education_529", owners=[demo_ids.sam], confirmed=False)
+    _patch(api_client, hh, account_id, beneficiary_id=child)
+    row = _patch(
+        api_client,
+        hh,
+        account_id,
+        name="Work",
+        owners=_owners(demo_ids.alex),
+        kind="retirement",
+        plan_type="401k",
+        sources=_mix(PRE_TAX, ROTH, last_checked="2026-02-01"),
+        confirmed=True,
+    )
+    # The answer is the account as the last step left it.
+    assert row == _listed(api_client, hh, account_id)
+    assert (row["mapping_confirmed"], row["to_check"]) == (True, False)
+    saved = _saved(api_db, account_id)
+    assert (saved["name"], saved["type"]) == ("Work", ("retirement", "401k"))
+    assert (saved["owners"], saved["beneficiary"]) == ([(demo_ids.alex, Decimal(1))], None)
+    assert [part[1:] for part in saved["parts"]] == [
+        ("tax_deferred", "pre_tax", Decimal("1250.50"), "manual"),
+        ("tax_free", "roth", Decimal("300"), "manual"),
+    ]
+    dates = {
+        (part.source_note, part.as_of, part.last_checked)
+        for part in api_db.get_one(Account, account_id).sources
+    }
+    assert dates == {("From a made-up statement", date(2026, 1, 2), date(2026, 2, 1))}
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_mix_alone_changes_only_the_parts(api_client, api_db, demo_ids, confirmed, hh):
+    account_id = demo_ids.alex_401k
+    _store(
+        api_db,
+        account_id,
+        "retirement",
+        "401k",
+        owners=[demo_ids.alex],
+        confirmed=confirmed,
+    )
+    before = _saved(api_db, account_id)
+    row = _patch(api_client, hh, account_id, sources=_mix(PRE_TAX, ROTH))
+    assert row == _listed(api_client, hh, account_id)
+    assert row["to_check"] is not confirmed
+    after = _saved(api_db, account_id)
+    assert _parts(after) == [PRE_TAX[:2], ROTH[:2]]
+    assert after | {"parts": None} == before | {"parts": None}
+
+
+@pytest.mark.parametrize(
+    ("message", "mix", "fields"),
+    [
+        ("Source balance must be non-negative.", _mix(PRE_TAX, ("tax_free", "roth", "-1")), {}),
+        (WRONG_PART, _mix(PRE_TAX, ("taxable", "roth", "300")), {}),
+        ("At least one source is required.", _mix(), {}),
+        ("Each source kind can be listed only once.", _mix(PRE_TAX, PRE_TAX), {}),
+        ("Source note cannot be blank.", _mix(PRE_TAX, ROTH, source_note=" "), {}),
+        (PICK_OWNER, _mix(PRE_TAX, ROTH), {"owners": None}),
+        ("An account can only be confirmed.", _mix(PRE_TAX, ROTH), {"confirmed": False}),
+    ],
+)
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_mix_refused_keeps_nothing(
+    api_client, api_db, demo_ids, message, mix, fields, confirmed, hh
+):
+    account_id = demo_ids.checking
+    child = _child(api_db)
+    both = [demo_ids.alex, demo_ids.sam]
+    asked = {
+        "name": "Not saved",
+        "owners": _owners(demo_ids.sam),
+        "kind": "retirement",
+        "plan_type": "401k",
+        "sources": mix,
+        "confirmed": True,
+    } | fields
+    if asked["owners"] is None:  # A new type clears two owners, so there's none to confirm.
+        del asked["owners"]
+        _store(api_db, account_id, "bank", owners=both, confirmed=confirmed)
+    else:
+        _store(api_db, account_id, "education_529", owners=both[:1], confirmed=confirmed)
+        _patch(api_client, hh, account_id, beneficiary_id=child)
+    listed = _listed(api_client, hh, account_id)
+    _refuse(api_client, api_db, hh, account_id, message, **asked)
+    assert _listed(api_client, hh, account_id) == listed
+
+
+def test_mix_refused_leaves_a_flagged_account_to_check(api_client, api_db, demo_ids, hh):
+    # Checked off as a bank account, then an import found investments in it.
+    account_id = demo_ids.checking
+    _store(api_db, account_id, "bank", owners=[demo_ids.alex])
+    _add_investment(api_db, account_id, "lot")
+    asked = {"kind": "retirement", "plan_type": None, "confirmed": True}
+    bad = _mix(PRE_TAX, ("tax_free", "roth", "-1"))
+    assert _saved(api_db, account_id)["confirmed"] is True
+    message = "Source balance must be non-negative."
+    _refuse(api_client, api_db, hh, account_id, message, sources=bad, **asked)
+    assert _listed(api_client, hh, account_id)["to_check"] is True
+    row = _patch(api_client, hh, account_id, sources=_mix(PRE_TAX, ROTH), **asked)
+    assert row["to_check"] is _listed(api_client, hh, account_id)["to_check"] is False
+
+
+def test_mix_must_be_whole_and_the_only_tax_part(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.alex_401k
+    both = "Send either a tax type or the amounts, not both."
+    mix = _mix(PRE_TAX, ROTH)
+    for part in ("roth", None):
+        _refuse(api_client, api_db, hh, account_id, both, sources=mix, tax_part=part)
+    for wrong in (
+        None,
+        mix["sources"],
+        {key: mix[key] for key in ("sources", "source_note")},
+        mix | {"bucket": "taxable"},
+        _mix(PRE_TAX, ("tax_free", "roth", 300)),
+    ):
+        _refuse(api_client, api_db, hh, account_id, None, sources=wrong)
+
+
+def test_mix_needs_the_right_to_write_and_an_account_there(
+    api_client, client_as, api_db, demo_ids, hh
+):
+    account_id = demo_ids.alex_401k
+    before = _saved(api_db, account_id)
+    body = {"name": "Not saved", "sources": _mix(PRE_TAX, ROTH), "confirmed": True}
+    refused = client_as("viewer").patch(f"{hh}/accounts/{account_id}", json=body)
+    assert refused.status_code == 403
+    other = api_client.post("/api/households", json={"name": "Another"}).json()["id"]
+    # Another household's number for an account is nothing here, with other changes or without.
+    for url in (f"/api/households/{other}/accounts/{account_id}", f"{hh}/accounts/900"):
+        for sent in (body, {"sources": body["sources"]}):
+            answer = api_client.patch(url, json=sent)
+            assert (answer.status_code, answer.json()) == (
+                404,
+                {"error": {"code": "not_found", "message": "Account not found."}},
+            )
+    assert _saved(api_db, account_id) == before
+    saved = client_as("editor").patch(f"{hh}/accounts/{account_id}", json=body | {"name": "Ours"})
+    assert (saved.status_code, saved.json()["name"]) == (200, "Ours")
+
+
+def test_mix_leaves_nothing_in_the_logs(api_app, api_client, api_db, demo_ids, caplog, hh):
+    def events():
+        api_db.expire_all()
+        household = api_db.execute(text("SELECT * FROM security_event ORDER BY id")).all()
+        api_db.rollback()
+        with api_app.state.directory.read() as connection:
+            install = connection.exec_driver_sql("SELECT * FROM security_event ORDER BY id").all()
+        return household, install
+
+    before = events()
+    account_id = demo_ids.alex_401k
+    name, note = "Zanzibar Quokka", "Wombat statement"
+    with caplog.at_level("DEBUG"):
+        for balance, status in (("-4321.09", 422), ("4321.09", 200)):
+            mix = _mix(PRE_TAX, ("tax_free", "roth", balance), source_note=note)
+            body = {"name": name, "sources": mix, "confirmed": True}
+            answer = api_client.patch(f"{hh}/accounts/{account_id}", json=body)
+            assert answer.status_code == status
+    assert events() == before  # As for every change to an account.
+    for private in (name, note, "4321.09", "1250.50"):
+        assert private not in caplog.text
 
 
 def test_patch_returns_value_and_source(api_client, demo_ids, monkeypatch, hh):
