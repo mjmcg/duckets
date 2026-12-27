@@ -98,7 +98,7 @@ export function serveUsers({
   ...starts
 }: {
   isAdmin?: boolean;
-  handle?: (call: Call) => Response | Promise<Response> | undefined;
+  handle?: (call: Call) => Response | undefined | Promise<Response | undefined>;
   people?: Person[];
   accounts?: Account[];
   invites?: Invite[];
@@ -225,9 +225,15 @@ export function serveUsers({
   return { state, calls };
 }
 
-export function mountUsers(address: keyof typeof addresses, queries: object = { retry: false }) {
+// `before` is the address that Back goes to.
+export function mountUsers(
+  address: keyof typeof addresses,
+  queries: object = { retry: false },
+  before?: string,
+) {
   const queryClient = new QueryClient({ defaultOptions: { queries } });
-  window.history.replaceState({}, "", addresses[address]);
+  window.history.replaceState({ key: "0" }, "", before ?? addresses[address]);
+  if (before) window.history.pushState({ key: "1" }, "", addresses[address]);
   const view = render(<App queryClient={queryClient} />);
   return { queryClient, view };
 }

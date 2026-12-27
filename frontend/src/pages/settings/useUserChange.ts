@@ -107,12 +107,16 @@ export function useUserChange(keys: Record<List, readonly unknown[]>) {
 
 export type UserChanges = ReturnType<typeof useUserChange>;
 
+// It failed with no reason given, so it may have been done all the same.
+export function isUnsure(error: unknown): boolean {
+  const refused = error instanceof ApiError && error.status >= 400 && error.status < 500;
+  return !refused && authErrorMessage(error) === authErrorMessage(null);
+}
+
 export function userErrorMessage(error: unknown): string {
   if (error instanceof NotSent) return error.cause ? authErrorMessage(error.cause) : accessChanged;
-  const words = authErrorMessage(error);
-  const refused = error instanceof ApiError && error.status >= 400 && error.status < 500;
   // The words for "no reason given" say to try again, which could do it twice.
-  return !refused && words === authErrorMessage(null)
+  return isUnsure(error)
     ? "Duckets didn't get an answer, so this may have been done. Check what's shown here before you try again."
-    : words;
+    : authErrorMessage(error);
 }

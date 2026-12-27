@@ -1,5 +1,5 @@
 import type { UseQueryResult } from "@tanstack/react-query";
-import { LoaderCircle, Pencil } from "lucide-react";
+import { LoaderCircle, Pencil, Plus } from "lucide-react";
 import {
   type FocusEvent,
   Fragment,
@@ -11,6 +11,8 @@ import {
 import { useAuth } from "../../auth/AuthGate";
 import { Button } from "../../components/ui/button";
 import { ErrorMessage } from "../../components/ui/field";
+import { formatDateTime } from "../../lib/format";
+import { type Invite, roleWords } from "./access";
 import { Card, Unread } from "./parts";
 
 const rowClasses = "flex items-center gap-3 border-t border-line py-2";
@@ -75,6 +77,7 @@ export type SignInRow = {
 
 export function SignInCard({
   busy = null,
+  invite,
   headingRef,
   list,
   off = false,
@@ -82,6 +85,7 @@ export function SignInCard({
   rows,
 }: {
   busy?: string | null; // the row something is being done to
+  invite?: { label: string; onInvite: (button: HTMLElement) => void };
   headingRef: RefObject<HTMLHeadingElement | null>; // for a cursor with nowhere else to go
   list: UseQueryResult;
   off?: boolean; // nothing can be changed just now
@@ -95,6 +99,18 @@ export function SignInCard({
         <h3 className="text-title font-bold" ref={headingRef} tabIndex={-1}>
           Can sign in
         </h3>
+        {invite ? (
+          <Button
+            aria-disabled={off}
+            size="small"
+            onClick={(event) => {
+              if (!off) invite.onInvite(event.currentTarget);
+            }}
+          >
+            <Plus aria-hidden="true" size={16} strokeWidth={2.2} />
+            {invite.label}
+          </Button>
+        ) : null}
       </div>
       {quiet ? null : <ListState list={list} what="who can sign in" />}
       <ul>
@@ -139,6 +155,60 @@ export function SignInCard({
                 )}
               </button>
             ) : null}
+          </li>
+        ))}
+      </ul>
+    </Card>
+  );
+}
+
+// The invites nobody has used yet. Not drawn when there are none, or before they're first read.
+export function InvitesCard({
+  busy,
+  list,
+  off,
+  onRevoke,
+}: {
+  busy: string | null;
+  list: UseQueryResult<{ invites: Invite[] }>;
+  off: boolean;
+  onRevoke: (invite: Invite, button: HTMLElement) => void;
+}) {
+  const invites = list.data?.invites ?? [];
+  if (!invites.length && !isStale(list)) return null;
+  return (
+    <Card aria-label="Waiting invites" className="pb-1!">
+      <h3 className="text-title font-bold">Waiting invites</h3>
+      <p className="pb-2.5 text-small text-pretty text-ink-muted">
+        Lost the link? Revoke the invite and make a new one.
+      </p>
+      <ListState list={list} what="the waiting invites" />
+      <ul>
+        {invites.map((invite) => (
+          <li className={rowClasses} key={invite.id}>
+            <div className="min-w-0 flex-1 wrap-anywhere">
+              <p className="font-semibold">
+                <Email>{invite.email}</Email>
+              </p>
+              <p className="text-small text-ink-muted">
+                {roleWords(invite.role ?? "admin", invite.viewer_until)} · Expires{" "}
+                {formatDateTime(invite.expires_at)}
+              </p>
+            </div>
+            <Button
+              aria-disabled={off}
+              // Two can be for the same email.
+              aria-label={`Revoke the invite for ${invite.email}, expires ${formatDateTime(invite.expires_at)}`}
+              className="shrink-0"
+              kind="remove"
+              size="small"
+              working={busy === invite.id}
+              onClick={(event) => {
+                if (!off) onRevoke(invite, event.currentTarget);
+              }}
+            >
+              {busy === invite.id ? "Revoking…" : "Revoke"}
+            </Button>
           </li>
         ))}
       </ul>

@@ -223,6 +223,67 @@ export function PersonWindow({
   );
 }
 
+// Makes an invite: to the household that's open, with a role, or as an Admin. It isn't a change to
+// save, so closing it doesn't ask.
+export function InviteWindow({
+  asAdmin,
+  changes: { busy, changing, failure, forget },
+  off,
+  returnFocusRef,
+  onInvite,
+  onClose,
+}: WindowProps & {
+  asAdmin: boolean;
+  onInvite: (email: string, role: HouseholdRole, until: string) => void;
+}) {
+  const [email, setEmail] = useState("");
+  const [wrong, setWrong] = useState(false);
+  const emailRef = useRef<HTMLInputElement>(null);
+  const form = useRoleFields({ role: "editor", viewer_until: null });
+  const waiting = busy !== null;
+  return (
+    <FormWindow
+      changed={email.trim() !== ""}
+      failure={failure?.text}
+      off={changing || off}
+      returnFocusRef={returnFocusRef}
+      saveLabel="Create invite"
+      title={asAdmin ? "Invite an Admin" : "Invite someone"}
+      waiting={waiting}
+      working={waiting && "Creating…"}
+      onClose={onClose}
+      onSave={() => {
+        forget();
+        const isEmail = emailRef.current?.validity.typeMismatch !== true;
+        setWrong(!isEmail);
+        const canSend = form.check(); // both say so; the cursor goes to the first
+        if (!isEmail) emailRef.current?.focus();
+        else if (canSend) onInvite(email.trim(), form.role, form.until);
+      }}
+    >
+      <TextField
+        autoComplete="off"
+        clearError={() => setWrong(false)}
+        data-dialog-initial-focus
+        error={wrong ? "Check the email address." : null}
+        help={
+          asAdmin
+            ? "They'll be able to open every household on this server, and change everything. Duckets doesn't send email. You get a link to pass on."
+            : "Duckets doesn't send email. You get a link to pass on."
+        }
+        id="user-email"
+        label="Email"
+        readOnly={waiting}
+        ref={emailRef}
+        type="email"
+        value={email}
+        onChange={(event) => setEmail(event.target.value)}
+      />
+      {asAdmin ? null : form.fields(waiting)}
+    </FormWindow>
+  );
+}
+
 const names = new Intl.ListFormat("en-GB"); // "Kim, Lee and Sam"
 
 // What someone can open without being an Admin.

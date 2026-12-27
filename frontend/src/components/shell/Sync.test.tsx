@@ -435,7 +435,7 @@ describe("syncing", () => {
     home.quicken = answer;
     await openSync("/h/maple/settings/people");
     await shut();
-    await userEvent.click(await screen.findByRole("button", { name: "Invite person" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Invite" }));
     const field = screen.getByLabelText("Email") as HTMLInputElement;
     await userEvent.type(field, "half-typed@exa");
     await userEvent.click(sync());

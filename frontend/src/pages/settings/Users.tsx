@@ -14,22 +14,31 @@ import {
   householdPath,
   useAdminDirectory,
 } from "../../households/HouseholdContext";
-import { type HouseholdRole, type Person, roleName, roleWords } from "./access";
+import { formatDateTime } from "../../lib/format";
+import { type HouseholdRole, type Invite, type Person, roleName, roleWords } from "./access";
 import { AdminsOnly, isTurnedAway, useTurnedAway } from "./AdminsOnly";
 import { Said } from "./parts";
-import { SignInCard, TabCards } from "./UserCards";
+import { InvitesCard, SignInCard, TabCards } from "./UserCards";
 import {
   absoluteLink,
   AccountWindow,
   AskFirst,
   DeleteWindow,
+  InviteWindow,
   LinkBox,
   type OneTimeLink,
   PersonWindow,
   whatsLeft,
 } from "./UserWindows";
 import { useOpenHousehold } from "./useRole";
-import { accessChanged, NotSent, userErrorMessage, useUserChange } from "./useUserChange";
+import {
+  accessChanged,
+  isUnsure,
+  NotSent,
+  userErrorMessage,
+  type UsersTab,
+  useUserChange,
+} from "./useUserChange";
 
 const tabs = [
   { value: "household", label: "Household" },
@@ -38,10 +47,13 @@ const tabs = [
 
 const retry = (failures: number, error: Error) => !isTurnedAway(error) && failures < 1;
 
-// Each holds who it opened with, whatever a list says since.
+// Each holds who it opened with, whatever a list says since, and which side it's for: the browser's
+// Back can change the tab behind it.
 type Open =
   | { window: "person" | "remove" | "sign-out"; person: Person }
-  | { window: "account" | "delete"; account: AdminDirectoryUser };
+  | { window: "account" | "delete"; account: AdminDirectoryUser }
+  | { window: "invite"; asAdmin: boolean }
+  | { window: "revoke"; asAdmin: boolean; invite: Invite };
 
 // The answers to a delete that say it can't have begun.
 const nothingDeleted = ["not_allowed", "unknown_user", "cannot_delete_self", "household_busy"];
@@ -56,6 +68,13 @@ function deletedMessage(error: unknown, listCurrent: boolean): string {
 }
 
 const accountPath = ({ id }: AdminDirectoryUser) => `/api/admin/users/${encodeURIComponent(id)}`;
+
+// One past its time goes once the server no longer lists it. At most once a minute: this clock can be
+// ahead of the server's.
+const untilTheNextExpires = (query: { state: { data?: { invites: Invite[] } } }) => {
+  const next = query.state.data?.invites[0]; // they come in that order
+  return next ? Math.max(60_000, Date.parse(next.expires_at) - Date.now() + 1000) : false;
+};
 
 // Read, and not from before.
 const isCurrent = (list: UseQueryResult) => list.isSuccess && list.fetchStatus === "idle";
@@ -99,13 +118,15 @@ function UsersPage({ household }: { household?: Household }) {
   });
   const invites = useQuery({
     queryKey: keys.invites,
-    queryFn: () => api.get(`${access}/invites`),
+    queryFn: () => api.get<{ invites: Invite[] }>(`${access}/invites`),
+    refetchInterval: untilTheNextExpires,
     ...inHousehold,
   });
   const accounts = useAdminDirectory();
   const adminInvites = useQuery({
     queryKey: keys.adminInvites,
-    queryFn: () => api.get("/api/admin/invites"),
+    queryFn: () => api.get<{ invites: Invite[] }>("/api/admin/invites"),
+    refetchInterval: untilTheNextExpires,
     retry,
   });
   const errors = [people, invites, accounts, adminInvites].map(({ error }) => error);
@@ -118,6 +139,7 @@ function UsersPage({ household }: { household?: Household }) {
   useEffect(() => {
     if (toTabRef.current) openTabRef.current?.focus(); // the link that was pressed has gone
     toTabRef.current = false;
+    if (!pressedRef.current?.isConnected) pressedRef.current = openTabRef.current;
     return () => {
       setSaid((now) => (now?.tab === tab ? null : now));
       setFailure((now) => (now?.tab === tab ? null : now));
@@ -134,21 +156,27 @@ function UsersPage({ household }: { household?: Household }) {
   // Not "Delete account?": that reads the list again itself, before it sends anything.
   const accountsOff = changing || !isCurrent(accounts);
   const directory = accounts.data?.users ?? [];
-  let outdated = false;
-  if (open && "person" in open) {
+  let outdated: UsersTab | null = null;
+  if (open && "person" in open && !peopleOff) {
     const now = listed.find((each) => each.id === open.person.id);
-    outdated =
-      !peopleOff &&
-      (!canManage || !now || (now.role === "admin") !== (open.person.role === "admin"));
-  } else if (open?.window === "account") {
+    if (!now || (now.role === "admin") !== (open.person.role === "admin")) outdated = "household";
+  } else if (open?.window === "account" && !accountsOff) {
     const now = directory.find((each) => each.id === open.account.id);
-    outdated = !accountsOff && now?.is_admin !== open.account.is_admin;
+    if (now?.is_admin !== open.account.is_admin) outdated = "server";
   }
   useEffect(() => {
     if (!outdated) return;
     setOpen(null);
-    setFailure((now) => now ?? { tab, text: accessChanged });
-  }, [outdated, tab, setFailure]);
+    setFailure((now) => now ?? { tab: outdated, text: accessChanged });
+  }, [outdated, setFailure]);
+
+  // Someone who's no longer an Admin keeps no window, and no link.
+  const noLongerAdmin = household !== undefined && !peopleOff && !canManage;
+  useEffect(() => {
+    if (!noLongerAdmin) return;
+    setOpen(null);
+    setLink(null);
+  }, [noLongerAdmin]);
 
   if (turnedAway || !user) return null;
 
@@ -194,7 +222,7 @@ function UsersPage({ household }: { household?: Household }) {
           { was: { role: person.role, viewer_until: person.viewer_until }, role, viewer_until },
           words,
         ),
-      said: `${name} is now ${role === "editor" ? "an" : "a"} ${roleWords({ role, viewer_until })}.`,
+      said: `${name} is now ${role === "editor" ? "an" : "a"} ${roleWords(role, viewer_until)}.`,
       done: close,
       failed: (error) => {
         // The window started from someone who has changed or gone.
@@ -316,6 +344,84 @@ function UsersPage({ household }: { household?: Household }) {
     });
   }
 
+  function invite(asAdmin: boolean, email: string, role: HouseholdRole, until: string) {
+    const as = role === "editor" ? "an Editor" : "a Viewer";
+    const what = asAdmin
+      ? needed`invite ${email} as an Admin, who can open every household on this server`
+      : until
+        ? needed`invite ${email} to ${household!.name} as ${as} until ${until}`
+        : needed`invite ${email} to ${household!.name} as ${as}`;
+    const body = asAdmin
+      ? { email, admin: true }
+      : { email, role, ...(until ? { viewer_until: until } : {}) };
+    void run({
+      name: "invite",
+      tab: asAdmin ? "server" : "household",
+      what,
+      send: async (words) => {
+        const path = asAdmin ? "/api/admin/invites" : `${access}/invites`;
+        const made = await api.send<{ link: string }>("POST", path, body, words);
+        return absoluteLink(made.link, "/invite/");
+      },
+      done: (url) => {
+        setOpen(null);
+        setLink({
+          title: asAdmin ? "Admin invite ready" : "Invite ready",
+          label: asAdmin ? "Admin invite link" : "Invite link",
+          email,
+          works: "It works once, for that email only, and expires in 24 hours.",
+          url,
+        });
+      },
+      failed: (error) => {
+        if (isUnsure(error)) setOpen(null); // it's the list that says what to do next
+      },
+      words: (error) =>
+        isUnsure(error)
+          ? "Duckets didn't answer, so the invite may have been made. If it's under Waiting invites, revoke it and make a new one."
+          : userErrorMessage(error),
+    });
+  }
+
+  function revoke(asAdmin: boolean, { id: inviteId, email, expires_at }: Invite) {
+    flushSync(() => setOpen(null));
+    const path = asAdmin ? "/api/admin/invites" : `${access}/invites`;
+    void run({
+      name: inviteId,
+      tab: asAdmin ? "server" : "household",
+      // The server asks who you are for an Admin's only.
+      what: asAdmin
+        ? needed`revoke the Admin invite for ${email}, which expires ${formatDateTime(expires_at)}`
+        : undefined,
+      send: (words) =>
+        api.send("DELETE", `${path}/${encodeURIComponent(inviteId)}`, undefined, words),
+      said: "Revoked the invite.",
+      words: (error) =>
+        error instanceof ApiError && error.code === "unknown_invite"
+          ? "That invite isn't waiting any more. It was used, revoked or has run out."
+          : userErrorMessage(error),
+      after: (error, current) => {
+        if (!error || !current(asAdmin ? "adminInvites" : "invites")) toHeading();
+      },
+    });
+  }
+
+  const waiting = (asAdmin: boolean) => {
+    const list = asAdmin ? adminInvites : invites;
+    return (
+      <InvitesCard
+        busy={busy}
+        list={list}
+        off={changing || !isCurrent(list)}
+        onRevoke={(each, button) => openWindow({ window: "revoke", asAdmin, invite: each }, button)}
+      />
+    );
+  };
+  const inviteButton = (asAdmin: boolean) => ({
+    label: asAdmin ? "Invite Admin" : "Invite",
+    onInvite: (button: HTMLElement) => openWindow({ window: "invite", asAdmin }, button),
+  });
+
   const server = (
     <TabCards
       about="Everyone who can sign in to this server, in any household."
@@ -324,6 +430,7 @@ function UsersPage({ household }: { household?: Household }) {
       <SignInCard
         busy={busy}
         headingRef={headingRef}
+        invite={accounts.data ? inviteButton(true) : undefined}
         list={accounts}
         off={accountsOff}
         quiet={open?.window === "delete" && failure !== null}
@@ -340,6 +447,7 @@ function UsersPage({ household }: { household?: Household }) {
             : (pencil) => openWindow({ window: "account", account }, pencil),
         }))}
       />
+      {waiting(true)}
     </TabCards>
   );
 
@@ -357,19 +465,21 @@ function UsersPage({ household }: { household?: Household }) {
               <SignInCard
                 busy={busy}
                 headingRef={headingRef}
+                invite={canManage ? inviteButton(false) : undefined}
                 list={people}
                 off={peopleOff}
                 rows={listed.map((person) => ({
                   id: person.id,
                   name: person.display_name,
                   email: person.email,
-                  line: roleWords(person),
+                  line: roleWords(person.role, person.viewer_until),
                   onEdit:
                     canManage && !isMe(person)
                       ? (pencil) => openWindow({ window: "person", person }, pencil)
                       : undefined,
                 }))}
               />
+              {waiting(false)}
             </TabCards>
           ) : (
             server
@@ -438,6 +548,27 @@ function UsersPage({ household }: { household?: Household }) {
           changes={changes}
           onDelete={() => deleteAccount(open.account)}
         />
+      ) : null}
+      {open?.window === "invite" ? (
+        <InviteWindow
+          {...windowProps}
+          asAdmin={open.asAdmin}
+          changes={changes}
+          off={open.asAdmin ? accountsOff : peopleOff}
+          onInvite={(...typed) => invite(open.asAdmin, ...typed)}
+        />
+      ) : null}
+      {open?.window === "revoke" ? (
+        <AskFirst
+          {...windowProps}
+          answer="Revoke"
+          email={open.invite.email}
+          title="Revoke this invite?"
+          onAnswer={() => revoke(open.asAdmin, open.invite)}
+        >
+          It expires {formatDateTime(open.invite.expires_at)}. Its link stops working right away. You
+          can invite them again.
+        </AskFirst>
       ) : null}
       {link ? (
         <LinkBox link={link} returnFocusRef={pressedRef} onClose={() => setLink(null)} />
