@@ -90,12 +90,18 @@ export function useUserChange(keys: Record<List, readonly unknown[]>) {
       }
     }
     setBusy(null);
-    if (confirmed && here.current && !(error instanceof NotSent)) {
-      // All of them, at once: each says itself if it can't be read again.
+    if (confirmed && !(error instanceof NotSent)) {
+      // All of them, at once: each says itself if it can't be read again. This page may have gone, and
+      // another may show them by now. Signing out leaves none to read.
       const lists = Object.keys(keys) as List[];
       const read = await Promise.all(
         lists.map((list) => refetchAfterWrite(queryClient, keys[list])),
       );
+      for (const list of lists) {
+        // One nobody's looking at is only marked old, and read when it's next opened.
+        const unseen = { type: "inactive", refetchType: "none" } as const;
+        void queryClient.invalidateQueries({ queryKey: keys[list], exact: true, ...unseen });
+      }
       if (here.current) after?.(error, (list) => read[lists.indexOf(list)]);
     }
     inFlight.current = false;

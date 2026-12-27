@@ -86,9 +86,9 @@ const row = (id: string, more: Partial<Invite> = {}): Invite => ({
 });
 const revokes = () => within(waiting()!).getAllByRole("button", { name: /^Revoke / });
 
-async function mount(side: Side, given: Parameters<typeof serveUsers>[0] = {}) {
+async function mount(side: Side, given: Parameters<typeof serveUsers>[0] = {}, before?: string) {
   const served = serveUsers(given);
-  const { queryClient, view } = mountUsers(side.at);
+  const { queryClient, view } = mountUsers(side.at, { retry: false }, before);
   await screen.findByText("Admin Two");
   await waitFor(() => expect(isOff(button(side.opens))).toBe(false));
   return { user: userEvent.setup(), ...served, queryClient, view };
@@ -434,16 +434,17 @@ test.each(["the window", "the link"])(
   },
 );
 
-async function goBack() {
+async function go(by: -1 | 1) {
   await act(async () => {
     const popped = new Promise((resolve) =>
       window.addEventListener("popstate", resolve, { once: true }),
     );
-    window.history.back();
+    window.history.go(by);
     await popped;
   });
   await settle();
 }
+const goBack = () => go(-1);
 
 test.each(["household", "server"] as const)(
   "Back to the other tab doesn't change what an open window makes (%s)",
@@ -470,22 +471,102 @@ test.each(["household", "server"] as const)(
   },
 );
 
-test("a late invite answer after the page has gone shows nothing and reads nothing", async () => {
-  const answer = held();
-  const { user, calls, view } = await mount(household, {
-    handle: (call) => (writes([call]).length ? answer.answer : undefined),
+// The page is left, for the household's Home, with an invite on its way. `end` lets it be made.
+async function leaveWhileInviting(side: Side, how: "is made" | "gets no answer" = "is made") {
+  const gate = held();
+  const mounted = await mount(
+    side,
+    {
+      handle: async (call) => {
+        if (!writes([call]).length) return undefined;
+        await gate.answer;
+        if (how === "is made") return undefined;
+        mounted.state[side.waiting] = [row("made-all-the-same")];
+        return lost();
+      },
+    },
+    "/h/known",
+  );
+  await askToInvite(mounted.user, side);
+  await confirmIt(mounted.user);
+  await waitFor(() => expect(writes(mounted.calls)).toHaveLength(1));
+  await goBack();
+  expect(screen.queryByRole("button", { name: side.opens })).toBeNull();
+  const kept = () =>
+    JSON.stringify(mounted.queryClient.getQueryCache().getAll().map(({ state }) => state.data)) +
+    document.documentElement.outerHTML;
+  return { ...mounted, kept, end: () => act(async () => gate.release(done())) };
+}
+
+test.each(sides.flatMap(([at, side]) => [
+  [at, "is made", side],
+  [at, "gets no answer", side],
+] as [string, "is made" | "gets no answer", Side][]))(
+  "%s: an invite that %s once its page has gone shows on the page open now, without its link",
+  async (_at, how, side) => {
+    const { calls, kept, end } = await leaveWhileInviting(side, how);
+    await go(1);
+    await waitFor(() => expect(isOff(button(side.opens))).toBe(false));
+    expect(reads(calls, side.path)).toHaveLength(2); // the new page has read its lists
+    expect(waiting()).toBeNull();
+    act(() => button(side.opens).focus());
+
+    await end();
+
+    await waitFor(() => expect(waiting()).not.toBeNull());
+    expect(within(waiting()!).getByText("sam@example.test")).not.toBeNull();
+    await settle();
+    expect(kept()).not.toContain("token-1");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(said()).toBe("");
+    expect(document.activeElement).toBe(button(side.opens));
+    expect(writes(calls)).toHaveLength(1);
+  },
+);
+
+test("with nobody looking at the lists, an invite that ends marks them old and reads none", async () => {
+  const { calls, queryClient, kept, end } = await leaveWhileInviting(household);
+  const old = () =>
+    [peopleKey, ["household", "known", "access", "invites"], accountsKey, ["admin", "invites"]].map(
+      (queryKey) => queryClient.getQueryState(queryKey)?.isInvalidated,
+    );
+  expect(old()).toEqual([false, false, false, false]);
+
+  await end();
+  await settle();
+
+  expect(old()).toEqual([true, true, true, true]);
+  for (const path of listPaths) expect(reads(calls, path)).toHaveLength(1);
+  expect(kept()).not.toContain("token-1");
+  await go(1);
+  await waitFor(() => expect(waiting()).not.toBeNull());
+});
+
+test("an invite that ends while they're signing out reads nothing, and its link is nowhere", async () => {
+  const gate = held();
+  const { user, calls, queryClient } = await mount(household, {
+    handle: async (call) => {
+      if (call.path === "/api/auth/sign-out") return new Promise<Response>(() => undefined);
+      if (writes([call]).length) await gate.answer;
+      return undefined;
+    },
   });
   await askToInvite(user, household);
   await confirmIt(user);
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  await user.click(button("Alex: your menu"));
+  await user.click(button("Sign out"));
+  await screen.findByRole("heading", { name: "Signing out…" });
   const sent = calls.length;
 
-  view.unmount();
-  await act(async () => answer.release(Response.json({ link: "/invite/late-invite-token" })));
+  await act(async () => gate.release(done()));
   await settle();
 
   expect(calls).toHaveLength(sent);
-  expect(document.documentElement.outerHTML).not.toContain("late-invite-token");
+  const cached = queryClient.getQueryCache().getAll().map(({ state }) => state.data);
+  expect(JSON.stringify(cached)).not.toContain("token-1");
+  expect(document.documentElement.outerHTML).not.toContain("token-1");
 });
 
 test.each(sides)("a waiting invite says who, what and when, and each Revoke has its own name (%s)", async (_at, side) => {
