@@ -1,4 +1,4 @@
-import { Pencil } from "lucide-react";
+import { LoaderCircle, Pencil } from "lucide-react";
 import { useId, useState } from "react";
 import { ErrorMessage, ListField } from "../../components/ui/field";
 import { formatMoney } from "../../lib/format";
@@ -128,7 +128,16 @@ export function AccountRow({
           if (!waiting) onEdit(false);
         }}
       >
-        <Pencil aria-hidden="true" size={18} strokeWidth={1.9} />
+        {waiting ? (
+          <LoaderCircle
+            aria-hidden="true"
+            className="motion-safe:animate-spin"
+            size={18}
+            strokeWidth={1.9}
+          />
+        ) : (
+          <Pencil aria-hidden="true" size={18} strokeWidth={1.9} />
+        )}
       </button>
       {message ? (
         <div className="flex basis-full justify-end @max-[43rem]:order-4 @max-[43rem]:justify-start">

@@ -326,6 +326,26 @@ describe("who owns it", () => {
     expect(sent()[0][2]).toEqual({ owners: owns(1), confirmed: true });
   });
 
+  test("while a row saves its pencil turns, and still has its name; no other row's does", async () => {
+    const slow = held();
+    const { carryOut } = serveAccounts({
+      accounts: [account("One"), account("Two")],
+      answer: (method, path, body) =>
+        method === "PATCH" ? slow.answer.then(() => carryOut(method, path, body)!) : undefined,
+    });
+    await openPage();
+    const pencil = (name: string) => row(name).getByRole("button", { name: `Edit ${name}` });
+    const turning = (name: string) =>
+      pencil(name).querySelector("svg")!.classList.contains("motion-safe:animate-spin");
+    expect([turning("One"), turning("Two")]).toEqual([false, false]);
+    await press("One", "Alex");
+    expect([turning("One"), turning("Two")]).toEqual([true, false]);
+    expect(pencil("One").getAttribute("aria-disabled")).toBe("true");
+    expect(pencil("One").querySelector("svg")!.getAttribute("aria-hidden")).toBe("true");
+    slow.release(new Response());
+    await waitFor(() => expect(turning("One")).toBe(false));
+  });
+
   test("an older reading of the list doesn't put back what a later answer changed", async () => {
     const [one, two] = [account("One"), account("Two")];
     const slow = held();
