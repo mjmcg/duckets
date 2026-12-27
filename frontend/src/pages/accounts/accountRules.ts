@@ -32,6 +32,7 @@ export type Sent = Partial<{
   kind: string;
   plan_type: string | null;
   tax_part: Part;
+  sources: { sources: Source[]; source_note: string; as_of: string }; // a mix's amounts
   beneficiary_id: number | null;
   confirmed: true;
 }>;
@@ -317,11 +318,12 @@ export function holdsParts(account: Account, sent: Source[]): boolean {
   );
 }
 
-// Whether an account is as a change would leave it.
+// Whether an account is as a change would leave it, except for a mix's date: the list has none.
 export function holds(account: Account, sent: Sent): boolean {
-  const { owners, confirmed, tax_part: part, name, ...rest } = sent;
+  const { owners, sources, confirmed, tax_part: part, name, ...rest } = sent;
   return (
     (!owners || sameOwners(account.owners, owners)) &&
+    (!sources || holdsParts(account, sources.sources)) &&
     // One that was confirmed before can be to check again.
     (!confirmed || (account.mapping_confirmed && !account.to_check)) &&
     (!part || (account.sources.length === 1 && account.sources[0].kind === part)) &&

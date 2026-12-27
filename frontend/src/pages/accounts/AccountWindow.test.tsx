@@ -39,6 +39,7 @@ afterEach(() => {
 
 const family = [alex, sam, emma];
 const DIDNT = "That didn't save. Try again.";
+const MAYBE = "Duckets didn't answer, so this may not be saved.";
 
 const shut = () => screen.queryByRole("dialog", { name: "Edit account" }) === null;
 const box = () => within(screen.getByRole("dialog", { name: "Edit account" }));
@@ -544,11 +545,16 @@ describe("a window that isn't saved", () => {
 });
 
 describe("a mix", () => {
-  const note = { source_note: "From a statement", as_of: "2026-12-01" };
-  const parts = [
-    { kind: "pre_tax", bucket_key: "tax_deferred", balance: "1250.50" },
-    { kind: "roth", bucket_key: "tax_free", balance: "300" },
-  ];
+  const amounts = (preTax = "1250.50", roth = "300") => ({
+    sources: {
+      sources: [
+        { kind: "pre_tax", bucket_key: "tax_deferred", balance: preTax },
+        { kind: "roth", bucket_key: "tax_free", balance: roth },
+      ],
+      source_note: "From a statement",
+      as_of: "2026-12-01",
+    },
+  });
   const work = (plan: string | null, change: Partial<Account> = {}) =>
     account("Work", { ...retirement(plan, source("pre_tax")), ...change });
   const mixed = (change: Partial<Account> = {}) =>
@@ -560,9 +566,9 @@ describe("a mix", () => {
     if (on) setDate(on);
   }
 
-  test("on a row it opens the window there, and Save sends the type, the amounts, then the check", async () => {
+  test("on a row it opens the window there, and Save sends the amounts and the check at once", async () => {
     const it = work("401k", { owners: owns(1) });
-    const { sent, paths, store } = serveAccounts({ accounts: [it] });
+    const { sent, store } = serveAccounts({ accounts: [it] });
     await openPage();
     await pick("Work", "A mix…");
     expect(sent()).toEqual([]);
@@ -572,8 +578,7 @@ describe("a mix", () => {
     await fill();
     await save();
     // It's a 401(k) already, so there's no type to send.
-    expect(paths()).toEqual(["PUT /sources", "PATCH "]);
-    expect(sent().map(([, , body]) => body)).toEqual([{ sources: parts, ...note }, { confirmed: true }]);
+    expect(sent()).toEqual([["PATCH", it.id, { ...amounts(), confirmed: true }]]);
     expect(shut()).toBe(true);
     expect(taxShown("Work")).toBe("A mix…");
     expect(store.accounts[0].plan_type).toBe("401k");
@@ -581,18 +586,18 @@ describe("a mix", () => {
     expect(document.activeElement).toBe(tax("Work"));
   });
 
-  test.each<[string, Partial<Account>, object[]]>([
-    ["a brokerage", {}, [{ kind: "retirement", plan_type: null }]],
-    ["a 409A", retirement("409a", source("pre_tax")), [{ kind: "retirement", plan_type: null }]],
-    ["a traditional IRA", retirement("traditional_ira", source("pre_tax")), [{ kind: "retirement", plan_type: null }]],
-    ["a 403(b)", retirement("403b", source("pre_tax")), []],
-  ])("%s made a mix sends its type first, with a plan that allows it", async (_name, change, first) => {
-    const { bodies, paths } = await start("Work", { accounts: [account("Work", { ...change, ...checked })] });
+  test.each<[string, Partial<Account>, object]>([
+    ["a brokerage", {}, { kind: "retirement", plan_type: null }],
+    ["a 409A", retirement("409a", source("pre_tax")), { kind: "retirement", plan_type: null }],
+    ["a traditional IRA", retirement("traditional_ira", source("pre_tax")), { kind: "retirement", plan_type: null }],
+    ["a 403(b)", retirement("403b", source("pre_tax")), {}],
+  ])("%s made a mix sends its type too, with a plan that allows it", async (_name, change, type) => {
+    const { bodies } = await start("Work", { accounts: [account("Work", { ...change, ...checked })] });
     await choose("How it's taxed", "A mix…");
     await fill();
     await save();
-    expect(bodies()).toEqual([...first, { sources: parts, ...note }]);
-    expect(paths()).toEqual([...first.map(() => "PATCH "), "PUT /sources"]);
+    expect(bodies()).toEqual([{ ...type, ...amounts() }]);
+    expect(shut()).toBe(true);
   });
 
   const day = (from: number) => {
@@ -646,28 +651,37 @@ describe("a mix", () => {
     expect(bodies()).toHaveLength(1);
   });
 
-  test("the amounts refused: the window stays, and Save sends only them, then the check", async () => {
+  test("refused: everything typed stays, nothing's saved, and Save sends it all again", async () => {
     let no = true;
-    const { bodies, paths } = await start("Work", {
+    const { bodies } = await start("Work", {
       accounts: [account("Work", { owners: owns(1) })],
       answer: (method) =>
-        method === "PUT" && no ? refused(422, "invalid", "The server's words.") : undefined,
+        method === "PATCH" && no ? refused(422, "invalid", "The server's words.") : undefined,
     });
+    await type("Name", "Mine");
+    await own("Sam");
     await choose("How it's taxed", "A mix…");
     await fill();
     await save();
-    expect(wrong()).toEqual(["The rest is saved, but not the amounts. The server's words."]);
-    expect(field("Pre-tax ($)").value).toBe("1,250.50");
+    expect(wrong()).toEqual(["The server's words."]);
+    expect(field("Name").value).toBe("Mine");
+    expect(ownersThere()).toEqual(["Alex", "Sam*"]);
+    expect(shown("How it's taxed")).toBe("A mix…");
+    expect([field("Pre-tax ($)").value, field("Roth ($)").value]).toEqual(["1,250.50", "$300"]);
     expect(date().value).toBe("2026-12-01");
-    expect(bodies()).toEqual([
-      { kind: "retirement", plan_type: null },
-      { sources: parts, ...note },
-    ]);
+    expect([taxShown("Work"), owners("Work")]).toEqual(["Taxable", ["Alex*", "Sam", "Both"]]);
     expect(page().getByText("1 account to check")).not.toBeNull();
     no = false;
     await save();
-    expect(paths().slice(2)).toEqual(["PUT /sources", "PATCH "]);
-    expect(bodies()[3]).toEqual({ confirmed: true });
+    const all = {
+      name: "Mine",
+      owners: owns(2),
+      kind: "retirement",
+      plan_type: null,
+      ...amounts(),
+      confirmed: true,
+    };
+    expect(bodies()).toEqual([all, all]);
     expect(shut()).toBe(true);
     expect(heading()).toBe("All accounts are checked");
   });
@@ -680,58 +694,90 @@ describe("a mix", () => {
     const it = account("Work", { owners: owns(1) });
     const { bodies, change, store } = await start("Work", {
       accounts: [it],
-      answer: (method) => (method === "PUT" && no ? refused(503, "busy", "Busy.") : undefined),
+      answer: (method) => (method === "PATCH" && no ? refused(503, "busy", "Busy.") : undefined),
     });
     await choose("How it's taxed", "A mix…");
     await fill();
     change(it.id, theirs);
     await save();
-    expect(bodies()).toHaveLength(2);
     no = false;
     await save();
-    expect(bodies().slice(2)).toEqual([{ sources: parts, ...note }, { confirmed: true }]);
+    const mine = { kind: "retirement", plan_type: null, ...amounts(), confirmed: true };
+    expect(bodies()).toEqual([mine, mine]);
     expect(store.accounts[0]).toMatchObject(theirs);
     expect(shut()).toBe(true);
   });
 
-  test("Discard after half a save shows what Duckets has, with nothing to save", async () => {
+  // The new type can't have the two owners someone else picked, so the server clears them, and then
+  // there's nobody to check it off with. The one shown here can own it.
+  test("an owner the new type takes away: Save again sends the one that's shown", async () => {
+    const it = account("Work", { owners: owns(1) });
+    const { bodies, change } = await start("Work", { accounts: [it] });
+    await choose("How it's taxed", "A mix…");
+    await fill();
+    change(it.id, { owners: owns(1, 2) });
+    await save();
+    expect(wrong()).toEqual(["Pick an owner first."]);
+    await save();
+    const mine = { kind: "retirement", plan_type: null, ...amounts(), confirmed: true };
+    expect(bodies()).toEqual([mine, { ...mine, owners: owns(1) }]);
+    expect(shut()).toBe(true);
+    expect(owners("Work")).toEqual(["Alex*", "Sam"]);
+    expect(heading()).toBe("All accounts are checked");
+  });
+
+  // Someone else gave it a type that took its owners away: this window still shows them.
+  test("no owner any more: a new name is saved, and it stays to check", async () => {
+    const it = account("Fund", { ...checked, owners: owns(1, 2) });
+    const { bodies, change } = await start("Fund", { accounts: [it] });
+    await type("Name", "Mine");
+    change(it.id, { kind: "hsa", owners: [], mapping_confirmed: false });
+    act(() => void window.dispatchEvent(new Event("visibilitychange")));
+    await waitFor(() => expect(heading()).toBe("1 account to check"));
+    await save();
+    expect(bodies()).toEqual([{ name: "Mine" }]);
+    expect(shut()).toBe(true);
+    expect(heading()).toBe("1 account to check");
+  });
+
+  test("Discard after a refusal shows what Duckets has, with nothing to save", async () => {
     const it = account("Work", { owners: owns(1) });
     const { change } = await start("Work", {
       accounts: [it],
-      answer: (method) => (method === "PUT" ? refused(503, "busy", "Busy.") : undefined),
+      answer: (method) => (method === "PATCH" ? refused(503, "busy", "Busy.") : undefined),
     });
     await choose("How it's taxed", "A mix…");
     await fill();
     change(it.id, { name: "Theirs" });
     await save();
     await userEvent.click(box().getByRole("button", { name: "Discard" }));
-    expect([field("Name").value, shown("How it's taxed")]).toEqual(["Theirs", "Tax-deferred"]);
+    expect([field("Name").value, shown("How it's taxed")]).toEqual(["Theirs", "Taxable"]);
     expect(wrong()).toEqual([]);
     expect(box().getByRole("button", { name: "Save" }).getAttribute("aria-disabled")).toBe("true");
     await userEvent.click(box().getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  // The first request took the beneficiary away, so the one still shown is sent again.
-  test("back to a 529 after half a save, who it's for goes too", async () => {
-    const { bodies } = await start("Work", {
+  test("back to a 529 after a refusal, who it's for is still there and nothing's to save", async () => {
+    const { bodies, store } = await start("Work", {
       accounts: [account("Work", { ...checked, kind: "education_529", beneficiary_id: 9 })],
       people: family,
-      answer: (method) => (method === "PUT" ? refused(503, "busy", "Busy.") : undefined),
+      answer: (method) => (method === "PATCH" ? refused(503, "busy", "Busy.") : undefined),
     });
     await choose("How it's taxed", "A mix…");
     await fill();
     await save();
     await choose("How it's taxed", "529");
     expect(shown(/^Beneficiary/)).toBe("Emma");
+    expect(store.accounts[0].beneficiary_id).toBe(9);
     await save();
-    expect(bodies()[2]).toEqual({ kind: "education_529", beneficiary_id: 9 });
+    expect(bodies()).toHaveLength(1);
   });
 
-  test("closed at that point, it's still to check", async () => {
+  test("closed after a refusal, it's as it was and still to check", async () => {
     await start("Work", {
       accounts: [account("Work", { owners: owns(1) })],
-      answer: (method) => (method === "PUT" ? refused(503, "busy", "Busy.") : undefined),
+      answer: (method) => (method === "PATCH" ? refused(503, "busy", "Busy.") : undefined),
     });
     await choose("How it's taxed", "A mix…");
     await fill();
@@ -743,16 +789,16 @@ describe("a mix", () => {
       }),
     );
     expect(heading()).toBe("1 account to check");
-    expect(taxShown("Work")).toBe("Tax-deferred");
+    expect(taxShown("Work")).toBe("Taxable");
   });
 
-  test("no answer about the amounts: the list decides", async () => {
+  test("no answer about a mix: the list decides", async () => {
     let how: "saved" | "not" | "unread" = "not";
     const made = serveAccounts({
       accounts: [work("401k", checked)],
       answer: (method, path, body) => {
         if (how === "unread" && method === "GET" && path.endsWith("/accounts")) return lost();
-        if (method !== "PUT") return undefined;
+        if (method !== "PATCH") return undefined;
         if (how === "saved") made.carryOut(method, path, body);
         return lost();
       },
@@ -763,34 +809,32 @@ describe("a mix", () => {
     await choose("How it's taxed", "A mix…");
     await fill();
     await save();
-    await waitFor(() => expect(wrong()).toEqual([`The rest is saved, but not the amounts. ${DIDNT}`]));
+    await waitFor(() => expect(wrong()).toEqual([DIDNT]));
     how = "unread";
     await save();
-    await waitFor(() =>
-      expect(wrong()).toEqual(["Duckets didn't answer, so the amounts may not be saved. The rest is."]),
-    );
+    await waitFor(() => expect(wrong()).toEqual([MAYBE]));
     how = "saved";
     await save();
     await waitFor(() => expect(shut()).toBe(true));
     expect(taxShown("Work")).toBe("A mix…");
   });
 
-  test("only the check refused: Save sends that alone", async () => {
-    let no = true;
-    const { bodies } = await start("Work", {
-      accounts: [work("401k", { owners: owns(1) })],
-      answer: (_method, _path, body) =>
-        body.confirmed && no ? refused(503, "busy", "Busy.") : undefined,
+  test("no answer, and the list has the rest but not the amounts: it isn't called saved", async () => {
+    const it = account("Work", { owners: owns(1) });
+    const made = await start("Work", {
+      accounts: [it],
+      answer: (method) => {
+        if (method !== "PATCH") return undefined;
+        // Someone else's, meanwhile.
+        made.change(it.id, { ...retirement(null, source("pre_tax")), mapping_confirmed: true });
+        return lost();
+      },
     });
     await choose("How it's taxed", "A mix…");
     await fill();
     await save();
-    expect(wrong()).toEqual(["Everything is saved, but this account isn't checked off. Busy."]);
-    no = false;
-    await save();
-    expect(bodies().slice(2)).toEqual([{ confirmed: true }]);
-    expect(shut()).toBe(true);
-    expect(heading()).toBe("All accounts are checked");
+    await waitFor(() => expect(wrong()).toEqual([DIDNT]));
+    expect(date().value).toBe("2026-12-01");
   });
 
   test("the amounts it has are filled in, and aren't sent unless one's changed", async () => {
@@ -819,26 +863,22 @@ describe("a mix", () => {
   test("a new date alone is sent with the amounts it has, and stays typed if that's refused", async () => {
     const { bodies } = await start("Work", {
       accounts: [mixed(checked)],
-      answer: (method) => (method === "PUT" ? lost() : undefined),
+      answer: (method) => (method === "PATCH" ? lost() : undefined),
     });
-    await type("Name", "Other");
     setDate("2026-12-01");
     await save();
-    expect(bodies()).toEqual([
-      { name: "Other" },
-      {
-        sources: [
-          { kind: "pre_tax", bucket_key: "tax_deferred", balance: "70" },
-          { kind: "roth", bucket_key: "tax_free", balance: "30" },
-        ],
-        ...note,
-      },
-    ]);
-    // The list has the amounts either way, so it can't tell.
-    await waitFor(() =>
-      expect(wrong()).toEqual(["Duckets didn't answer, so the amounts may not be saved. The rest is."]),
-    );
+    expect(bodies()).toEqual([amounts("70", "30")]);
+    // The list has the amounts either way, so it can't tell, however often it's read.
+    await waitFor(() => expect(wrong()).toEqual([MAYBE]));
+    act(() => void window.dispatchEvent(new Event("visibilitychange")));
+    await settle();
+    expect(wrong()).toEqual([MAYBE]);
     expect(date().value).toBe("2026-12-01");
+    // With something else in the same request, that tells for all of it.
+    await type("Name", "Other");
+    await save();
+    expect(bodies()[1]).toEqual({ name: "Other", ...amounts("70", "30") });
+    await waitFor(() => expect(wrong()).toEqual([DIDNT]));
   });
 
   test("two parts with no amounts and no kind: a mix asks for them", async () => {
@@ -854,7 +894,7 @@ describe("a mix", () => {
     expect(bodies()).toEqual([]);
   });
 
-  test("a part its plan doesn't allow takes the plan away first", async () => {
+  test("a part its plan doesn't allow takes the plan away in the same request", async () => {
     const { bodies } = await start("Work", {
       accounts: [
         account("Work", {
@@ -866,8 +906,10 @@ describe("a mix", () => {
     await type("Roth ($)", "5");
     setDate("2026-12-01");
     await save();
-    expect(bodies()[0]).toEqual({ kind: "retirement", plan_type: null });
-    expect(bodies()).toHaveLength(2);
+    expect(bodies()).toMatchObject([
+      { kind: "retirement", plan_type: null, sources: { as_of: "2026-12-01" } },
+    ]);
+    expect(shut()).toBe(true);
   });
 
   test("leaving one asks first, and again says what saving does", async () => {

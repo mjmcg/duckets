@@ -7,9 +7,9 @@ import {
   isChanged,
   mistakes,
   ownerWrong,
+  toSend,
   type Typed,
   typedFrom,
-  workFor,
 } from "./accountForm";
 import {
   type Account,
@@ -71,7 +71,6 @@ export function AccountWindow({
   const [typed, setTyped] = useState<Typed>({ ...start, ...(asMix ? { tax: "mix" } : {}) });
   const [half, setHalf] = useState(false); // the date is only begun
   const [told, setTold] = useState<Partial<Record<Field, boolean>>>({}); // of what's wrong there
-  const [partly, setPartly] = useState(false); // some of it is saved, and the rest has failed
   const [leaving, setLeaving] = useState<Choice | null>(null); // a mix, for this
   const formRef = useRef<HTMLFormElement>(null);
   const openRef = useRef(true);
@@ -132,7 +131,6 @@ export function AccountWindow({
     setTyped(now);
     setHalf(false);
     setTold({});
-    setPartly(false);
     saves.forget(account.id);
   }
 
@@ -150,15 +148,7 @@ export function AccountWindow({
       inputs?.[about[first]?.indexOf(true) ?? 0]?.focus();
       return;
     }
-    const work = workFor(typed, start, account, people, plan);
-    const saved = await saves.save(account, work, (saved, part) => {
-      // What was sent, not all that came back: someone else's change isn't one made here. Only the
-      // beneficiary is as the server has it, because a new type can take that away.
-      const now = { ...typed, asOf: "", beneficiary: saved.beneficiary_id };
-      setStart(part === "mix" ? now : { ...now, mix: start.mix });
-      setPartly(true);
-      if (part === "mix") setTyped((before) => ({ ...before, asOf: "" }));
-    });
+    const saved = await saves.save(account, toSend(typed, start, account, people, plan));
     if (saved && openRef.current) onClose();
   }
 
@@ -182,7 +172,7 @@ export function AccountWindow({
   return (
     <>
       <FormWindow
-        changed={partly || isChanged(typed, start, half)}
+        changed={isChanged(typed, start, half)}
         failure={failure}
         formRef={formRef}
         late={late}
@@ -190,7 +180,7 @@ export function AccountWindow({
         unsaved={`You changed “${account.name}” and haven't saved it.`}
         waiting={waiting}
         working={waiting && "Saving…"}
-        wouldLose={() => partly || isChanged(typed, start, readHalf())}
+        wouldLose={() => isChanged(typed, start, readHalf())}
         onClose={() => {
           if (!waiting) saves.forget(account.id);
           onClose();

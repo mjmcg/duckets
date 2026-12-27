@@ -70,7 +70,7 @@ export function AccountRow({
   ].filter(Boolean);
 
   const send = (picked: Choice) =>
-    void saves.save(account, { sent: pressTax(account, picked, plan, isDependent) });
+    void saves.save(account, pressTax(account, picked, plan, isDependent));
 
   function pick(picked: Choice) {
     if (waiting || picked === choice) return;
@@ -115,7 +115,7 @@ export function AccountRow({
           waiting={waiting}
           onPress={(picked) => {
             const sent = pressOwner(account, picked, adults);
-            if (sent) void saves.save(account, { sent });
+            if (sent) void saves.save(account, sent);
           }}
         />
       ) : null}

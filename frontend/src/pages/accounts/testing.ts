@@ -29,6 +29,7 @@ export const source = (kind: string, balance: string | null = null) => ({
 const allowed: Record<string, string[]> = {
   "": ["pre_tax", "roth", "after_tax"],
   "401k": ["pre_tax", "roth", "after_tax"],
+  "403b": ["pre_tax", "roth", "after_tax"],
   traditional_ira: ["pre_tax", "after_tax"],
   roth_ira: ["roth"],
   "409a": ["pre_tax"],
@@ -97,7 +98,10 @@ export function serveAccounts({
   const dependent = (id: number) => people.some((one) => one.id === id && one.is_dependent);
   const no = (message: string) => refused(422, "invalid", message);
 
-  function patch(at: number, { owners, kind, plan_type, tax_part, confirmed, name, ...plain }: Row) {
+  function patch(
+    at: number,
+    { owners, kind, plan_type, tax_part, sources, confirmed, name, ...plain }: Row,
+  ) {
     const now: Account = { ...store.accounts[at], ...plain };
     const before = { ...now };
     if (owners) now.owners = owners as Owner[];
@@ -131,6 +135,13 @@ export function serveAccounts({
         now.mapping_confirmed = false;
       }
     }
+    if (sources) {
+      const mix = (sources as { sources: Row[] }).sources;
+      if (mix.some((part) => !parts.includes(part.kind as string))) {
+        return no("This kind of account can't have that tax type.");
+      }
+      now.sources = mix.map((part) => ({ ...source("whole"), ...part }));
+    }
     if (confirmed) {
       if (!now.owners.length) return no("Pick an owner first.");
       if (now.kind === null) return no("Pick the kind of account first.");
@@ -143,15 +154,12 @@ export function serveAccounts({
 
   // What Duckets does with a request about accounts. A test that loses the answer calls it itself.
   function carryOut(method: string, path: string, body: Row): Response | undefined {
-    const [, id, more] = /\/accounts(?:\/(\d+)(\/sources)?)?$/.exec(path) ?? [];
+    const [, id] = /\/accounts(?:\/(\d+))?$/.exec(path) ?? [];
     if (!path.endsWith("/accounts") && !id) return undefined;
     if (method === "GET") return Response.json({ accounts: store.accounts });
     const at = store.accounts.findIndex((each) => String(each.id) === id);
     if (at < 0) return refused(404, "not_found", "Account not found.");
-    if (!more) return patch(at, body);
-    const sources = (body.sources as Row[]).map((part) => ({ ...source("whole"), ...part }));
-    store.accounts[at] = { ...store.accounts[at], sources };
-    return Response.json({ sources });
+    return patch(at, body);
   }
 
   const { sent } = serve({
@@ -162,9 +170,8 @@ export function serveAccounts({
   return {
     store,
     carryOut,
-    // [method, account's id, what else the path has, body], in order.
+    // [method, account's id, body], in order.
     sent: () => sent.map(({ method, path, body }) => [method, Number(/accounts\/(\d+)/.exec(path)?.[1]), body]),
-    paths: () => sent.map(({ method, path }) => `${method} ${path.replace(/^.*\/accounts\/\d+/, "")}`),
     change: (id: number, now: Partial<Account>) => {
       store.accounts = store.accounts.map((each) => (each.id === id ? facts({ ...each, ...now }) : each));
     },

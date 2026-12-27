@@ -3,8 +3,7 @@ import { useRef, useState } from "react";
 import { api } from "../../api/client";
 import { householdKey, useHouseholdId } from "../../households/HouseholdContext";
 import { noAnswer, serverWords } from "../settings/answers";
-import type { MixSent, Work } from "./accountForm";
-import { type Account, holds, holdsParts, type Owner, type Sent } from "./accountRules";
+import { type Account, holds, type Owner, type Sent } from "./accountRules";
 
 type Accounts = { accounts: Account[] };
 const answerWithin = 15_000;
@@ -36,12 +35,10 @@ const nothing: Saving = {
   had: [],
 };
 
-type OnPart = (now: Account, part: "rest" | "mix") => void;
-
 class NotSaved extends Error {
   constructor(
     message: string,
-    readonly unsure: Sent | boolean = false, // what may have been saved after all
+    readonly unsure: Sent | null = null, // what the list may yet show was saved
   ) {
     super(message);
   }
@@ -76,18 +73,11 @@ export function useAccountSaves() {
     readAgain(); // someone else may have changed it before a slow answer came
   }
 
-  // Gives the account as the server has it once `send` is done, and throws a NotSaved if it isn't.
-  // `isSaved` is asked only when no answer comes. Null from it is that the list can't tell.
-  async function ask(
-    id: number,
-    send: () => Promise<Account>,
-    isSaved: (now: Account) => boolean | null,
-    sent: Sent | true,
-  ): Promise<Account> {
+  // Throws a NotSaved if it isn't saved, or if nobody can tell.
+  async function patch(account: Account, sent: Sent) {
+    const { id } = account;
     try {
-      const now = await send();
-      await put(now);
-      return now;
+      await put(await household.send<Account>("PATCH", `/accounts/${id}`, sent));
     } catch (error) {
       if (!noAnswer(error)) {
         readAgain();
@@ -98,70 +88,20 @@ export function useAccountSaves() {
       const now = list?.accounts.find((each) => each.id === id);
       if (now) await put(now);
       else readAgain();
-      const saved = list && (now ? isSaved(now) : false);
-      if (saved === null) {
-        throw new NotSaved("Duckets didn't answer, so this may not be saved.", sent);
+      if (list && !(now && holds(now, sent))) throw new NotSaved(DIDNT);
+      // It had all of this before: only a mix's date is new, and the list never shows that.
+      const cannotTell = holds(account, sent);
+      if (!list || cannotTell) {
+        throw new NotSaved(
+          "Duckets didn't answer, so this may not be saved.",
+          cannotTell ? null : sent,
+        );
       }
-      if (!saved) throw new NotSaved(DIDNT);
-      return now!;
-    }
-  }
-
-  const patch = (id: number, sent: Sent) =>
-    ask(
-      id,
-      () => household.send<Account>("PATCH", `/accounts/${id}`, sent),
-      (now) => holds(now, sent),
-      sent,
-    );
-
-  const putMix = (account: Account, { parts, asOf }: MixSent) =>
-    ask(
-      account.id,
-      async () => {
-        const { sources } = await household.send<Pick<Account, "sources">>(
-          "PUT",
-          `/accounts/${account.id}/sources`,
-          { sources: parts, source_note: "From a statement", as_of: asOf },
-        );
-        return { ...account, sources };
-      },
-      // With the same amounts there's only a new date, which the list doesn't have.
-      (now) => (holdsParts(account, parts) ? null : holdsParts(now, parts)),
-      true,
-    );
-
-  // Does all of `work`, or stops at the first request that fails. `onPart` hears of what's saved
-  // meanwhile.
-  async function carryOut(account: Account, { sent, mix, confirm }: Work, onPart?: OnPart) {
-    let now = account;
-    if (Object.keys(sent).length > 0) {
-      now = await patch(account.id, sent);
-      onPart?.(now, "rest");
-    }
-    if (mix) {
-      now = await putMix(now, mix).catch((error: NotSaved) => {
-        throw new NotSaved(
-          error.unsure
-            ? "Duckets didn't answer, so the amounts may not be saved. The rest is."
-            : `The rest is saved, but not the amounts. ${error.message}`,
-        );
-      });
-      onPart?.(now, "mix");
-    }
-    if (confirm) {
-      await patch(account.id, { confirmed: true }).catch((error: NotSaved) => {
-        throw new NotSaved(
-          `Everything is saved, but this account ${
-            error.unsure ? "may not be checked off. Duckets didn't answer." : `isn't checked off. ${error.message}`
-          }`,
-        );
-      });
     }
   }
 
   // Saves an account, unless it's being saved. Never throws: how it went is in `of`.
-  async function save(account: Account, work: Work, onPart?: OnPart): Promise<boolean> {
+  async function save(account: Account, sent: Sent): Promise<boolean> {
     const { id, owners } = account;
     if (going.current.has(id)) return false;
     going.current.add(id);
@@ -170,7 +110,7 @@ export function useAccountSaves() {
     const timer = setTimeout(() => set(id, { late: true }), answerWithin);
     let failed: NotSaved | null = null;
     try {
-      await carryOut(account, work, onPart);
+      if (Object.keys(sent).length > 0) await patch(account, sent);
     } catch (error) {
       failed = error instanceof NotSaved ? error : new NotSaved(DIDNT);
     }
@@ -181,7 +121,7 @@ export function useAccountSaves() {
       late: false,
       saved: !failed,
       failure: failed?.message ?? null,
-      unsure: typeof failed?.unsure === "object" ? failed.unsure : null,
+      unsure: failed?.unsure ?? null,
     });
     return !failed;
   }

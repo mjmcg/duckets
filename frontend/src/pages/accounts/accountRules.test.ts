@@ -341,6 +341,13 @@ test("whether an account holds what was sent, as the server keeps it", () => {
   expect(holds({ ...saved, mapping_confirmed: false }, { confirmed: true })).toBe(false);
   expect(holds({ ...saved, to_check: true }, { confirmed: true })).toBe(false); // confirmed once
   expect(holds({ ...saved, to_check: true }, { name: "Work" })).toBe(true);
+  const mix = (balance: string) => {
+    const { id: _id, ...roth } = part("roth", balance);
+    return { sources: { sources: [roth], source_note: "x", as_of: "2026-12-01" } };
+  };
+  const mixed = { ...saved, sources: [part("roth", "30.00")] };
+  expect(holds(mixed, { name: "Work", ...mix("30") })).toBe(true);
+  expect(holds(mixed, mix("40"))).toBe(false);
   expect(holds(saved, { opening_mode: "quicken_lots" })).toBe(false);
   expect(holds(saved, { beneficiary_id: null })).toBe(true);
 });
