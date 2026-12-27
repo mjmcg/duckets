@@ -52,8 +52,9 @@ export function within<T>(answer: Promise<T>, ms: number, late?: () => void): Pr
   });
 }
 
-// What Duckets itself said no with. Anything else, like a proxy's page, says nothing about whether
-// the request was carried out.
+// What Duckets itself said no with. Anything else, like a proxy's page or its own 502, says nothing
+// about whether the request was carried out. Of the 5xx, Duckets refuses only with 503.
 export function refusalOf(error: unknown): ApiError | null {
-  return error instanceof ApiError && error.code !== `http_${error.status}` ? error : null;
+  if (!(error instanceof ApiError) || error.code === `http_${error.status}`) return null;
+  return error.status < 500 || error.status === 503 ? error : null;
 }

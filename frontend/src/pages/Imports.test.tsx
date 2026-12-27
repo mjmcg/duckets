@@ -39,6 +39,11 @@ const proxyFine = () => new Response("<html>Sign in to the network</html>");
 const noConnection = () => Promise.reject(new TypeError("Failed to fetch"));
 const never = () => new Promise<Response>(() => undefined);
 const busy = refusal(503, "household_busy", "The household is busy. Try again.");
+// From something between this page and Duckets, in the shape Duckets' own refusals have.
+const withCodes = [500, 502, 504].map((status): [string, Answer] => [
+  `a ${status} with a code`,
+  refusal(status, "upstream", "Nope."),
+]);
 
 function held<T>() {
   let release!: (value: T) => void;
@@ -567,6 +572,7 @@ describe("the look", () => {
     ["the connection failed", noConnection],
     ["a 500", serverError],
     ["a proxy's page", proxyPage],
+    ...withCodes,
     ["a proxy's page that says it's fine", proxyFine],
     ["an answer that isn't Duckets'", () => Response.json({})],
   ])("no answer (%s): Look again", async (_name, answer) => {
@@ -688,6 +694,7 @@ describe("importing", () => {
     ["the connection failed", noConnection],
     ["a 500", serverError],
     ["a proxy's page", proxyPage],
+    ...withCodes,
     ["a proxy's page that says it's fine", proxyFine],
     ["an answer that isn't Duckets'", () => Response.json({})],
   ];
