@@ -130,9 +130,10 @@ test("a non-Admin with no households sees an invite message", async () => {
 
   renderChooser();
 
-  expect(await screen.findByText(
-    "You're not in a household yet. Ask an Admin to invite you.",
-  )).not.toBeNull();
+  expect(
+    await screen.findByRole("heading", { level: 2, name: "You're not in a household yet" }),
+  ).not.toBeNull();
+  expect(screen.getByText("Ask an Admin to invite you.")).not.toBeNull();
   expect(window.location.pathname).not.toBe("/households/new");
   // The gate is the only reader of /me.
   expect(fetch.mock.calls.filter(([input]) => input === "/api/auth/me")).toHaveLength(1);

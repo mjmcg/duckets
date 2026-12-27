@@ -5,7 +5,8 @@ import { Button } from "../components/ui/button";
 import { Popup, popupRow } from "../components/ui/popup";
 import { householdPath, useHouseholds, useOptionalHouseholdId } from "./HouseholdContext";
 
-// Only on Settings, and only for someone with more than one household.
+// Only beside the Household page's heading, and only for someone with more than one household. On a
+// phone it has a row of its own, under the heading and the button that adds one.
 export function HouseholdSwitcher() {
   const householdId = useOptionalHouseholdId();
   const households = useHouseholds().data?.households;
@@ -24,8 +25,7 @@ export function HouseholdSwitcher() {
   if (!households || households.length < 2 || name === undefined) return null;
 
   return (
-    <div className="mb-4 flex max-w-lg items-center gap-x-3 gap-y-1 max-tablet:flex-col max-tablet:items-stretch">
-      <span className="shrink-0 text-small font-semibold">Household</span>
+    <div className="min-w-0 max-tablet:order-last max-tablet:w-full tablet:max-w-70">
       <Popup
         as={Button}
         button={{
@@ -33,7 +33,7 @@ export function HouseholdSwitcher() {
           className: "max-tablet:w-full max-tablet:justify-between",
           children: (
             <>
-              {name}
+              <span className="min-w-0 text-left">{name}</span>
               <ChevronsUpDown aria-hidden="true" className="size-4 shrink-0" />
             </>
           ),

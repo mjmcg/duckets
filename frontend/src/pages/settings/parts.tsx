@@ -3,11 +3,22 @@ import type { ComponentProps, ReactNode } from "react";
 import { Button } from "../../components/ui/button";
 import { ErrorMessage } from "../../components/ui/field";
 
-// A page's heading, and the line under it that says what it's for.
-export function PageHeading({ title, children }: { title: string; children: ReactNode }) {
+// A page's heading, what's beside it, and the line under it that says what it's for.
+export function PageHeading({
+  title,
+  beside,
+  children,
+}: {
+  title: string;
+  beside?: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <div className="mb-3.5">
-      <h2 className="text-heading font-semibold">{title}</h2>
+      <div className="flex items-center gap-3 max-tablet:flex-wrap">
+        <h2 className="text-heading font-semibold">{title}</h2>
+        {beside}
+      </div>
       <p className="mt-0.5 max-w-[62ch] text-pretty text-ink-muted wrap-anywhere">{children}</p>
     </div>
   );
