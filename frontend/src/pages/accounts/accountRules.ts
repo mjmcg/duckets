@@ -232,13 +232,16 @@ export function shareProblem(...shares: string[]): string | null {
 export type Mix = Record<Part, string>;
 export const noMix: Mix = { pre_tax: "", roth: "", after_tax: "" };
 
-// The amounts of an account that has two parts or more.
+// The amounts of an account that has two parts or more, all of them a mix's.
 export function storedMix({ sources }: Account): Mix | null {
   if (sources.length < 2) return null;
-  const amount = (part: Part) =>
-    sources.find(({ kind, bucket_key }) => kind === part && bucket_key === bucketOf[part])
-      ?.balance ?? "";
-  return { pre_tax: amount("pre_tax"), roth: amount("roth"), after_tax: amount("after_tax") };
+  const mix = { ...noMix };
+  for (const { kind, bucket_key, balance } of sources) {
+    const part = parts.find((each) => each === kind && bucketOf[each] === bucket_key);
+    if (!part) return null;
+    mix[part] = balance ?? "";
+  }
+  return mix;
 }
 
 // Empty is none. Null when it isn't an amount.
@@ -277,7 +280,13 @@ const plain = (number: string) => {
 };
 export const sameNumber = (a: string, b: string) => plain(a) === plain(b);
 
-export const sameOwners = (a: Owner[], b: Owner[]) =>
+export const sameMix = (a: Mix, b: Mix) =>
+  parts.every((part) => {
+    const [one, other] = [amountOf(a[part]), amountOf(b[part])];
+    return a[part] === b[part] || (one !== null && other !== null && sameNumber(one, other));
+  });
+
+export const sameOwners =(a: Owner[], b: Owner[]) =>
   a.length === b.length &&
   a.every((owner) =>
     b.some((other) => other.person_id === owner.person_id && sameNumber(other.share, owner.share)),

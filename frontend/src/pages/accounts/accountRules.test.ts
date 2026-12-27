@@ -309,6 +309,8 @@ describe("a mix", () => {
     expect(storedMix(made({ sources: [part("pre_tax", "70000"), part("roth")] }))).toEqual(
       amounts("70000", "", ""),
     );
+    // Two parts, but not a mix's.
+    expect(storedMix(made({ sources: [part("pre_tax", "1"), part("whole", "2")] }))).toBeNull();
   });
 });
 

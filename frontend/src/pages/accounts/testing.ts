@@ -173,7 +173,7 @@ export const openPage = () => open("/h/maple/imports/check");
 
 const rowOf = (name: string) =>
   page()
-    .getAllByRole("listitem")
+    .queryAllByRole("listitem")
     .find((row) => row.querySelector("p")?.textContent === name);
 export const row = (name: string) => {
   const found = rowOf(name);

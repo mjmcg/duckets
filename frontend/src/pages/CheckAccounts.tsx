@@ -4,6 +4,7 @@ import { Button, linkClasses } from "../components/ui/button";
 import { householdPath, useHouseholdId } from "../households/HouseholdContext";
 import { type Account, type Card as CardKey, cardOf, type Choice, offered } from "./accounts/accountRules";
 import { AccountRow } from "./accounts/AccountRow";
+import { AccountWindow } from "./accounts/AccountWindow";
 import { PressButton } from "./accounts/OwnerButtons";
 import { useAccounts, useAccountSaves } from "./accounts/useAccountSaves";
 import { taxHelp, taxNames } from "./accounts/words";
@@ -55,6 +56,7 @@ export function CheckAccounts() {
   const [all, setAll] = useState(false);
   const [showClosed, setShowClosed] = useState(false);
   const [keptRows, setKept] = useState<Map<number, Kept>>(new Map());
+  const [open, setOpen] = useState<{ account: Account; asMix: boolean } | null>(null);
 
   const accounts = accountsQuery.data?.accounts;
   const people = peopleQuery.data as Person[] | undefined;
@@ -134,8 +136,13 @@ export function CheckAccounts() {
                   key={account.id}
                   people={people}
                   plan={kept.get(account.id)!.plan}
+                  quiet={open?.account.id === account.id}
                   saves={saves}
                   taxed={kept.get(account.id)!.taxed}
+                  onEdit={(asMix) => {
+                    saves.forget(account.id);
+                    setOpen({ account, asMix });
+                  }}
                 />
               ))}
             </ul>
@@ -153,6 +160,16 @@ export function CheckAccounts() {
             Add them in Settings
           </Link>
         </p>
+      ) : null}
+      {open ? (
+        <AccountWindow
+          account={accounts.find(({ id }) => id === open.account.id) ?? open.account}
+          asMix={open.asMix}
+          people={people}
+          plan={kept.get(open.account.id)!.plan}
+          saves={saves}
+          onClose={() => setOpen(null)}
+        />
       ) : null}
     </div>
   );

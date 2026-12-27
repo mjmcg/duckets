@@ -3,7 +3,8 @@ import { useRef, useState } from "react";
 import { api } from "../../api/client";
 import { householdKey, useHouseholdId } from "../../households/HouseholdContext";
 import { noAnswer, serverWords } from "../settings/answers";
-import { type Account, holds, type Owner, type Sent } from "./accountRules";
+import type { MixSent, Work } from "./accountForm";
+import { type Account, holds, holdsParts, type Owner, type Sent } from "./accountRules";
 
 type Accounts = { accounts: Account[] };
 const answerWithin = 15_000;
@@ -35,14 +36,17 @@ const nothing: Saving = {
   had: [],
 };
 
+type OnPart = (now: Account, part: "rest" | "mix") => void;
+
 class NotSaved extends Error {
   constructor(
     message: string,
-    readonly unsure: Sent | null = null,
+    readonly unsure: Sent | boolean = false, // what may have been saved after all
   ) {
     super(message);
   }
 }
+const DIDNT = "That didn't save. Try again.";
 
 export type AccountSaves = ReturnType<typeof useAccountSaves>;
 
@@ -52,6 +56,7 @@ export function useAccountSaves() {
   const householdId = useHouseholdId();
   const queryClient = useQueryClient();
   const queryKey = householdKey(householdId, "accounts");
+  const household = api.household(householdId);
   const [savings, setSavings] = useState<Record<number, Saving>>({});
   const going = useRef(new Set<number>());
 
@@ -71,11 +76,18 @@ export function useAccountSaves() {
     readAgain(); // someone else may have changed it before a slow answer came
   }
 
-  // Throws a NotSaved unless the server has it.
-  async function patch(id: number, sent: Sent): Promise<void> {
-    const household = api.household(householdId);
+  // Gives the account as the server has it once `send` is done, and throws a NotSaved if it isn't.
+  // `isSaved` is asked only when no answer comes. Null from it is that the list can't tell.
+  async function ask(
+    id: number,
+    send: () => Promise<Account>,
+    isSaved: (now: Account) => boolean | null,
+    sent: Sent | true,
+  ): Promise<Account> {
     try {
-      await put(await household.send<Account>("PATCH", `/accounts/${id}`, sent));
+      const now = await send();
+      await put(now);
+      return now;
     } catch (error) {
       if (!noAnswer(error)) {
         readAgain();
@@ -86,13 +98,70 @@ export function useAccountSaves() {
       const now = list?.accounts.find((each) => each.id === id);
       if (now) await put(now);
       else readAgain();
-      if (!list) throw new NotSaved("Duckets didn't answer, so this may not be saved.", sent);
-      if (!now || !holds(now, sent)) throw new NotSaved("That didn't save. Try again.");
+      const saved = list && (now ? isSaved(now) : false);
+      if (saved === null) {
+        throw new NotSaved("Duckets didn't answer, so this may not be saved.", sent);
+      }
+      if (!saved) throw new NotSaved(DIDNT);
+      return now!;
+    }
+  }
+
+  const patch = (id: number, sent: Sent) =>
+    ask(
+      id,
+      () => household.send<Account>("PATCH", `/accounts/${id}`, sent),
+      (now) => holds(now, sent),
+      sent,
+    );
+
+  const putMix = (account: Account, { parts, asOf }: MixSent) =>
+    ask(
+      account.id,
+      async () => {
+        const { sources } = await household.send<Pick<Account, "sources">>(
+          "PUT",
+          `/accounts/${account.id}/sources`,
+          { sources: parts, source_note: "From a statement", as_of: asOf },
+        );
+        return { ...account, sources };
+      },
+      // With the same amounts there's only a new date, which the list doesn't have.
+      (now) => (holdsParts(account, parts) ? null : holdsParts(now, parts)),
+      true,
+    );
+
+  // Does all of `work`, or stops at the first request that fails. `onPart` hears of what's saved
+  // meanwhile.
+  async function carryOut(account: Account, { sent, mix, confirm }: Work, onPart?: OnPart) {
+    let now = account;
+    if (Object.keys(sent).length > 0) {
+      now = await patch(account.id, sent);
+      onPart?.(now, "rest");
+    }
+    if (mix) {
+      now = await putMix(now, mix).catch((error: NotSaved) => {
+        throw new NotSaved(
+          error.unsure
+            ? "Duckets didn't answer, so the amounts may not be saved. The rest is."
+            : `The rest is saved, but not the amounts. ${error.message}`,
+        );
+      });
+      onPart?.(now, "mix");
+    }
+    if (confirm) {
+      await patch(account.id, { confirmed: true }).catch((error: NotSaved) => {
+        throw new NotSaved(
+          `Everything is saved, but this account ${
+            error.unsure ? "may not be checked off. Duckets didn't answer." : `isn't checked off. ${error.message}`
+          }`,
+        );
+      });
     }
   }
 
   // Saves an account, unless it's being saved. Never throws: how it went is in `of`.
-  async function save(account: Account, sent: Sent): Promise<boolean> {
+  async function save(account: Account, work: Work, onPart?: OnPart): Promise<boolean> {
     const { id, owners } = account;
     if (going.current.has(id)) return false;
     going.current.add(id);
@@ -101,26 +170,26 @@ export function useAccountSaves() {
     const timer = setTimeout(() => set(id, { late: true }), answerWithin);
     let failed: NotSaved | null = null;
     try {
-      await patch(id, sent);
+      await carryOut(account, work, onPart);
     } catch (error) {
-      if (!(error instanceof NotSaved)) throw error;
-      failed = error;
-    } finally {
-      clearTimeout(timer);
-      going.current.delete(id);
-      set(id, {
-        waiting: false,
-        late: false,
-        saved: !failed,
-        failure: failed?.message ?? null,
-        unsure: failed?.unsure ?? null,
-      });
+      failed = error instanceof NotSaved ? error : new NotSaved(DIDNT);
     }
+    clearTimeout(timer);
+    going.current.delete(id);
+    set(id, {
+      waiting: false,
+      late: false,
+      saved: !failed,
+      failure: failed?.message ?? null,
+      unsure: typeof failed?.unsure === "object" ? failed.unsure : null,
+    });
     return !failed;
   }
 
   return {
     save,
+    // How the last one went has been said.
+    forget: (id: number) => set(id, { saved: false, failure: null, unsure: null }),
     of(account: Account): Saving {
       const saving = savings[account.id] ?? nothing;
       // The list has since shown that it was saved after all.
