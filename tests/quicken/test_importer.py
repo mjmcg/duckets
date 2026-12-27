@@ -764,7 +764,7 @@ def test_assignments_to_undated_purchase_are_counted_not_stored(session, tmp_pat
     assert "buy" not in _by_ref(session, Activity)
     assert _assignment_units(session) == {}
     assert summary["lot_assignments_dropped"] == 1
-    assert summary["warnings"] == ["transactions without a date skipped (1)"]
+    assert summary["warnings"] == ["Transactions left out, with no date (1)"]
 
 
 def test_removal_clears_inbound_links_and_assignments_on_stale_activities(session, tmp_path):
@@ -910,7 +910,7 @@ def test_cash_excludes_undated_transaction_amounts(session, tmp_path):
         spec,
         edit_sql="UPDATE ZTRANSACTION SET ZENTEREDDATE = NULL WHERE ZGUID = 'undated'",
     )
-    assert _summary(run)["warnings"] == ["transactions without a date skipped (1)"]
+    assert _summary(run)["warnings"] == ["Transactions left out, with no date (1)"]
     assert _holdings(session, _READ_AT.date()) == {None: (Decimal(100), None, None)}
 
 
@@ -980,7 +980,7 @@ def test_a_transfer_to_a_non_usd_account_imports_the_dollar_side(session, tmp_pa
     run = _import(session, tmp_path, spec)
 
     assert _summary(run)["warnings"] == [
-        "transfers without a partner kept as deposits or withdrawals (1)",
+        "Transfers with no other side, kept as deposits or withdrawals (1)",
         ("1 account in another currency was left out; Duckets supports US dollars only for now."),
     ]
     activity = _by_ref(session, Activity)["dollar-out"]

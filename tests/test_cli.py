@@ -2107,13 +2107,13 @@ def test_snapshot_preview_and_commit_show_removed(cli_env, tmp_path, capsys):
 
     assert main(["import-snapshot", str(corrected)]) == 0
     assert capsys.readouterr().out.splitlines()[-2:] == [
-        "0 holdings added, 0 changed, 1 lots removed.",
+        "0 holdings added, 1 changed, 1 lots removed.",
         "Nothing was saved. Run again with --commit to save.",
     ]
 
     assert main(["import-snapshot", str(corrected), "--commit"]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "Saved: 0 holdings added, 0 changed, 1 lots removed."
+        "Saved: 0 holdings added, 1 changed, 1 lots removed."
     ]
 
 
@@ -2165,6 +2165,15 @@ def test_a_command_that_reads_a_household_leaves_one_row(cli_env, argv, code):
 
     assert _household_log(cli_env, household_id) == [_on_the_server("command_run", argv[0])]
     assert not cli_env.install_db_path.exists()
+
+
+def test_a_quicken_read_by_command_leaves_one_row_not_two(cli_env, tmp_path):
+    bundle = _distinctive_bundle(tmp_path)
+
+    assert main(["read-quicken", "--file", str(bundle)]) == 0
+
+    household_id = _one_household_id(cli_env)
+    assert _household_log(cli_env, household_id) == [_on_the_server("command_run", "read-quicken")]
 
 
 def test_a_command_is_logged_before_it_starts(cli_env, monkeypatch):

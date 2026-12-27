@@ -43,6 +43,7 @@ function stubServer(role: Role, households = [{ id: "maple", name: "Maple Street
       if (path === "/api/admin/users") return Response.json({ users: [] });
       if (path.endsWith("/access/users")) return Response.json({ users: [] });
       if (path.endsWith("/security-log")) return Response.json({ events: [], next: null });
+      if (path.endsWith("/imports")) return Response.json({ imports: [] });
       throw new Error(`Unexpected fetch: ${path}`);
     }),
   );

@@ -46,6 +46,8 @@ const householdSentences = new Map<string, Sentence>([
   ["setting_changed:price_key_set", (who) => `${who} set the price key.`],
   ["setting_changed:price_key_cleared", (who) => `${who} cleared the price key.`],
   ["command_run", (_who, _whom, { detail }) => `A command on the server ran: ${detail}.`],
+  ["quicken_sync_started", (who) => `${who} started a Quicken sync.`],
+  ["quicken_sync_started:automatic", () => "Duckets started a Quicken sync by itself."],
 ]);
 
 const self = ({ actor_id, subject_id }: SecurityEvent) => actor_id === subject_id;

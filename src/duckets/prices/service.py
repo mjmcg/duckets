@@ -14,6 +14,7 @@ from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, Price, Security
 from duckets.prices.calendar import is_trading_day, last_trading_day
 from duckets.prices.provider import Quote
+from duckets.text import mask_numbers
 
 PROVIDER_PRECEDENCE = ("yahoo", "finnhub", "quicken", "snapshot", "manual")
 
@@ -32,6 +33,7 @@ class PriceRefresh:
     fetched: int
     failed: list[str]
     skipped_disabled: bool
+    asked: int = 0  # Different symbols, as `failed` lists them.
 
 
 class _Registry(Protocol):
@@ -109,7 +111,10 @@ def _held_symbols(session: Session, today: date) -> dict[int, str]:
         requested = quote_symbol or symbol
         if requested:
             symbols[security_id] = requested
-    return dict(sorted(symbols.items()))
+    # One with a long number in it may be an account's, and these go to outside price services.
+    return {
+        key: symbol for key, symbol in sorted(symbols.items()) if mask_numbers(symbol) == symbol
+    }
 
 
 def _history_gap(priced_days: set[date], start: date, end: date) -> tuple[date, date] | None:
@@ -159,8 +164,9 @@ def refresh_prices(
         return PriceRefresh(0, [], True)
 
     symbols = _held_symbols(session, today)
+    asked = len(set(symbols.values()))
     if registry is None:
-        return PriceRefresh(0, sorted(set(symbols.values())), False)
+        return PriceRefresh(0, sorted(set(symbols.values())), False, asked)
 
     end = last_trading_day(today)
     fetched = 0
@@ -188,7 +194,7 @@ def refresh_prices(
         fetched += _upsert_quotes(session, security_id, prices, quotes)
 
     session.flush()
-    return PriceRefresh(fetched, sorted(failed), False)
+    return PriceRefresh(fetched, sorted(failed), False, asked)
 
 
 from datetime import datetime  # noqa: E402 - Keep the price status addition append-only.

@@ -19,6 +19,31 @@ export class ApiError extends Error {
   }
 }
 
+export type FileMistake = { line: number; message: string };
+
+// A holdings file the server won't take. `lines` can be only the first of `total`.
+export class FileMistakes extends ApiError {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    public readonly lines: FileMistake[],
+    public readonly total: number,
+  ) {
+    super(status, code, message);
+  }
+}
+
+function fileMistakes(status: number, detail: object): Pick<FileMistakes, "lines" | "total"> | null {
+  const { code, lines, total } = detail as Record<string, unknown>;
+  if (status !== 422 || code !== "invalid_snapshot") return null;
+  if (!Array.isArray(lines) || !Number.isInteger(total)) return null;
+  const known = lines.every(
+    (each) => Number.isInteger(each?.line) && typeof each.message === "string",
+  );
+  return known ? { lines, total: total as number } : null;
+}
+
 // Made only by `needed` in ConfirmDialog, so no name goes into the words as it is.
 export type ConfirmationWords = string & { readonly madeByNeeded: true };
 
@@ -123,6 +148,11 @@ async function responseError(response: Response): Promise<ApiError> {
       "code" in detail && typeof detail.code === "string" &&
       "message" in detail && typeof detail.message === "string"
     ) {
+      const mistakes = fileMistakes(response.status, detail);
+      if (mistakes) {
+        const { lines, total } = mistakes;
+        return new FileMistakes(response.status, detail.code, detail.message, lines, total);
+      }
       const ticket =
         detail.code === "code_needed" &&
         "ticket" in payload &&
@@ -365,6 +395,15 @@ export const api = {
 
       send<T>(method: MutationMethod, path: string, body?: unknown): Promise<T> {
         return api.send<T>(method, containedPath(prefix, path), body);
+      },
+
+      // A holdings file, as its bytes.
+      upload<T>(path: string, bytes: ArrayBuffer): Promise<T> {
+        return request<T>(containedPath(prefix, path), {
+          method: "POST",
+          headers: { "X-Duckets-Request": "1", "Content-Type": "text/csv" },
+          body: bytes,
+        });
       },
     };
   },

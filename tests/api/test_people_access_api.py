@@ -35,6 +35,102 @@ def test_get_users_lists_people_and_trusted_admin(api_client, hh, admin_user_id)
     ]
 
 
+@pytest.mark.parametrize(
+    "path",
+    ["/access/users", "/access/invites", "/access/users/{user_id}/sessions", "/security-log"],
+)
+def test_an_admin_demoted_while_the_household_opens_reads_nothing(
+    api_app, client_as, household_id, hh, admin_user_id, monkeypatch, path
+):
+    _admin_with_role(api_app, household_id, None)  # The last Admin can't stop being one.
+    client = client_as("admin")
+    url = f"{hh}{path.format(user_id=client_as('viewer').user_id)}"
+    assert client.get(url).status_code == 200
+    open_household = api_app.state.households.open
+
+    def open_and_demote(opened_id):
+        household = open_household(opened_id)
+        api_app.state.directory.set_admin(admin_user_id, False)
+        return household
+
+    monkeypatch.setattr(api_app.state.households, "open", open_and_demote)
+
+    response = client.get(url)
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "not_allowed"
+
+
+@pytest.mark.parametrize("path", ["/accounts", "/imports", "/settings/household"])
+def test_a_viewer_still_reads_what_viewers_may(client_as, hh, path):
+    assert client_as("viewer").get(f"{hh}{path}").status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/accounts", "/imports", "/prices/status"])
+@pytest.mark.parametrize(
+    ("role", "lost", "status", "code"),
+    [
+        ("editor", "signed out", 401, "signed_out"),
+        ("viewer", "signed out", 401, "signed_out"),
+        ("editor", "removed", 404, "unknown_household"),
+        ("viewer", "removed", 404, "unknown_household"),
+        ("admin", "made an ordinary user", 404, "unknown_household"),
+    ],
+)
+def test_access_lost_while_the_household_opens_reads_nothing(
+    api_app, client_as, household_id, hh, monkeypatch, path, role, lost, status, code
+):
+    _admin_with_role(api_app, household_id, None)  # The last Admin can't stop being one.
+    client = client_as(role)
+    directory = api_app.state.directory
+    registry = api_app.state.households
+    open_household = registry.open
+    opened = []
+
+    def lose_access(household):
+        if lost == "signed out":
+            [session] = api_app.state.sessions.list(client.user_id)
+            api_app.state.sessions.end(session.id, by=session.id)
+        elif lost == "removed":
+            directory.remove_household(client.user_id, household_id)
+            with household.engine.begin() as connection:
+                connection.execute(
+                    text("DELETE FROM membership WHERE user_id = :id"), {"id": client.user_id}
+                )
+        else:
+            directory.set_admin(client.user_id, False)
+
+    def open_slowly(opened_id):
+        household = open_household(opened_id)
+        opened.append(opened_id)
+        if len(opened) == 2:  # The first is the route's own check; this one is for its session.
+            lose_access(household)
+        return household
+
+    monkeypatch.setattr(registry, "open", open_slowly)
+
+    response = client.get(f"{hh}{path}")
+
+    assert response.status_code == status
+    assert response.json()["error"]["code"] == code
+
+
+@pytest.mark.parametrize("role", ["admin", "editor", "viewer"])
+def test_a_read_checked_twice_counts_as_one_use(api_app, client_as, hh, monkeypatch, role):
+    client = client_as(role)
+    lookup = api_app.state.sessions.lookup
+    touches = []
+
+    def recorded(token, now, *, touch=True):
+        touches.append(touch)
+        return lookup(token, now, touch=touch)
+
+    monkeypatch.setattr(api_app.state.sessions, "lookup", recorded)
+
+    assert client.get(f"{hh}/imports").status_code == 200
+    assert touches == [True, False]
+
+
 def test_people_with_one_name_are_told_apart_by_email(api_app, api_client, household_id, hh):
     directory = api_app.state.directory
     editor_id = _person_with(api_app, household_id, *EDITOR)
