@@ -144,7 +144,7 @@ it.each([
   );
 });
 
-it("is loaded before the app, from a file:the server's policy blocks a script in the page", () => {
+it("is loaded before the app, from a file: the server's policy blocks a script in the page", () => {
   const { head, scripts } = new DOMParser().parseFromString(page, "text/html");
   expect([...scripts].map((tag) => tag.getAttribute("src"))).toEqual([
     "/appearance.js",
