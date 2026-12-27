@@ -1,7 +1,7 @@
-import { waitFor } from "@testing-library/react";
+import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { cedar, maple, open, page, serve } from "./testing";
+import { cedar, held, maple, open, page, serve } from "./testing";
 
 const HOUSEHOLD = "/h/maple/settings/household";
 const body = () => document.querySelector<HTMLElement>("main [data-page-body]")!;
@@ -67,6 +67,32 @@ test("switching from a household where they're an Admin to one where they're a V
   expect(page().queryByRole("button", { name: /^(Add|Edit)/ })).toBeNull();
   expect(page().queryByRole("link", { name: "Users" })).toBeNull();
   expect(document.activeElement).toBe(switcher());
+});
+
+test("after a switch, nothing of the household before shows: not its members, nor its Undo", async () => {
+  const user = userEvent.setup();
+  const person = { birth_date: "1994-06-12", planned_retirement: null, is_dependent: false };
+  const slow = held();
+  serve({
+    households: [maple, cedar],
+    people: [
+      { id: 1, name: "Alex", ...person },
+      { id: 2, name: "Sam", ...person },
+    ],
+    answer: (_, path) => (path === "/api/households/cedar/people" ? slow.answer : undefined),
+  });
+  await open(HOUSEHOLD);
+  await user.click(page().getByRole("button", { name: "Edit Alex" }));
+  await user.click(screen.getByRole("button", { name: "Remove" }));
+  await page().findByText("Removed Alex.");
+  await user.click(switcher()!);
+  await user.click(page().getByRole("link", { name: "Cedar Lane" }));
+
+  expect(page().queryByText(/Alex|Sam/)).toBeNull();
+  expect(page().queryByRole("button", { name: "Undo" })).toBeNull();
+  slow.release(Response.json({ people: [{ id: 1, name: "Robin", ...person }] }));
+  expect(await page().findByText("Robin")).not.toBeNull();
+  expect(page().queryByText(/Alex|Sam/)).toBeNull();
 });
 
 test("New household opens Create a household, and Cancel comes back", async () => {

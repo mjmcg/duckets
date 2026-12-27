@@ -526,6 +526,21 @@ test.each([
   await user.keyboard("{Escape}");
 });
 
+test("a refusal that isn't Duckets' own shows none of it", async () => {
+  const user = userEvent.setup();
+  serve({
+    ...everyone,
+    answer: (method) =>
+      method === "PUT" ? new Response("proxy at /srv/duckets", { status: 413 }) : undefined,
+  });
+  await open(HOUSEHOLD);
+  await edit("Alex");
+  fill(NAME, "Alexis");
+  await user.click(button("Save")!);
+  expect((await inside().findByRole("alert")).textContent).toBe("That didn't save. Try again.");
+  expect(field(NAME).value).toBe("Alexis");
+});
+
 test.each(["Save", "Remove"])("%s, when someone else has removed the member, says so and closes without asking", async (how) => {
   const user = userEvent.setup();
   const { store } = serve(everyone);
