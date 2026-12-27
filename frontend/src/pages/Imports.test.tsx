@@ -805,6 +805,21 @@ describe("importing", () => {
     expect(looks()).toBe(1);
   });
 
+  test("an answer lost after leaving: the household is read again, and the file isn't sent", async () => {
+    const { server, asked, sent } = stubServer();
+    const answer = held<Response>();
+    server.put = () => answer.promise;
+    await open();
+    await choose();
+    await press("Import");
+    await userEvent.click(screen.getByRole("link", { name: "Settings" }));
+    const before = asked("/maple/imports");
+    await act(async () => answer.release(serverError()));
+    await settle();
+    expect(asked("/maple/imports")).toBe(before + 1);
+    expect(sent).toHaveLength(2);
+  });
+
   test("a file, and an import's answer, never show in another household", async () => {
     const { server } = stubServer();
     const answer = held<Response>();
