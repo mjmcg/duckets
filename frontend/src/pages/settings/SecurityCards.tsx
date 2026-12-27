@@ -8,7 +8,7 @@ import { ErrorMessage } from "../../components/ui/field";
 import { formatDateTime } from "../../lib/format";
 import { Card } from "./parts";
 import { type Passkey, securityErrorMessage } from "./SecurityWindows";
-import type { SecurityChanges } from "./useSecurityChange";
+import type { SecurityChanges, SecurityFailure } from "./useSecurityChange";
 
 export type AuthSession = {
   id: string;
@@ -41,12 +41,12 @@ function useKeptCursor(place: RefObject<HTMLElement | null>) {
 
 export function PasswordCard({
   changes: { busy, changing },
-  error,
+  failure,
   onPassword,
   onCodes,
 }: {
   changes: SecurityChanges;
-  error: unknown; // about the codes
+  failure: SecurityFailure | null; // about the codes
   onPassword: Press;
   onCodes: Press;
 }) {
@@ -103,9 +103,9 @@ export function PasswordCard({
           </Button>
         </div>
       ) : null}
-      {error ? (
+      {failure ? (
         <div className="pb-2">
-          <ErrorMessage>{securityErrorMessage(error)}</ErrorMessage>
+          <ErrorMessage>{securityErrorMessage(failure)}</ErrorMessage>
         </div>
       ) : null}
     </Card>
@@ -133,7 +133,7 @@ export function PasskeysCard({
   return (
     <Card aria-label="Passkeys" className="pb-1!">
       <div className="flex min-h-9 flex-wrap items-center justify-between gap-x-3 gap-y-1 pb-1.5">
-        <h3 className="text-title font-bold outline-none" ref={headingRef} tabIndex={-1}>
+        <h3 className="text-title font-bold" ref={headingRef} tabIndex={-1}>
           Passkeys
         </h3>
         {canAdd ? (
@@ -175,7 +175,7 @@ export function PasskeysCard({
             </div>
             <button
               aria-disabled={changing}
-              aria-label={`Edit ${passkey.name}`}
+              aria-label={`Edit ${passkey.name}, added ${formatDateTime(passkey.created_at)}`}
               className={`-mr-2 grid min-h-control min-w-control shrink-0 place-items-center rounded-control border text-ink-muted ${
                 changing
                   ? "cursor-not-allowed border-line bg-sunk" // as Button looks then
@@ -200,13 +200,13 @@ export function PasskeysCard({
 
 export function SessionsCard({
   changes: { busy, changing },
-  error,
+  failure,
   list,
   tabRef,
   onSignOut,
 }: {
   changes: SecurityChanges;
-  error: unknown;
+  failure: SecurityFailure | null;
   list: UseQueryResult<{ sessions: AuthSession[] }>;
   tabRef: RefObject<HTMLButtonElement | null>; // its own: the card has no heading
   onSignOut: (session: AuthSession, button: HTMLElement) => void;
@@ -215,9 +215,9 @@ export function SessionsCard({
   return (
     <Card aria-label="Active sessions" className="py-1!">
       <ListState list={list} name="sessions" />
-      {error ? (
+      {failure ? (
         <div className="py-2">
-          <ErrorMessage>{securityErrorMessage(error)}</ErrorMessage>
+          <ErrorMessage>{securityErrorMessage(failure)}</ErrorMessage>
         </div>
       ) : null}
       <ul onFocus={keepCursor}>

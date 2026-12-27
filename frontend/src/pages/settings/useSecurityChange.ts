@@ -16,8 +16,11 @@ type Change<T> = {
   said?: string;
   done?: (answer: T) => void;
   unsure?: () => void; // it failed, but may have been made
-  read: ("account" | "sessions" | "passkeys")[]; // again, once it's been sent
+  read: ("account" | "sessions" | "passkeys")[]; // again, once it's been sent; none: it made nothing
 };
+
+// `unsure`: it may have been made all the same.
+export type SecurityFailure = { tab: SecurityTab; error: unknown; unsure: boolean };
 
 // Nothing here goes through TanStack's mutations: they'd keep a typed password.
 export function useSecurityChange() {
@@ -28,7 +31,7 @@ export function useSecurityChange() {
   const [changing, setChanging] = useState(false);
   const inFlight = useRef(false);
   const [said, setSaid] = useState<{ tab: SecurityTab; text: string } | null>(null);
-  const [failure, setFailure] = useState<{ tab: SecurityTab; error: unknown } | null>(null);
+  const [failure, setFailure] = useState<SecurityFailure | null>(null);
   const here = useRef(true);
 
   useEffect(() => {
@@ -72,8 +75,9 @@ export function useSecurityChange() {
     } catch (error) {
       // A confirmation that's cancelled isn't a failure.
       if (sent && here.current) {
-        if (mayHaveBeenMade(error)) unsure?.();
-        setFailure({ tab, error }); // last: closing a window forgets what it said
+        const notSure = read.length > 0 && mayHaveBeenMade(error);
+        if (notSure) unsure?.();
+        setFailure({ tab, error, unsure: notSure }); // last: closing a window forgets what it said
       }
     }
     setBusy(null);

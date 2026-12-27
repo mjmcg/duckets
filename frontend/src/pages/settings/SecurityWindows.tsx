@@ -8,7 +8,7 @@ import { Button, linkClasses } from "../../components/ui/button";
 import { isNewPasswordError, TextField } from "../../components/ui/field";
 import { formatDateTime } from "../../lib/format";
 import { FormWindow } from "./FormWindow";
-import type { SecurityChanges } from "./useSecurityChange";
+import type { SecurityChanges, SecurityFailure } from "./useSecurityChange";
 
 export type Passkey = {
   id: string;
@@ -29,11 +29,16 @@ type WindowProps = {
   onClose: () => void;
 };
 
-export function securityErrorMessage(error: unknown): string {
+export function securityErrorMessage({ error, unsure }: SecurityFailure): string {
   // A browser gives this one answer for a passkey prompt that's cancelled, refused or timed out.
-  return error instanceof DOMException && error.name === "NotAllowedError"
-    ? "No passkey was added."
-    : authErrorMessage(error);
+  if (error instanceof DOMException && error.name === "NotAllowedError") {
+    return "No passkey was added.";
+  }
+  const words = authErrorMessage(error);
+  // The words for "no reason given" say to try again, which could do it twice.
+  return unsure && words === authErrorMessage(null)
+    ? "Duckets didn't get an answer, so this may have been done. Check what's shown here before you try again."
+    : words;
 }
 
 export function PasswordWindow({ changes, returnFocusRef, onClose }: WindowProps) {
@@ -46,7 +51,7 @@ export function PasswordWindow({ changes, returnFocusRef, onClose }: WindowProps
   const freshRef = useRef<HTMLInputElement>(null);
   const { busy, changing, failure, forget, run } = changes;
   const changed = current !== "" || fresh !== "";
-  const message = failure ? securityErrorMessage(failure.error) : null;
+  const message = failure ? securityErrorMessage(failure) : null;
   const aboutFresh = isNewPasswordError(failure?.error);
 
   // It can go while this is open: from another device, or by a removal nobody saw the answer to.
@@ -115,7 +120,7 @@ export function PasswordWindow({ changes, returnFocusRef, onClose }: WindowProps
       off={changing}
       returnFocusRef={returnFocusRef}
       title={hasPassword ? "Change password" : "Set a password"}
-      unsaved="You typed a new password and haven't saved it."
+      unsaved="You haven't saved your password change."
       waiting={busy !== null}
       working={busy === "save" && "Saving…"}
       onClose={onClose}
@@ -176,7 +181,7 @@ export function CodesWindow({
 }: WindowProps & { enrollment: TotpEnrollment }) {
   const [code, setCode] = useState("");
   const { busy, changing, failure, forget, run } = changes;
-  const message = failure ? securityErrorMessage(failure.error) : null;
+  const message = failure ? securityErrorMessage(failure) : null;
   const aboutCode = failure?.error instanceof ApiError && failure.error.code === "code_failed";
 
   return (
@@ -327,7 +332,7 @@ export function PasskeyWindow({
           </Button>
         ) : null
       }
-      failure={failure ? securityErrorMessage(failure.error) : null}
+      failure={failure ? securityErrorMessage(failure) : null}
       off={changing}
       returnFocusRef={returnFocusRef}
       saveLabel={passkey ? "Save" : "Add passkey"}

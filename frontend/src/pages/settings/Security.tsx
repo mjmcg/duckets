@@ -85,8 +85,7 @@ export function Security() {
   const loneAdmin = listedAdmins.length === 1 && listedAdmins[0].id === user.id;
   const anyWindow = open !== null || enrollment !== null;
   // A window says itself what went wrong in it.
-  const errorIn = (where: typeof tab) =>
-    failure?.tab === where && !anyWindow ? failure.error : null;
+  const failureIn = (where: typeof tab) => (failure?.tab === where && !anyWindow ? failure : null);
 
   function openWindow(next: Open, pressed: HTMLElement) {
     if (changing) return;
@@ -144,7 +143,7 @@ export function Security() {
           <div className="space-y-3.5">
             <PasswordCard
               changes={changes}
-              error={errorIn("login")}
+              failure={failureIn("login")}
               onCodes={turnCodes}
               onPassword={(pressed) => openWindow({ window: "password" }, pressed)}
             />
@@ -159,7 +158,7 @@ export function Security() {
         ) : (
           <SessionsCard
             changes={changes}
-            error={errorIn("sessions")}
+            failure={failureIn("sessions")}
             list={sessions}
             tabRef={openTabRef}
             onSignOut={(session, pressed) => openWindow({ window: "sign-out", session }, pressed)}

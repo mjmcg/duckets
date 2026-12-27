@@ -52,6 +52,9 @@ const loneAdmin =
 const listOutOfDate = "Duckets couldn't refresh this list. It may be out of date.";
 const listUnavailable = "This household can't be opened. Try again later.";
 const busyServer = "Duckets is busy. Try again later.";
+const wentWrong = "Something went wrong. Try again.";
+const noAnswer =
+  "Duckets didn't get an answer, so this may have been done. Check what's shown here before you try again.";
 const SECRET = "MADE-UP-SECRET";
 
 const noContent = () => new Response(null, { status: 204 });
@@ -168,10 +171,11 @@ const inBox = (name: string) => within(screen.getByRole("dialog", { name }));
 const field = (window: string, label: string) =>
   inBox(window).getByLabelText<HTMLInputElement>(label);
 const signOutPhone = /^Sign out Phone, signed in /;
+const editDeskKey = "Edit Desk key, added Dec 19, 2026, 7:00 AM";
 const isOff = (target: HTMLButtonElement) =>
   target.disabled || target.getAttribute("aria-disabled") === "true";
 
-const loginButtons = ["Change password", "Turn on authenticator codes", "Add a passkey", "Edit Desk key"];
+const loginButtons = ["Change password", "Turn on authenticator codes", "Add a passkey", editDeskKey];
 
 // The buttons of the open tab, by name: the ones that are off, and the ones that aren't.
 function tabButtons() {
@@ -252,13 +256,13 @@ async function addPasskey(browserUser: BrowserUser) {
 }
 
 async function renameDeskKey(browserUser: BrowserUser) {
-  await browserUser.click(button("Edit Desk key"));
+  await browserUser.click(button(editDeskKey));
   await browserUser.type(field("Edit passkey", "Name"), " two");
   await browserUser.click(button("Save"));
 }
 
 async function removeDeskKey(browserUser: BrowserUser) {
-  await browserUser.click(button("Edit Desk key"));
+  await browserUser.click(button(editDeskKey));
   await browserUser.click(button("Remove"));
   await confirmCurrent(browserUser);
 }
@@ -701,9 +705,6 @@ test.each(
       expect(isOff(each)).toBe(true);
       await browserUser.click(each);
     }
-    await browserUser.type(inBox(stays).getAllByRole("button")[0], "{Escape}");
-    const question = box("Save your changes?");
-    if (question) await browserUser.click(within(question).getByText("Cancel"));
   } else {
     for (const name of startsAChange) await browserUser.click(button(new RegExp(`^${name}`)));
   }
@@ -715,8 +716,16 @@ test.each(
   if (saved) {
     // What failed after the change isn't reported as the change failing.
     expect(screen.getByText(said)).not.toBeNull();
-    expect(screen.queryByText("Something went wrong. Try again.")).toBeNull();
+    expect(screen.queryByText(wentWrong)).toBeNull();
+    expect(screen.queryByText(noAnswer)).toBeNull();
     expect(screen.queryByText(listUnavailable)).toBeNull();
+  } else {
+    // Nor does reading again take away why it failed.
+    expect(failureShown()).toBe(true);
+    expect(screen.queryByText(said)).toBeNull();
+    if (stays) await browserUser.type(inBox(stays).getAllByRole("button")[0], "{Escape}");
+    const question = box("Save your changes?");
+    if (question) await browserUser.click(within(question).getByText("Cancel"));
   }
   const listed = tab ?? "Login";
   const staleHere = !readable && (tab || both || write.includes("/passkeys"));
@@ -776,7 +785,7 @@ test.each([
     list: "passkeys",
     item: "Desk key",
     remove: removeDeskKey,
-    again: "Edit Desk key",
+    again: editDeskKey,
   },
 ])("a finished $what removal can't be sent again", async ({ again, item, list, remove }) => {
   const browserUser = userEvent.setup();
@@ -1072,6 +1081,18 @@ test.each([
   expect(screen.getAllByText(listOutOfDate)).toHaveLength(1);
   expect(within(card(list)).getByText(item)).not.toBeNull();
 
+  // Another change, cancelled where it's confirmed, leaves that alone.
+  await goTo(browserUser, "Login");
+  await waitFor(() => expect(tabButtons().off).toEqual([]));
+  await browserUser.click(button("Change password"));
+  await browserUser.click(button("Remove password"));
+  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await browserUser.click(inBox("Confirm it's you").getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(box("Confirm it's you")).toBeNull());
+  await browserUser.click(button("Close"));
+  if (list === "Active sessions") await goTo(browserUser, list);
+  expect(within(card(list)).getByText(listOutOfDate)).not.toBeNull();
+
   act(() => onlineManager.setOnline(true));
 
   await waitFor(() => expect(screen.queryByText(listOutOfDate)).toBeNull());
@@ -1130,7 +1151,7 @@ test("what was said goes with the next action, and on the way to the other tab",
   await renameDeskKey(browserUser);
   await screen.findByText("Name saved.");
   await waitFor(() => expect(tabButtons().off).toEqual([]));
-  await browserUser.click(button("Edit Desk key"));
+  await browserUser.click(button(editDeskKey));
   expect(screen.queryByText("Name saved.")).toBeNull();
 
   await browserUser.type(field("Edit passkey", "Name"), " two{Enter}");
@@ -1194,15 +1215,47 @@ test("credential reconciliation starts a session read after the write", async ()
 });
 
 test.each([
-  { way: "passkey", remove: removeDeskKey, window: "Edit passkey", last: { has_password: false } },
-  { way: "password", remove: removePassword, window: "Change password", last: {} },
+  {
+    way: "passkey",
+    hasPassword: false,
+    passkeys: [deskKey],
+    write: "DELETE /api/auth/passkeys/key-1",
+    window: "Edit passkey",
+    left: "Desk key",
+    remove: async (browserUser: BrowserUser) => {
+      await browserUser.click(button(editDeskKey));
+      await browserUser.click(button("Remove"));
+      await browserUser.click(await screen.findByRole("button", { name: "Use a passkey" }));
+    },
+  },
+  {
+    way: "password",
+    hasPassword: true,
+    passkeys: [],
+    write: "DELETE /api/auth/password",
+    window: "Change password",
+    left: "Set.",
+    remove: removePassword,
+  },
 ])("the last way to sign in can't be removed, and that isn't sent twice ($way)", async (row) => {
   const browserUser = userEvent.setup();
-  const calls = installFetch((request) =>
-    request.method === "DELETE" ? refusal(409, "last_sign_in") : undefined,
-  );
+  const create = stubPasskeyCreation();
+  vi.stubGlobal("navigator", { credentials: { create, get: () => create() } });
+  const calls = installFetch((request) => {
+    switch (`${request.method} ${request.path}`) {
+      case "GET /api/auth/me":
+        return Response.json({ ...user, has_password: row.hasPassword });
+      case "GET /api/auth/passkeys":
+        return Response.json({ passkeys: row.passkeys });
+      case "POST /api/auth/confirm/options":
+        return Response.json({ challenge_id: "confirm-challenge", challenge: "AQID" });
+      case row.write:
+        return refusal(409, "last_sign_in");
+    }
+    return undefined;
+  });
   renderSecurity();
-  await ready();
+  await screen.findByText(row.left);
 
   await row.remove(browserUser);
 
@@ -1210,9 +1263,9 @@ test.each([
     "Keep a password or a usable passkey so you can sign in.",
   );
   await waitFor(() => expect(tabButtons().off).toEqual([]));
-  expect(screen.getByText("Desk key")).not.toBeNull();
-  expect(screen.getByText("Set.")).not.toBeNull();
-  expect(writes(calls)).toHaveLength(1);
+  expect(screen.getByText(row.left)).not.toBeNull();
+  const sent = writes(calls).filter(({ path }) => path !== "/api/auth/confirm/options");
+  expect(sent.map(({ method, path }) => `${method} ${path}`)).toEqual([row.write]);
 
   // Closed, the window takes its message along.
   await browserUser.click(button("Close"));
@@ -1248,7 +1301,7 @@ test("two passkeys with the same name are told apart by when they were added", a
   renderSecurity();
   await screen.findByText("Added Dec 20, 2026, 7:00 AM · Not used yet");
 
-  await browserUser.click(screen.getAllByRole("button", { name: "Edit Desk key" })[1]);
+  await browserUser.click(button("Edit Desk key, added Dec 20, 2026, 7:00 AM"));
   expect(inBox("Edit passkey").getByText("Added Dec 20, 2026, 7:00 AM.")).not.toBeNull();
   await browserUser.click(button("Remove"));
 
@@ -1375,7 +1428,7 @@ test("adds a named passkey through direct state without caching the credential",
     }),
   );
   // The cursor goes to the new one, once it's there.
-  const pencil = await screen.findByRole("button", { name: "Edit Laptop key" });
+  const pencil = await screen.findByRole("button", { name: /^Edit Laptop key, added / });
   expect(document.activeElement).toBe(pencil);
   expect(kept(queryClient)).not.toContain("created-passkey");
 });
@@ -1388,7 +1441,7 @@ test("renames a passkey without a confirmation or a second write", async () => {
   renderSecurity();
   await ready();
 
-  await browserUser.click(button("Edit Desk key"));
+  await browserUser.click(button(editDeskKey));
   const name = field("Edit passkey", "Name");
   expect(name.value).toBe("Desk key");
   await browserUser.clear(name);
@@ -1401,7 +1454,7 @@ test("renames a passkey without a confirmation or a second write", async () => {
     body: { name: "Phone key" },
   });
   await screen.findByText("Name saved.");
-  expect(document.activeElement).toBe(button("Edit Desk key"));
+  expect(document.activeElement).toBe(button(editDeskKey));
   expect(box("Confirm it's you")).toBeNull();
 });
 
@@ -1639,12 +1692,85 @@ test("a password removal with an uncertain outcome says so and reads the account
 
   // It did go: the window is now the one to set a password, and still says what happened.
   await screen.findByRole("dialog", { name: "Set a password" });
-  expect(inBox("Set a password").getByRole("alert").textContent).toBe(
-    "Something went wrong. Try again.",
-  );
+  expect(inBox("Set a password").getByRole("alert").textContent).toBe(noAnswer);
   expect(inBox("Set a password").queryByLabelText("Current password")).toBeNull();
   expect(asksFor(calls, "DELETE", "/api/auth/password")).toHaveLength(1);
   await waitFor(() => expect(asksFor(calls, "GET", "/api/auth/sessions")).toHaveLength(2));
+});
+
+const lost = () => {
+  throw new TypeError("connection lost");
+};
+const silent = () => new Response("Internal Server Error", { status: 500 });
+
+// Where a change may have been made, no answer says so. Before that, or with the server's own
+// words, it's as it was.
+test.each([
+  { write: "POST /api/auth/password", make: changePassword, answer: lost, says: noAnswer },
+  { write: "DELETE /api/auth/totp", make: null, answer: silent, says: noAnswer },
+  {
+    write: "POST /api/auth/totp/finish",
+    make: async (browserUser: BrowserUser) => {
+      await verifyCode(browserUser);
+      await confirmCurrent(browserUser);
+    },
+    answer: lost,
+    says: noAnswer,
+  },
+  { write: "POST /api/auth/passkeys", make: addPasskey, answer: silent, says: noAnswer },
+  { write: "PATCH /api/auth/passkeys/key-1", make: renameDeskKey, answer: lost, says: noAnswer },
+  { write: "DELETE /api/auth/passkeys/key-1", make: removeDeskKey, answer: lost, says: noAnswer },
+  {
+    write: "DELETE /api/auth/sessions/session-phone",
+    make: endPhone,
+    answer: silent,
+    says: noAnswer,
+  },
+  {
+    write: "DELETE /api/auth/sessions/session-phone",
+    make: endPhone,
+    answer: () => refusal(503, "busy_try_again"),
+    says: busyServer,
+  },
+  {
+    write: "PATCH /api/auth/passkeys/key-1",
+    make: renameDeskKey,
+    answer: () => refusal(422, "made_up_refusal"),
+    says: wentWrong,
+  },
+  { write: "POST /api/auth/passkeys/options", make: addPasskey, answer: lost, says: wentWrong },
+  {
+    write: "POST /api/auth/totp/start",
+    make: async (browserUser: BrowserUser) => {
+      await browserUser.click(button("Turn on authenticator codes"));
+      await confirmCurrent(browserUser);
+    },
+    answer: silent,
+    says: wentWrong,
+  },
+])("$write, not answered or refused, says: $says", async ({ write, make, answer, says }) => {
+  stubPasskeyCreation();
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) => {
+    if (`${request.method} ${request.path}` === write) return answer();
+    if (request.path === "/api/auth/me") return Response.json({ ...user, totp_on: make === null });
+    if (request.path === "/api/auth/totp/start") return totpStarted();
+    return request.path === "/api/auth/passkeys/options" ? passkeyOptions() : undefined;
+  });
+  renderSecurity();
+  await ready();
+
+  if (make) await make(browserUser);
+  else {
+    await browserUser.click(button("Turn off authenticator codes"));
+    await confirmCurrent(browserUser);
+  }
+
+  expect((await screen.findByRole("alert")).textContent).toBe(says);
+  await waitFor(() => expect(tabButtons().off).toEqual([]));
+  expect(screen.getByRole("alert").textContent).toBe(says);
+  const [method, path] = write.split(" ");
+  expect(asksFor(calls, method, path)).toHaveLength(1);
 });
 
 test("a late passkey response after unmount does not refetch or repeat a write", async () => {
@@ -1827,7 +1953,7 @@ const askings: Asking[] = [
     sends: ["DELETE /api/auth/passkeys/key-1"],
     stays: { window: "Edit passkey", typed: { Name: "Desk key" } },
     ask: async (browserUser) => {
-      await browserUser.click(button("Edit Desk key"));
+      await browserUser.click(button(editDeskKey));
       await browserUser.click(button("Remove"));
       return field("Edit passkey", "Name");
     },
@@ -1926,14 +2052,15 @@ test("the confirmation says when it sets a first password", async () => {
 });
 
 test.each([
-  { name: "NotAllowedError", message: "No passkey was added." },
-  { name: "InvalidStateError", message: "Something went wrong. Try again." },
+  { error: new DOMException("refused", "NotAllowedError"), message: "No passkey was added." },
+  { error: new DOMException("refused", "InvalidStateError"), message: wentWrong },
+  { error: new TypeError("refused"), message: wentWrong },
 ])(
-  "a passkey prompt that's cancelled or refused says no passkey was added ($name)",
-  async ({ name, message }) => {
+  "a passkey prompt that's cancelled or refused says no passkey was added ($error.name)",
+  async ({ error, message }) => {
     stubPasskeyCreation();
     const sent = await addLaptopKey(noContent, async (browserUser) => {
-      vi.mocked(navigator.credentials.create).mockRejectedValue(new DOMException("refused", name));
+      vi.mocked(navigator.credentials.create).mockRejectedValue(error);
       await confirmCurrent(browserUser);
     });
 
@@ -1994,7 +2121,7 @@ test.each([
     window: "Edit passkey",
     labels: ["Name"],
     send: async (browserUser: BrowserUser) => {
-      await browserUser.click(button("Edit Desk key"));
+      await browserUser.click(button(editDeskKey));
       await browserUser.type(field("Edit passkey", "Name"), " two{Enter}");
     },
   },
@@ -2165,7 +2292,7 @@ test("a passkey's name is sent without spaces at its ends, new or changed", asyn
   expect(asksFor(calls, "POST", "/api/auth/passkeys")[0].body?.name).toBe("Laptop key");
   await waitFor(() => expect(tabButtons().off).toEqual([]));
 
-  await browserUser.click(button(/^Edit Desk key/));
+  await browserUser.click(button(editDeskKey));
   await browserUser.type(field("Edit passkey", "Name"), " two {Enter}");
   await screen.findByText("Name saved.");
   expect(asksFor(calls, "PATCH", "/api/auth/passkeys/key-1")[0].body).toEqual({
@@ -2179,7 +2306,7 @@ test("spaces at the ends of a passkey's name are nothing to save, or to ask abou
   renderSecurity();
   await ready();
 
-  await browserUser.click(button(/^Edit Desk key/));
+  await browserUser.click(button(editDeskKey));
   await browserUser.type(field("Edit passkey", "Name"), "  {Enter}");
   expect(isOff(button("Save"))).toBe(true);
   expect(button("Remove")).not.toBeNull();
@@ -2222,7 +2349,7 @@ test.each([
     how: "Escape, then Discard",
     leave: async (browserUser: BrowserUser) => {
       await browserUser.keyboard("{Escape}");
-      expect(within(asked()!).getByText("You typed a new password and haven't saved it.")).not.toBeNull();
+      expect(within(asked()!).getByText("You haven't saved your password change.")).not.toBeNull();
       await browserUser.click(within(asked()!).getByRole("button", { name: "Discard" }));
     },
   },
@@ -2267,9 +2394,7 @@ test("typed passwords go when nobody knows whether they were saved", async () =>
   await ready();
   await changePassword(browserUser);
 
-  expect((await inBox("Change password").findByRole("alert")).textContent).toBe(
-    "Something went wrong. Try again.",
-  );
+  expect((await inBox("Change password").findByRole("alert")).textContent).toBe(noAnswer);
   expect(field("Change password", "Current password").value).toBe("");
   expect(field("Change password", "New password").value).toBe("");
   await waitFor(() => expect(asksFor(calls, "GET", "/api/auth/sessions")).toHaveLength(2));
@@ -2282,12 +2407,12 @@ test("a name that's typed asks about closing only where there's a Save", async (
   renderSecurity();
   await ready();
 
-  await browserUser.click(button("Edit Desk key"));
+  await browserUser.click(button(editDeskKey));
   await browserUser.type(field("Edit passkey", "Name"), " two");
   await browserUser.keyboard("{Escape}");
   expect(within(asked()!).getByText("You renamed “Desk key” and haven't saved it.")).not.toBeNull();
   await browserUser.click(within(asked()!).getByRole("button", { name: "Discard" }));
-  await browserUser.click(button("Edit Desk key"));
+  await browserUser.click(button(editDeskKey));
   expect(field("Edit passkey", "Name").value).toBe("Desk key");
   await browserUser.keyboard("{Escape}");
 
@@ -2324,7 +2449,7 @@ test("what's missing is said at its field, with nothing asked or sent", async ()
   await browserUser.keyboard("{Escape}");
 
   for (const [opens, window] of [
-    ["Edit Desk key", "Edit passkey"],
+    [editDeskKey, "Edit passkey"],
     ["Add a passkey", "Add a passkey"],
   ]) {
     await browserUser.click(button(opens));
@@ -2364,6 +2489,7 @@ test.each([
 
   await waitFor(() => expect(screen.queryByText("Desk key")).toBeNull());
   expect(document.activeElement).toBe(place());
+  expect(place().className).not.toContain("outline-none"); // it can be seen there
 });
 
 test("when a session is signed out the cursor goes to its tab", async () => {
@@ -2412,7 +2538,7 @@ test("a passkey that's gone when its window closes leaves the cursor in the card
   );
   const queryClient = renderSecurity();
   await ready();
-  await browserUser.click(button("Edit Desk key"));
+  await browserUser.click(button(editDeskKey));
   gone = true;
   await act(() => queryClient.refetchQueries({ queryKey: ["security", "passkeys"] }));
   expect(box("Edit passkey")).not.toBeNull();
