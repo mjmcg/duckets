@@ -265,13 +265,14 @@ def test_household_option_write_targets_second_of_two(cli_env_empty, capsys):
     finally:
         registry.close()
 
-    assert main(["accounts", "--household", second, "--confirm-all"]) == 0
-    assert capsys.readouterr().out.endswith("Confirmed 1 accounts.\n")
+    # Each household has an account 1.
+    assert main(["accounts", "--household", second, "--opening-mode", "1", "quicken_lots"]) == 0
+    assert capsys.readouterr().out == "Account 1: opening mode quicken_lots.\n"
 
     with _db_session(cli_env_empty, first) as session:
-        assert session.scalars(select(Account.mapping_confirmed)).one() is False
+        assert session.scalars(select(Account.opening_mode)).one() == "full_history"
     with _db_session(cli_env_empty, second) as session:
-        assert session.scalars(select(Account.mapping_confirmed)).one() is True
+        assert session.scalars(select(Account.opening_mode)).one() == "quicken_lots"
 
 
 @pytest.mark.parametrize(
@@ -1998,11 +1999,29 @@ def test_cli_accounts_lists_then_confirms(cli_env, tmp_path, capsys):
     assert lines[-1] == "2 accounts to confirm."
     assert len(lines) == 3
 
-    assert main(["accounts", "--confirm-all"]) == 0
-    assert capsys.readouterr().out.splitlines()[-1] == "Confirmed 2 accounts."
+    with _db_write_session(cli_env) as session:
+        for account in session.scalars(select(Account)):
+            account.mapping_confirmed = True
+        session.commit()
 
     assert main(["accounts"]) == 0
     assert capsys.readouterr().out == "0 accounts to confirm.\n"
+
+
+def test_cli_accounts_cannot_confirm_them_all(cli_env, tmp_path, capsys):
+    bundle = _two_account_bundle(tmp_path)
+    assert main(["read-quicken", "--file", str(bundle)]) == 0
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as stopped:
+        main(["accounts", "--confirm-all"])
+
+    assert stopped.value.code == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err.endswith("error: unrecognized arguments\n")
+    with _db_session(cli_env) as session:
+        assert session.scalars(select(Account.mapping_confirmed)).all() == [False, False]
 
 
 def test_cli_masks_long_numbers(cli_env, tmp_path, capsys):

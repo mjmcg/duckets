@@ -1724,7 +1724,7 @@ def test_log_has_no_household_data(settings, tmp_path, monkeypatch, capsys):
     run("read-quicken")
     run("import-snapshot", snapshot, "--commit")
     run("refresh-prices")
-    run("accounts", "--confirm-all")
+    run("accounts")
 
     app = create_app(settings, web_dist=tmp_path / "dist")
     try:
