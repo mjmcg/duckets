@@ -132,6 +132,11 @@ test.each([
     { action: "command_run", detail: "refresh-prices", actor_name: null, ...command },
     "A command on the server ran: refresh-prices.",
   ],
+  [{ action: "quicken_sync_started" }, "Alex started a Quicken sync."],
+  [
+    { action: "quicken_sync_started", detail: "automatic", actor_name: null, ...command },
+    "Duckets started a Quicken sync by itself.",
+  ],
   [
     { action: "household_created", actor_name: null, ...command },
     "A command on the server created this household.",

@@ -15,6 +15,7 @@ from duckets.api.access import check_again, needs
 from duckets.api.deps import get_household, get_session, get_settings, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
+from duckets.api.security_log import actor
 from duckets.households.registry import OpenHousehold
 from duckets.importers.pipeline import (
     FAILURE_MESSAGES,
@@ -33,6 +34,7 @@ from duckets.importers.snapshot import (
 from duckets.models.access import Need
 from duckets.models.portfolio import ImportRun
 from duckets.prices.service import price_status
+from duckets.services.security_log import record_household
 from duckets.settings import Settings
 from duckets.text import mask_numbers
 
@@ -42,9 +44,14 @@ AppSettings = Annotated[Settings, Depends(get_settings)]
 OpenedHousehold = Annotated[OpenHousehold, Depends(get_household)]
 
 
-class _AdmittedHousehold:
+class _CheckedHousehold:
+    """A household whose writer checks the person again before anything is done with it."""
+
     def __init__(
-        self, request: Request, household: OpenHousehold, admission: deps.WriteAdmission
+        self,
+        request: Request,
+        household: OpenHousehold,
+        admission: deps.WriteAdmission | None = None,
     ) -> None:
         self._request = request
         self._household = household
@@ -54,15 +61,22 @@ class _AdmittedHousehold:
     @contextmanager
     def writing(self, timeout: float | None = None) -> Iterator[None]:
         with self._household.writing(timeout=timeout):
-            self._admission.release()
+            if self._admission is not None:
+                self._admission.release()
             check_again(self._request)
             yield
 
 
 @router.post("/imports/quicken", dependencies=[needs(Need.WRITE)])
-def read_quicken(household: OpenedHousehold, settings: AppSettings) -> JSONResponse:
+def read_quicken(
+    request: Request, household: OpenedHousehold, settings: AppSettings
+) -> JSONResponse:
+    def record(session: Session) -> None:
+        record_household(session, actor(request), "quicken_sync_started")
+
     try:
-        result = read_quicken_now(household, settings)
+        checked = _CheckedHousehold(request, household)
+        result = read_quicken_now(checked, settings, record=record)
     except QuickenPathNotSet:
         return error_response(409, "no_quicken_path", "No Quicken file is set.")
     return respond(
@@ -88,14 +102,15 @@ def refresh_prices(
     else:
         admission = deps.acquire_write_admission(request, household)
         try:
-            admitted = _AdmittedHousehold(request, household, admission)
-            result = refresh_prices_now(admitted, settings, wait=deps.WRITE_WAIT_SECONDS)
+            checked = _CheckedHousehold(request, household, admission)
+            result = refresh_prices_now(checked, settings, wait=deps.WRITE_WAIT_SECONDS)
         finally:
             admission.release()
     return respond(
         {
             "fetched": result.fetched,
             "failed": len(result.failed),
+            "asked": result.asked,
             "skipped_disabled": result.skipped_disabled,
         }
     )

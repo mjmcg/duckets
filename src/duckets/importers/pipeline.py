@@ -13,6 +13,7 @@ import sqlite3
 import tempfile
 import threading
 from collections import Counter
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -197,7 +198,9 @@ def read_quicken_now(
     today: date | None = None,
     wait: float = 0,
     stop: threading.Event | None = None,
+    record: Callable[[Session], None] | None = None,
 ) -> ReadResult:
+    """Read Quicken. `record` logs the start before the file is opened; if it can't, no read."""
     try:
         with household.writing(timeout=wait):
             if stop is not None and stop.is_set():
@@ -207,6 +210,15 @@ def read_quicken_now(
             selected_bundle = bundle or household_settings.quicken_path
             if selected_bundle is None:
                 raise QuickenPathNotSet("quicken_path is not set")
+            if record is not None:
+                try:
+                    with household.factory() as session:
+                        record(session)
+                        session.commit()
+                except Exception as error:
+                    logger.warning("Quicken sync not logged: %s", type(error).__name__)
+                    message = FAILURE_MESSAGES["not_saved"]
+                    return ReadResult(None, None, 0, message, False, "not_saved")
             return _read_quicken_locked(
                 selected_bundle,
                 household_settings.time_zone,

@@ -519,7 +519,7 @@ def _cashflow_metadata(
 ) -> tuple[tuple[QEntry, ...], tuple[QCategory, ...], tuple[QTag, ...]]:
     join = _tag_join(cursor, entry_entity)
     if join is None:
-        warnings["tags not found in this file"] += 1
+        warnings["Tags left out, not found in the file"] += 1
         tag_columns, tag_joins = "NULL, NULL", ""
     else:
         table, entry_col, tag_col = join
@@ -556,7 +556,7 @@ def _cashflow_metadata(
                 if category is not None:
                     category_pks.add(category)
                 elif original_category is not None:
-                    warnings["lines with a deleted category left uncategorized"] += 1
+                    warnings["Lines with a deleted category, left with none"] += 1
             if tag is not None:
                 tags[tag] = QTag(tag, name)
                 entry_tags[pk].add(tag)

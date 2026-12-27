@@ -57,6 +57,7 @@ def get_session(
     household: Annotated[OpenHousehold, Depends(get_household)],
 ) -> Iterator[Session]:
     if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+        check_again(request)  # Opening a household can wait, and access can be lost meanwhile.
         with household.factory() as session:
             yield session
         return

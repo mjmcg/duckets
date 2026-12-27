@@ -97,20 +97,21 @@ def _map_activity(
     warnings: Counter[str],
 ) -> ActivityDraft:
     code = txn.ztype
-    warning_code = _warning_code(code)
+    kept = "Transactions kept as Other"
+    kind = f"Quicken type {_warning_code(code)}"
     units, amount, basis = txn.units, txn.amount, txn.cost_basis
     invalid = False
     if code in _UNITS_REQUIRED and not units:
-        warnings[f"ztype {warning_code}: missing units mapped to other"] += 1
+        warnings[f"{kept}, with no number of units: {kind}"] += 1
         invalid = True
     if code in _BASIS_REQUIRED and basis is None:
-        warnings[f"ztype {warning_code}: missing cost basis mapped to other"] += 1
+        warnings[f"{kept}, with no cost basis: {kind}"] += 1
         invalid = True
     if code in _AMOUNT_REQUIRED and amount is None:
-        warnings[f"ztype {warning_code}: missing amount mapped to other"] += 1
+        warnings[f"{kept}, with no amount: {kind}"] += 1
         invalid = True
     if code in _INCOME and amount is not None and amount < 0:
-        warnings[f"ztype {warning_code}: negative income mapped to other"] += 1
+        warnings[f"{kept}, with income below zero: {kind}"] += 1
         invalid = True
     if invalid:
         return draft
@@ -121,7 +122,7 @@ def _map_activity(
         if txn.transfer_partner_pk is not None:
             partner = txn_guids.get(txn.transfer_partner_pk)
             if partner is None:
-                warnings["transfers without a partner kept as deposits or withdrawals"] += 1
+                warnings["Transfers with no other side, kept as deposits or withdrawals"] += 1
         if partner is not None:
             activity_type = "transfer_in" if amount >= 0 else "transfer_out"
         else:
@@ -134,11 +135,11 @@ def _map_activity(
         return replace(draft, activity_type=_INCOME.get(code, "fee"), amount=amount.copy_abs())
     if code == 23:
         if ratio is None:
-            warnings["split without a ratio mapped to other"] += 1
+            warnings["Stock splits kept as Other, with no ratio"] += 1
             return draft
         return replace(draft, activity_type="split", amount=ratio)
     if code not in _UNITS_REQUIRED:
-        warnings[f"ztype {warning_code}: mapped to other"] += 1
+        warnings[f"{kept}: {kind}"] += 1
         return draft
 
     assert units is not None
@@ -184,7 +185,7 @@ def _map_activity(
     if activity_type == "sell" and assignments:
         for assignment in assignments:
             if assignment.units is None:
-                warnings["lot assignments without units dropped"] += 1
+                warnings["Tax lot choices left out, with no number of units"] += 1
             else:
                 lots.append((txn_guids[assignment.source_txn_pk], assignment.units))
     return replace(
@@ -222,7 +223,7 @@ def map_transactions(data: QuickenData) -> tuple[list[ActivityDraft], list[str]]
     warnings: Counter[str] = Counter(dict(data.metadata_warnings))
     for txn in data.transactions:
         if txn.day is None:
-            warnings["transactions without a date skipped"] += 1
+            warnings["Transactions left out, with no date"] += 1
             continue
         security_pk = positions.get(txn.position_pk) if txn.position_pk is not None else None
         lines = []
@@ -263,7 +264,8 @@ def map_transactions(data: QuickenData) -> tuple[list[ActivityDraft], list[str]]
 
     for security in data.securities:
         if security.type_code not in SECURITY_TYPES:
-            warnings[f"security type {_warning_code(security.type_code)} mapped to other"] += 1
+            kind = f"Quicken type {_warning_code(security.type_code)}"
+            warnings[f"Securities kept as Other: {kind}"] += 1
     return drafts, [f"{message} ({count})" for message, count in warnings.items()]
 
 

@@ -475,7 +475,7 @@ def test_a_correction_that_only_removes_lots_previews_its_removals(session, basi
             ("Example Annuity", "existing"),
         ],
         0,
-        0,
+        1,
         1,
     )
     run = commit_snapshot(session, corrected, file_label="corrected.csv")
@@ -791,6 +791,81 @@ def test_preview_and_commit_agree_on_changed_holdings(session, basic_text):
         select(Lot).where(Lot.source_ref == "Example Workplace Plan|abc|2026-06-30|1")
     ).one()
     assert lot.cost_basis == Decimal("50")
+
+
+_HOLDING = "Example Plan,abc,10,100,12.5,2026-06-30,,,\n"
+_LOTS = (
+    "Example Plan,abc,,,,2026-06-30,2025-01-02,4,40\n"
+    "Example Plan,abc,,,,2026-06-30,2025-04-03,6,60\n"
+)
+
+
+def _look_and_import(session, lines):
+    """The counts the look shows for this file, once the import is seen to give the same."""
+    from duckets.importers.snapshot import (
+        TEMPLATE_HEADER,
+        commit_snapshot,
+        parse_snapshot,
+        preview_snapshot,
+    )
+
+    file, errors = parse_snapshot(f"{TEMPLATE_HEADER}\n{lines}")
+    assert not errors
+    look = preview_snapshot(session, file)
+    run = commit_snapshot(session, file, file_label="example.csv")
+    assert (run.added, run.changed, run.removed) == (look.added, look.changed, look.removed)
+    return look.added, look.changed, look.removed
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "changed"),
+    [
+        (_HOLDING + _LOTS, _HOLDING.replace("12.5", "13") + _LOTS, 1),
+        (_HOLDING.replace("12.5", ""), _HOLDING, 1),
+        (_HOLDING + _LOTS, _HOLDING + _LOTS.replace("4,40", "4,41"), 1),
+        (_HOLDING + _LOTS, _HOLDING + _LOTS.replace("2025-01-02", "2025-01-03"), 1),
+        (_HOLDING + _LOTS, _HOLDING + _LOTS.replace("4,40", "5,40").replace("6,60", "5,60"), 1),
+        (_HOLDING, _HOLDING + _LOTS, 1),
+        (_HOLDING + _LOTS, _HOLDING.replace("100,12.5", "110,13") + _LOTS.replace("40", "41"), 1),
+        (_HOLDING + _LOTS, _HOLDING + _LOTS, 0),
+        (_HOLDING + _LOTS, _HOLDING.replace("12.5", "") + _LOTS, 0),
+        (_HOLDING + _LOTS, _HOLDING.replace("12.5", "12.50") + _LOTS, 0),
+    ],
+    ids=[
+        *("price", "first price", "lot cost", "lot date", "lot units", "lots added"),
+        *("everything", "nothing", "price left out", "price written another way"),
+    ],
+)
+def test_a_correction_counts_as_one_changed_holding(session, first, second, changed):
+    assert _look_and_import(session, first) == (1, 0, 0)
+    assert _look_and_import(session, second) == (0, changed, 0)
+    assert _look_and_import(session, second) == (0, 0, 0)
+
+
+def test_two_prices_for_one_security_and_day_settle(session):
+    # One price is saved for a security and day: the file's last.
+    lines = (
+        "Example Plan,abc,10,100,12.5,2026-06-30,,,\n"
+        "Example Annuity,abc,10,100,13,2026-06-30,,,\n"
+        "Example Fund Plan,abc,10,100,,2026-06-30,,,\n"
+    )
+    assert _look_and_import(session, lines) == (3, 0, 0)
+    assert _look_and_import(session, lines) == (0, 0, 0)
+    assert session.scalars(select(Price.close)).all() == [Decimal("13")]
+
+    # The line without a price never counts because of the others'.
+    assert _look_and_import(session, lines.replace(",13,", ",14,")) == (0, 2, 0)
+
+
+def test_another_provider_s_price_is_not_the_file_s(session):
+    assert _look_and_import(session, _HOLDING) == (1, 0, 0)
+    saved = session.scalars(select(Price)).one()
+    session.add(
+        Price(security_id=saved.security_id, date=AS_OF, provider="manual", close=Decimal("99"))
+    )
+    session.flush()
+
+    assert _look_and_import(session, _HOLDING) == (0, 0, 0)
 
 
 @pytest.mark.parametrize("operation", ["preview", "commit"])

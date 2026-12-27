@@ -4,9 +4,11 @@ import { Link, useMatch } from "react-router";
 import {
   householdPath,
   useCanImport,
+  useHouseholds,
   useLinkedHouseholdId,
   useOptionalHouseholdId,
 } from "../../households/HouseholdContext";
+import { Sync } from "./Sync";
 
 export function usePageTitle() {
   // As the router matches them, so an oddly encoded address has the title of its page.
@@ -20,10 +22,14 @@ export function usePageTitle() {
 }
 
 // 40px to press, or the control size (44px) on a phone or by touch, with a 36px outline in the middle.
+// On a phone they, and the space around them, keep those sizes when the text grows (the header holds
+// the control size), or four of them would leave no room for the title.
 const barButton =
-  "relative isolate grid size-10 min-h-control min-w-control shrink-0 place-items-center rounded-control";
+  "relative isolate grid size-10 min-h-control min-w-control shrink-0 place-items-center rounded-control max-tablet:size-[44px]";
 const outline =
-  "before:absolute before:inset-0 before:-z-10 before:m-auto before:size-9 before:rounded-control before:border before:shadow-btn";
+  "before:absolute before:inset-0 before:-z-10 before:m-auto before:size-9 before:rounded-control before:border before:shadow-btn max-tablet:before:size-[36px]";
+const outlineOff =
+  "text-ink-muted before:border-btn-edge before:bg-card hover:text-ink hover:before:bg-sunk";
 
 // Opens a page, and once it's open, closes it. F5 has nowhere to go back to but Home.
 function PageButton({
@@ -45,9 +51,7 @@ function PageButton({
       aria-current={current ? "page" : undefined}
       aria-label={label}
       className={`${barButton} ${outline} ${
-        current
-          ? "text-on-ink before:border-nav-current before:bg-nav-current"
-          : "text-ink-muted before:border-btn-edge before:bg-card hover:text-ink hover:before:bg-sunk"
+        current ? "text-on-ink before:border-nav-current before:bg-nav-current" : outlineOff
       }`}
       title={label}
       to={current ? home : to}
@@ -75,13 +79,14 @@ export function TopBar({
   const householdId = useLinkedHouseholdId();
   const missing = useOptionalHouseholdId() !== householdId; // "No such household" is shown
   const canImport = useCanImport();
+  const isOpen = useHouseholds().data?.households.some(({ id }) => id === householdId);
   const title = usePageTitle();
   const home = householdId ? householdPath(householdId) : "/";
   const imports = householdId ? householdPath(householdId, "/imports") : "/";
   const checking = title === "Check accounts";
 
   return (
-    <header className="sticky top-0 z-10 flex min-h-12 items-center gap-1 border-b border-line bg-ground pr-4 pl-3 max-tablet:pr-1.5 max-tablet:pl-1">
+    <header className="sticky top-0 z-10 flex min-h-12 items-center gap-1 border-b border-line bg-ground pr-4 pl-3 max-tablet:gap-[4px] max-tablet:pr-[6px] max-tablet:pl-[4px] max-tablet:[--control-height:44px]">
       <button
         aria-expanded={menuOpen}
         aria-label={menuLabel}
@@ -93,7 +98,7 @@ export function TopBar({
       >
         <PanelLeft aria-hidden="true" size={20} strokeWidth={1.9} />
       </button>
-      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 px-1.5 py-1">
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 px-1.5 py-1 max-tablet:px-[6px]">
         {checking && canImport ? (
           <>
             <Link
@@ -114,6 +119,14 @@ export function TopBar({
           icon={Import}
           name="Imports"
           to={imports}
+        />
+      ) : null}
+      {householdId && isOpen ? (
+        <Sync
+          key={householdId}
+          canSync={canImport}
+          className={`${barButton} ${outline} ${outlineOff}`}
+          householdId={householdId}
         />
       ) : null}
       <PageButton

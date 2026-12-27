@@ -687,6 +687,46 @@ def test_reads_that_never_started_are_not_listed(settings, factory, household, b
     assert _rows(factory) == []
 
 
+def test_a_read_is_recorded_by_itself_before_the_file_is_opened(
+    configured, factory, household, monkeypatch
+):
+    seen = []
+
+    def record(session):
+        assert household.write_lock.locked()
+        set_quicken_path(session, Path("/recorded"))  # Any row will do.
+
+    def open_bundle(_bundle):
+        with factory() as session:
+            seen.append(household_settings.read_settings(session).quicken_path)
+        raise RuntimeError
+
+    monkeypatch.setattr(pipeline, "_read_bundle", open_bundle)
+
+    with pytest.raises(RuntimeError):
+        read_quicken_now(household, configured, today=TODAY, record=record)
+
+    assert seen == [Path("/recorded")]
+
+
+def test_a_read_that_never_starts_records_nothing(settings, household, bundle):
+    recorded = []  # Not an exception: a read catches those, and says only that it failed.
+    record = recorded.append
+
+    with pytest.raises(pipeline.QuickenPathNotSet):
+        read_quicken_now(household, settings, today=TODAY, record=record)
+    stop = threading.Event()
+    stop.set()
+    stopped = read_quicken_now(household, settings, bundle=bundle, stop=stop, record=record)
+    assert (stopped.ok, stopped.reason) == (False, None)
+    with household.writing(), ThreadPoolExecutor() as executor:
+        busy = executor.submit(
+            read_quicken_now, household, settings, bundle=bundle, record=record
+        ).result(timeout=5)
+    assert busy.reason == "busy"
+    assert recorded == []
+
+
 def test_fault_in_duckets_during_a_read_is_not_listed(configured, factory, household, monkeypatch):
     def boom(_connection):
         raise RuntimeError
@@ -913,7 +953,7 @@ def test_summary_lines_show_warnings_and_counts(configured, tmp_path, household)
 
     assert result.ok is True
     assert summary_lines(household, result)[-2:] == [
-        "warning: transactions without a date skipped (1)",
+        "warning: Transactions left out, with no date (1)",
         "lot assignments dropped: 1",
     ]
 
