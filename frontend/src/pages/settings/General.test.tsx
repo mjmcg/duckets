@@ -255,6 +255,24 @@ test("a refused save keeps the zone picked, and Discard goes back to what the se
   expect(page().queryByRole("alert")).toBeNull();
 });
 
+test("a refused save isn't called saved because someone else has set the same zone", async () => {
+  const BUSY = "The household is busy. Try again.";
+  const made = serve({
+    answer: (method) => {
+      if (method !== "PUT") return undefined;
+      made.store.settings.time_zone = CENTRAL; // someone else's change
+      return refused(503, "household_busy", BUSY);
+    },
+  });
+  await open(GENERAL);
+  save(CENTRAL);
+
+  expect((await page().findByRole("alert")).textContent).toBe(BUSY);
+  await waitFor(() => expect(button("Save")).toBeNull());
+  expect(page().getAllByRole("alert").map((alert) => alert.textContent)).toEqual([BUSY]);
+  expect(shown()).toBe("Central Time");
+});
+
 const LOST = "Duckets didn't answer, so the time zone may not be saved.";
 
 test.each([
