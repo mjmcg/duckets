@@ -1,9 +1,10 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { ApiError, type ConfirmationWords } from "../../api/client";
+import { api, ApiError, type ConfirmationWords } from "../../api/client";
 import { confirmAction } from "../../auth/ConfirmDialog";
 import { authErrorMessage } from "../../auth/messages";
 import { refetchAfterWrite } from "../../households/HouseholdContext";
+import { isTurnedAway } from "./AdminsOnly";
 
 export type UsersTab = "household" | "server";
 
@@ -15,6 +16,16 @@ export const accessChanged = "This person's access changed. Nothing was sent.";
 // The check before a request stopped it. `cause` is why that check couldn't be made, if it couldn't.
 export class NotSent extends Error {}
 
+// That check's own read, just before someone is taken away. Not through TanStack: a read of the list
+// that's cancelled gives back its old rows, and with no connection it waits, then sends the request.
+export async function readFirst<T>(path: string): Promise<T[]> {
+  try {
+    return (await api.get<{ users: T[] }>(path)).users;
+  } catch (cause) {
+    throw new NotSent("unread", { cause });
+  }
+}
+
 type Change<T> = {
   name: string; // what `busy` says while it's under way
   tab: UsersTab; // where it says how it went
@@ -25,7 +36,7 @@ type Change<T> = {
   done?: (answer: T) => void;
   failed?: (error: unknown) => void;
   words?: (error: unknown) => string | null; // null: `after` says it
-  // Once everything has been read again. `current`: whether that list was.
+  // Once it was sent and everything has been read again. `current`: whether that list was.
   after?: (error: unknown, current: (list: List) => boolean) => void;
 };
 
@@ -38,6 +49,7 @@ export function useUserChange(keys: Record<List, readonly unknown[]>) {
   const inFlight = useRef(false);
   const [said, setSaid] = useState<{ tab: UsersTab; text: string } | null>(null);
   const [failure, setFailure] = useState<{ tab: UsersTab; text: string } | null>(null);
+  const [, redraw] = useState({});
   const here = useRef(true);
 
   useEffect(() => {
@@ -50,27 +62,6 @@ export function useUserChange(keys: Record<List, readonly unknown[]>) {
   function forget() {
     setSaid(null);
     setFailure(null);
-  }
-
-  // Reads a list again just before something is taken away. With no connection it fails at once: a
-  // read that waited for one would send the request later, when nobody expects it.
-  async function readFirst<T>(queryKey: readonly unknown[], queryFn: () => Promise<T>): Promise<T> {
-    await queryClient.cancelQueries({ queryKey, exact: true }); // never one that began before now
-    const list = queryClient.getQueryCache().find({ queryKey, exact: true });
-    const usual = list?.options;
-    try {
-      return await queryClient.fetchQuery({
-        queryKey,
-        queryFn,
-        networkMode: "always",
-        retry: false,
-        staleTime: 0,
-      });
-    } catch (cause) {
-      throw new NotSent("unread", { cause });
-    } finally {
-      if (usual) list?.setOptions(usual); // or its later reads would do as this one did
-    }
   }
 
   async function run<T>({
@@ -93,6 +84,7 @@ export function useUserChange(keys: Record<List, readonly unknown[]>) {
     let error: unknown = null;
     const action = () => {
       confirmed = true;
+      redraw({}); // "Confirm it's you" has closed: a question that's still open takes the cursor back
       return send(what);
     };
     try {
@@ -111,7 +103,11 @@ export function useUserChange(keys: Record<List, readonly unknown[]>) {
       }
     }
     setBusy(null);
-    if (confirmed && !(error instanceof NotSent)) {
+    const notSent = error instanceof NotSent;
+    // A check that failed has nothing new to show, unless it says they're no longer let in: the lists
+    // are what sends them away.
+    const unread = error instanceof NotSent && error.cause && !isTurnedAway(error.cause);
+    if (confirmed && !unread) {
       // All of them, at once: each says itself if it can't be read again. This page may have gone, and
       // another may show them by now. Signing out leaves none to read.
       const lists = Object.keys(keys) as List[];
@@ -123,13 +119,13 @@ export function useUserChange(keys: Record<List, readonly unknown[]>) {
         const unseen = { type: "inactive", refetchType: "none" } as const;
         void queryClient.invalidateQueries({ queryKey: keys[list], exact: true, ...unseen });
       }
-      if (here.current) after?.(error, (list) => read[lists.indexOf(list)]);
+      if (here.current && !notSent) after?.(error, (list) => read[lists.indexOf(list)]);
     }
     inFlight.current = false;
     setChanging(false);
   }
 
-  return { busy, changing, said, failure, here, readFirst, run, forget, setSaid, setFailure };
+  return { busy, changing, said, failure, here, run, forget, setSaid, setFailure };
 }
 
 export type UserChanges = ReturnType<typeof useUserChange>;

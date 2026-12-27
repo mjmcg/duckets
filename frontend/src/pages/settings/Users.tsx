@@ -35,6 +35,7 @@ import {
   accessChanged,
   isUnsure,
   NotSent,
+  readFirst,
   userErrorMessage,
   type UsersTab,
   useUserChange,
@@ -118,8 +119,11 @@ function UsersPage({ household }: { household?: Household }) {
     households: ["households"],
   };
   const inHousehold = { enabled: household !== undefined, retry };
-  const readPeople = () => api.get<{ users: Person[] }>(`${access}/users`);
-  const people = useQuery({ queryKey: keys.people, queryFn: readPeople, ...inHousehold });
+  const people = useQuery({
+    queryKey: keys.people,
+    queryFn: () => api.get<{ users: Person[] }>(`${access}/users`),
+    ...inHousehold,
+  });
   const invites = useQuery({
     queryKey: keys.invites,
     queryFn: () => api.get<{ invites: Invite[] }>(`${access}/invites`),
@@ -137,8 +141,7 @@ function UsersPage({ household }: { household?: Household }) {
   const turnedAway = useTurnedAway(errors.find(isTurnedAway) ?? null);
 
   const changes = useUserChange(keys);
-  const { busy, changing, said, failure, here, readFirst, run } = changes;
-  const { forget, setSaid, setFailure } = changes;
+  const { busy, changing, said, failure, here, run, forget, setSaid, setFailure } = changes;
 
   // What a tab said goes on leaving it. What comes later for the other one waits there.
   useEffect(() => {
@@ -246,7 +249,7 @@ function UsersPage({ household }: { household?: Household }) {
       tab: "household",
       what: needed`remove ${email} (${name}) from ${household!.name}`,
       send: async (words) => {
-        const { users } = await readFirst(keys.people, readPeople);
+        const users = await readFirst<Person>(`${access}/users`);
         const now = users.find((each) => each.id === person.id);
         if (users.find(isMe)?.role !== "admin" || !now || now.role === "admin" || isMe(now)) {
           throw new NotSent("changed");
@@ -323,9 +326,7 @@ function UsersPage({ household }: { household?: Household }) {
       tab: "server",
       what: needed`delete the account for ${email} (${name})`,
       send: async (words) => {
-        const { users } = await readFirst(keys.accounts, () =>
-          api.get<{ users: AdminDirectoryUser[] }>("/api/admin/users"),
-        );
+        const users = await readFirst<AdminDirectoryUser>("/api/admin/users");
         const now = users.find((each) => each.id === account.id);
         if (users.find(isMe)?.is_admin !== true || !now || isMe(now) || now.email !== email) {
           throw new NotSent("changed");

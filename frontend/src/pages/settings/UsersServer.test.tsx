@@ -298,6 +298,62 @@ test.each([
   expect(writes(calls)).toEqual([]);
 });
 
+// As when an earlier change ends just then: it cancels the list's reads, and reads it again.
+test.each(["is cancelled", "ends with old rows"])(
+  "a read of the list that %s during the check before a delete doesn't answer for it",
+  async (how) => {
+    const check = held();
+    let times = 0;
+    const { user, state, calls, queryClient } = await mount({
+      handle: ({ path }) => {
+        if (path !== accountsPath) return undefined;
+        times += 1;
+        if (times === 2) return check.answer;
+        return times === 3 && how !== "is cancelled" ? Response.json({ users: accounts }) : undefined;
+      },
+    });
+    await deleteEditor(user);
+    await confirmIt(user);
+    await waitFor(() => expect(times).toBe(2));
+    state.accounts = accounts.map((each) =>
+      each.id === "editor-1" ? { ...each, email: "new@example.test" } : each,
+    );
+
+    if (how === "is cancelled") {
+      await act(() => queryClient.cancelQueries({ queryKey: accountsKey }));
+    } else {
+      await readAccounts(queryClient);
+    }
+    await settle();
+    expect(writes(calls)).toEqual([]);
+
+    await act(async () => check.release(Response.json({ users: state.accounts })));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "This person's access changed. Nothing was sent.",
+    );
+    // The list shows how things are now.
+    await waitFor(() => expect(rowOf("Editor One").getByText("new@example.test")).not.toBeNull());
+    expect(writes(calls)).toEqual([]);
+  },
+);
+
+test("someone who's no longer an Admin when a delete is checked sends nothing, and leaves", async () => {
+  const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+  let denied = false;
+  const { user, calls } = await mount({
+    handle: ({ path }) => {
+      if (path === "/api/auth/confirm") denied = true;
+      return denied && path === accountsPath ? refusal(403, "not_allowed") : undefined;
+    },
+  });
+  await deleteEditor(user);
+  await confirmIt(user);
+
+  await waitFor(() => expect(load).toHaveBeenCalledWith("/me/security"));
+  expect(screen.queryByText("Admin Two")).toBeNull();
+  expect(writes(calls)).toEqual([]);
+});
+
 test("leaving during the check before a delete sends nothing", async () => {
   const check = held();
   let times = 0;
@@ -436,13 +492,12 @@ test("a delete that couldn't be checked says so in its question, which stays ope
     "editor@example.test",
   );
   expect(writes(calls)).toEqual([]);
-  // The page behind doesn't say it too.
+  // The page behind doesn't say it too: the check isn't a read of its list.
   expect(screen.getAllByRole("alert")).toEqual([alert]);
 
-  // Only the list's own message is left once the question is answered.
   await user.click(button("Keep account"));
   expect(screen.queryByRole("dialog")).toBeNull();
-  expect(screen.getAllByRole("alert").map(({ textContent }) => textContent)).toEqual([stale]);
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 test.each(["left open", "closed"])(

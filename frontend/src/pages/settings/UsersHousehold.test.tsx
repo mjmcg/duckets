@@ -416,6 +416,60 @@ test("a remove confirmed for a person who became an Admin sends nothing", async 
   expect(document.activeElement).toBe(pencil("Editor One"));
 });
 
+// As when an earlier change ends just then: it cancels the list's reads, and reads it again.
+test.each(["is cancelled", "ends with old rows"])(
+  "a read of the list that %s during the check before a removal doesn't answer for it",
+  async (how) => {
+    const check = held();
+    let times = 0;
+    const { user, state, calls, queryClient, readAgain } = await mount({
+      handle: ({ path }) => {
+        if (path !== peoplePath) return undefined;
+        times += 1;
+        if (times === 2) return check.answer;
+        return times === 3 && how !== "is cancelled" ? Response.json({ users: people }) : undefined;
+      },
+    });
+    await remove(user, "Editor One");
+    await confirmIt(user);
+    await waitFor(() => expect(times).toBe(2));
+    state.people = with_("editor-1", { role: "admin" });
+
+    if (how === "is cancelled") {
+      await act(() => queryClient.cancelQueries({ queryKey: peopleKey }));
+    } else {
+      await readAgain();
+    }
+    await settle();
+    expect(writes(calls)).toEqual([]);
+
+    await act(async () => check.release(Response.json({ users: state.people })));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "This person's access changed. Nothing was sent.",
+    );
+    // The list shows how things are now.
+    await waitFor(() => expect(rowOf("Editor One").getByText("Admin")).not.toBeNull());
+    expect(writes(calls)).toEqual([]);
+  },
+);
+
+test("someone who's no longer an Admin when a removal is checked sends nothing, and leaves", async () => {
+  const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+  let denied = false;
+  const { user, calls } = await mount({
+    handle: ({ path }) => {
+      if (path === "/api/auth/confirm") denied = true;
+      return denied && path === peoplePath ? refusal(403, "not_allowed") : undefined;
+    },
+  });
+  await remove(user, "Editor One");
+  await confirmIt(user);
+
+  await waitFor(() => expect(load).toHaveBeenCalledWith("/h/known"));
+  expect(screen.queryByText("Admin Two")).toBeNull();
+  expect(writes(calls)).toEqual([]);
+});
+
 test("leaving during the check before a removal sends nothing", async () => {
   const check = held();
   let times = 0;
