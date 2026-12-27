@@ -9,6 +9,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from duckets.api.access import (
     DirectoryUnavailable,
+    _DirectoryRead,
+    check_again,
     household_read_authority,
     needs,
     requires_confirm,
@@ -36,32 +38,50 @@ class _CreateHousehold(_Input):
 
 @router.get("/households", dependencies=[needs(Need.SIGNED_IN)])
 def list_households(request: Request) -> JSONResponse:
-    households = []
-    for household in request.app.state.households.households():
-        try:
-            authority = household_read_authority(
-                request.app.state.households,
-                request.app.state.directory,
-                household.id,
-                request.state.auth_user,
-            )
-        except UnknownHousehold:
-            continue
-        except DirectoryUnavailable:
-            raise
-        except (HouseholdUnavailable, OSError, SQLAlchemyError) as error:
-            logger.warning("Skipped unreadable household while listing: %s", type(error).__name__)
-            continue
-        else:
-            households.append(
-                {
-                    "id": household.id,
-                    "name": mask_numbers(household.name),
-                    # The person's own. An Admin is one everywhere, whatever their membership says.
-                    "role": "admin" if authority.is_admin else authority.role,
-                }
-            )
-    return respond({"households": households})
+    directory = _DirectoryRead(request.app.state.directory)
+
+    now = request.state.auth_user.is_admin, directory.household_ids(request.state.auth_user.id)
+    while True:
+        before = now
+        is_admin, linked = before
+        households = []
+        for household in request.app.state.households.households():
+            # One added since, and removed again before the end, would leave no sign of either.
+            if not is_admin and household.id not in linked:
+                continue
+            try:
+                authority = household_read_authority(
+                    request.app.state.households,
+                    request.app.state.directory,
+                    household.id,
+                    request.state.auth_user,
+                )
+            except UnknownHousehold:
+                continue
+            except DirectoryUnavailable:
+                raise
+            except (HouseholdUnavailable, OSError, SQLAlchemyError) as error:
+                logger.warning(
+                    "Skipped unreadable household while listing: %s", type(error).__name__
+                )
+                continue
+            else:
+                households.append(
+                    {
+                        "id": household.id,
+                        "name": mask_numbers(household.name),
+                        # The person's own. An Admin is one everywhere, whatever their membership
+                        # says.
+                        "role": "admin" if authority.is_admin else authority.role,
+                    }
+                )
+        # Opening a household can wait, and access can change meanwhile. If it did, start again.
+        # The check comes last: reading the links can wait too.
+        linked = directory.household_ids(request.state.auth_user.id)
+        check_again(request)
+        now = request.state.auth_user.is_admin, linked
+        if now == before:
+            return respond({"households": households})
 
 
 @router.post(

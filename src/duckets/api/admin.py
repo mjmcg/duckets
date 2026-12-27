@@ -6,7 +6,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 
-from duckets.api.access import needs, requires_confirm
+from duckets.api.access import check_again, needs, requires_confirm
 from duckets.api.deps import acquire_write_admission
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
@@ -50,7 +50,7 @@ def list_users(request: Request) -> JSONResponse:
         listed = [names[id_] for id_ in directory.household_ids(user_id) if id_ in names]
         return [mask_numbers(name) for name in sorted(listed, key=str.casefold)]
 
-    return respond(
+    answer = respond(
         {
             "users": [
                 {
@@ -64,11 +64,15 @@ def list_users(request: Request) -> JSONResponse:
             ]
         }
     )
+    check_again(request)  # Access can be lost during the read.
+    return answer
 
 
 @router.get("/invites", dependencies=[needs(Need.ADMIN)])
 def list_invites(request: Request) -> JSONResponse:
-    return respond({"invites": list_admin_invites(request.app.state.directory)})
+    answer = respond({"invites": list_admin_invites(request.app.state.directory)})
+    check_again(request)  # Access can be lost during the read.
+    return answer
 
 
 @router.post(

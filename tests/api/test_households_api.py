@@ -4,8 +4,10 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 
@@ -44,6 +46,8 @@ from duckets.models.access import Need
 from duckets.prices.provider import Quote
 from duckets.prices.registry import ProviderRegistry
 from duckets.prices.service import PriceRefresh
+from tests.api.conftest import _signed_client
+from tests.api.test_access import _demote, _during_each, _remove_person, _sign_out_everywhere
 from tests.api.test_imports_api import _snapshot
 
 DbSession = Annotated[Session, Depends(deps.get_session)]
@@ -168,6 +172,181 @@ def test_household_list_omits_unreadable(
     }
     assert opened.status_code == 503
     assert opened.json()["error"]["code"] == "household_unavailable"
+
+
+def _make_admin(app, _household_id, user_id):
+    app.state.directory.set_admin(user_id, True)
+
+
+def _nothing(_app, _household_id, _user_id):
+    pass
+
+
+@pytest.fixture
+def list_while(api_app, household_id, monkeypatch):
+    """List someone's households while each change in turn happens as one is being opened.
+
+    Return the answer, both households' IDs, and which were opened. The person is an Editor of
+    the first `member_of` of them. Each change is given the first household.
+    """
+    second_id = api_app.state.households.create("Second household")
+    ids = [household_id, second_id]
+
+    def ask(*changes, member_of, admin=False):
+        user_id = api_app.state.directory.create_user("person@example.test", "Person")
+        api_app.state.directory.set_admin(user_id, admin)
+        for current_id in ids[:member_of]:
+            api_app.state.directory.add_household(user_id, current_id)
+            _give_role(api_app, current_id, user_id, "editor")
+        opened = _during_each(
+            monkeypatch,
+            api_app.state.households,
+            "open",
+            *(partial(change, api_app, household_id, user_id) for change in changes),
+        )
+        with closing(_signed_client(api_app, user_id)) as person:
+            return person.get("/api/households"), ids, [current_id for (current_id,) in opened]
+
+    return ask
+
+
+def _listed(answer):
+    assert answer.status_code == 200
+    return {household["id"]: household["role"] for household in answer.json()["households"]}
+
+
+@pytest.mark.parametrize("admin", [True, False], ids=["admin", "editor"])
+def test_household_list_is_not_sent_to_someone_signed_out_meanwhile(list_while, admin):
+    answer, _ids, _opened = list_while(_nothing, _sign_out_everywhere, member_of=2, admin=admin)
+
+    assert (answer.status_code, set(answer.json())) == (401, {"error"})
+    assert answer.json()["error"]["code"] == "signed_out"
+
+
+@pytest.mark.parametrize("member_of", [1, 0], ids=["linked-to-one", "no-link"])
+def test_household_list_leaves_out_what_a_former_admin_lost_meanwhile(list_while, member_of):
+    answer, ids, _opened = list_while(_nothing, _demote, member_of=member_of, admin=True)
+
+    assert _listed(answer) == dict.fromkeys(ids[:member_of], "editor")
+
+
+def test_household_list_gives_a_new_admin_every_household(list_while):
+    answer, ids, _opened = list_while(_make_admin, member_of=1)
+
+    assert _listed(answer) == dict.fromkeys(ids, "admin")
+
+
+def test_household_list_leaves_out_one_they_were_removed_from_meanwhile(list_while):
+    # It had been gone through already: this happens as the second is opened.
+    answer, [_removed_id, kept_id], _opened = list_while(_nothing, _remove_person, member_of=2)
+
+    assert _listed(answer) == {kept_id: "editor"}
+
+
+def test_household_list_follows_a_second_change_during_the_repeat(list_while):
+    answer, [first_id, second_id], opened = list_while(_make_admin, _demote, member_of=1)
+
+    assert _listed(answer) == {first_id: "editor"}
+    # As an Editor, then as an Admin, then as an Editor again.
+    assert opened == [first_id, first_id, second_id, first_id]
+
+
+def test_household_list_is_not_sent_to_someone_signed_out_during_the_repeat(list_while):
+    answer, _ids, _opened = list_while(_make_admin, _sign_out_everywhere, member_of=1)
+
+    assert (answer.status_code, set(answer.json())) == (401, {"error"})
+    assert answer.json()["error"]["code"] == "signed_out"
+
+
+@pytest.fixture
+def list_as_links_are_read(api_app, household_id, monkeypatch):
+    """List an Admin's households while a change happens at the last read of their links."""
+    second_id = api_app.state.households.create("Second household")
+
+    def ask(change, *, role=None):
+        user_id = api_app.state.directory.create_user("person@example.test", "Person")
+        api_app.state.directory.set_admin(user_id, True)
+        if role is not None:
+            api_app.state.directory.add_household(user_id, household_id)
+            _give_role(api_app, household_id, user_id, role)
+        # Before the list is built, for each household, and after.
+        last = 1 + len([household_id, second_id]) + 1
+        _during_each(
+            monkeypatch,
+            api_app.state.directory,
+            "household_ids",
+            *[lambda: None] * (last - 1),
+            partial(change, api_app, household_id, user_id),
+        )
+        with closing(_signed_client(api_app, user_id)) as person:
+            return person.get("/api/households")
+
+    return ask
+
+
+def test_household_list_is_not_sent_to_someone_signed_out_as_links_are_read(list_as_links_are_read):
+    answer = list_as_links_are_read(_sign_out_everywhere)
+
+    assert (answer.status_code, set(answer.json())) == (401, {"error"})
+    assert answer.json()["error"]["code"] == "signed_out"
+
+
+@pytest.mark.parametrize("role", ["editor", None], ids=["now-an-editor", "no-way-in"])
+def test_household_list_leaves_out_what_a_former_admin_lost_as_links_are_read(
+    list_as_links_are_read, household_id, role
+):
+    answer = list_as_links_are_read(_demote, role=role)
+
+    assert _listed(answer) == ({} if role is None else {household_id: role})
+
+
+def test_household_list_leaves_out_one_they_were_added_to_and_removed_from_meanwhile(
+    api_app, client_as, household_id, monkeypatch
+):
+    second_id = api_app.state.households.create("Second household")
+    editor = client_as("editor")
+    first, second = api_app.state.households.households()
+    assert [first.id, second.id] == [household_id, second_id]
+    passes = []
+
+    def gone_through():
+        passes.append("pass")
+        yield first
+        api_app.state.directory.add_household(editor.user_id, second_id)
+        _give_role(api_app, second_id, editor.user_id, "editor")
+        yield second
+        _remove_person(api_app, second_id, editor.user_id)
+
+    monkeypatch.setattr(api_app.state.households, "households", gone_through)
+
+    assert _listed(editor.get("/api/households")) == {household_id: "editor"}
+    assert passes == ["pass"]  # Their links look the same at the end, so nothing is repeated.
+
+
+@pytest.mark.parametrize("admin", [True, False], ids=["admin", "editor"])
+def test_household_list_goes_through_each_once_when_nothing_changed(list_while, admin):
+    answer, ids, opened = list_while(member_of=2, admin=admin)
+
+    assert _listed(answer) == dict.fromkeys(ids, "admin" if admin else "editor")
+    assert opened == ids
+
+
+def test_household_list_omits_unreadable_in_a_repeat_too(api_app, list_while, monkeypatch):
+    unreadable_id = api_app.state.households.create("Unreadable")
+    last_id = api_app.state.households.create("Last")
+    real_open = api_app.state.households.open
+
+    def open_household(household_id):
+        if household_id == unreadable_id:
+            raise HouseholdUnavailable("synthetic list failure")
+        return real_open(household_id)
+
+    monkeypatch.setattr(api_app.state.households, "open", open_household)
+
+    answer, ids, opened = list_while(_make_admin, member_of=1)
+
+    assert _listed(answer) == dict.fromkeys([*ids, last_id], "admin")
+    assert unreadable_id in opened
 
 
 def test_household_list_answers_503_when_directory_fails(

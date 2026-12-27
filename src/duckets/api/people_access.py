@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from duckets.api.access import DirectoryUnavailable, needs, requires_confirm
+from duckets.api.access import DirectoryUnavailable, check_again, needs, requires_confirm
 from duckets.api.deps import get_session
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
@@ -62,12 +62,16 @@ class _UserChange(_Input):
 
 @router.get("/users", dependencies=[needs(Need.ADMIN)])
 def get_users(request: Request, session: DbSession) -> JSONResponse:
-    return respond({"users": list_people(session, request.app.state.directory)})
+    answer = respond({"users": list_people(session, request.app.state.directory)})
+    check_again(request)  # Access can be lost during the read.
+    return answer
 
 
 @router.get("/invites", dependencies=[needs(Need.ADMIN)])
-def get_invites(session: DbSession) -> JSONResponse:
-    return respond({"invites": list_invites(session)})
+def get_invites(request: Request, session: DbSession) -> JSONResponse:
+    answer = respond({"invites": list_invites(session)})
+    check_again(request)  # Access can be lost during the read.
+    return answer
 
 
 @router.post(
@@ -271,7 +275,7 @@ def list_user_sessions(
         ensure_household_user(session, request.app.state.directory, user_id)
     except UnknownPerson:
         return error_response(404, "unknown_user", "No such person.")
-    return respond(
+    answer = respond(
         {
             "sessions": [
                 {
@@ -286,6 +290,8 @@ def list_user_sessions(
             ]
         }
     )
+    check_again(request)  # Access can be lost during the read.
+    return answer
 
 
 @router.delete("/users/{user_id}/sessions", dependencies=[needs(Need.ADMIN)])

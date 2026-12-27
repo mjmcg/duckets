@@ -11,7 +11,10 @@ from sqlalchemy import inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from duckets.api import admin as admin_api
 from duckets.api import deps
+from duckets.api import people_access as people_access_api
+from duckets.api import security_log as security_log_api
 from duckets.app import create_app
 from tests.api.conftest import _signed_client, was
 from tests.api.test_admin_api import _dump, _HeldLock, _role
@@ -176,6 +179,21 @@ def _demote(app, _household_id, user_id):
 def _sign_out_everywhere(app, _household_id, user_id):
     sessions = app.state.sessions
     sessions.end_all(user_id, by=sessions.list(user_id)[0].id)
+
+
+def _during_each(monkeypatch, owner, name, *changes):
+    """Make each call to `owner.name` last while the next change happens. Return the calls."""
+    real, left, calls = getattr(owner, name), list(changes), []
+
+    def held(*args, **kwargs):
+        calls.append(args)
+        answer = real(*args, **kwargs)
+        if left:
+            left.pop(0)()
+        return answer
+
+    monkeypatch.setattr(owner, name, held)
+    return calls
 
 
 _NOBODY = "0" * 16
@@ -467,6 +485,216 @@ def test_the_second_check_does_not_count_as_use(api_app, client_as, household_id
             "SELECT last_used_at FROM session WHERE user_id = ?", (editor.user_id,)
         ).scalar_one()
     assert last_used == old
+
+
+@pytest.mark.parametrize(
+    ("change", "status", "code"),
+    [(_demote, 403, "not_allowed"), (_sign_out_everywhere, 401, "signed_out")],
+    ids=["admin-taken-away", "signed-out"],
+)
+@pytest.mark.parametrize(
+    ("path", "read", "times"),
+    [
+        # Each person's households are read last, and there are two people.
+        ("/api/admin/users", lambda app: (app.state.directory, "household_ids"), 2),
+        ("/api/admin/invites", lambda _app: (admin_api, "list_admin_invites"), 1),
+        ("/api/admin/security-log", lambda _app: (security_log_api, "_page"), 1),
+    ],
+    ids=["users", "invites", "log"],
+)
+def test_an_admin_list_is_not_sent_to_someone_who_lost_access_during_the_read(
+    api_app, api_client, household_id, monkeypatch, path, read, times, change, status, code
+):
+    reader_id = api_app.state.directory.create_user("reader@example.test", "Reader")
+    api_app.state.directory.set_admin(reader_id, True)
+    body = {"email": "waiting@example.test", "admin": True}  # In the invites, and in the log.
+    assert api_client.post("/api/admin/invites", json=body).status_code == 201
+    with closing(_signed_client(api_app, reader_id)) as reader:
+        assert "@example.test" in reader.get(path).text
+        reads = _during_each(
+            monkeypatch,
+            *read(api_app),
+            *[lambda: None] * (times - 1),
+            lambda: change(api_app, household_id, reader_id),
+        )
+
+        refused = reader.get(path)
+
+    assert len(reads) == times
+    assert (refused.status_code, "@" in refused.text) == (status, False)
+    assert refused.json()["error"]["code"] == code
+    assert set(refused.json()) == {"error"}
+
+
+@pytest.mark.parametrize(
+    ("path", "read", "times"),
+    [
+        ("/api/households", "get", 2),  # Who they are: before the list is built, and after.
+        ("/api/households", "household_ids", 3),  # Before, for the one household, and after.
+        ("/api/admin/users", "get", 2),
+    ],
+    ids=["households-who", "households-links", "admin-users-who"],
+)
+def test_a_list_is_not_sent_when_the_last_look_fails(
+    api_app, client_as, household_id, monkeypatch, path, read, times
+):
+    admin = client_as("admin")
+
+    def fail():
+        raise SQLAlchemyError("synthetic directory failure")
+
+    reads = _during_each(
+        monkeypatch, api_app.state.directory, read, *[lambda: None] * (times - 1), fail
+    )
+
+    refused = admin.get(path)
+
+    assert len(reads) == times
+    assert _answer(refused) == (503, "busy_try_again")
+    assert set(refused.json()) == {"error"}
+
+
+_IN_HOUSEHOLD = "/api/households/{household_id}"
+
+# A household's lists only an Admin may see, and the last thing each one reads.
+_HOUSEHOLD_USERS = (
+    f"{_IN_HOUSEHOLD}/access/users",
+    lambda app: (app.state.directory, "list_users"),
+)
+_HOUSEHOLD_INVITES = (
+    f"{_IN_HOUSEHOLD}/access/invites",
+    lambda _app: (people_access_api, "list_invites"),
+)
+_HOUSEHOLD_SESSIONS = (
+    f"{_IN_HOUSEHOLD}/access/users/{{user_id}}/sessions",
+    lambda app: (app.state.sessions, "list"),
+)
+_HOUSEHOLD_LOG = (f"{_IN_HOUSEHOLD}/security-log", lambda _app: (security_log_api, "_page"))
+
+
+@pytest.mark.parametrize(
+    ("change", "role", "status", "code"),
+    [
+        (_sign_out_everywhere, None, 401, "signed_out"),
+        (_demote, "editor", 403, "not_allowed"),
+        (_demote, None, 403, "not_allowed"),
+    ],
+    ids=["signed-out", "admin-now-an-editor", "admin-with-no-way-in"],
+)
+@pytest.mark.parametrize(
+    ("path", "read", "shown"),
+    [
+        (*_HOUSEHOLD_USERS, "viewer-1@example.test"),
+        (*_HOUSEHOLD_INVITES, "waiting@example.test"),
+        (*_HOUSEHOLD_SESSIONS, "API test browser"),
+        (*_HOUSEHOLD_LOG, "API test browser"),
+    ],
+    ids=["users", "invites", "sessions", "log"],
+)
+def test_a_household_list_is_not_sent_to_someone_who_lost_access_during_the_read(
+    api_app,
+    api_client,
+    client_as,
+    household_id,
+    hh,
+    monkeypatch,
+    path,
+    read,
+    shown,
+    change,
+    role,
+    status,
+    code,
+):
+    person = client_as("viewer")
+    reader_id = api_app.state.directory.create_user("reader@example.test", "Reader")
+    api_app.state.directory.set_admin(reader_id, True)
+    if role is not None:
+        _add_member(api_app, reader_id, household_id, role)
+    body = {"email": "waiting@example.test", "role": "viewer"}  # The log names who sent it.
+    assert api_client.post(f"{hh}/access/invites", json=body).status_code == 201
+    url = path.format(household_id=household_id, user_id=person.user_id)
+    with closing(_signed_client(api_app, reader_id)) as reader:
+        reads = _during_each(
+            monkeypatch,
+            *read(api_app),
+            lambda: None,
+            lambda: change(api_app, household_id, reader_id),
+        )
+        assert shown in reader.get(url).text
+        assert len(reads) == 1  # So the change comes at the last read, not an earlier one.
+
+        refused = reader.get(url)
+
+    assert (refused.status_code, shown in refused.text) == (status, False)
+    assert refused.json()["error"]["code"] == code
+    assert set(refused.json()) == {"error"}
+
+
+@pytest.mark.parametrize(
+    ("path", "read", "checks"),
+    [
+        ("/api/households", lambda app: (app.state.households, "open"), 2),
+        ("/api/admin/users", lambda app: (app.state.directory, "list_users"), 2),
+        ("/api/admin/invites", lambda _app: (admin_api, "list_admin_invites"), 2),
+        ("/api/admin/security-log", lambda _app: (security_log_api, "_page"), 2),
+        # These are checked once more, after the household is opened.
+        (*_HOUSEHOLD_USERS, 3),
+        (*_HOUSEHOLD_INVITES, 3),
+        (*_HOUSEHOLD_SESSIONS, 3),
+        (*_HOUSEHOLD_LOG, 3),
+    ],
+    ids=[
+        "households",
+        "users",
+        "invites",
+        "log",
+        "household-users",
+        "household-invites",
+        "household-sessions",
+        "household-log",
+    ],
+)
+def test_a_list_checked_again_counts_as_one_use(
+    api_app, client_as, household_id, monkeypatch, path, read, checks
+):
+    admin = client_as("admin")
+    path = path.format(household_id=household_id, user_id=admin.user_id)
+    old = (datetime.now(UTC) - timedelta(minutes=2)).isoformat(timespec="microseconds")
+
+    def last_used():
+        with api_app.state.directory.read() as connection:
+            return connection.exec_driver_sql(
+                "SELECT last_used_at FROM session WHERE user_id = ?", (admin.user_id,)
+            ).scalar_one()
+
+    def age_session():
+        with api_app.state.directory.transaction() as connection:
+            connection.exec_driver_sql(
+                "UPDATE session SET last_used_at = ? WHERE user_id = ?", (old, admin.user_id)
+            )
+
+    def note_then_age():
+        used_by_the_first_check.append(last_used())
+        age_session()
+
+    used_by_the_first_check = []
+    age_session()
+    _during_each(monkeypatch, *read(api_app), note_then_age)
+    lookup, touches = api_app.state.sessions.lookup, []
+
+    def recorded(token, now, *, touch=True):
+        touches.append(touch)
+        return lookup(token, now, touch=touch)
+
+    monkeypatch.setattr(api_app.state.sessions, "lookup", recorded)
+
+    assert admin.get(path).status_code == 200
+
+    assert touches == [True, *[False] * (checks - 1)]
+    [first] = used_by_the_first_check
+    assert first > old
+    assert last_used() == old
 
 
 def test_access_migrations_create_role_and_token_tables(api_app, household_id):

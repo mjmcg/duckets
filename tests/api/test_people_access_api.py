@@ -2100,6 +2100,77 @@ def test_asking_for_what_a_newer_change_saved_works(api_app, api_client, househo
     assert _saved(api_app, household_id, user_id) == UNTIL_JANUARY
 
 
+_JANUARY_AGAIN = {"role": "viewer", "viewer_until": "2999-01-01"}
+
+
+@pytest.mark.parametrize(
+    ("hidden", "body", "shown"),
+    [
+        pytest.param(EDITOR, {"role": "editor"}, EDITOR, id="editor"),
+        pytest.param(EDITOR, {}, EDITOR, id="editor-nothing-asked"),
+        pytest.param(UNTIL_JANUARY, _JANUARY_AGAIN, UNTIL_JANUARY, id="viewer"),
+        pytest.param(UNTIL_JANUARY, {"role": "viewer"}, UNTIL_JANUARY, id="viewer-role-only"),
+        # The list never shows an Admin with a last day.
+        pytest.param(
+            UNTIL_JANUARY, _JANUARY_AGAIN, ("admin", "2999-01-01"), id="admin-with-a-last-day"
+        ),
+    ],
+)
+def test_an_admins_hidden_role_is_never_already_saved(
+    api_app, api_client, household_id, hh, hidden, body, shown
+):
+    user_id = _person_with(api_app, household_id, *hidden, admin=True)
+    api_app.state.directory.remove_household(user_id, household_id)  # A link it could add.
+    before = _stored(api_app, household_id)
+
+    refused = api_client.patch(f"{hh}/access/users/{user_id}", json={**body, **was(*shown)})
+
+    links = api_app.state.directory.household_ids(user_id)
+    assert (refused.status_code, links) == (409, [])
+    assert refused.json()["error"]["code"] == "access_changed"
+    assert _stored(api_app, household_id) == before  # No role or log entry either.
+
+
+@pytest.mark.parametrize("hidden", [EDITOR, UNTIL_JANUARY], ids=["editor", "viewer"])
+def test_an_admins_hidden_role_can_be_asked_for_from_a_current_page(
+    api_app, api_client, household_id, hh, hidden
+):
+    user_id = _person_with(api_app, household_id, *hidden, admin=True)
+    api_app.state.directory.remove_household(user_id, household_id)
+    role, viewer_until = hidden
+
+    answer = api_client.patch(
+        f"{hh}/access/users/{user_id}",
+        json={"role": role, "viewer_until": viewer_until, **was("admin")},
+    )
+
+    assert answer.status_code == 200
+    assert _saved(api_app, household_id, user_id) == hidden
+    assert api_app.state.directory.household_ids(user_id) == [household_id]
+
+
+@pytest.mark.parametrize(
+    ("shown", "status"), [(("admin", None), 200), (EDITOR, 409), (("admin", "2999-01-01"), 409)]
+)
+def test_an_admin_with_no_hidden_role_is_changed_only_from_a_current_page(
+    api_app, api_client, household_id, hh, shown, status
+):
+    user_id = _person_with(api_app, household_id, None, admin=True)
+    before = _stored(api_app, household_id)
+
+    answer = api_client.patch(
+        f"{hh}/access/users/{user_id}", json={"role": "editor", **was(*shown)}
+    )
+
+    assert answer.status_code == status
+    linked = [household_id] if status == 200 else []
+    assert api_app.state.directory.household_ids(user_id) == linked
+    if status == 200:
+        assert _saved(api_app, household_id, user_id) == EDITOR
+    else:
+        assert _stored(api_app, household_id) == before  # No role or log entry either.
+
+
 _LONG_AGO = {"role": "viewer", "viewer_until": "2000-01-01"}
 
 
