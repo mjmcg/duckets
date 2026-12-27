@@ -1725,7 +1725,7 @@ def test_log_has_no_household_data(settings, tmp_path, monkeypatch, capsys):
     run("import-snapshot", snapshot, "--commit")
     run("refresh-prices")
     assert "Zanzibar Quokka Brokerage" in run("accounts")
-    written =run("accounts", "--opening-mode", "1", "quicken_lots")  # Quicken's, by transactions
+    written = run("accounts", "--opening-mode", "1", "quicken_lots")  # Quicken's, by transactions
     assert written == "Account 1: opening mode quicken_lots."
 
     app = create_app(settings, web_dist=tmp_path / "dist")
