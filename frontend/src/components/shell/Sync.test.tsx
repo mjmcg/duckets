@@ -93,7 +93,7 @@ function stubServer({ households = [maple], role }: { households?: object[]; rol
     const home = homes[id];
     if (home) {
       if (rest === "/settings/household") {
-        return home.settings?.() ?? Response.json({ quicken_path_set: home.fileSet });
+        return home.settings?.() ?? Response.json({ time_zone: "America/New_York", quicken_path_set: home.fileSet });
       }
       if (rest === "/imports") return home.imports?.() ?? Response.json({ imports: home.runs });
       if (rest === "/prices/status") {
