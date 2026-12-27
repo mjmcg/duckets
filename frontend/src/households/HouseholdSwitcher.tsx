@@ -50,7 +50,7 @@ export function HouseholdSwitcher() {
             className={popupRow}
             key={household.id}
             state={{ switched: true }}
-            to={householdPath(household.id, "/settings")}
+            to={householdPath(household.id, "/settings/household")}
             onClick={(event) => {
               if (household.id === householdId) event.preventDefault();
               setOpen(false);

@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Link, Outlet, useParams } from "react-router";
 import { useAuth } from "../auth/AuthGate";
 import { api, ApiError, containedPath, pageNavigation } from "../api/client";
-import { Button } from "../components/ui/button";
+import { Button, linkClasses } from "../components/ui/button";
 
 export type Household = { id: string; name: string; role?: string };
 export type AdminDirectoryUser = {
@@ -163,7 +163,9 @@ export function HouseholdLayout() {
     return (
       <div>
         <h1>No such household</h1>
-        <Link to="/">Choose a household</Link>
+        <Link className={linkClasses} to="/">
+          Choose a household
+        </Link>
       </div>
     );
   }

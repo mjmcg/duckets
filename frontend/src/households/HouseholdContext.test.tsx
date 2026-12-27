@@ -132,7 +132,10 @@ test.each(["../x", "0123456789abcdef"])(
     expect(
       await screen.findByRole("heading", { name: "No such household" }),
     ).not.toBeNull();
-    expect(screen.getByRole("link", { name: "Choose a household" }).getAttribute("href")).toBe("/");
+    const choose = screen.getByRole("link", { name: "Choose a household" });
+    expect(choose.getAttribute("href")).toBe("/");
+    // Looks like a link, with room to tap.
+    expect([...choose.classList]).toEqual(expect.arrayContaining(["text-link", "min-h-control"]));
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch.mock.lastCall?.[0]).toBe("/api/households");
   },

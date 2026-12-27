@@ -130,13 +130,13 @@ test("isn't there for someone with one household", async () => {
   expect(screen.queryByRole("button")).toBeNull();
 });
 
-test("choosing another household opens its Settings", async () => {
+test("choosing another household opens its Household page", async () => {
   stubHouseholds({ id: "a/b", name: "Alpha" }, beta);
   renderHousehold("/h/a%2Fb/settings/not-built-yet?x=1#fragment", <LocationPage />);
 
   await choose("Alpha", "Beta");
 
-  await waitFor(() => expect(screen.getByText("/h/b/settings")).not.toBeNull());
+  await waitFor(() => expect(screen.getByText("/h/b/settings/household")).not.toBeNull());
 });
 
 test("the cursor is on the household button of the page drawn afresh", async () => {

@@ -25,7 +25,11 @@ import { MySecurity } from "./pages/MySecurity";
 import { PeopleAccess } from "./pages/PeopleAccess";
 import { Placeholder } from "./pages/Placeholder";
 import { HouseholdLog, InstallLog } from "./pages/SecurityLog";
-import { Settings, SettingsPage } from "./pages/Settings";
+import { Settings } from "./pages/Settings";
+import { Appearance } from "./pages/settings/Appearance";
+import { DataSources, MarketData } from "./pages/settings/Connections";
+import { General } from "./pages/settings/General";
+import { HouseholdPage } from "./pages/settings/HouseholdPage";
 
 type Props = {
   queryClient?: QueryClient;
@@ -64,8 +68,8 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
               <Route path="/reset/:token" element={<ResetSignIn />} />
               <Route element={<AppShell />}>
                 <Route path="/" element={<ChooseHousehold />} />
-                <Route path="/settings" element={<Settings />} />
-                <Route element={<SettingsPage />}>
+                <Route element={<Settings />}>
+                  <Route path="/settings/*" element={<Appearance />} />
                   <Route path="/households/new" element={<CreateHousehold />} />
                   <Route path="/me/security" element={<MySecurity />} />
                   <Route
@@ -91,8 +95,13 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
                     <Route path="imports" element={<Imports />} />
                     <Route path="imports/check" element={<CheckAccounts />} />
                   </Route>
-                  <Route path="settings/*" element={<Settings />} />
-                  <Route element={<SettingsPage />}>
+                  <Route element={<Settings />}>
+                    <Route path="settings/*" element={<General />} />
+                    <Route path="settings/appearance" element={<Appearance />} />
+                    <Route path="settings/household" element={<HouseholdPage />} />
+                    <Route path="settings/household/new" element={<CreateHousehold />} />
+                    <Route path="settings/data-sources" element={<DataSources />} />
+                    <Route path="settings/market-data" element={<MarketData />} />
                     <Route path="settings/people" element={<PeopleAccess />} />
                     <Route path="settings/log" element={<HouseholdLog />} />
                     <Route path="settings/security" element={<MySecurity />} />

@@ -169,9 +169,9 @@ test.each([
   ["/h/known/settings/people", "People & roles"],
   ["/h/known/settings/log", "Security log"],
   ["/h/known/settings/security", "My security"],
-  ["/h/known/settings", "Settings"],
-  ["/h/known/settings/not-built-yet", "Settings"],
-  ["/settings", "Settings"],
+  ["/h/known/settings", "General"],
+  ["/h/known/settings/not-built-yet", "General"],
+  ["/settings", "Appearance"],
   ["/h/known/imports", "Imports"],
   ["/h/known/imports/check", "Check accounts"],
 ])("routes %s through the signed-in shell", async (path, heading) => {
@@ -233,7 +233,7 @@ test.each([
   render(<App />);
 
   expect(await screen.findByRole("heading", { name: heading })).not.toBeNull();
-  expect(screen.getByRole("navigation")).not.toBeNull();
+  expect(screen.getByRole("navigation", { name: "Main" })).not.toBeNull();
   await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
   expect(window.location.pathname).toBe(path);
 });
