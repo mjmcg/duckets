@@ -345,7 +345,7 @@ describe("the rest of it", () => {
     expect(shown("How it's taxed")).toBe("Choose…");
     await choose("How it's taxed", "Taxable");
     await save();
-    expect(bodies()).toEqual([{ kind: "brokerage" }]);
+    expect(bodies()).toEqual([{ kind: "brokerage", confirmed: true }]);
     expect(heading()).toBe("All accounts are checked");
   });
 
@@ -360,6 +360,19 @@ describe("the rest of it", () => {
     await type("Name", "New");
     await save();
     expect(bodies()).toEqual([body]);
+  });
+
+  // With no part it isn't counted in net worth. Confirming it is what adds one.
+  test("checked before but with no tax part, it's to check, and a rename checks it off", async () => {
+    const { bodies, store } = await start("Fund", {
+      accounts: [account("Fund", { ...checked, sources: [] })],
+    });
+    expect(store.accounts[0].to_check).toBe(true);
+    await type("Name", "New");
+    await save();
+    expect(bodies()).toEqual([{ name: "New", confirmed: true }]);
+    expect(store.accounts[0].sources.map(({ kind }) => kind)).toEqual(["whole"]);
+    expect(heading()).toBe("All accounts are checked");
   });
 
   test("what someone else changed meanwhile isn't put back", async () => {

@@ -177,7 +177,7 @@ export function workFor(
   // they fail, it's still to check.
   const complete =
     typed.owner !== null && typed.tax !== "" && !ownerWrong(typed, account, people);
-  const confirm = complete && !account.mapping_confirmed;
+  const confirm = complete && (account.to_check || !account.mapping_confirmed);
   if (confirm && !mix) sent.confirmed = true;
   return { sent, mix, confirm: confirm && mix !== undefined };
 }

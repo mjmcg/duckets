@@ -87,6 +87,7 @@ export function serveAccounts({
       !each.is_closed &&
       (!each.mapping_confirmed ||
         each.owners.length === 0 ||
+        each.sources.length === 0 ||
         each.kind === null ||
         (each.holds_investments && cannotHold) ||
         (one_owner && each.owners.length > 1));
@@ -133,6 +134,7 @@ export function serveAccounts({
     if (confirmed) {
       if (!now.owners.length) return no("Pick an owner first.");
       if (now.kind === null) return no("Pick the kind of account first.");
+      if (!now.sources.length) now.sources = [source(parts[0])];
       now.mapping_confirmed = true;
     }
     store.accounts[at] = facts(now);
