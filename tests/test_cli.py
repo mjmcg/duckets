@@ -2107,13 +2107,13 @@ def test_snapshot_preview_and_commit_show_removed(cli_env, tmp_path, capsys):
 
     assert main(["import-snapshot", str(corrected)]) == 0
     assert capsys.readouterr().out.splitlines()[-2:] == [
-        "0 holdings added, 0 changed, 1 lots removed.",
+        "0 holdings added, 1 changed, 1 lots removed.",
         "Nothing was saved. Run again with --commit to save.",
     ]
 
     assert main(["import-snapshot", str(corrected), "--commit"]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "Saved: 0 holdings added, 0 changed, 1 lots removed."
+        "Saved: 0 holdings added, 1 changed, 1 lots removed."
     ]
 
 

@@ -261,12 +261,16 @@ class _HoldingChange:
     existing: HoldingSnapshot | None
 
     @property
-    def changed(self) -> bool:
+    def rewritten(self) -> bool:
         return self.existing is not None and (
             self.existing.quantity != self.row.units
             or self.existing.cost_basis != self.row.cost_basis
             or self.existing.market_value is not None
         )
+
+
+# One tax lot in the file: its holding, what the file says, and the saved or new row for it.
+_LotChange = tuple[_HoldingChange, SnapshotLot, Lot]
 
 
 def _resolve_security(
@@ -342,9 +346,7 @@ def _resolve_accounts(session: Session, file: SnapshotFile) -> dict[str, Account
     return accounts
 
 
-def _prepare(
-    session: Session, file: SnapshotFile
-) -> tuple[list[_HoldingChange], list[tuple[Account, Security, SnapshotLot, Lot]]]:
+def _prepare(session: Session, file: SnapshotFile) -> tuple[list[_HoldingChange], list[_LotChange]]:
     today = household_today(session)
     for row in file.rows:
         if row.as_of > today:
@@ -392,7 +394,52 @@ def _prepare(
     return changes, _prepare_lots(session, changes)
 
 
-def _preview(changes: list[_HoldingChange], removed: int) -> SnapshotPreview:
+def _changed(session: Session, changes: list[_HoldingChange], lots: list[_LotChange]) -> int:
+    """How many saved holdings the file changes: their own figures, their tax lots or their price.
+
+    Ask before anything is written.
+    """
+    lots_change = {
+        id(change)
+        for change, values, lot in lots
+        if (lot.acquired, lot.quantity, lot.open_quantity, lot.cost_basis)
+        != (values.acquired, values.units, values.units, values.cost_basis)
+    }
+    # One price is saved for a security and day: the file's last.
+    prices = {
+        (change.security, change.row.as_of): change.row.price
+        for change in changes
+        if change.row.price is not None
+    }
+    saved_prices: dict[tuple[int, date], Decimal] = {}
+    if prices:
+        days = [day for _security, day in prices]
+        # Every price in the file's span, in one query: a file can hold thousands of securities.
+        saved_prices = {
+            (security_id, day): close
+            for security_id, day, close in session.execute(
+                select(Price.security_id, Price.date, Price.close).where(
+                    Price.provider == "snapshot", Price.date.between(min(days), max(days))
+                )
+            )
+        }
+
+    def price_changes(change: _HoldingChange) -> bool:
+        if change.security is None or change.row.price is None:
+            return False
+        day = change.row.as_of
+        return saved_prices.get((change.security.id, day)) != prices[change.security, day]
+
+    return sum(
+        change.existing is not None
+        and (change.rewritten or id(change) in lots_change or price_changes(change))
+        for change in changes
+    )
+
+
+def _preview(
+    session: Session, changes: list[_HoldingChange], lots: list[_LotChange], removed: int
+) -> SnapshotPreview:
     accounts = dict.fromkeys(change.account for change in changes)
     return SnapshotPreview(
         [
@@ -400,7 +447,7 @@ def _preview(changes: list[_HoldingChange], removed: int) -> SnapshotPreview:
             for account in accounts
         ],
         added=sum(change.existing is None for change in changes),
-        changed=sum(change.changed for change in changes),
+        changed=_changed(session, changes, lots),
         removed=removed,
     )
 
@@ -409,13 +456,11 @@ def preview_snapshot(session: Session, file: SnapshotFile) -> SnapshotPreview:
     """Compare snapshot holdings without flushing or staging any writes."""
     with session.no_autoflush:
         changes, lots = _prepare(session, file)
-        return _preview(changes, len(_replaced_lots(session, changes, lots)))
+        return _preview(session, changes, lots, len(_replaced_lots(session, changes, lots)))
 
 
-def _prepare_lots(
-    session: Session, changes: list[_HoldingChange]
-) -> list[tuple[Account, Security, SnapshotLot, Lot]]:
-    lots: list[tuple[Account, Security, SnapshotLot, Lot]] = []
+def _prepare_lots(session: Session, changes: list[_HoldingChange]) -> list[_LotChange]:
+    lots: list[_LotChange] = []
     seen: set[str] = set()
     for change in changes:
         row, account, security = change.row, change.account, change.security
@@ -434,14 +479,14 @@ def _prepare_lots(
                 lot = Lot(source="snapshot", source_ref=ref, origin="snapshot")
             elif (lot.account_id, lot.security_id) != (account.id, security.id):
                 raise SnapshotRefused(clash)
-            lots.append((account, security, values, lot))
+            lots.append((change, values, lot))
     return lots
 
 
 def _replaced_lots(
     session: Session,
     changes: list[_HoldingChange],
-    lots: list[tuple[Account, Security, SnapshotLot, Lot]],
+    lots: list[_LotChange],
 ) -> list[Lot]:
     written_lots = {lot for *_, lot in lots}
     candidates_by_holding: dict[tuple[int, int], list[Lot]] = {}
@@ -501,7 +546,7 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
         )
     session.flush()
     replaced_lots = _replaced_lots(session, changes, lots)
-    preview = _preview(changes, len(replaced_lots))
+    preview = _preview(session, changes, lots, len(replaced_lots))
     for lot in replaced_lots:
         session.delete(lot)
     removed = len(replaced_lots)
@@ -527,7 +572,7 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
                         origin="snapshot",
                     )
                 )
-            elif change.changed:
+            elif change.rewritten:
                 holding.quantity = row.units
                 holding.cost_basis = row.cost_basis
                 holding.market_value = None
@@ -549,9 +594,9 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
                     prices[key] = price
                 prices[key].close = row.price
 
-    for account, security, values, lot in lots:
-        lot.account_id = account.id
-        lot.security_id = security.id
+    for change, values, lot in lots:
+        lot.account_id = change.account.id
+        lot.security_id = change.security.id
         lot.acquired = values.acquired
         lot.quantity = lot.open_quantity = values.units
         lot.cost_basis = values.cost_basis
