@@ -129,6 +129,7 @@ def test_fetches_held_symbols_only(session):
     result = refresh_prices(session, registry, MONDAY, enabled=True)
     assert registry.latest_requests == ["fund", "abc", "cf", "shared", "fund"]
     assert result.failed == ["abc", "cf", "fund", "shared"]
+    assert result.asked == 4  # Two securities share a symbol, so it counts once.
     assert result.fetched == 0
     assert result.skipped_disabled is False
     assert registry.history_requests == []
@@ -138,7 +139,8 @@ def test_latest_stored_on_the_quotes_day(session, held_security):
     session.commit()
     registry = FakeRegistry(latest=Quote("vti", FRIDAY, Decimal("10"), "yahoo"))
 
-    assert refresh_prices(session, registry, SATURDAY, enabled=True) == PriceRefresh(1, [], False)
+    refreshed = refresh_prices(session, registry, SATURDAY, enabled=True)
+    assert refreshed == PriceRefresh(1, [], False, asked=1)
     assert not session.new
     (price,) = session.scalars(select(Price))
     assert (price.security_id, price.date, price.provider, price.close) == (
@@ -169,7 +171,8 @@ def test_unchanged_close_is_not_counted(session, held_security, monkeypatch):
 def test_first_refresh_with_nothing_stored_fetches_no_history(session, held_security):
     registry = FakeRegistry(latest=Quote("vti", FRIDAY, Decimal("10"), "yahoo"))
 
-    assert refresh_prices(session, registry, MONDAY, enabled=True) == PriceRefresh(1, [], False)
+    refreshed = refresh_prices(session, registry, MONDAY, enabled=True)
+    assert refreshed == PriceRefresh(1, [], False, asked=1)
     assert registry.history_requests == []
     assert current_price(session, held_security.id, MONDAY) == PricePoint(
         held_security.id, Decimal("10"), FRIDAY, "yahoo", True
@@ -193,13 +196,15 @@ def test_upserts_and_backfills_gaps(session, held_security):
         ),
     )
 
-    assert refresh_prices(session, registry, MONDAY, enabled=True) == PriceRefresh(5, [], False)
+    refreshed = refresh_prices(session, registry, MONDAY, enabled=True)
+    assert refreshed == PriceRefresh(5, [], False, asked=1)
     assert registry.history_requests == [("vti", tuesday, FRIDAY)]
     first = session.scalars(select(Price).where(Price.date == MONDAY)).one()
     first_id = first.id
 
     registry.quote = Quote("vti", MONDAY, Decimal("20"), "yahoo")
-    assert refresh_prices(session, registry, MONDAY, enabled=True) == PriceRefresh(1, [], False)
+    refreshed = refresh_prices(session, registry, MONDAY, enabled=True)
+    assert refreshed == PriceRefresh(1, [], False, asked=1)
     assert registry.history_requests == [("vti", tuesday, FRIDAY)]
     rows = {(row.date, row.provider): (row.id, row.close) for row in session.scalars(select(Price))}
     assert set(rows) == {
@@ -234,7 +239,7 @@ def test_falls_back_to_stored_price_and_flags_stale(session, held_security):
     registry = FakeRegistry()
 
     assert refresh_prices(session, registry, MONDAY, enabled=True) == PriceRefresh(
-        0, ["vti"], False
+        0, ["vti"], False, asked=1
     )
     assert registry.history_requests == [("vti", MONDAY, MONDAY)]
     assert current_price(session, held_security.id, MONDAY) == PricePoint(
@@ -303,7 +308,8 @@ def test_an_award_with_unreleased_units_still_adds_its_employers_stock(session):
         latest=Quote("ACME", MONDAY, Decimal("12.5"), "yahoo"),
     )
 
-    assert refresh_prices(session, registry, MONDAY, enabled=True) == PriceRefresh(1, [], False)
+    refreshed = refresh_prices(session, registry, MONDAY, enabled=True)
+    assert refreshed == PriceRefresh(1, [], False, asked=1)
     assert registry.latest_requests == ["ACME"]
     status = service.price_status(session, MONDAY, enabled=True)
     assert status.enabled is True
@@ -479,7 +485,7 @@ def test_no_registry_fails_every_symbol(session, held_security):
     _hold(session, account, _security(session, held_security.symbol))
 
     assert refresh_prices(session, None, MONDAY, enabled=True) == PriceRefresh(
-        0, ["abc", "vti"], False
+        0, ["abc", "vti"], False, asked=2
     )
     assert session.scalars(select(Price)).first() is None
 

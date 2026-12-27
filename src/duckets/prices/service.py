@@ -32,6 +32,7 @@ class PriceRefresh:
     fetched: int
     failed: list[str]
     skipped_disabled: bool
+    asked: int = 0  # Different symbols, as `failed` lists them.
 
 
 class _Registry(Protocol):
@@ -159,8 +160,9 @@ def refresh_prices(
         return PriceRefresh(0, [], True)
 
     symbols = _held_symbols(session, today)
+    asked = len(set(symbols.values()))
     if registry is None:
-        return PriceRefresh(0, sorted(set(symbols.values())), False)
+        return PriceRefresh(0, sorted(set(symbols.values())), False, asked)
 
     end = last_trading_day(today)
     fetched = 0
@@ -188,7 +190,7 @@ def refresh_prices(
         fetched += _upsert_quotes(session, security_id, prices, quotes)
 
     session.flush()
-    return PriceRefresh(fetched, sorted(failed), False)
+    return PriceRefresh(fetched, sorted(failed), False, asked)
 
 
 from datetime import datetime  # noqa: E402 - Keep the price status addition append-only.

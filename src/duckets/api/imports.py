@@ -103,6 +103,7 @@ def refresh_prices(
         {
             "fetched": result.fetched,
             "failed": len(result.failed),
+            "asked": result.asked,
             "skipped_disabled": result.skipped_disabled,
         }
     )

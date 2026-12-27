@@ -254,7 +254,7 @@ def test_read_lock_released_after_error(quicken_client, tmp_path, monkeypatch):
 def test_refresh_prices_counts(api_client, hh, monkeypatch):
     def refresh(_household, _settings, *, wait):
         assert wait == deps.WRITE_WAIT_SECONDS
-        return PriceRefresh(3, ["ABC", "XYZ"], False)
+        return PriceRefresh(3, ["ABC", "XYZ"], False, asked=5)
 
     monkeypatch.setattr(
         "duckets.api.imports.refresh_prices_now",
@@ -262,7 +262,7 @@ def test_refresh_prices_counts(api_client, hh, monkeypatch):
     )
     response = api_client.post(f"{hh}/prices/refresh")
     assert response.status_code == 200
-    assert response.json() == {"fetched": 3, "failed": 2, "skipped_disabled": False}
+    assert response.json() == {"fetched": 3, "failed": 2, "asked": 5, "skipped_disabled": False}
 
 
 def test_a_price_refresh_is_checked_again_after_its_wait(

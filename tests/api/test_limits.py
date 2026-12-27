@@ -1487,7 +1487,7 @@ def test_running_price_refresh_releases_waiting_slot(
         with current.writing(timeout=wait):
             refresh_started.set()
             assert finish_refresh.wait(5)
-        return SimpleNamespace(fetched=0, failed=[], skipped_disabled=0)
+        return SimpleNamespace(fetched=0, failed=[], asked=0, skipped_disabled=0)
 
     def write(_session: DbSession):
         return {"ok": True}
@@ -1606,7 +1606,7 @@ def test_nine_sequential_price_refreshes_keep_a_waiting_slot(
 
     def refresh(current, _settings, *, wait):
         with current.writing(timeout=wait):
-            return SimpleNamespace(fetched=1, failed=[], skipped_disabled=False)
+            return SimpleNamespace(fetched=1, failed=[], asked=1, skipped_disabled=False)
 
     monkeypatch.setattr("duckets.api.imports.refresh_prices_now", refresh)
 
@@ -1632,7 +1632,7 @@ def test_price_refresh_timeout_releases_its_admission_for_eight_more(
         if coordinate_followups:
             followups_ready.wait(timeout=10)
         with current.writing(timeout=wait):
-            return SimpleNamespace(fetched=1, failed=[], skipped_disabled=False)
+            return SimpleNamespace(fetched=1, failed=[], asked=1, skipped_disabled=False)
 
     monkeypatch.setattr("duckets.api.imports.refresh_prices_now", refresh)
     with ThreadPoolExecutor(max_workers=8) as executor:
