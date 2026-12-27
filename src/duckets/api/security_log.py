@@ -41,9 +41,11 @@ def _page(database: Session | Connection, before: int) -> JSONResponse:
 
 @router.get("/security-log", dependencies=[needs(Need.ADMIN)])
 def household_log(
-    session: Annotated[Session, Depends(get_session)], before: Before = _LAST_ID
+    request: Request, session: Annotated[Session, Depends(get_session)], before: Before = _LAST_ID
 ) -> JSONResponse:
-    return _page(session, before)
+    answer = _page(session, before)
+    check_again(request)  # Access can be lost during the read.
+    return answer
 
 
 @admin_router.get("/security-log", dependencies=[needs(Need.ADMIN)])

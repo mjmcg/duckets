@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from duckets.api import admin as admin_api
 from duckets.api import deps
+from duckets.api import people_access as people_access_api
 from duckets.api import security_log as security_log_api
 from duckets.app import create_app
 from tests.api.conftest import _signed_client, was
@@ -521,20 +522,112 @@ def test_an_admin_list_is_not_sent_to_someone_who_lost_access_during_the_read(
     assert set(refused.json()) == {"error"}
 
 
+_IN_HOUSEHOLD = "/api/households/{household_id}"
+
+# A household's lists only an Admin may see, and the last thing each one reads.
+_HOUSEHOLD_USERS = (
+    f"{_IN_HOUSEHOLD}/access/users",
+    lambda app: (app.state.directory, "list_users"),
+)
+_HOUSEHOLD_INVITES = (
+    f"{_IN_HOUSEHOLD}/access/invites",
+    lambda _app: (people_access_api, "list_invites"),
+)
+_HOUSEHOLD_SESSIONS = (
+    f"{_IN_HOUSEHOLD}/access/users/{{user_id}}/sessions",
+    lambda app: (app.state.sessions, "list"),
+)
+_HOUSEHOLD_LOG = (f"{_IN_HOUSEHOLD}/security-log", lambda _app: (security_log_api, "_page"))
+
+
 @pytest.mark.parametrize(
-    ("path", "read"),
+    ("change", "role", "status", "code"),
     [
-        ("/api/households", lambda app: (app.state.households, "open")),
-        ("/api/admin/users", lambda app: (app.state.directory, "list_users")),
-        ("/api/admin/invites", lambda _app: (admin_api, "list_admin_invites")),
-        ("/api/admin/security-log", lambda _app: (security_log_api, "_page")),
+        (_sign_out_everywhere, None, 401, "signed_out"),
+        (_demote, "editor", 403, "not_allowed"),
+        (_demote, None, 403, "not_allowed"),
     ],
-    ids=["households", "users", "invites", "log"],
+    ids=["signed-out", "admin-now-an-editor", "admin-with-no-way-in"],
+)
+@pytest.mark.parametrize(
+    ("path", "read", "shown"),
+    [
+        (*_HOUSEHOLD_USERS, "viewer-1@example.test"),
+        (*_HOUSEHOLD_INVITES, "waiting@example.test"),
+        (*_HOUSEHOLD_SESSIONS, "API test browser"),
+        (*_HOUSEHOLD_LOG, "API test browser"),
+    ],
+    ids=["users", "invites", "sessions", "log"],
+)
+def test_a_household_list_is_not_sent_to_someone_who_lost_access_during_the_read(
+    api_app,
+    api_client,
+    client_as,
+    household_id,
+    hh,
+    monkeypatch,
+    path,
+    read,
+    shown,
+    change,
+    role,
+    status,
+    code,
+):
+    person = client_as("viewer")
+    reader_id = api_app.state.directory.create_user("reader@example.test", "Reader")
+    api_app.state.directory.set_admin(reader_id, True)
+    if role is not None:
+        _add_member(api_app, reader_id, household_id, role)
+    body = {"email": "waiting@example.test", "role": "viewer"}  # The log names who sent it.
+    assert api_client.post(f"{hh}/access/invites", json=body).status_code == 201
+    url = path.format(household_id=household_id, user_id=person.user_id)
+    with closing(_signed_client(api_app, reader_id)) as reader:
+        reads = _during_each(
+            monkeypatch,
+            *read(api_app),
+            lambda: None,
+            lambda: change(api_app, household_id, reader_id),
+        )
+        assert shown in reader.get(url).text
+        assert len(reads) == 1  # So the change comes at the last read, not an earlier one.
+
+        refused = reader.get(url)
+
+    assert (refused.status_code, shown in refused.text) == (status, False)
+    assert refused.json()["error"]["code"] == code
+    assert set(refused.json()) == {"error"}
+
+
+@pytest.mark.parametrize(
+    ("path", "read", "checks"),
+    [
+        ("/api/households", lambda app: (app.state.households, "open"), 2),
+        ("/api/admin/users", lambda app: (app.state.directory, "list_users"), 2),
+        ("/api/admin/invites", lambda _app: (admin_api, "list_admin_invites"), 2),
+        ("/api/admin/security-log", lambda _app: (security_log_api, "_page"), 2),
+        # These are checked once more, after the household is opened.
+        (*_HOUSEHOLD_USERS, 3),
+        (*_HOUSEHOLD_INVITES, 3),
+        (*_HOUSEHOLD_SESSIONS, 3),
+        (*_HOUSEHOLD_LOG, 3),
+    ],
+    ids=[
+        "households",
+        "users",
+        "invites",
+        "log",
+        "household-users",
+        "household-invites",
+        "household-sessions",
+        "household-log",
+    ],
 )
 def test_a_list_checked_again_counts_as_one_use(
-    api_app, client_as, household_id, monkeypatch, path, read
+    api_app, client_as, household_id, monkeypatch, path, read, checks
 ):
     admin = client_as("admin")
+    path = path.format(household_id=household_id, user_id=admin.user_id)
     old = (datetime.now(UTC) - timedelta(minutes=2)).isoformat(timespec="microseconds")
 
     def last_used():
@@ -566,7 +659,7 @@ def test_a_list_checked_again_counts_as_one_use(
 
     assert admin.get(path).status_code == 200
 
-    assert touches == [True, False]
+    assert touches == [True, *[False] * (checks - 1)]
     [first] = used_by_the_first_check
     assert first > old
     assert last_used() == old
