@@ -351,8 +351,6 @@ describe("the menu on a phone", () => {
     await user.click(person());
 
     await user.tab();
-    expect(document.activeElement).toBe(screen.getByRole("link", { name: "Duckets Admin" }));
-    await user.tab();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Sign out" }));
     await user.tab();
     expect(document.activeElement).toBe(menu().getByRole("link", { name: "Duckets, go to Home" }));
@@ -435,7 +433,6 @@ describe("the menu on a phone", () => {
   });
 
   test.each([
-    ["a page without a household", "/h/maple", "/admin/users", ["Alex: your menu", "Duckets Admin"]],
     ["Home, by way of /", "/me/security", "/h/maple", ["Home"]],
   ])("choosing %s closes it and keeps the cursor", async (_name, from, to, clicks) => {
     stubServer({ households: [maple, cedar] });
@@ -776,7 +773,7 @@ describe("the top bar", () => {
 });
 
 describe("the person's menu", () => {
-  test("has the name, the email, Duckets Admin for an Admin, and Sign out", async () => {
+  test("has the name, the email and Sign out, for an Admin too", async () => {
     stubServer();
     await open("/h/maple");
     await userEvent.click(person());
@@ -784,59 +781,17 @@ describe("the person's menu", () => {
     const panel = within(personMenu()!);
     expect(panel.getByText("Alex")).not.toBeNull();
     expect(panel.getByText("alex@example.test")).not.toBeNull();
-    expect(panel.getByRole("link", { name: "Duckets Admin" }).getAttribute("href")).toBe(
-      "/admin/users",
-    );
-    expect(panel.getAllByRole("link")).toHaveLength(1);
+    expect(panel.queryAllByRole("link")).toEqual([]);
     expect(names(panel.getAllByRole("button"))).toEqual(["Sign out"]);
   });
 
-  test("has no Duckets Admin for anyone else", async () => {
+  test("has no link for anyone else", async () => {
     stubServer({ isAdmin: false });
     await open("/h/maple");
     await userEvent.click(person());
 
     expect(within(personMenu()!).queryAllByRole("link")).toEqual([]);
     expect(within(personMenu()!).getByRole("button", { name: "Sign out" })).not.toBeNull();
-  });
-
-  test("shows Duckets Admin as soon as a later check makes the person an Admin", async () => {
-    let isAdmin = false;
-    stubServer({
-      other: (path) =>
-        path === "/api/auth/me"
-          ? Response.json({
-              id: "user-1",
-              email: "alex@example.test",
-              display_name: "Alex",
-              is_admin: isAdmin,
-              has_password: true,
-              totp_on: false,
-            })
-          : undefined,
-    });
-    window.history.replaceState({}, "", "/h/maple");
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(<App queryClient={queryClient} />);
-    await drawn();
-    await userEvent.click(person());
-    expect(within(personMenu()!).queryByRole("link", { name: "Duckets Admin" })).toBeNull();
-
-    isAdmin = true;
-    await act(() => queryClient.refetchQueries({ queryKey: ["auth", "snapshot"] }));
-    await settle();
-
-    expect(within(personMenu()!).getByRole("link", { name: "Duckets Admin" })).not.toBeNull();
-  });
-
-  test("closes when Duckets Admin is chosen", async () => {
-    stubServer();
-    await open("/me/security");
-    await userEvent.click(person());
-    await userEvent.click(screen.getByRole("link", { name: "Duckets Admin" }));
-
-    expect(window.location.pathname).toBe("/admin/users");
-    expect(personMenu()).toBeNull();
   });
 
   test("closes on browser Back", async () => {

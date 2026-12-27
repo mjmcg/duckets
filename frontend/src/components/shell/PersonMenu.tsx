@@ -1,6 +1,6 @@
-import { ChevronsUpDown, LogOut, Users } from "lucide-react";
+import { ChevronsUpDown, LogOut } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
-import { Link, useLocation } from "react-router";
+import { useLocation } from "react-router";
 import { useAuth } from "../../auth/AuthGate";
 import { useSignOut } from "../../auth/SignOutButton";
 import { Popup, popupRow } from "../ui/popup";
@@ -46,12 +46,6 @@ export function PersonMenu({ icons }: { icons: boolean }) {
         <p className="font-semibold">{name}</p>
         <p className="text-small text-ink-muted">{user?.email}</p>
       </div>
-      {user?.is_admin ? (
-        <Link className={popupRow} to="/admin/users">
-          <Users aria-hidden="true" className="shrink-0" size={18} strokeWidth={1.9} />
-          Duckets Admin
-        </Link>
-      ) : null}
       <button className={popupRow} type="button" onClick={() => void signOut()}>
         <LogOut aria-hidden="true" className="shrink-0" size={18} strokeWidth={1.9} />
         Sign out

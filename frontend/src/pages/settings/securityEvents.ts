@@ -1,4 +1,4 @@
-import { roleName } from "../PeopleAccess";
+import { roleName } from "./access";
 
 // A household's events carry names, the server's carry emails, an address and an outcome.
 export type SecurityEvent = {
