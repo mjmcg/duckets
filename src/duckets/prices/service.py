@@ -14,6 +14,7 @@ from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, Price, Security
 from duckets.prices.calendar import is_trading_day, last_trading_day
 from duckets.prices.provider import Quote
+from duckets.text import mask_numbers
 
 PROVIDER_PRECEDENCE = ("yahoo", "finnhub", "quicken", "snapshot", "manual")
 
@@ -110,7 +111,10 @@ def _held_symbols(session: Session, today: date) -> dict[int, str]:
         requested = quote_symbol or symbol
         if requested:
             symbols[security_id] = requested
-    return dict(sorted(symbols.items()))
+    # One with a long number in it may be an account's, and these go to outside price services.
+    return {
+        key: symbol for key, symbol in sorted(symbols.items()) if mask_numbers(symbol) == symbol
+    }
 
 
 def _history_gap(priced_days: set[date], start: date, end: date) -> tuple[date, date] | None:

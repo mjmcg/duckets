@@ -135,6 +135,74 @@ def test_fetches_held_symbols_only(session):
     assert registry.history_requests == []
 
 
+def test_a_file_s_private_number_is_never_asked_for(session):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, commit_snapshot, parse_snapshot
+
+    ordinary = ["600.HK", "7203", "BRK.B", "VTI"]
+    private = ["12345", "12345678", "1234-5678", "12 34 56", "FUND123456", "ABC-98765"]
+    lines = "".join(f"Example Plan,{name},1,,,2026-06-05,,,\n" for name in ordinary + private)
+    file, errors = parse_snapshot(f"{TEMPLATE_HEADER}\n{lines}")
+    assert errors == []
+    commit_snapshot(session, file, file_label="example.csv")
+    start = date(2026, 6, 1)
+    for security in session.scalars(select(Security)):
+        _price(session, security, start, "manual")  # So past prices are asked for too.
+    registry = FakeRegistry()
+
+    result = refresh_prices(session, registry, MONDAY, enabled=True)
+
+    assert sorted(registry.latest_requests) == ordinary
+    assert sorted(symbol for symbol, _start, _end in registry.history_requests) == ordinary
+    assert (result.failed, result.asked) == (ordinary, len(ordinary))
+    status = service.price_status(session, MONDAY, enabled=True)
+    assert (status.securities, status.not_current) == (len(ordinary), tuple(ordinary))
+    # The holdings stay.
+    assert len(session.scalars(select(HoldingSnapshot)).all()) == len(ordinary + private)
+
+
+def test_a_private_number_from_quicken_or_an_award_is_never_asked_for(session):
+    account = _account(session)
+    _hold(session, account, _security(session, "vti", quote_symbol="12345678"))
+    _hold(session, account, _security(session, "12345678", quote_symbol="fund"))
+    person = Person(
+        household_id=1,
+        name="Synthetic person",
+        birth_date=date(1980, 1, 2),
+        planned_retirement=None,
+    )
+    session.add(person)
+    for symbol, quote_symbol in [("87654321", None), ("acme", "87654321"), ("cf", None)]:
+        employer = Employer(
+            name=f"Synthetic employer {symbol} {quote_symbol}",
+            security_id=_security(session, symbol, quote_symbol=quote_symbol).id,
+        )
+        session.add(employer)
+        session.flush()
+        session.add(
+            EquityAward(
+                person_id=person.id,
+                employer_id=employer.id,
+                award_type="rsu",
+                grant_date=date(2025, 1, 2),
+                units=Decimal("10"),
+                strike=None,
+                expires=None,
+                notes=None,
+                source="manual",
+            )
+        )
+    session.commit()
+    registry = FakeRegistry()
+
+    result = refresh_prices(session, registry, MONDAY, enabled=True)
+
+    assert sorted(registry.latest_requests) == ["cf", "fund"]
+    assert (result.failed, result.asked) == (["cf", "fund"], 2)
+    assert service.price_status(session, MONDAY, enabled=True).securities == 2
+    # Nor does it come back as a symbol that got no price when there's nobody to ask.
+    assert refresh_prices(session, None, MONDAY, enabled=True).failed == ["cf", "fund"]
+
+
 def test_latest_stored_on_the_quotes_day(session, held_security):
     session.commit()
     registry = FakeRegistry(latest=Quote("vti", FRIDAY, Decimal("10"), "yahoo"))
