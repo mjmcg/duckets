@@ -234,11 +234,12 @@ type PasskeyOptions = Record<string, unknown> & { challenge_id: string };
 
 // Adds a passkey, or with one renames or removes it.
 export function PasskeyWindow({
+  addedRef,
   changes,
   passkey,
   returnFocusRef,
   onClose,
-}: WindowProps & { passkey: Passkey | null }) {
+}: WindowProps & { addedRef: RefObject<{ id: string } | null>; passkey: Passkey | null }) {
   const [name, setName] = useState(passkey?.name ?? "");
   const [unnamed, setUnnamed] = useState(false);
   const nameRef = useRef<HTMLInputElement>(null);
@@ -279,7 +280,7 @@ export function PasskeyWindow({
         const made = await createPasskey(options);
         if (!here.current) return;
         read.push("passkeys");
-        await api.send(
+        addedRef.current = await api.send<{ id: string }>(
           "POST",
           "/api/auth/passkeys",
           { challenge_id: options.challenge_id, name, passkey: made },

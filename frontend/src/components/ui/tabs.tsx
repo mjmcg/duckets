@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type ReactNode, useId, useState } from "react";
+import { type KeyboardEvent, type ReactNode, type RefObject, useId, useState } from "react";
 import { useLocation } from "react-router";
 
 // The tab that's open, and what opens another: the page's `usual` one, or the one the address
@@ -17,12 +17,14 @@ export function Tabs<T extends string>({
   tabs,
   open,
   onOpen,
+  openTabRef,
   children,
 }: {
   name: string;
   tabs: readonly { value: T; label: string }[];
   open: T;
   onOpen: (value: T) => void;
+  openTabRef?: RefObject<HTMLButtonElement | null>; // for a cursor with nowhere else to go
   children: ReactNode;
 }) {
   const id = useId();
@@ -58,6 +60,7 @@ export function Tabs<T extends string>({
             }`}
             id={tabId(value)}
             key={value}
+            ref={value === open ? openTabRef : undefined}
             role="tab"
             tabIndex={value === open ? 0 : -1}
             type="button"

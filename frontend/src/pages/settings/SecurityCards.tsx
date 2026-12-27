@@ -1,5 +1,6 @@
 import type { UseQueryResult } from "@tanstack/react-query";
 import { Pencil, Plus, TriangleAlert } from "lucide-react";
+import { type FocusEvent, type RefObject, useLayoutEffect, useRef } from "react";
 import { useAuth } from "../../auth/AuthGate";
 import { authErrorMessage } from "../../auth/messages";
 import { Button } from "../../components/ui/button";
@@ -24,6 +25,20 @@ const rowClasses = "flex items-center gap-3 border-t border-line py-2";
 // The button that was pressed goes along: the cursor comes back to it.
 type Press = (button: HTMLElement) => void;
 
+// A row that goes takes the cursor with it: then it goes to `place`. For the `onFocus` of the rows.
+function useKeptCursor(place: RefObject<HTMLElement | null>) {
+  const lastRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (!lastRef.current || lastRef.current.isConnected) return;
+    if (document.activeElement?.closest("[role=dialog]")) return; // once that has closed
+    if (document.activeElement === document.body) place.current?.focus();
+    lastRef.current = null;
+  });
+  return (event: FocusEvent<HTMLElement>) => {
+    lastRef.current = event.target;
+  };
+}
+
 export function PasswordCard({
   changes: { busy, changing },
   error,
@@ -37,6 +52,8 @@ export function PasswordCard({
 }) {
   const { user } = useAuth();
   const { has_password: hasPassword, totp_on: codesOn } = user!;
+  const passwordRef = useRef<HTMLButtonElement>(null);
+  const keepCursor = useKeptCursor(passwordRef); // the codes go with the password
   return (
     <Card aria-label="Password" className="py-1!">
       <div className={`${rowClasses} flex-wrap border-t-0!`}>
@@ -48,6 +65,7 @@ export function PasswordCard({
         </div>
         <Button
           aria-disabled={changing}
+          ref={passwordRef}
           size="small"
           onClick={(event) => onPassword(event.currentTarget)}
         >
@@ -55,7 +73,7 @@ export function PasswordCard({
         </Button>
       </div>
       {hasPassword ? (
-        <div className={`${rowClasses} flex-wrap`}>
+        <div className={`${rowClasses} flex-wrap`} onFocus={keepCursor}>
           <div className="min-w-0 flex-1 basis-48">
             <p className="font-semibold">Authenticator codes</p>
             <p className="text-small text-ink-muted">
@@ -96,25 +114,33 @@ export function PasswordCard({
 
 export function PasskeysCard({
   changes: { changing },
+  addedRef,
   list,
   onAdd,
   onEdit,
 }: {
   changes: SecurityChanges;
+  addedRef: RefObject<{ id: string } | null>; // the one just added, until the cursor is on it
   list: UseQueryResult<{ passkeys: Passkey[] }>;
   onAdd: Press;
   onEdit: (passkey: Passkey, button: HTMLElement) => void;
 }) {
   const passkeys = list.data?.passkeys;
   const canAdd = canCreatePasskeys();
+  const addRef = useRef<HTMLButtonElement>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const keepCursor = useKeptCursor(canAdd ? addRef : headingRef);
   return (
     <Card aria-label="Passkeys" className="pb-1!">
       <div className="flex min-h-9 flex-wrap items-center justify-between gap-x-3 gap-y-1 pb-1.5">
-        <h3 className="text-title font-bold">Passkeys</h3>
+        <h3 className="text-title font-bold outline-none" ref={headingRef} tabIndex={-1}>
+          Passkeys
+        </h3>
         {canAdd ? (
           <Button
             aria-disabled={changing}
             aria-label="Add a passkey"
+            ref={addRef}
             size="small"
             onClick={(event) => onAdd(event.currentTarget)}
           >
@@ -135,7 +161,7 @@ export function PasskeysCard({
           stolen by a fake site.
         </p>
       ) : null}
-      <ul>
+      <ul onFocus={keepCursor}>
         {passkeys?.map((passkey) => (
           <li className={rowClasses} key={passkey.id}>
             <div className="min-w-0 flex-1 wrap-anywhere">
@@ -155,6 +181,11 @@ export function PasskeysCard({
                   ? "cursor-not-allowed border-line bg-sunk" // as Button looks then
                   : "border-transparent hover:bg-sunk hover:text-ink"
               }`}
+              ref={(pencil) => {
+                if (!pencil || addedRef.current?.id !== passkey.id) return;
+                addedRef.current = null;
+                if (document.activeElement === addRef.current) pencil.focus();
+              }}
               type="button"
               onClick={(event) => onEdit(passkey, event.currentTarget)}
             >
@@ -171,13 +202,16 @@ export function SessionsCard({
   changes: { busy, changing },
   error,
   list,
+  tabRef,
   onSignOut,
 }: {
   changes: SecurityChanges;
   error: unknown;
   list: UseQueryResult<{ sessions: AuthSession[] }>;
+  tabRef: RefObject<HTMLButtonElement | null>; // its own: the card has no heading
   onSignOut: (session: AuthSession, button: HTMLElement) => void;
 }) {
+  const keepCursor = useKeptCursor(tabRef);
   return (
     <Card aria-label="Active sessions" className="py-1!">
       <ListState list={list} name="sessions" />
@@ -186,7 +220,7 @@ export function SessionsCard({
           <ErrorMessage>{securityErrorMessage(error)}</ErrorMessage>
         </div>
       ) : null}
-      <ul>
+      <ul onFocus={keepCursor}>
         {list.data?.sessions.map((session) => {
           const started = formatDateTime(session.started_at);
           const ending = busy === session.id;

@@ -8,7 +8,11 @@ import { needed } from "../../auth/ConfirmDialog";
 import { Button, linkClasses } from "../../components/ui/button";
 import { Question } from "../../components/ui/question";
 import { Tabs, useTab } from "../../components/ui/tabs";
-import { useAdminDirectory } from "../../households/HouseholdContext";
+import {
+  householdPath,
+  useAdminDirectory,
+  useOptionalHouseholdId,
+} from "../../households/HouseholdContext";
 import { formatDateTime } from "../../lib/format";
 import { Card, PageHeading, Said } from "./parts";
 import { type AuthSession, PasskeysCard, PasswordCard, SessionsCard } from "./SecurityCards";
@@ -43,6 +47,9 @@ export function Security() {
   const [open, setOpen] = useState<Open | null>(null);
   const [enrollment, setEnrollment] = useState<TotpEnrollment | null>(null); // the app's secret
   const pressedRef = useRef<HTMLElement | null>(null);
+  const addedRef = useRef<{ id: string } | null>(null);
+  const openTabRef = useRef<HTMLButtonElement>(null);
+  const householdId = useOptionalHouseholdId();
   const passkeys = useQuery({
     queryKey: ["security", "passkeys"],
     queryFn: () => api.get<{ passkeys: Passkey[] }>("/api/auth/passkeys"),
@@ -132,7 +139,7 @@ export function Security() {
       <PageHeading title="Security">
         How you sign in to Duckets, and where you're signed in now.
       </PageHeading>
-      <Tabs name="Security" open={tab} tabs={tabs} onOpen={setTab}>
+      <Tabs name="Security" open={tab} openTabRef={openTabRef} tabs={tabs} onOpen={setTab}>
         {tab === "login" ? (
           <div className="space-y-3.5">
             <PasswordCard
@@ -142,6 +149,7 @@ export function Security() {
               onPassword={(pressed) => openWindow({ window: "password" }, pressed)}
             />
             <PasskeysCard
+              addedRef={addedRef}
               changes={changes}
               list={passkeys}
               onAdd={(pressed) => openWindow({ window: "passkey", passkey: null }, pressed)}
@@ -153,6 +161,7 @@ export function Security() {
             changes={changes}
             error={errorIn("sessions")}
             list={sessions}
+            tabRef={openTabRef}
             onSignOut={(session, pressed) => openWindow({ window: "sign-out", session }, pressed)}
           />
         )}
@@ -163,14 +172,21 @@ export function Security() {
             You're the only Admin. If you lose your way in, you can only reset it on the computer
             that runs Duckets, with the command duckets reset-admin.
           </p>
-          <Link className={linkClasses} to="/admin/users">
+          <Link
+            className={linkClasses}
+            to={
+              householdId ? householdPath(householdId, "/settings/people?tab=server") : "/admin/users"
+            }
+          >
             Add a second Admin.
           </Link>
         </Card>
       ) : null}
       <Said text={said?.tab === tab ? said.text : null} />
       {open?.window === "password" ? <PasswordWindow {...windowProps} /> : null}
-      {open?.window === "passkey" ? <PasskeyWindow {...windowProps} passkey={open.passkey} /> : null}
+      {open?.window === "passkey" ? (
+        <PasskeyWindow {...windowProps} addedRef={addedRef} passkey={open.passkey} />
+      ) : null}
       {enrollment && canEnroll ? <CodesWindow {...windowProps} enrollment={enrollment} /> : null}
       {open?.window === "sign-out" ? (
         <Question

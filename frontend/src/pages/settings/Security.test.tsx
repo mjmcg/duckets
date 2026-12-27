@@ -316,7 +316,7 @@ test("Security has two tabs: how they sign in, and where", async () => {
   expect(screen.getByText(loneAdmin)).not.toBeNull();
 });
 
-test.skip.each([
+test.each([
   ["/me/security", "/admin/users"],
   ["/h/maple/settings/security", "/h/maple/settings/people?tab=server"],
 ])("at %s the lone Admin's link leads to %s, on both tabs", async (address, destination) => {
@@ -1341,6 +1341,9 @@ test.each([{ has_password: false }, { totp_on: true }])(
 
     await waitFor(() => expect(screen.queryByText(SECRET)).toBeNull());
     expect(screen.queryByLabelText("Authenticator code")).toBeNull();
+    expect(document.activeElement).toBe(
+      button(account.has_password ? "Turn off authenticator codes" : "Set a password"),
+    );
   },
 );
 
@@ -1371,7 +1374,9 @@ test("adds a named passkey through direct state without caching the credential",
       passkey: { id: "created-passkey" },
     }),
   );
-  await screen.findByRole("button", { name: "Edit Laptop key" });
+  // The cursor goes to the new one, once it's there.
+  const pencil = await screen.findByRole("button", { name: "Edit Laptop key" });
+  expect(document.activeElement).toBe(pencil);
   expect(kept(queryClient)).not.toContain("created-passkey");
 });
 
@@ -2230,7 +2235,7 @@ test("what's missing is said at its field, with nothing asked or sent", async ()
   expect(writes(calls)).toHaveLength(0);
 });
 
-test.skip.each([
+test.each([
   { row: "a passkey", canAdd: true, place: () => button("Add a passkey") },
   {
     row: "a passkey, with no Add",
@@ -2258,7 +2263,7 @@ test.skip.each([
   expect(document.activeElement).toBe(place());
 });
 
-test.skip("when a session is signed out the cursor goes to its tab", async () => {
+test("when a session is signed out the cursor goes to its tab", async () => {
   const browserUser = userEvent.setup();
   installFetch();
   renderSecurity();
@@ -2295,7 +2300,7 @@ test("a cursor they've moved stays where it is when the row goes", async () => {
   expect(document.activeElement).toBe(link);
 });
 
-test.skip("a passkey that's gone when its window closes leaves the cursor in the card", async () => {
+test("a passkey that's gone when its window closes leaves the cursor in the card", async () => {
   stubPasskeyCreation();
   const browserUser = userEvent.setup();
   let gone = false;
