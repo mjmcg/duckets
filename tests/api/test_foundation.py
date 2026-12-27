@@ -163,7 +163,10 @@ def test_today_leaves_the_request_session_idle(app):
 @pytest.mark.parametrize("fail", [False, True])
 def test_request_dependencies_use_settings_and_close_session(settings, web_dist, monkeypatch, fail):
     from duckets.api import deps
+    from duckets.api.access import needs
     from duckets.households import settings as household_settings
+    from duckets.models.access import Need
+    from tests.api.conftest import sign_in_admin
 
     class FixedDatetime(datetime):
         @classmethod
@@ -184,7 +187,7 @@ def test_request_dependencies_use_settings_and_close_session(settings, web_dist,
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE dependency_test (value INTEGER)"))
 
-    @app.get("/api/households/{household_id}/test/dependencies")
+    @app.get("/api/households/{household_id}/test/dependencies", dependencies=[needs(Need.READ)])
     def use_dependencies(
         configured: Annotated[Settings, Depends(deps.get_settings)],
         session: Annotated[Session, Depends(deps.get_session)],
@@ -195,11 +198,7 @@ def test_request_dependencies_use_settings_and_close_session(settings, web_dist,
             raise ValueError("Synthetic request failed.")
         return {"day": deps.today(session).isoformat()}
 
-    test_client = TestClient(
-        app,
-        base_url="https://localhost",
-        client=LOOPBACK_CLIENT,
-    )
+    test_client, _ = sign_in_admin(app)
     try:
         response = test_client.get(f"/api/households/{household_id}/test/dependencies")
         if fail:

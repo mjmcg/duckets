@@ -12,7 +12,6 @@ from duckets.api.access import check_again
 from duckets.households.errors import HouseholdBusy
 from duckets.households.registry import OpenHousehold
 from duckets.households.settings import household_today
-from duckets.models.access import Need
 from duckets.settings import Settings
 
 WRITE_WAIT_SECONDS = 30
@@ -58,10 +57,7 @@ def get_session(
     household: Annotated[OpenHousehold, Depends(get_household)],
 ) -> Iterator[Session]:
     if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
-        requirement = getattr(request.state, "access_requirement", None)
-        if requirement is not None and requirement.duckets_need is Need.ADMIN:
-            # Opening a household can wait, and an Admin may stop being one meanwhile.
-            check_again(request)
+        check_again(request)  # Opening a household can wait, and access can be lost meanwhile.
         with household.factory() as session:
             yield session
         return
