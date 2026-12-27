@@ -561,6 +561,62 @@ describe("a mix", () => {
     expect(heading()).toBe("All accounts are checked");
   });
 
+  test.each<[string, Partial<Account>]>([
+    ["name", { name: "Theirs" }],
+    ["opening mode", { opening_mode: "quicken_lots" }],
+  ])("saved again, it doesn't undo someone else's %s", async (_what, theirs) => {
+    let no = true;
+    const it = account("Work", { owners: owns(1) });
+    const { bodies, change, store } = await start("Work", {
+      accounts: [it],
+      answer: (method) => (method === "PUT" && no ? refused(503, "busy", "Busy.") : undefined),
+    });
+    await choose("How it's taxed", "A mix…");
+    await fill();
+    change(it.id, theirs);
+    await save();
+    expect(bodies()).toHaveLength(2);
+    no = false;
+    await save();
+    expect(bodies().slice(2)).toEqual([{ sources: parts, ...note }, { confirmed: true }]);
+    expect(store.accounts[0]).toMatchObject(theirs);
+    expect(shut()).toBe(true);
+  });
+
+  test("Discard after half a save shows what Duckets has, with nothing to save", async () => {
+    const it = account("Work", { owners: owns(1) });
+    const { change } = await start("Work", {
+      accounts: [it],
+      answer: (method) => (method === "PUT" ? refused(503, "busy", "Busy.") : undefined),
+    });
+    await choose("How it's taxed", "A mix…");
+    await fill();
+    change(it.id, { name: "Theirs" });
+    await save();
+    await userEvent.click(box().getByRole("button", { name: "Discard" }));
+    expect([field("Name").value, shown("How it's taxed")]).toEqual(["Theirs", "Tax-deferred"]);
+    expect(wrong()).toEqual([]);
+    expect(box().getByRole("button", { name: "Save" }).getAttribute("aria-disabled")).toBe("true");
+    await userEvent.click(box().getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  // The first request took the beneficiary away, so the one still shown is sent again.
+  test("back to a 529 after half a save, who it's for goes too", async () => {
+    const { bodies } = await start("Work", {
+      accounts: [account("Work", { ...checked, kind: "education_529", beneficiary_id: 9 })],
+      people: family,
+      answer: (method) => (method === "PUT" ? refused(503, "busy", "Busy.") : undefined),
+    });
+    await choose("How it's taxed", "A mix…");
+    await fill();
+    await save();
+    await choose("How it's taxed", "529");
+    expect(shown(/^Beneficiary/)).toBe("Emma");
+    await save();
+    expect(bodies()[2]).toEqual({ kind: "education_529", beneficiary_id: 9 });
+  });
+
   test("closed at that point, it's still to check", async () => {
     await start("Work", {
       accounts: [account("Work", { owners: owns(1) })],

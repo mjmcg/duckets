@@ -139,7 +139,10 @@ export function AccountWindow({
     }
     const work = workFor(typed, start, account, people, plan);
     const saved = await saves.save(account, work, (saved, part) => {
-      setStart(typedFrom(saved, adults));
+      // What was sent, not all that came back: someone else's change isn't one made here. Only the
+      // beneficiary is as the server has it, because a new type can take that away.
+      const now = { ...typed, asOf: "", beneficiary: saved.beneficiary_id };
+      setStart(part === "mix" ? now : { ...now, mix: start.mix });
       setPartly(true);
       if (part === "mix") setTyped((before) => ({ ...before, asOf: "" }));
     });
