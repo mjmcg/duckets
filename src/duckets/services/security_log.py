@@ -19,7 +19,8 @@ class Actor:
     device: str
 
 
-MAINTENANCE = object()  # A command on the server, where nobody signs in.
+# A command on the server, where nobody signs in, or Duckets itself (detail `automatic`).
+MAINTENANCE = object()
 
 
 def record_household(

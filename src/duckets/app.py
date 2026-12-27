@@ -13,6 +13,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
+from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -44,6 +45,7 @@ from duckets.households.settings import read_settings
 from duckets.importers.pipeline import read_quicken_now, refresh_prices_now
 from duckets.models.access import Need, NotAllowed
 from duckets.prices.calendar import market_open
+from duckets.services.security_log import MAINTENANCE, record_household
 from duckets.settings import Settings
 
 PRICE_INTERVAL_SECONDS = 900
@@ -144,6 +146,10 @@ async def _open_household(state: _BackgroundState, households: HouseholdRegistry
     return await _step(state, households.open, household_id)
 
 
+def _record_automatic_sync(session: Session) -> None:
+    record_household(session, MAINTENANCE, "quicken_sync_started", detail="automatic")
+
+
 async def _read_households(
     state: _BackgroundState,
     settings: Settings,
@@ -168,6 +174,7 @@ async def _read_households(
             settings,
             wait=BACKGROUND_WAIT_SECONDS,
             stop=state.stop,
+            record=_record_automatic_sync,
         )
         if result is not None:
             logger.info(result.message)

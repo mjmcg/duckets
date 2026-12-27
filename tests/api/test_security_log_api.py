@@ -1,5 +1,6 @@
 """What each sign-in, change and refusal writes to the two security logs, and who reads them."""
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -22,7 +23,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from duckets.app import create_app
+from duckets.app import _BackgroundState, _read_households, create_app
 from duckets.auth import directory as directory_module
 from duckets.auth.directory import DatabaseBusy, UserDirectory, record_install
 from duckets.auth.passkeys import CeremonyStore
@@ -1659,7 +1660,7 @@ _DETAILS = {
     *("password", "passkey", "code", "invite", "reset", "setup", "code_needed"),
     *("editor", "viewer", "viewer_until"),
     *("quicken_file_set", "quicken_file_cleared", "price_key_set", "price_key_cleared"),
-    *("read-quicken", "import-snapshot", "refresh-prices", "accounts"),
+    *("read-quicken", "import-snapshot", "refresh-prices", "accounts", "automatic"),
 }
 _INSTALL_ACTIONS = {
     *("signed_in", "signed_out", "session_ended", "signed_out_everywhere", "confirm"),
@@ -1671,6 +1672,7 @@ _INSTALL_ACTIONS = {
 _HOUSEHOLD_ACTIONS = {
     *("household_created", "setting_changed", "command_run"),
     *("invite_created", "invite_removed", "invite_accepted", "role_changed", "user_removed"),
+    "quicken_sync_started",
 }
 
 
@@ -1741,7 +1743,13 @@ def test_log_has_no_household_data(settings, tmp_path, monkeypatch, capsys):
             for record in app.state.sessions.list(other.user_id)
             if record.id != other.session_id
         ]
+        asyncio.run(
+            _read_households(
+                _BackgroundState(threading.Event()), settings, app.state.households, [household_id]
+            )
+        )
         answers = [
+            admin.post(f"/api/households/{household_id}/imports/quicken"),
             other.post(f"/api/auth{accepted}", json={}),
             admin.delete(f"{access}/invites/{removed}"),
             admin.patch(
@@ -1787,6 +1795,8 @@ def test_log_has_no_household_data(settings, tmp_path, monkeypatch, capsys):
         install_rows = [dict(row) for row in connection.exec_driver_sql(query).mappings()]
 
     assert {row["action"] for row in household_rows} == _HOUSEHOLD_ACTIONS
+    syncs = [row["detail"] for row in household_rows if row["action"] == "quicken_sync_started"]
+    assert syncs == ["automatic", None]
     assert {row["action"] for row in install_rows} == _INSTALL_ACTIONS
     emails = {ADMIN_EMAIL, "other@example.test", "never@example.test"}
     names = {f"{email.split('@')[0]} name" for email in emails}

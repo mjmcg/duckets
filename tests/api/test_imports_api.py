@@ -71,7 +71,8 @@ def test_read_quicken_without_path_is_409(api_client, hh):
 
 
 def test_read_quicken_calls_pipeline(quicken_client, tmp_path, monkeypatch):
-    def fake_read(household, settings):
+    def fake_read(household, settings, *, record):
+        assert callable(record)
         assert household is quicken_client.household
         assert settings is quicken_client.app.state.settings
         return ReadResult(7, 8, 2, "Read Quicken: 12345678 added; 2 differences.", True)
@@ -149,6 +150,92 @@ def test_quicken_read_gives_a_reason(quicken_client, tmp_path, monkeypatch):
     newest = quicken_client.get(f"{hh}/imports").json()["imports"][0]
     assert (newest["id"], newest["status"]) == (saved["import_run_id"], "ok")
     assert (newest["reason"], newest["message"]) == (None, None)
+
+
+def _sync_log(client):
+    """Every column but the id and time, oldest first."""
+    with client.household.factory() as session:
+        rows = session.execute(text("SELECT * FROM security_event ORDER BY id")).mappings()
+        return [{key: row[key] for key in row if key not in {"id", "at"}} for row in rows]
+
+
+def _started_by(client):
+    [user_id] = [person["id"] for person in client.get("/api/admin/users").json()["users"]]
+    [session] = client.app.state.sessions.list(user_id)
+    return {
+        "actor_kind": "user",
+        "actor_id": user_id,
+        "actor_name": "Admin",
+        "session_id": session.id,
+        "device": "API test browser",
+        "action": "quicken_sync_started",
+        "subject_id": None,
+        "subject_name": None,
+        "detail": None,
+    }
+
+
+def test_every_quicken_sync_is_logged_with_who_started_it(quicken_client, tmp_path):
+    before = _sync_log(quicken_client)
+    private = tmp_path / "Zanzibar Quokka" / "Absent.quicken"
+    _use_quicken_file(quicken_client, private)
+    started = _started_by(quicken_client)
+
+    failed = quicken_client.post(f"{quicken_client.hh}{QUICKEN}").json()
+    assert (failed["ok"], failed["reason"]) == (False, "file_missing")
+    assert _sync_log(quicken_client) == [*before, started]
+
+    bundle = build_quicken(tmp_path, SynthQuicken(accounts=(SAccount("cash", "Example cash"),)))
+    _use_quicken_file(quicken_client, bundle)
+    assert quicken_client.post(f"{quicken_client.hh}{QUICKEN}").json()["ok"] is True
+    assert _sync_log(quicken_client) == [*before, started, started]
+    logged = str(_sync_log(quicken_client))
+    for word in ("Zanzibar", "Quokka", "Absent", "Example cash", bundle.name, str(tmp_path)):
+        assert word not in logged
+
+
+def test_a_sync_that_never_starts_is_not_logged(quicken_client):
+    before = _sync_log(quicken_client)
+    with ThreadPoolExecutor() as executor, quicken_client.household.writing():
+        busy = executor.submit(quicken_client.post, f"{quicken_client.hh}{QUICKEN}").result(
+            timeout=3
+        )
+    assert busy.json()["reason"] == "busy"
+
+    _use_quicken_file(quicken_client, None)
+    assert quicken_client.post(f"{quicken_client.hh}{QUICKEN}").status_code == 409
+
+    assert _sync_log(quicken_client) == before
+
+
+def test_a_sync_that_cannot_be_logged_reads_nothing(quicken_client, monkeypatch, caplog):
+    def unexpected(_bundle):
+        raise AssertionError("the Quicken file was opened")
+
+    monkeypatch.setattr(pipeline, "_read_bundle", unexpected)
+    with quicken_client.household.factory() as session:
+        session.execute(
+            text(
+                "CREATE TRIGGER refuse_rows BEFORE INSERT ON security_event "
+                "BEGIN SELECT RAISE(ABORT, 'Zanzibar'); END"
+            )
+        )
+        session.commit()
+
+    response = quicken_client.post(f"{quicken_client.hh}{QUICKEN}")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": False,
+        "message": FAILURE_WORDS["not_saved"],
+        "differences": 0,
+        "import_run_id": None,
+        "reason": "not_saved",
+    }
+    assert "Quicken sync not logged: IntegrityError" in caplog.messages
+    assert "Zanzibar" not in caplog.text
+    assert quicken_client.get(f"{quicken_client.hh}/imports").json() == {"imports": []}
+    assert not quicken_client.household.write_lock.locked()
 
 
 def test_read_lock_released_after_error(quicken_client, tmp_path, monkeypatch):

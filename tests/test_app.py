@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from duckets import app as app_module
 from duckets.app import create_app
@@ -147,6 +147,37 @@ def test_lifespan_refreshes_household_created_during_startup_reads(settings, tmp
         release_read.set()
 
     assert set(refreshes) == {first_id, second_id}
+
+
+def test_startup_read_is_logged_as_duckets_itself(settings, tmp_path):
+    app = create_app(settings)
+    household = _household(app)
+    with household.writing(), household.factory() as session:
+        set_quicken_path(session, tmp_path / "Zanzibar" / "Absent.quicken")
+        session.commit()
+    try:
+        asyncio.run(
+            app_module._read_households(
+                app_module._BackgroundState(threading.Event()),
+                settings,
+                app.state.households,
+                [household.id],
+            )
+        )
+        with household.factory() as session:
+            rows = session.execute(
+                text("SELECT * FROM security_event WHERE action LIKE 'quicken%'")
+            ).mappings()
+            [row] = [dict(row) for row in rows]
+    finally:
+        app.state.households.close()
+
+    del row["id"], row["at"]
+    assert {key: value for key, value in row.items() if value is not None} == {
+        "actor_kind": "maintenance",
+        "action": "quicken_sync_started",
+        "detail": "automatic",
+    }
 
 
 def test_startup_read_waits_for_a_busy_household(settings, tmp_path, monkeypatch, caplog):

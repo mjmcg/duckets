@@ -15,6 +15,7 @@ from duckets.api.access import check_again, needs
 from duckets.api.deps import get_household, get_session, get_settings, today
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
+from duckets.api.security_log import actor
 from duckets.households.registry import OpenHousehold
 from duckets.importers.pipeline import (
     FAILURE_MESSAGES,
@@ -33,6 +34,7 @@ from duckets.importers.snapshot import (
 from duckets.models.access import Need
 from duckets.models.portfolio import ImportRun
 from duckets.prices.service import price_status
+from duckets.services.security_log import record_household
 from duckets.settings import Settings
 from duckets.text import mask_numbers
 
@@ -60,9 +62,14 @@ class _AdmittedHousehold:
 
 
 @router.post("/imports/quicken", dependencies=[needs(Need.WRITE)])
-def read_quicken(household: OpenedHousehold, settings: AppSettings) -> JSONResponse:
+def read_quicken(
+    request: Request, household: OpenedHousehold, settings: AppSettings
+) -> JSONResponse:
+    def record(session: Session) -> None:
+        record_household(session, actor(request), "quicken_sync_started")
+
     try:
-        result = read_quicken_now(household, settings)
+        result = read_quicken_now(household, settings, record=record)
     except QuickenPathNotSet:
         return error_response(409, "no_quicken_path", "No Quicken file is set.")
     return respond(

@@ -2167,6 +2167,15 @@ def test_a_command_that_reads_a_household_leaves_one_row(cli_env, argv, code):
     assert not cli_env.install_db_path.exists()
 
 
+def test_a_quicken_read_by_command_leaves_one_row_not_two(cli_env, tmp_path):
+    bundle = _distinctive_bundle(tmp_path)
+
+    assert main(["read-quicken", "--file", str(bundle)]) == 0
+
+    household_id = _one_household_id(cli_env)
+    assert _household_log(cli_env, household_id) == [_on_the_server("command_run", "read-quicken")]
+
+
 def test_a_command_is_logged_before_it_starts(cli_env, monkeypatch):
     logged_at_the_start = []
 

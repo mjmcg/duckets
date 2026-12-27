@@ -687,6 +687,45 @@ def test_reads_that_never_started_are_not_listed(settings, factory, household, b
     assert _rows(factory) == []
 
 
+def test_a_read_is_recorded_by_itself_before_the_file_is_opened(
+    configured, factory, household, monkeypatch
+):
+    seen = []
+
+    def record(session):
+        assert household.write_lock.locked()
+        set_quicken_path(session, Path("/recorded"))  # Any row will do.
+
+    def open_bundle(_bundle):
+        with factory() as session:
+            seen.append(household_settings.read_settings(session).quicken_path)
+        raise RuntimeError
+
+    monkeypatch.setattr(pipeline, "_read_bundle", open_bundle)
+
+    with pytest.raises(RuntimeError):
+        read_quicken_now(household, configured, today=TODAY, record=record)
+
+    assert seen == [Path("/recorded")]
+
+
+def test_a_read_that_never_starts_records_nothing(settings, household, bundle):
+    def unexpected(_session):
+        raise AssertionError("recorded")
+
+    with pytest.raises(pipeline.QuickenPathNotSet):
+        read_quicken_now(household, settings, today=TODAY, record=unexpected)
+    stop = threading.Event()
+    stop.set()
+    stopped = read_quicken_now(household, settings, bundle=bundle, stop=stop, record=unexpected)
+    assert stopped.ok is False
+    with household.writing(), ThreadPoolExecutor() as executor:
+        busy = executor.submit(
+            read_quicken_now, household, settings, bundle=bundle, record=unexpected
+        ).result(timeout=5)
+    assert busy.reason == "busy"
+
+
 def test_fault_in_duckets_during_a_read_is_not_listed(configured, factory, household, monkeypatch):
     def boom(_connection):
         raise RuntimeError
