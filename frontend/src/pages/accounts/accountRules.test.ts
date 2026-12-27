@@ -212,6 +212,13 @@ describe("pressing an owner", () => {
       null,
     ],
     ["a card's", { kind: "credit_card" }, 1, { owners: owns(1), confirmed: true }],
+    ["a card's, with investments", { kind: "credit_card", holds_investments: true }, 1, { owners: owns(1) }],
+    [
+      "the pressed one of a house with investments",
+      { kind: "asset", holds_investments: true, owners: owns(1) },
+      1,
+      null,
+    ],
   ])("%s", (_name, change, owner, sent) => {
     expect(pressOwner(made(change), owner, adults)).toEqual(sent);
   });
@@ -321,6 +328,7 @@ test("whether an account holds what was sent, as the server keeps it", () => {
     name_set_by_user: true,
     owners: [{ person_id: 2, share: "0.40" }, { person_id: 1, share: "0.6" }],
     mapping_confirmed: true,
+    to_check: false,
   });
   const owners = [{ person_id: 1, share: "0.6" }, { person_id: 2, share: "0.4" }];
   expect(holds(saved, { owners, confirmed: true, name: "Work" })).toBe(true);
@@ -331,6 +339,8 @@ test("whether an account holds what was sent, as the server keeps it", () => {
   expect(holds(saved, { owners: owners.slice(0, 1) })).toBe(false);
   expect(holds(saved, { owners: [{ ...owners[0], share: "0.5" }, owners[1]] })).toBe(false);
   expect(holds({ ...saved, mapping_confirmed: false }, { confirmed: true })).toBe(false);
+  expect(holds({ ...saved, to_check: true }, { confirmed: true })).toBe(false); // confirmed once
+  expect(holds({ ...saved, to_check: true }, { name: "Work" })).toBe(true);
   expect(holds(saved, { opening_mode: "quicken_lots" })).toBe(false);
   expect(holds(saved, { beneficiary_id: null })).toBe(true);
 });

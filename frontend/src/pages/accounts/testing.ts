@@ -34,6 +34,7 @@ const allowed: Record<string, string[]> = {
   "409a": ["pre_tax"],
 };
 const oneOwner = ["retirement", "hsa", "fsa", "education_529"];
+const cannotHold = ["bank", "credit_card", "mortgage", "loan", "fsa", "asset"]; // investments
 
 let accountIds = 100;
 export function account(name: string, change: Partial<Account> = {}): Account {
@@ -82,14 +83,13 @@ export function serveAccounts({
 }) {
   const facts = (each: Account): Account => {
     const one_owner = oneOwner.includes(each.kind ?? "");
-    const cannotHold = each.kind === "bank" || each.kind === "fsa";
     const to_check =
       !each.is_closed &&
       (!each.mapping_confirmed ||
         each.owners.length === 0 ||
         each.sources.length === 0 ||
         each.kind === null ||
-        (each.holds_investments && cannotHold) ||
+        (each.holds_investments && cannotHold.includes(each.kind)) ||
         (one_owner && each.owners.length > 1));
     return { ...each, one_owner, to_check };
   };
@@ -111,7 +111,7 @@ export function serveAccounts({
     }
     if (plan_type !== undefined) now.plan_type = plan_type as string | null;
     const newType = now.kind !== before.kind || now.plan_type !== before.plan_type;
-    if (now.holds_investments && (now.kind === "bank" || now.kind === "fsa") && (newType || confirmed)) {
+    if (now.holds_investments && cannotHold.includes(now.kind ?? "") && (newType || confirmed)) {
       return no("This account holds investments, so it can't be that kind.");
     }
     const parts = now.kind === "retirement" ? allowed[now.plan_type ?? ""] : ["whole"];

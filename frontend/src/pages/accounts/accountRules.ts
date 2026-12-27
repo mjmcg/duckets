@@ -87,6 +87,11 @@ export function choiceOf(account: Account): Choice | null {
   }
 }
 
+// Whether its type lets it be checked off. A card, a debt or a house that holds investments is
+// mistyped too, and has no list here to put that right: its other changes go without the check.
+export const canBeChecked = (account: Account, choice: Choice | null) =>
+  choice !== "" && !(choice === null && account.holds_investments);
+
 export function offered(account: Account): Choice[] {
   return [
     "taxable",
@@ -182,7 +187,7 @@ export const ownersFor = (choice: OwnerChoice, adults: HasId[], shares = ["0.5",
 
 // Null when there's nothing to send.
 export function pressOwner(account: Account, choice: OwnerChoice, adults: HasId[]): Sent | null {
-  const confirmed: Sent = choiceOf(account) === "" ? {} : { confirmed: true };
+  const confirmed: Sent = canBeChecked(account, choiceOf(account)) ? { confirmed: true } : {};
   if (choice !== ownerOf(account, adults)) {
     return { owners: ownersFor(choice, adults), ...confirmed };
   }
@@ -317,7 +322,8 @@ export function holds(account: Account, sent: Sent): boolean {
   const { owners, confirmed, tax_part: part, name, ...rest } = sent;
   return (
     (!owners || sameOwners(account.owners, owners)) &&
-    (!confirmed || account.mapping_confirmed) &&
+    // One that was confirmed before can be to check again.
+    (!confirmed || (account.mapping_confirmed && !account.to_check)) &&
     (!part || (account.sources.length === 1 && account.sources[0].kind === part)) &&
     (name === undefined || (name === null ? !account.name_set_by_user : account.name === name)) &&
     Object.entries(rest).every(([field, value]) => account[field as keyof Account] === value)

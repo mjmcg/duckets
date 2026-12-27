@@ -613,6 +613,28 @@ describe("a row that isn't saved", () => {
     expect(owners("Fund")).toEqual(["Alex", "Sam", "Both"]);
   });
 
+  test("no answer, checked before and still to check: it didn't save", async () => {
+    const { sent } = serveAccounts({
+      accounts: [account("Fund", { ...checked, sources: [] })],
+      answer: (method) => (method === "PATCH" ? lost() : undefined),
+    });
+    await openPage();
+    await press("Fund", "Alex");
+    expect(sent().map(([, , body]) => body)).toEqual([{ confirmed: true }]);
+    expect(said("Fund")).toEqual([DIDNT]);
+  });
+
+  test("a card with investments keeps its new owner, though it can't be checked off here", async () => {
+    const card = account("Card", { kind: "credit_card", holds_investments: true });
+    const { sent } = serveAccounts({ accounts: [card] });
+    await openPage();
+    await press("Card", "Alex");
+    expect(sent()).toEqual([["PATCH", card.id, { owners: owns(1) }]]);
+    expect(owners("Card")).toContain("Alex*");
+    expect(said("Card")).toEqual([]);
+    expect(heading()).toBe("1 account to check");
+  });
+
   test("no answer, and the list can't be read: it may not be saved, until the list says it is", async () => {
     let down = false;
     const made = serveAccounts({

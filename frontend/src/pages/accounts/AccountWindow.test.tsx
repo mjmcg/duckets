@@ -381,11 +381,42 @@ describe("the rest of it", () => {
     ["with both it is", { owners: owns(1) }, { name: "New", confirmed: true }],
     ["a card needs only an owner", { kind: "credit_card", owners: owns(1) }, { name: "New", confirmed: true }],
     ["checked before, it isn't sent again", checked, { name: "New" }],
+    // It can't be checked off here, so that isn't asked: the server would refuse the name too.
+    [
+      "a card with investments is saved without it",
+      { ...checked, kind: "credit_card", holds_investments: true },
+      { name: "New" },
+    ],
   ])("%s", async (_name, change, body) => {
     const { bodies } = await start("Fund", { accounts: [account("Fund", change)] });
     await type("Name", "New");
     await save();
     expect(bodies()).toEqual([body]);
+    expect(shut()).toBe(true);
+  });
+
+  test("checked before and still to check: with no answer, it isn't called saved until it's not", async () => {
+    let answers: "lost" | "saved" = "lost";
+    const it = account("Fund", { ...checked, sources: [] });
+    const made = await start("Fund", {
+      accounts: [it],
+      answer: (method, path, body) => {
+        if (method !== "PATCH") return undefined;
+        if (answers === "saved") made.carryOut(method, path, body);
+        return lost();
+      },
+    });
+    await type("Name", "New");
+    made.change(it.id, { name: "New" }); // someone else, the same: only the check is left to send
+    act(() => void window.dispatchEvent(new Event("visibilitychange")));
+    await waitFor(() => expect(rowWords("New")).not.toBeNull());
+    await save();
+    await waitFor(() => expect(wrong()).toEqual([DIDNT]));
+    answers = "saved";
+    await save();
+    await waitFor(() => expect(shut()).toBe(true));
+    expect(made.bodies()).toEqual([{ confirmed: true }, { confirmed: true }]);
+    expect(heading()).toBe("All accounts are checked");
   });
 
   // With no part it isn't counted in net worth. Confirming it is what adds one.
