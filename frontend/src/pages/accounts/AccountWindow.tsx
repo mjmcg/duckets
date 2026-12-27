@@ -305,7 +305,7 @@ export function AccountWindow({
 
         {tax === "mix" ? (
           <fieldset className="min-w-0 space-y-3">
-            <legend className="text-small font-semibold">What's in it</legend>
+            <legend className="mb-0 text-small font-semibold">What's in it</legend>
             <p className="mt-1 text-small text-ink-muted">
               Copy these from one statement. Duckets keeps the same split as the balance changes.
             </p>
