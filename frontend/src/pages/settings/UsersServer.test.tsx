@@ -15,6 +15,7 @@ import {
   card,
   confirmIt,
   done,
+  goesOfflineOnceConfirmed,
   heading,
   held,
   isOff,
@@ -429,8 +430,7 @@ test("a delete that couldn't be checked says so in its question, which stays ope
   await deleteEditor(user);
   await confirmIt(user);
 
-  // The list is read twice, a second apart, before it counts as failed.
-  const alert = await question().findByRole("alert", {}, { timeout: 3_000 });
+  const alert = await question().findByRole("alert");
   expect(alert.textContent).toBe("Duckets is busy. Try again later.");
   expect(question().getByLabelText<HTMLInputElement>("Type the account email").value).toBe(
     "editor@example.test",
@@ -443,6 +443,56 @@ test("a delete that couldn't be checked says so in its question, which stays ope
   await user.click(button("Keep account"));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.getAllByRole("alert").map(({ textContent }) => textContent)).toEqual([stale]);
+});
+
+test.each(["left open", "closed"])(
+  "a delete with no connection fails at once, and isn't sent when it's back (its question %s)",
+  async (then) => {
+    const { user, calls } = await mount({ handle: goesOfflineOnceConfirmed });
+    await deleteEditor(user);
+    await confirmIt(user);
+
+    expect((await question().findByRole("alert")).textContent).toBe(
+      "Duckets couldn't check this person first, so nothing was sent. Try again.",
+    );
+    expect(button("Keep account").disabled).toBe(false);
+    if (then === "closed") {
+      await user.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog")).toBeNull();
+    }
+    const sent = reads(calls, accountsPath).length;
+
+    act(() => onlineManager.setOnline(true));
+    await waitFor(() => expect(reads(calls, accountsPath)).toHaveLength(sent + 1));
+    await settle();
+    expect(writes(calls)).toEqual([]);
+    expect(rowOf("Editor One")).not.toBeNull();
+
+    if (then === "closed") return;
+    // What was typed is still there: it can be tried again.
+    await user.click(question().getByRole("button", { name: "Delete account" }));
+    await screen.findByRole("dialog", { name: "Confirm it's you" });
+    expect(writes(calls)).toEqual([]);
+  },
+);
+
+test("a second confirmation that's cancelled says nothing was deleted", async () => {
+  const { user, calls } = await mount({
+    handle: ({ method }) => (method === "DELETE" ? refusal(403, "confirm_required") : undefined),
+  });
+  await deleteEditor(user);
+  await confirmIt(user);
+  await waitFor(() => expect(writes(calls)).toHaveLength(1)); // so the next one is the server's own
+  await settle();
+  await neededTo();
+  await user.keyboard("{Escape}");
+
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Confirm your identity to continue. Nothing was deleted.",
+  );
+  await settle();
+  expect(rowOf("Editor One")).not.toBeNull();
+  expect(writes(calls)).toHaveLength(1);
 });
 
 test("a list that fails behind the delete question still says so when the question doesn't", async () => {

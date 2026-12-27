@@ -1,6 +1,6 @@
 // A made-up server for the Users page's tests, under the whole app. It keeps what it's sent, as
 // Duckets does, so a list that's read again shows it.
-import { QueryClient } from "@tanstack/react-query";
+import { onlineManager, QueryClient } from "@tanstack/react-query";
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { vi } from "vitest";
@@ -82,6 +82,15 @@ export const refusal = (status: number, code: string) =>
   Response.json({ error: { code, message: "what the server says is never shown" } }, { status });
 export const done = () => new Response(null, { status: 204 });
 export const lost = () => Promise.reject<Response>(new TypeError("Failed to fetch"));
+
+// The connection goes as "Confirm it's you" is answered: a `handle`. The test puts it back.
+export function goesOfflineOnceConfirmed({ path }: Call) {
+  if (path === "/api/auth/confirm") {
+    onlineManager.setOnline(false);
+    return undefined;
+  }
+  return onlineManager.isOnline() ? undefined : lost();
+}
 
 export function held() {
   let release!: (response: Response | Promise<Response>) => void;

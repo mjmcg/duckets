@@ -55,8 +55,15 @@ type Open =
   | { window: "invite"; asAdmin: boolean }
   | { window: "revoke"; asAdmin: boolean; invite: Invite };
 
-// The answers to a delete that say it can't have begun.
-const nothingDeleted = ["not_allowed", "unknown_user", "cannot_delete_self", "household_busy"];
+// The answers to a delete that say it can't have begun. `confirm_required` is what's left when the
+// server asked who they are again, and that was cancelled.
+const nothingDeleted = [
+  "confirm_required",
+  "not_allowed",
+  "unknown_user",
+  "cannot_delete_self",
+  "household_busy",
+];
 
 function deletedMessage(error: unknown, listCurrent: boolean): string {
   if (error instanceof ApiError && nothingDeleted.includes(error.code)) {
@@ -111,11 +118,8 @@ function UsersPage({ household }: { household?: Household }) {
     households: ["households"],
   };
   const inHousehold = { enabled: household !== undefined, retry };
-  const people = useQuery({
-    queryKey: keys.people,
-    queryFn: () => api.get<{ users: Person[] }>(`${access}/users`),
-    ...inHousehold,
-  });
+  const readPeople = () => api.get<{ users: Person[] }>(`${access}/users`);
+  const people = useQuery({ queryKey: keys.people, queryFn: readPeople, ...inHousehold });
   const invites = useQuery({
     queryKey: keys.invites,
     queryFn: () => api.get<{ invites: Invite[] }>(`${access}/invites`),
@@ -133,7 +137,8 @@ function UsersPage({ household }: { household?: Household }) {
   const turnedAway = useTurnedAway(errors.find(isTurnedAway) ?? null);
 
   const changes = useUserChange(keys);
-  const { busy, changing, said, failure, here, run, forget, setSaid, setFailure } = changes;
+  const { busy, changing, said, failure, here, readFirst, run } = changes;
+  const { forget, setSaid, setFailure } = changes;
 
   // What a tab said goes on leaving it. What comes later for the other one waits there.
   useEffect(() => {
@@ -241,10 +246,9 @@ function UsersPage({ household }: { household?: Household }) {
       tab: "household",
       what: needed`remove ${email} (${name}) from ${household!.name}`,
       send: async (words) => {
-        const { data, error, isSuccess } = await people.refetch({ cancelRefetch: true });
-        if (!isSuccess) throw new NotSent("unread", { cause: error ?? "unread" });
-        const now = data.users.find((each) => each.id === person.id);
-        if (data.users.find(isMe)?.role !== "admin" || !now || now.role === "admin" || isMe(now)) {
+        const { users } = await readFirst(keys.people, readPeople);
+        const now = users.find((each) => each.id === person.id);
+        if (users.find(isMe)?.role !== "admin" || !now || now.role === "admin" || isMe(now)) {
           throw new NotSent("changed");
         }
         if (!here.current) return;
@@ -319,10 +323,11 @@ function UsersPage({ household }: { household?: Household }) {
       tab: "server",
       what: needed`delete the account for ${email} (${name})`,
       send: async (words) => {
-        const { data, error, isSuccess } = await accounts.refetch({ cancelRefetch: true });
-        if (!isSuccess) throw new NotSent("unread", { cause: error ?? "unread" });
-        const now = data.users.find((each) => each.id === account.id);
-        if (data.users.find(isMe)?.is_admin !== true || !now || isMe(now) || now.email !== email) {
+        const { users } = await readFirst(keys.accounts, () =>
+          api.get<{ users: AdminDirectoryUser[] }>("/api/admin/users"),
+        );
+        const now = users.find((each) => each.id === account.id);
+        if (users.find(isMe)?.is_admin !== true || !now || isMe(now) || now.email !== email) {
           throw new NotSent("changed");
         }
         if (!here.current) return;

@@ -52,6 +52,27 @@ export function useUserChange(keys: Record<List, readonly unknown[]>) {
     setFailure(null);
   }
 
+  // Reads a list again just before something is taken away. With no connection it fails at once: a
+  // read that waited for one would send the request later, when nobody expects it.
+  async function readFirst<T>(queryKey: readonly unknown[], queryFn: () => Promise<T>): Promise<T> {
+    await queryClient.cancelQueries({ queryKey, exact: true }); // never one that began before now
+    const list = queryClient.getQueryCache().find({ queryKey, exact: true });
+    const usual = list?.options;
+    try {
+      return await queryClient.fetchQuery({
+        queryKey,
+        queryFn,
+        networkMode: "always",
+        retry: false,
+        staleTime: 0,
+      });
+    } catch (cause) {
+      throw new NotSent("unread", { cause });
+    } finally {
+      if (usual) list?.setOptions(usual); // or its later reads would do as this one did
+    }
+  }
+
   async function run<T>({
     name,
     tab,
@@ -108,7 +129,7 @@ export function useUserChange(keys: Record<List, readonly unknown[]>) {
     setChanging(false);
   }
 
-  return { busy, changing, said, failure, here, run, forget, setSaid, setFailure };
+  return { busy, changing, said, failure, here, readFirst, run, forget, setSaid, setFailure };
 }
 
 export type UserChanges = ReturnType<typeof useUserChange>;
@@ -120,7 +141,12 @@ export function isUnsure(error: unknown): boolean {
 }
 
 export function userErrorMessage(error: unknown): string {
-  if (error instanceof NotSent) return error.cause ? authErrorMessage(error.cause) : accessChanged;
+  if (error instanceof NotSent) {
+    if (!error.cause) return accessChanged;
+    return isUnsure(error.cause)
+      ? "Duckets couldn't check this person first, so nothing was sent. Try again."
+      : authErrorMessage(error.cause);
+  }
   // The words for "no reason given" say to try again, which could do it twice.
   return isUnsure(error)
     ? "Duckets didn't get an answer, so this may have been done. Check what's shown here before you try again."

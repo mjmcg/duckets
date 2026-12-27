@@ -1,4 +1,5 @@
 // The Household tab's windows. What was in PeopleAccess.test.tsx, where it is now.
+import { onlineManager } from "@tanstack/react-query";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
@@ -10,6 +11,7 @@ import {
   card,
   confirmIt,
   done,
+  goesOfflineOnceConfirmed,
   heading,
   held,
   isOff,
@@ -32,6 +34,7 @@ import {
 } from "./usersTesting";
 
 afterEach(() => {
+  onlineManager.setOnline(true);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   localStorage.clear();
@@ -441,7 +444,25 @@ test("a list that can't be read before a removal says so, and nothing is sent", 
   await remove(user, "Editor One");
   await confirmIt(user);
 
-  expect(await screen.findByText("Duckets is busy. Try again later.", {}, { timeout: 3_000 })).not.toBeNull();
+  expect(await screen.findByText("Duckets is busy. Try again later.")).not.toBeNull();
+  expect(writes(calls)).toEqual([]);
+});
+
+test("a removal with no connection fails at once, and isn't sent when it's back", async () => {
+  const { user, calls } = await mount({ handle: goesOfflineOnceConfirmed });
+  await remove(user, "Editor One");
+  await confirmIt(user);
+
+  expect(
+    await screen.findByText("Duckets couldn't check this person first, so nothing was sent. Try again."),
+  ).not.toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  const sent = reads(calls, peoplePath).length;
+
+  act(() => onlineManager.setOnline(true));
+  await waitFor(() => expect(reads(calls, peoplePath)).toHaveLength(sent + 1));
+  await waitFor(() => expect(isOff(pencil("Editor One"))).toBe(false)); // it can be asked again
+  await settle();
   expect(writes(calls)).toEqual([]);
 });
 
