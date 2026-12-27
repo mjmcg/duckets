@@ -280,15 +280,19 @@ test("a cursor on what goes when a phone is turned isn't lost", async () => {
   expect(document.activeElement).toBe(page().getByRole("heading", { name: "General" }));
 });
 
-test.each(["editor", "viewer"] as const)(
-  "an %s who opens Users or Logs by address is sent away, as before",
-  async (role) => {
+test.each([
+  ["editor", "people"],
+  ["viewer", "people"],
+  ["editor", "log"],
+  ["viewer", "log"],
+] as const)(
+  "an %s who opens Users or Logs by address (%s) is sent away, as before",
+  async (role, address) => {
     const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
     stubServer(role);
-    await open("/h/maple/settings/people");
-
-    expect(shown()).toEqual(everyone);
-    await waitFor(() => expect(assign).toHaveBeenCalledWith("/h/maple"));
+    window.history.replaceState({}, "", `/h/maple/settings/${address}`);
+    render(<App />); // it can leave before the page is drawn
+    await waitFor(() => expect(assign.mock.calls).toEqual([["/h/maple"]]));
   },
 );
 
@@ -329,12 +333,18 @@ test("someone in two households switches on the Household page, and the list fol
   expect(document.activeElement).toBe(gear);
 });
 
-test("there's nothing to switch with no household open, or on another page", async () => {
+test("there's nothing to switch on another page", async () => {
   stubServer("admin", two("admin", "admin"));
   await open("/h/maple/settings/data-sources");
   expect(switcher("Maple Street")).toBeNull();
   await userEvent.click(row("Household"));
   expect(switcher("Maple Street")).not.toBeNull();
+});
+
+test("there's nothing to switch with no household open", async () => {
+  stubServer("admin", two("admin", "admin"));
+  await open("/settings");
+  expect(page().queryByRole("button", { name: /Switch household$/ })).toBeNull();
 });
 
 test.each(["/h/maple", "/h/maple/imports"])("%s has neither the list nor a way to it", async (path) => {
