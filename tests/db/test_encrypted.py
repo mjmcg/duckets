@@ -61,9 +61,11 @@ def test_no_plain_bytes_on_disk(settings, tmp_path):
 
             account_id = seed_demo(session).checking
             session.commit()
-        renamed = admin.patch(
-            f"/api/households/{household_id}/accounts/{account_id}", json={"name": account_name}
-        )
+        url = f"/api/households/{household_id}/accounts"
+        rows = admin.get(url).json()["accounts"]
+        version = next(row["version"] for row in rows if row["id"] == account_id)
+        fields = {"version": version, "name": account_name}
+        renamed = admin.patch(f"{url}/{account_id}", json=fields)
         assert renamed.json()["name"] == account_name
 
         with app.state.directory.transaction() as accounts, household.factory() as session:

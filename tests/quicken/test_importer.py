@@ -391,7 +391,7 @@ def test_new_fsa_with_a_holding_cannot_be_confirmed(session, tmp_path):
     changes = {"owners": [(alex, Decimal(1))], "confirmed": True}
     with pytest.raises(ValueError, match=_HOLDS_INVESTMENTS):
         update_account(session, account_id, changes, _IMPORT_TODAY)
-    # `duckets accounts --confirm-all` confirms without these checks.
+    # Confirmed before these checks were made: it's still to check.
     update_account(session, account_id, {"owners": changes["owners"]}, _IMPORT_TODAY)
     _by_ref(session, Account)["acct"].mapping_confirmed = True
     assert _to_check(session)["FSA"] == ("fsa", True, True)

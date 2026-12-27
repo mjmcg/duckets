@@ -22,25 +22,30 @@ const look =
   "aria-invalid:border-danger aria-invalid:outline-1 aria-invalid:outline-offset-0 aria-invalid:outline-danger aria-invalid:focus:outline-2 " +
   "disabled:bg-sunk disabled:text-ink-muted aria-disabled:bg-sunk aria-disabled:text-ink-muted";
 
-function describe({ id, help, error }: FrameProps) {
+function describe({ id, help, error }: FrameProps, errorId?: string, given?: string) {
   return {
-    "aria-invalid": error ? true : undefined,
+    "aria-invalid": error || errorId ? true : undefined,
     "aria-describedby":
-      [help && `${id}-help`, error && `${id}-error`].filter(Boolean).join(" ") || undefined,
+      [help && `${id}-help`, error && `${id}-error`, errorId, given].filter(Boolean).join(" ") ||
+      undefined,
   };
 }
 
 function Frame({
   id,
   label,
+  labelHidden,
   optional,
   help,
   error,
   children,
-}: FrameProps & { children: ReactNode }) {
+}: FrameProps & { labelHidden?: boolean; children: ReactNode }) {
   return (
     <div className="min-w-0 space-y-1">
-      <label className="block text-small font-semibold wrap-anywhere" htmlFor={id}>
+      <label
+        className={labelHidden ? "sr-only" : "block text-small font-semibold wrap-anywhere"}
+        htmlFor={id}
+      >
         {label}
         {optional && (
           <>
@@ -65,16 +70,20 @@ export function TextField({
   optional,
   help,
   error,
+  errorId,
   clearError,
   onChange,
   ...input
-}: Omit<ComponentProps<"input">, "className"> & FieldProps) {
+}: Omit<ComponentProps<"input">, "className"> &
+  FieldProps & {
+    errorId?: string; // of a message this one shares with other fields, shown beside them
+  }) {
   const field = { id: input.id, label, optional, help, error };
   return (
     <Frame {...field}>
       <input
         {...input}
-        {...describe(field)}
+        {...describe(field, errorId)}
         className={look}
         onChange={(event) => {
           if (error) clearError?.();
@@ -87,19 +96,23 @@ export function TextField({
 
 export function ListField({
   label,
+  labelHidden,
   optional,
   help,
   error,
   clearError,
   onChange,
   ...select
-}: Omit<ComponentProps<"select">, "className"> & FieldProps) {
+}: Omit<ComponentProps<"select">, "className"> &
+  FieldProps & {
+    labelHidden?: boolean; // only for a screen reader, where what's beside the list names it
+  }) {
   const field = { id: select.id, label, optional, help, error };
   return (
-    <Frame {...field}>
+    <Frame {...field} labelHidden={labelHidden}>
       <select
         {...select}
-        {...describe(field)}
+        {...describe(field, undefined, select["aria-describedby"])}
         className={look}
         onChange={(event) => {
           if (error) clearError?.();

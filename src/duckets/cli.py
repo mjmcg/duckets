@@ -164,13 +164,7 @@ def _accounts(args, factory) -> int:
                 f"{account.id}  {mask_numbers(account.name)} · {account.account_type} · "
                 f"{account.tracking_mode} · {account.opening_mode} · {state}"
             )
-        if args.confirm_all:
-            for account in pending:
-                account.mapping_confirmed = True
-            session.commit()
-            print(f"Confirmed {len(pending)} accounts.")
-        else:
-            print(f"{len(pending)} accounts to confirm.")
+        print(f"{len(pending)} accounts to confirm.")
     return 0
 
 
@@ -651,7 +645,6 @@ def main(argv: list[str] | None = None) -> int:
         "accounts", help="review accounts that need confirming", allow_abbrev=False
     )
     accounts.add_argument("--household")
-    accounts.add_argument("--confirm-all", action="store_true")
     accounts.add_argument("--opening-mode", nargs=2, metavar=("ID", "MODE"), action=_OpeningMode)
 
     households = sub.add_parser("households", help="list and manage households", allow_abbrev=False)

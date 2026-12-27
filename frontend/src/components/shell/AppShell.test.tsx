@@ -62,6 +62,8 @@ function stubServer({
     if (path.endsWith("/access/users")) return Response.json({ users: [] });
     if (path.endsWith("/security-log")) return Response.json({ events: [], next: null });
     if (path.endsWith("/imports")) return Response.json({ imports: [] });
+    if (path.endsWith("/accounts")) return Response.json({ accounts: [] });
+    if (path.endsWith("/people")) return Response.json({ people: [] });
     if (path.endsWith("/settings/household")) {
       return Response.json({ time_zone: "America/New_York" });
     }

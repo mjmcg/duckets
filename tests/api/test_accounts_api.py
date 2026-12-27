@@ -1,10 +1,12 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, event, select
+from sqlalchemy import delete, event, select, text
 
 from duckets.account_kinds import KINDS
 from duckets.dev.demo import DEMO_TODAY
@@ -99,21 +101,27 @@ def _owners(*person_ids):
     return [{"person_id": person_id, "share": share} for person_id in person_ids]
 
 
-def _patch(client, hh, account_id, **fields):
-    response = client.patch(f"{hh}/accounts/{account_id}", json=fields)
-    assert response.status_code == 200, response.text
-    return response.json()
-
-
 def _listed(client, hh, account_id):
     rows = client.get(f"{hh}/accounts").json()["accounts"]
     return next(row for row in rows if row["id"] == account_id)
 
 
+def _send(client, hh, account_id, fields):
+    """The PATCH, as a page that has just read the account sends it."""
+    version = _listed(client, hh, account_id)["version"]
+    return client.patch(f"{hh}/accounts/{account_id}", json={"version": version} | fields)
+
+
+def _patch(client, hh, account_id, **fields):
+    response = _send(client, hh, account_id, fields)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 def _refuse(client, db, hh, account_id, message, **fields):
     """The PATCH is refused with this message and saves nothing."""
     before = _saved(db, account_id)
-    response = client.patch(f"{hh}/accounts/{account_id}", json={"notes": "Not saved"} | fields)
+    response = _send(client, hh, account_id, {"notes": "Not saved"} | fields)
     assert response.status_code == 422, response.text
     error = response.json()["error"]
     assert error["code"] == "invalid"
@@ -149,6 +157,7 @@ def test_accounts_list_shape(api_client, api_db, demo_ids, hh):
     row = next(row for row in rows if row["id"] == demo_ids.joint_brokerage)
     account = api_db.get(Account, demo_ids.joint_brokerage)
     assert Decimal(row.pop("value")) == Decimal("30000")
+    assert isinstance(row.pop("version"), str)
     assert row == {
         "id": account.id,
         "name": "Joint brokerage",
@@ -158,6 +167,7 @@ def test_accounts_list_shape(api_client, api_db, demo_ids, hh):
         "beneficiary_id": None,
         "one_owner": False,
         "to_check": False,
+        "holds_investments": True,
         "institution": None,
         "tracking_mode": "holdings",
         "opening_mode": "full_history",
@@ -185,9 +195,11 @@ def test_accounts_list_shape(api_client, api_db, demo_ids, hh):
 
 
 def test_patch_owners_must_total_one(api_client, api_db, demo_ids, hh):
-    response = api_client.patch(
-        f"{hh}/accounts/{demo_ids.joint_brokerage}",
-        json={
+    response = _send(
+        api_client,
+        hh,
+        demo_ids.joint_brokerage,
+        {
             "is_included": False,
             "owners": [
                 {"person_id": demo_ids.alex, "share": "0.5"},
@@ -222,10 +234,8 @@ def test_refused_patch_leaves_session_clean(api_db, demo_ids):
 
 
 def test_patch_owners_replaced(api_client, api_db, demo_ids, hh):
-    response = api_client.patch(
-        f"{hh}/accounts/{demo_ids.joint_brokerage}",
-        json={"owners": [{"person_id": demo_ids.alex, "share": "1"}]},
-    )
+    fields = {"owners": [{"person_id": demo_ids.alex, "share": "1"}]}
+    response = _send(api_client, hh, demo_ids.joint_brokerage, fields)
     assert response.status_code == 200
     assert response.json()["owners"] == [{"person_id": demo_ids.alex, "share": "1"}]
     api_db.expire_all()
@@ -235,9 +245,11 @@ def test_patch_owners_replaced(api_client, api_db, demo_ids, hh):
 
 
 def test_patch_share_as_number_refused(api_client, api_db, demo_ids, hh):
-    response = api_client.patch(
-        f"{hh}/accounts/{demo_ids.joint_brokerage}",
-        json={
+    response = _send(
+        api_client,
+        hh,
+        demo_ids.joint_brokerage,
+        {
             "owners": [
                 {"person_id": demo_ids.alex, "share": 0.5},
                 {"person_id": demo_ids.sam, "share": "0.5"},
@@ -254,9 +266,11 @@ def test_patch_share_as_number_refused(api_client, api_db, demo_ids, hh):
 
 @pytest.mark.parametrize("shares", [("1.5", "-0.5"), ("1", "0")])
 def test_patch_refuses_non_ownership_shares(api_client, api_db, demo_ids, shares, hh):
-    response = api_client.patch(
-        f"{hh}/accounts/{demo_ids.joint_brokerage}",
-        json={
+    response = _send(
+        api_client,
+        hh,
+        demo_ids.joint_brokerage,
+        {
             "owners": [
                 {"person_id": demo_ids.alex, "share": shares[0]},
                 {"person_id": demo_ids.sam, "share": shares[1]},
@@ -603,15 +617,11 @@ def test_beneficiary_rules(api_client, api_db, demo_ids, hh):
     refuse(not_529, beneficiary_id=other)
 
 
-@pytest.mark.parametrize("record", ["lot", "holding", "activity"])
-def test_securities_block_kind(api_client, api_db, demo_ids, record, hh):
-    account_id = demo_ids.checking
-    message = "This account holds investments, so it can't be that kind."
-    _store(api_db, account_id, "brokerage", owners=[demo_ids.alex])
-    security_id = api_db.scalars(select(Security.id).order_by(Security.id)).first()
+def _add_investment(db, account_id, record):
+    security_id = db.scalars(select(Security.id).order_by(Security.id)).first()
     ids = {"account_id": account_id, "security_id": security_id}
     ten = Decimal("10")
-    api_db.add(
+    db.add(
         {
             "lot": lambda: Lot(
                 origin="quicken",
@@ -630,7 +640,31 @@ def test_securities_block_kind(api_client, api_db, demo_ids, record, hh):
             ),
         }[record]()
     )
+    db.commit()
+
+
+@pytest.mark.parametrize("record", ["lot", "holding", "activity", None])
+@pytest.mark.parametrize("kind", ["bank", "brokerage", None])
+def test_holds_investments(api_client, api_db, demo_ids, record, kind, hh):
+    account_id = demo_ids.checking
+    _store(api_db, account_id, kind, owners=[demo_ids.alex], part=("taxable", "whole"))
+    if record is not None:
+        _add_investment(api_db, account_id, record)
+    holds = record is not None
+    assert _listed(api_client, hh, account_id)["holds_investments"] is holds
+    # The answer to a change says so too, whatever the kind allows and though it's closed.
+    assert _patch(api_client, hh, account_id, notes="x")["holds_investments"] is holds
+    api_db.get_one(Account, account_id).is_closed = True
     api_db.commit()
+    assert _patch(api_client, hh, account_id, notes="y")["holds_investments"] is holds
+
+
+@pytest.mark.parametrize("record", ["lot", "holding", "activity"])
+def test_securities_block_kind(api_client, api_db, demo_ids, record, hh):
+    account_id = demo_ids.checking
+    message = "This account holds investments, so it can't be that kind."
+    _store(api_db, account_id, "brokerage", owners=[demo_ids.alex])
+    _add_investment(api_db, account_id, record)
     for kind, rule in KINDS.items():
         if not rule.securities:
             _refuse(api_client, api_db, hh, account_id, message, kind=kind)
@@ -674,16 +708,9 @@ def test_list_looks_for_securities_once(api_db, demo_ids):
 
 
 @pytest.mark.parametrize(
-    ("kind", "closed", "looks"),
-    [
-        ("brokerage", False, 0),
-        ("bank", True, 0),
-        (None, False, 0),
-        ("bank", False, 1),
-    ],
+    ("kind", "closed"), [("brokerage", False), ("bank", True), (None, False), ("bank", False)]
 )
-def test_change_reads_no_securities_when_kind_allows_them(api_db, demo_ids, kind, closed, looks):
-    # An account that does hold investments, so a look that's left out would show in the answer.
+def test_change_looks_for_one_accounts_securities_once(api_db, demo_ids, kind, closed):
     account_id = demo_ids.joint_brokerage
     _store(api_db, account_id, kind, owners=[demo_ids.alex], part=("taxable", "whole"))
     api_db.get_one(Account, account_id).is_closed = closed
@@ -692,7 +719,8 @@ def test_change_reads_no_securities_when_kind_allows_them(api_db, demo_ids, kind
     with _looks_for_securities(api_db) as queries:
         row = accounts.update_account(api_db, account_id, {"notes": "x"}, DEMO_TODAY)
 
-    assert len(queries) == looks
+    [query] = queries
+    assert "activity.account_id = ?" in query
     listed = accounts.list_accounts(api_db, DEMO_TODAY)
     assert row == next(other for other in listed if other.id == account_id)
     assert row.to_check is (not closed and kind != "brokerage")
@@ -868,9 +896,7 @@ def test_to_check(api_client, api_db, demo_ids, hh):
 
 
 def test_holdings_account_refuses_quicken_lots(api_client, api_db, demo_ids, hh):
-    response = api_client.patch(
-        f"{hh}/accounts/{demo_ids.checking}", json={"opening_mode": "quicken_lots"}
-    )
+    response = _send(api_client, hh, demo_ids.checking, {"opening_mode": "quicken_lots"})
     assert response.status_code == 422
     assert response.json() == {
         "error": {
@@ -887,9 +913,7 @@ def test_transactions_account_persists_quicken_lots(api_client, api_db, demo_ids
     account.tracking_mode = "transactions"
     api_db.commit()
 
-    response = api_client.patch(
-        f"{hh}/accounts/{demo_ids.checking}", json={"opening_mode": "quicken_lots"}
-    )
+    response = _send(api_client, hh, demo_ids.checking, {"opening_mode": "quicken_lots"})
     assert response.status_code == 200
     api_db.expire_all()
     assert account.opening_mode == "quicken_lots"
@@ -897,7 +921,8 @@ def test_transactions_account_persists_quicken_lots(api_client, api_db, demo_ids
 
 
 def test_patch_unknown_account_404(api_client, hh):
-    response = api_client.patch(f"{hh}/accounts/404", json={"is_included": False})
+    fields = {"version": "any", "is_included": False}
+    response = api_client.patch(f"{hh}/accounts/404", json=fields)
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "not_found"
 
@@ -920,20 +945,19 @@ def test_patch_unknown_account_404(api_client, hh):
     ],
 )
 def test_patch_unknown_field_refused(api_client, api_db, demo_ids, fields, hh):
-    response = api_client.patch(
-        f"{hh}/accounts/{demo_ids.checking}", json={"notes": "Not saved", **fields}
-    )
+    response = _send(api_client, hh, demo_ids.checking, {"notes": "Not saved", **fields})
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "invalid"
     assert api_db.get(Account, demo_ids.checking).notes is None
 
 
 def test_patch_mapping_fields(api_client, api_db, demo_ids, hh):
-    url = f"{hh}/accounts/{demo_ids.checking}"
     rule = "Available at retirement"
-    response = api_client.patch(
-        url,
-        json={
+    response = _send(
+        api_client,
+        hh,
+        demo_ids.checking,
+        {
             "is_included": False,
             "employer_id": demo_ids.acme,
             "notes": "Imported from demo",
@@ -951,7 +975,8 @@ def test_patch_mapping_fields(api_client, api_db, demo_ids, hh):
     assert account.notes == "Imported from demo"
     api_db.rollback()
 
-    response = api_client.patch(url, json={"employer_id": None, "notes": None, "access_rule": "  "})
+    fields = {"employer_id": None, "notes": None, "access_rule": "  "}
+    response = _send(api_client, hh, demo_ids.checking, fields)
     assert response.status_code == 200
     assert response.json()["employer_id"] is None
     assert response.json()["is_included"] is False
@@ -1069,14 +1094,11 @@ def test_rename_and_revert_account(api_client, api_db, demo_ids, hh):
     account.name = imported
     account.imported_name = imported
     api_db.commit()
-    url = f"{hh}/accounts/{account.id}"
 
-    response = api_client.patch(url, json={"name": "  Joint  "})
-    assert response.status_code == 200
-    row = response.json()
+    row = _patch(api_client, hh, account.id, name="  Joint  ")
     assert (row["name"], row["imported_name"], row["name_set_by_user"]) == ("Joint", imported, True)
-    assert api_client.patch(url, json={"notes": "Synthetic note"}).json()["name"] == "Joint"
-    assert api_client.patch(url, json={"name": None}).status_code == 200
+    assert _patch(api_client, hh, account.id, notes="Synthetic note")["name"] == "Joint"
+    _patch(api_client, hh, account.id, name=None)
     api_db.refresh(account)
     assert (account.name, account.imported_name, account.name_set_by_user) == (
         imported,
@@ -1093,13 +1115,18 @@ def test_rename_limits(api_client, api_db, demo_ids, resource, hh):
     api_db.add(security)
     api_db.commit()
     record_id = demo_ids.checking if resource == "accounts" else security.id
-    url = f"{hh}/{resource}/{record_id}"
+
+    def rename(name):
+        if resource == "accounts":
+            return _send(api_client, hh, record_id, {"name": name})
+        return api_client.patch(f"{hh}/securities/{record_id}", json={"name": name})
+
     for name in ("", "   ", "a" * 26):
-        response = api_client.patch(url, json={"name": name})
+        response = rename(name)
         assert response.status_code == 422
         assert response.json()["error"]["message"] == "Names are 1 to 25 characters."
-    assert api_client.patch(url, json={"name": 24}).status_code == 422
-    response = api_client.patch(url, json={"name": f" {'a' * 25} "})
+    assert rename(24).status_code == 422
+    response = rename(f" {'a' * 25} ")
     assert response.status_code == 200
     assert response.json()["name"] == "a" * 25
 
@@ -1147,7 +1174,7 @@ def test_account_names_masked_after_rename(api_client, api_db, demo_ids, hh):
     account = api_db.get(Account, demo_ids.checking)
     account.imported_name = "Example Checking 123456789"
     api_db.commit()
-    response = api_client.patch(f"{hh}/accounts/{account.id}", json={"name": "Cash 987654321"})
+    response = _send(api_client, hh, account.id, {"name": "Cash 987654321"})
     assert response.status_code == 200
     for payload in (response, api_client.get(f"{hh}/accounts")):
         assert "Cash …4321" in payload.text
@@ -1254,11 +1281,357 @@ def test_account_source_labels(api_db):
     )
 
 
+PRE_TAX, ROTH = ("tax_deferred", "pre_tax", "1250.50"), ("tax_free", "roth", "300")
+
+
+def _mix(*parts, **fields):
+    """A mix's amounts, as PUT .../sources takes them."""
+    return {
+        "sources": [
+            {"bucket_key": bucket_key, "kind": kind, "balance": balance}
+            for bucket_key, kind, balance in parts
+        ],
+        "source_note": "From a made-up statement",
+        "as_of": "2026-01-02",
+    } | fields
+
+
+def test_mix_in_one_request(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.checking
+    child = _child(api_db)
+    _store(api_db, account_id, "education_529", owners=[demo_ids.sam], confirmed=False)
+    _patch(api_client, hh, account_id, beneficiary_id=child)
+    row = _patch(
+        api_client,
+        hh,
+        account_id,
+        name="Work",
+        owners=_owners(demo_ids.alex),
+        kind="retirement",
+        plan_type="401k",
+        sources=_mix(PRE_TAX, ROTH, last_checked="2026-02-01"),
+        confirmed=True,
+    )
+    # The answer is the account as the last step left it.
+    assert row == _listed(api_client, hh, account_id)
+    assert (row["mapping_confirmed"], row["to_check"]) == (True, False)
+    saved = _saved(api_db, account_id)
+    assert (saved["name"], saved["type"]) == ("Work", ("retirement", "401k"))
+    assert (saved["owners"], saved["beneficiary"]) == ([(demo_ids.alex, Decimal(1))], None)
+    assert [part[1:] for part in saved["parts"]] == [
+        ("tax_deferred", "pre_tax", Decimal("1250.50"), "manual"),
+        ("tax_free", "roth", Decimal("300"), "manual"),
+    ]
+    dates = {
+        (part.source_note, part.as_of, part.last_checked)
+        for part in api_db.get_one(Account, account_id).sources
+    }
+    assert dates == {("From a made-up statement", date(2026, 1, 2), date(2026, 2, 1))}
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_mix_alone_changes_only_the_parts(api_client, api_db, demo_ids, confirmed, hh):
+    account_id = demo_ids.alex_401k
+    _store(
+        api_db,
+        account_id,
+        "retirement",
+        "401k",
+        owners=[demo_ids.alex],
+        confirmed=confirmed,
+    )
+    before = _saved(api_db, account_id)
+    row = _patch(api_client, hh, account_id, sources=_mix(PRE_TAX, ROTH))
+    assert row == _listed(api_client, hh, account_id)
+    assert row["to_check"] is not confirmed
+    after = _saved(api_db, account_id)
+    assert _parts(after) == [PRE_TAX[:2], ROTH[:2]]
+    assert after | {"parts": None} == before | {"parts": None}
+
+
+@pytest.mark.parametrize(
+    ("message", "mix", "fields"),
+    [
+        ("Source balance must be non-negative.", _mix(PRE_TAX, ("tax_free", "roth", "-1")), {}),
+        (WRONG_PART, _mix(PRE_TAX, ("taxable", "roth", "300")), {}),
+        ("At least one source is required.", _mix(), {}),
+        ("Each source kind can be listed only once.", _mix(PRE_TAX, PRE_TAX), {}),
+        ("Source note cannot be blank.", _mix(PRE_TAX, ROTH, source_note=" "), {}),
+        (PICK_OWNER, _mix(PRE_TAX, ROTH), {"owners": None}),
+        ("An account can only be confirmed.", _mix(PRE_TAX, ROTH), {"confirmed": False}),
+    ],
+)
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_mix_refused_keeps_nothing(
+    api_client, api_db, demo_ids, message, mix, fields, confirmed, hh
+):
+    account_id = demo_ids.checking
+    child = _child(api_db)
+    both = [demo_ids.alex, demo_ids.sam]
+    asked = {
+        "name": "Not saved",
+        "owners": _owners(demo_ids.sam),
+        "kind": "retirement",
+        "plan_type": "401k",
+        "sources": mix,
+        "confirmed": True,
+    } | fields
+    if asked["owners"] is None:  # A new type clears two owners, so there's none to confirm.
+        del asked["owners"]
+        _store(api_db, account_id, "bank", owners=both, confirmed=confirmed)
+    else:
+        _store(api_db, account_id, "education_529", owners=both[:1], confirmed=confirmed)
+        _patch(api_client, hh, account_id, beneficiary_id=child)
+    listed = _listed(api_client, hh, account_id)
+    _refuse(api_client, api_db, hh, account_id, message, **asked)
+    assert _listed(api_client, hh, account_id) == listed
+
+
+def test_mix_refused_leaves_a_flagged_account_to_check(api_client, api_db, demo_ids, hh):
+    # Checked off as a bank account, then an import found investments in it.
+    account_id = demo_ids.checking
+    _store(api_db, account_id, "bank", owners=[demo_ids.alex])
+    _add_investment(api_db, account_id, "lot")
+    asked = {"kind": "retirement", "plan_type": None, "confirmed": True}
+    bad = _mix(PRE_TAX, ("tax_free", "roth", "-1"))
+    assert _saved(api_db, account_id)["confirmed"] is True
+    message = "Source balance must be non-negative."
+    _refuse(api_client, api_db, hh, account_id, message, sources=bad, **asked)
+    assert _listed(api_client, hh, account_id)["to_check"] is True
+    row = _patch(api_client, hh, account_id, sources=_mix(PRE_TAX, ROTH), **asked)
+    assert row["to_check"] is _listed(api_client, hh, account_id)["to_check"] is False
+
+
+def test_mix_must_be_whole_and_the_only_tax_part(api_client, api_db, demo_ids, hh):
+    account_id = demo_ids.alex_401k
+    both = "Send either a tax type or the amounts, not both."
+    mix = _mix(PRE_TAX, ROTH)
+    for part in ("roth", None):
+        _refuse(api_client, api_db, hh, account_id, both, sources=mix, tax_part=part)
+    for wrong in (
+        None,
+        mix["sources"],
+        {key: mix[key] for key in ("sources", "source_note")},
+        mix | {"bucket": "taxable"},
+        _mix(PRE_TAX, ("tax_free", "roth", 300)),
+    ):
+        _refuse(api_client, api_db, hh, account_id, None, sources=wrong)
+
+
+def test_mix_needs_the_right_to_write_and_an_account_there(
+    api_client, client_as, api_db, demo_ids, hh
+):
+    account_id = demo_ids.alex_401k
+    before = _saved(api_db, account_id)
+    version = _listed(api_client, hh, account_id)["version"]
+    mix = {"version": version, "sources": _mix(PRE_TAX, ROTH)}
+    body = mix | {"name": "Not saved", "confirmed": True}
+    refused = client_as("viewer").patch(f"{hh}/accounts/{account_id}", json=body)
+    assert refused.status_code == 403
+    other = api_client.post("/api/households", json={"name": "Another"}).json()["id"]
+    # Another household's number for an account is nothing here, with other changes or without.
+    for url in (f"/api/households/{other}/accounts/{account_id}", f"{hh}/accounts/900"):
+        for sent in (body, mix):
+            answer = api_client.patch(url, json=sent)
+            assert (answer.status_code, answer.json()) == (
+                404,
+                {"error": {"code": "not_found", "message": "Account not found."}},
+            )
+    assert _saved(api_db, account_id) == before
+    saved = client_as("editor").patch(f"{hh}/accounts/{account_id}", json=body | {"name": "Ours"})
+    assert (saved.status_code, saved.json()["name"]) == (200, "Ours")
+
+
+def test_mix_leaves_nothing_in_the_logs(api_app, api_client, api_db, demo_ids, caplog, hh):
+    def events():
+        api_db.expire_all()
+        household = api_db.execute(text("SELECT * FROM security_event ORDER BY id")).all()
+        api_db.rollback()
+        with api_app.state.directory.read() as connection:
+            install = connection.exec_driver_sql("SELECT * FROM security_event ORDER BY id").all()
+        return household, install
+
+    before = events()
+    account_id = demo_ids.alex_401k
+    name, note = "Zanzibar Quokka", "Wombat statement"
+    with caplog.at_level("DEBUG"):
+        for balance, status in (("-4321.09", 422), ("4321.09", 200)):
+            mix = _mix(PRE_TAX, ("tax_free", "roth", balance), source_note=note)
+            body = {"name": name, "sources": mix, "confirmed": True}
+            answer = _send(api_client, hh, account_id, body)
+            assert answer.status_code == status
+    assert events() == before  # As for every change to an account.
+    for private in (name, note, "4321.09", "1250.50"):
+        assert private not in caplog.text
+
+
 def test_patch_returns_value_and_source(api_client, demo_ids, monkeypatch, hh):
     monkeypatch.setattr("duckets.api.accounts.today", lambda settings: DEMO_TODAY, raising=False)
-    response = api_client.patch(f"{hh}/accounts/{demo_ids.joint_brokerage}", json={"notes": "x"})
-    assert response.status_code == 200
-    body = response.json()
+    body = _patch(api_client, hh, demo_ids.joint_brokerage, notes="x")
     assert isinstance(body["value"], str)
     assert Decimal(body["value"]) == Decimal("30000")
     assert body["source_label"] == "Snapshot"
+
+
+CHANGED = {
+    "error": {
+        "code": "changed_since_opened",
+        "message": "This account has changed since you opened it.",
+    }
+}
+
+
+def _set(name, value):
+    return lambda db, account, ids: setattr(account, name, value)
+
+
+def _set_part(name, value):
+    return lambda db, account, ids: setattr(account.sources[0], name, value)
+
+
+def _set_shares(db, account, ids):
+    for owner, share in zip(account.owners, ("0.6", "0.4"), strict=True):
+        owner.share = Decimal(share)
+
+
+def _set_bucket(db, account, ids):
+    employer = db.scalars(select(Bucket).where(Bucket.key == "employer")).one()
+    account.sources[0].bucket = employer
+
+
+# One of each thing an account stores that a reader is shown.
+_CHANGES = {
+    "name": _set("name", "Theirs"),
+    "imported name": _set("imported_name", "THEIRS"),
+    "who named it": _set("name_set_by_user", True),
+    "an owner gone": lambda db, account, ids: _store(
+        db, account.id, "brokerage", owners=[ids.alex]
+    ),
+    "shares": _set_shares,
+    "kind": _set("kind", "hsa"),
+    "plan": _set("plan_type", "401k"),
+    "account type": _set("account_type", "CASH"),
+    "tracking": _set("tracking_mode", "transactions"),
+    "a part's kind": _set_part("kind", "roth"),
+    "a part's bucket": _set_bucket,
+    "an amount": _set_part("balance", Decimal("1")),
+    "a part's note": _set_part("source_note", "Theirs"),
+    "only the statement's date": _set_part("as_of", date(2026, 1, 3)),
+    "when it was last checked": _set_part("last_checked", date(2026, 1, 3)),
+    "history": _set("opening_mode", "quicken_lots"),
+    "beneficiary": lambda db, account, ids: setattr(account, "beneficiary_id", ids.sam),
+    "employer": lambda db, account, ids: setattr(account, "employer_id", ids.acme),
+    "included": _set("is_included", False),
+    "closed": _set("is_closed", True),
+    "access rule": _set("access_rule", "Theirs"),
+    "confirmed": _set("mapping_confirmed", False),
+}
+
+
+@pytest.mark.parametrize("what", _CHANGES)
+def test_changed_since_opened(api_client, api_db, demo_ids, what, hh):
+    account_id = demo_ids.joint_brokerage
+    opened = _listed(api_client, hh, account_id)["version"]
+    _CHANGES[what](api_db, api_db.get_one(Account, account_id), demo_ids)
+    api_db.commit()
+    before = _saved(api_db, account_id)
+    url = f"{hh}/accounts/{account_id}"
+    # Alone, and with a mix: neither writes any of it.
+    for fields in ({"notes": "x"}, {"kind": "retirement", "sources": _mix(PRE_TAX, ROTH)}):
+        answer = api_client.patch(url, json={"version": opened, "name": "Mine"} | fields)
+        assert (answer.status_code, answer.json()) == (409, CHANGED)
+        assert _saved(api_db, account_id) == before
+    assert _listed(api_client, hh, account_id)["version"] != opened
+
+
+def test_prices_and_the_day_leave_the_version(api_client, api_db, demo_ids, monkeypatch, hh):
+    account_id = demo_ids.checking
+    opened = _listed(api_client, hh, account_id)
+    cash = select(HoldingSnapshot).where(HoldingSnapshot.account_id == account_id)
+    for holding in api_db.scalars(cash):
+        holding.quantity += 1
+    api_db.commit()
+    _add_investment(api_db, account_id, "lot")
+    monkeypatch.setattr("duckets.api.accounts.today", lambda session: date(2031, 1, 1))
+    now = _listed(api_client, hh, account_id)
+    assert now["value"] != opened["value"]
+    assert (opened["to_check"], now["to_check"]) == (False, True)
+    assert now["version"] == opened["version"]
+
+
+def test_saves_in_a_row(api_client, demo_ids, hh):
+    """Each answer has the version the next save needs, and it's the one the list has."""
+    account_id = demo_ids.checking
+    url = f"{hh}/accounts/{account_id}"
+    seen = [_listed(api_client, hh, account_id)["version"]]
+    for fields in (
+        {"name": "One"},
+        {"owners": _owners(demo_ids.alex)},
+        {"kind": "retirement", "plan_type": "401k", "sources": _mix(PRE_TAX, ROTH)},
+        {"sources": _mix(PRE_TAX, ROTH, as_of="2026-01-03")},
+        {"tax_part": "roth", "opening_mode": "full_history", "confirmed": True},
+    ):
+        answer = api_client.patch(url, json={"version": seen[-1]} | fields)
+        assert answer.status_code == 200, answer.text
+        version = answer.json()["version"]
+        assert version == _listed(api_client, hh, account_id)["version"]
+        assert version not in seen
+        seen.append(version)
+
+
+@pytest.mark.parametrize("sent", [{}, {"version": None}, {"version": 1}, {"version": ["x"]}])
+def test_version_is_required_and_text(api_client, api_db, demo_ids, sent, hh):
+    before = _saved(api_db, demo_ids.checking)
+    answer = api_client.patch(f"{hh}/accounts/{demo_ids.checking}", json={"name": "Mine"} | sent)
+    assert (answer.status_code, answer.json()["error"]["code"]) == (422, "invalid")
+    assert _saved(api_db, demo_ids.checking) == before
+
+
+def test_version_gives_nothing_away(api_client, api_db, demo_ids, hh):
+    """A hash can be guessed at, so what a reader isn't shown isn't in it."""
+    account = api_db.get_one(Account, demo_ids.checking)
+
+    def version(name, imported_name, notes):
+        account.name, account.imported_name, account.notes = name, imported_name, notes
+        api_db.commit()
+        return _listed(api_client, hh, demo_ids.checking)["version"]
+
+    first = version("Checking 111116789", "CHECKING 111116789", None)
+    assert version("Checking 222226789", "CHECKING 333336789", "Private") == first
+
+
+def test_two_writers_with_one_version(api_client, client_as, api_db, demo_ids, monkeypatch, hh):
+    """Nothing can be written between one save's comparison and its commit."""
+    url = f"{hh}/accounts/{demo_ids.checking}"
+    version = _listed(api_client, hh, demo_ids.checking)["version"]
+    editor = client_as("editor")
+    writes, compared, go_on = [], threading.Event(), threading.Event()
+    update = accounts.update_account
+
+    def held(session, account_id, changes, today):
+        writes.append(changes["name"])
+        compared.set()
+        assert go_on.wait(20)
+        return update(session, account_id, changes, today)
+
+    monkeypatch.setattr(accounts, "update_account", held)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            first = pool.submit(api_client.patch, url, json={"version": version, "name": "First"})
+            assert compared.wait(20)
+            second = pool.submit(editor.patch, url, json={"version": version, "name": "Second"})
+            # One that skips Duckets' own lock is stopped by the first one's transaction.
+            with api_db.get_bind().connect() as other:
+                other.exec_driver_sql("PRAGMA busy_timeout=300")
+                other.exec_driver_sql("UPDATE account SET name = 'Third'")
+                with pytest.raises(Exception, match="locked"):
+                    other.commit()
+            assert not second.done()
+            assert writes == ["First"]
+        finally:
+            go_on.set()
+        assert first.result(20).status_code == 200
+        answer = second.result(20)
+    assert (answer.status_code, answer.json()) == (409, CHANGED)
+    assert writes == ["First"]
+    assert _saved(api_db, demo_ids.checking)["name"] == "First"

@@ -59,6 +59,14 @@ test("a list is found by its name and keeps its choices", async () => {
   expect(change).toHaveBeenCalledWith("owner");
 });
 
+test("a list can keep its name for a screen reader without showing it", () => {
+  const { rerender } = render(<ListField id="made-up" label="How Fund is taxed" labelHidden />);
+  expect(screen.getByRole("combobox", { name: "How Fund is taxed" })).not.toBeNull();
+  expect(screen.getByText("How Fund is taxed").className).toBe("sr-only");
+  rerender(<ListField id="made-up" label="How Fund is taxed" />);
+  expect(screen.getByText("How Fund is taxed").className).not.toContain("sr-only");
+});
+
 test("a field that can be left empty says so in its name", () => {
   render(<TextField id="made-up" label="Stock ticker" optional />);
   expect(screen.getByRole("textbox", { name: "Stock ticker (optional)" })).not.toBeNull();
@@ -99,6 +107,42 @@ test.each([
   expect(described(field)).toEqual(["Six digits."]);
   expect(field.getAttribute("aria-invalid")).toBeNull();
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("fields that share one message are each marked and tied to it, after their own help", () => {
+  const fields = (errorId?: string) => (
+    <>
+      <TextField errorId={errorId} help="In percent." id="one" label="One" />
+      <TextField errorId={errorId} id="two" label="Two" />
+      <ErrorMessage id="shared">They need to add up to 100%.</ErrorMessage>
+    </>
+  );
+  const { rerender } = render(fields("shared"));
+  const [one, two] = [screen.getByLabelText("One"), screen.getByLabelText("Two")];
+  expect(described(one)).toEqual(["In percent.", "They need to add up to 100%."]);
+  expect(described(two)).toEqual(["They need to add up to 100%."]);
+  expect([one, two].map((each) => each.getAttribute("aria-invalid"))).toEqual(["true", "true"]);
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
+
+  rerender(fields());
+  expect(described(one)).toEqual(["In percent."]);
+  expect(described(two)).toEqual([]);
+  expect([one, two].map((each) => each.getAttribute("aria-invalid"))).toEqual([null, null]);
+});
+
+test("a list keeps a description it's given, after its own, and isn't marked wrong for it", () => {
+  const list = (help?: string) => (
+    <>
+      <ListField aria-describedby="row" help={help} id="made-up" label="Role" />
+      <ErrorMessage id="row">That didn't save.</ErrorMessage>
+    </>
+  );
+  const { rerender } = render(list("Pick one."));
+  const field = screen.getByLabelText("Role");
+  expect(described(field)).toEqual(["Pick one.", "That didn't save."]);
+  expect(field.getAttribute("aria-invalid")).toBeNull();
+  rerender(list());
+  expect(described(field)).toEqual(["That didn't save."]);
 });
 
 test("a text field drops its message as soon as someone types, and keeps what they typed", async () => {
