@@ -7,7 +7,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import Connection, text
 from sqlalchemy.orm import Session
 
-from duckets.api.access import needs
+from duckets.api.access import check_again, needs
 from duckets.api.deps import get_session
 from duckets.api.encode import respond
 from duckets.models.access import Need
@@ -49,4 +49,6 @@ def household_log(
 @admin_router.get("/security-log", dependencies=[needs(Need.ADMIN)])
 def install_log(request: Request, before: Before = _LAST_ID) -> JSONResponse:
     with request.app.state.directory.read() as connection:
-        return _page(connection, before)
+        answer = _page(connection, before)
+    check_again(request)  # Access can be lost during the read.
+    return answer

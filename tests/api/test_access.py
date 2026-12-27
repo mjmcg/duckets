@@ -11,7 +11,9 @@ from sqlalchemy import inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from duckets.api import admin as admin_api
 from duckets.api import deps
+from duckets.api import security_log as security_log_api
 from duckets.app import create_app
 from tests.api.conftest import _signed_client, was
 from tests.api.test_admin_api import _dump, _HeldLock, _role
@@ -485,10 +487,49 @@ def test_the_second_check_does_not_count_as_use(api_app, client_as, household_id
 
 
 @pytest.mark.parametrize(
+    ("change", "status", "code"),
+    [(_demote, 403, "not_allowed"), (_sign_out_everywhere, 401, "signed_out")],
+    ids=["admin-taken-away", "signed-out"],
+)
+@pytest.mark.parametrize(
+    ("path", "read"),
+    [
+        ("/api/admin/users", lambda app: (app.state.directory, "list_users")),
+        ("/api/admin/invites", lambda _app: (admin_api, "list_admin_invites")),
+        ("/api/admin/security-log", lambda _app: (security_log_api, "_page")),
+    ],
+    ids=["users", "invites", "log"],
+)
+def test_an_admin_list_is_not_sent_to_someone_who_lost_access_during_the_read(
+    api_app, api_client, household_id, monkeypatch, path, read, change, status, code
+):
+    reader_id = api_app.state.directory.create_user("reader@example.test", "Reader")
+    api_app.state.directory.set_admin(reader_id, True)
+    body = {"email": "waiting@example.test", "admin": True}  # In the invites, and in the log.
+    assert api_client.post("/api/admin/invites", json=body).status_code == 201
+    with closing(_signed_client(api_app, reader_id)) as reader:
+        assert "@example.test" in reader.get(path).text
+        reads = _during_each(
+            monkeypatch, *read(api_app), lambda: change(api_app, household_id, reader_id)
+        )
+
+        refused = reader.get(path)
+
+    assert len(reads) == 1
+    assert (refused.status_code, "@" in refused.text) == (status, False)
+    assert refused.json()["error"]["code"] == code
+    assert set(refused.json()) == {"error"}
+
+
+@pytest.mark.parametrize(
     ("path", "read"),
     [
         ("/api/households", lambda app: (app.state.households, "open")),
+        ("/api/admin/users", lambda app: (app.state.directory, "list_users")),
+        ("/api/admin/invites", lambda _app: (admin_api, "list_admin_invites")),
+        ("/api/admin/security-log", lambda _app: (security_log_api, "_page")),
     ],
+    ids=["households", "users", "invites", "log"],
 )
 def test_a_list_checked_again_counts_as_one_use(
     api_app, client_as, household_id, monkeypatch, path, read
