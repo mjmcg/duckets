@@ -2156,6 +2156,7 @@ def test_an_admin_with_no_hidden_role_is_changed_only_from_a_current_page(
     api_app, api_client, household_id, hh, shown, status
 ):
     user_id = _person_with(api_app, household_id, None, admin=True)
+    before = _stored(api_app, household_id)
 
     answer = api_client.patch(
         f"{hh}/access/users/{user_id}", json={"role": "editor", **was(*shown)}
@@ -2164,6 +2165,10 @@ def test_an_admin_with_no_hidden_role_is_changed_only_from_a_current_page(
     assert answer.status_code == status
     linked = [household_id] if status == 200 else []
     assert api_app.state.directory.household_ids(user_id) == linked
+    if status == 200:
+        assert _saved(api_app, household_id, user_id) == EDITOR
+    else:
+        assert _stored(api_app, household_id) == before  # No role or log entry either.
 
 
 _LONG_AGO = {"role": "viewer", "viewer_until": "2000-01-01"}

@@ -493,16 +493,17 @@ def test_the_second_check_does_not_count_as_use(api_app, client_as, household_id
     ids=["admin-taken-away", "signed-out"],
 )
 @pytest.mark.parametrize(
-    ("path", "read"),
+    ("path", "read", "times"),
     [
-        ("/api/admin/users", lambda app: (app.state.directory, "list_users")),
-        ("/api/admin/invites", lambda _app: (admin_api, "list_admin_invites")),
-        ("/api/admin/security-log", lambda _app: (security_log_api, "_page")),
+        # Each person's households are read last, and there are two people.
+        ("/api/admin/users", lambda app: (app.state.directory, "household_ids"), 2),
+        ("/api/admin/invites", lambda _app: (admin_api, "list_admin_invites"), 1),
+        ("/api/admin/security-log", lambda _app: (security_log_api, "_page"), 1),
     ],
     ids=["users", "invites", "log"],
 )
 def test_an_admin_list_is_not_sent_to_someone_who_lost_access_during_the_read(
-    api_app, api_client, household_id, monkeypatch, path, read, change, status, code
+    api_app, api_client, household_id, monkeypatch, path, read, times, change, status, code
 ):
     reader_id = api_app.state.directory.create_user("reader@example.test", "Reader")
     api_app.state.directory.set_admin(reader_id, True)
@@ -511,14 +512,45 @@ def test_an_admin_list_is_not_sent_to_someone_who_lost_access_during_the_read(
     with closing(_signed_client(api_app, reader_id)) as reader:
         assert "@example.test" in reader.get(path).text
         reads = _during_each(
-            monkeypatch, *read(api_app), lambda: change(api_app, household_id, reader_id)
+            monkeypatch,
+            *read(api_app),
+            *[lambda: None] * (times - 1),
+            lambda: change(api_app, household_id, reader_id),
         )
 
         refused = reader.get(path)
 
-    assert len(reads) == 1
+    assert len(reads) == times
     assert (refused.status_code, "@" in refused.text) == (status, False)
     assert refused.json()["error"]["code"] == code
+    assert set(refused.json()) == {"error"}
+
+
+@pytest.mark.parametrize(
+    ("path", "read", "times"),
+    [
+        ("/api/households", "get", 2),  # Who they are: before the list is built, and after.
+        ("/api/households", "household_ids", 3),  # Before, for the one household, and after.
+        ("/api/admin/users", "get", 2),
+    ],
+    ids=["households-who", "households-links", "admin-users-who"],
+)
+def test_a_list_is_not_sent_when_the_last_look_fails(
+    api_app, client_as, household_id, monkeypatch, path, read, times
+):
+    admin = client_as("admin")
+
+    def fail():
+        raise SQLAlchemyError("synthetic directory failure")
+
+    reads = _during_each(
+        monkeypatch, api_app.state.directory, read, *[lambda: None] * (times - 1), fail
+    )
+
+    refused = admin.get(path)
+
+    assert len(reads) == times
+    assert _answer(refused) == (503, "busy_try_again")
     assert set(refused.json()) == {"error"}
 
 
