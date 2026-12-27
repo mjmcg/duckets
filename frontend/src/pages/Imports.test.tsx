@@ -454,12 +454,12 @@ describe("the look", () => {
   });
 
   test.each([
-    [7, 2, 1, "Adds 7 holdings, changes 2, and replaces 1 old tax lot."],
+    [7, 2, 1, "Adds 7 holdings, changes 2, and removes 1 old tax lot."],
     [1, 0, 0, "Adds 1 holding."],
     [7, 2, 0, "Adds 7 holdings and changes 2."],
     [0, 1, 0, "Changes 1 holding."],
-    [0, 2, 3, "Changes 2 holdings and replaces 3 old tax lots."],
-    [0, 0, 1, "Replaces 1 old tax lot."],
+    [0, 2, 3, "Changes 2 holdings and removes 3 old tax lots."],
+    [0, 0, 1, "Removes 1 old tax lot."],
     [2140, 0, 0, "Adds 2,140 holdings."],
   ])("%s, %s and %s: %s", async (added, changed, removed, words) => {
     const { server } = stubServer();
@@ -606,10 +606,10 @@ describe("importing", () => {
   const unsure = "Duckets didn't answer, so this may already be imported.";
 
   test.each<[number, number, number, string]>([
-    [7, 2, 1, "Imported: 7 holdings added, 2 changed, 1 old tax lot replaced."],
+    [7, 2, 1, "Imported: 7 holdings added, 2 changed, 1 old tax lot removed."],
     [1, 0, 0, "Imported: 1 holding added."],
     [0, 2, 0, "Imported: 2 holdings changed."],
-    [0, 0, 3, "Imported: 3 old tax lots replaced."],
+    [0, 0, 3, "Imported: 3 old tax lots removed."],
     [0, 0, 0, already],
   ])("%s, %s and %s: %s", async (added, changed, removed, words) => {
     const { server } = stubServer();
@@ -721,7 +721,7 @@ describe("importing", () => {
     await choose();
     await press("Import");
     expect(card().getByText(left)).not.toBeNull();
-    expect(cardWords()).toContain("Adds 7 holdings, changes 2, and replaces 1 old tax lot.");
+    expect(cardWords()).toContain("Adds 7 holdings, changes 2, and removes 1 old tax lot.");
     expect(cardWords()).not.toMatch(/nothing was/i);
 
     server.put = done(7, 2, 1);
@@ -872,6 +872,6 @@ describe("importing", () => {
     await userEvent.click(screen.getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Try again" })).toBeNull());
     await press("Import");
-    expect(cardWords()).toContain("Imported: 7 holdings added, 2 changed, 1 old tax lot replaced.");
+    expect(cardWords()).toContain("Imported: 7 holdings added, 2 changed, 1 old tax lot removed.");
   });
 });

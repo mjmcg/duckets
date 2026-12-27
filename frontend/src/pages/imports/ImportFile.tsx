@@ -40,7 +40,7 @@ function whatItDoes({ added, changed, removed }: Counts): string {
     added > 0 && `adds ${counted(added, "holding")}`,
     changed > 0 &&
       `changes ${added > 0 ? changed.toLocaleString("en-US") : counted(changed, "holding")}`,
-    removed > 0 && `replaces ${counted(removed, "old tax lot")}`,
+    removed > 0 && `removes ${counted(removed, "old tax lot")}`,
   ].filter((part) => part !== false);
   const sentence = new Intl.ListFormat("en-US").format(parts);
   return `${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}.`;
@@ -53,7 +53,7 @@ function whatItDid(counts: Counts): string {
     added > 0 && `${counted(added, "holding")} added`,
     changed > 0 &&
       `${added > 0 ? changed.toLocaleString("en-US") : counted(changed, "holding")} changed`,
-    removed > 0 && `${counted(removed, "old tax lot")} replaced`,
+    removed > 0 && `${counted(removed, "old tax lot")} removed`,
   ].filter(Boolean);
   return `Imported: ${parts.join(", ")}.`;
 }
