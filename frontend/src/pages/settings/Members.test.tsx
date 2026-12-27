@@ -1087,6 +1087,21 @@ test("while a member's save waits, the time zone does too", async () => {
   expect(sent).toHaveLength(1);
 });
 
+test("a second press before the page has drawn the first sends nothing", async () => {
+  const { sent, release } = serveHeld();
+  await open(HOUSEHOLD);
+  await lateAnswers[1][1]();
+  const save = button("Save")!;
+  act(() => {
+    save.click();
+    save.click();
+  });
+  await waitFor(() => expect(button("Saving…")).not.toBeNull());
+  release(Response.json({ ...alex, name: "Alexis" }));
+  await closed();
+  expect(sent).toHaveLength(1);
+});
+
 test("another household doesn't wait", async () => {
   serveHeld({ households: [maple, { ...cedar, role: "admin" }] });
   await open(HOUSEHOLD);
