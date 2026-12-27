@@ -105,7 +105,7 @@ test.each([
   await user.click(pencil(each.name));
   const window = box(`Edit ${each.name}`);
 
-  expect(window.getByText(each.email)).not.toBeNull();
+  expect(screen.getByRole("dialog").textContent).toContain(each.email); // in parts, so it can wrap
   expect(window.getByText(each.says)).not.toBeNull();
   expect(
     window.getAllByRole("button").map((one) => one.getAttribute("aria-label") ?? one.textContent),
@@ -741,7 +741,7 @@ test("two people with the same name show their own emails", async () => {
 
   for (const { email } of pats) {
     await user.click(button(`Edit Pat, ${email}`));
-    expect(box("Edit Pat").getByText(email)).not.toBeNull();
+    expect(screen.getByRole("dialog", { name: "Edit Pat" }).textContent).toContain(email);
     await user.click(button("Make an Admin"));
     expect(await neededTo()).toBe(
       `This is needed to make ${email} (Pat) an Admin, who can open every household on this server.`,
