@@ -231,6 +231,7 @@ test.each([
     }
     if (request === "/api/households/known/imports") return Response.json({ imports: [] });
     if (request === "/api/households/known/accounts") return Response.json({ accounts: [] });
+    if (request === "/api/households/known/people") return Response.json({ people: [] });
     if (request === "/api/households/known/settings/household") {
       return Response.json({ quicken_path_set: false });
     }
