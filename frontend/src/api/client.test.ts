@@ -563,6 +563,80 @@ test("api.household prefixes the household path", async () => {
   });
 });
 
+test("api.household uploads a file's bytes as they are", async () => {
+  const fetch = vi.fn(
+    async (_input: RequestInfo | URL, _init?: RequestInit) => Response.json({ added: 1 }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  const bytes = new Uint8Array([0xef, 0xbb, 0xbf, 0x61]).buffer;
+
+  await expect(
+    api.household("a/b c").upload("/imports/snapshot?commit=true", bytes),
+  ).resolves.toEqual({ added: 1 });
+
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(
+    "/api/households/a%2Fb%20c/imports/snapshot?commit=true",
+    {
+      method: "POST",
+      headers: { "X-Duckets-Request": "1", "Content-Type": "text/csv" },
+      body: bytes,
+    },
+  );
+  expect(() => api.household("a").upload("/../b/imports", bytes)).toThrow();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test("an upload stops with the page, like every request", async () => {
+  vi.stubGlobal("fetch", vi.fn());
+  pageNavigation.leave();
+
+  await expect(
+    api.household("a").upload("/imports/snapshot", new ArrayBuffer(1)),
+  ).rejects.toThrow("Page is leaving");
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+const mistake = { line: 4, message: "Units isn't a plain number." };
+
+function refuseWith(error: object, status = 422) {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error }, { status })));
+}
+
+test("a file's mistakes come with their lines and how many there are", async () => {
+  refuseWith({ code: "invalid_snapshot", message: "m", lines: [mistake], total: 123 });
+
+  const result = api.household("a").upload("/imports/snapshot", new ArrayBuffer(1));
+
+  await expect(result).rejects.toBeInstanceOf(client.FileMistakes);
+  await expect(result).rejects.toBeInstanceOf(ApiError);
+  await expect(result).rejects.toMatchObject({
+    status: 422,
+    code: "invalid_snapshot",
+    message: "m",
+    lines: [mistake],
+    total: 123,
+  });
+});
+
+test.each([
+  ["another code", { code: "invalid", lines: [mistake], total: 1 }, 422],
+  ["another status", { code: "invalid_snapshot", lines: [mistake], total: 1 }, 409],
+  ["no lines", { code: "invalid_snapshot", total: 1 }, 422],
+  ["lines that aren't a list", { code: "invalid_snapshot", lines: "4", total: 1 }, 422],
+  ["a line that's nothing", { code: "invalid_snapshot", lines: [null], total: 1 }, 422],
+  ["part of a line's number", { code: "invalid_snapshot", lines: [{ ...mistake, line: 1.5 }], total: 1 }, 422],
+  ["a line without words", { code: "invalid_snapshot", lines: [mistake, { line: 4 }], total: 2 }, 422],
+  ["no total", { code: "invalid_snapshot", lines: [mistake] }, 422],
+])("%s is a plain error, not a file's mistakes", async (_name, error, status) => {
+  refuseWith({ message: "m", ...error }, status);
+
+  const caught = await api.get("/api/x").catch((reason: unknown) => reason);
+
+  expect(caught).toBeInstanceOf(ApiError);
+  expect(caught).not.toBeInstanceOf(client.FileMistakes);
+  expect(caught).toMatchObject({ status, code: error.code, message: "m" });
+});
+
 test("api.household refuses a path without a leading slash before fetching", () => {
   const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);
