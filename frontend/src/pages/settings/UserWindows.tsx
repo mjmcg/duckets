@@ -286,13 +286,12 @@ export function InviteWindow({
 
 const names = new Intl.ListFormat("en-GB"); // "Kim, Lee and Sam"
 
-// What someone can open without being an Admin.
+// What someone has without being an Admin. Not what they can open: a Viewer's last day may have passed,
+// and the list doesn't say.
 export function whatsLeft({ display_name: name, households }: AdminDirectoryUser): string {
   return households.length === 0
     ? `${name} can't open any household until you invite them.`
-    : `${name} can still open ${names.format(households)}, with the role they had ${
-        households.length === 1 ? "there" : "in each"
-      }.`;
+    : `${name} goes back to the role${households.length === 1 ? "" : "s"} they had in ${names.format(households)}.`;
 }
 
 // What someone can do on the server. Nothing's typed here: each button asks, or opens the next step.
@@ -344,7 +343,7 @@ export function AccountWindow({
             title="Not an Admin"
           >
             {households.length
-              ? `Can open ${names.format(households)} only.`
+              ? `Has a role in ${names.format(households)}.`
               : "Can't open any household yet."}{" "}
             An Admin can open every household on this server, and change everything.
           </WindowRow>

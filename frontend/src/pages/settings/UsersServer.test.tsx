@@ -85,7 +85,13 @@ test.each([
   {
     name: "Editor One",
     email: "editor@example.test",
-    says: /^Can open Known and Other only\. An Admin can open every household on this server/,
+    says: /^Has a role in Known and Other\. An Admin can open every household on this server/,
+    buttons: ["Close", "Make an Admin", "Make reset link", "Delete account"],
+  },
+  {
+    name: "Riley",
+    email: "riley@example.test",
+    says: /^Has a role in Known\. An Admin can open every household on this server/,
     buttons: ["Close", "Make an Admin", "Make reset link", "Delete account"],
   },
   {
@@ -100,8 +106,11 @@ test.each([
     says: /^Can open every household on this server, and change everything\./,
     buttons: ["Close", "Stop being an Admin", "Make reset link", "Delete account"],
   },
-])("the window of $name says what they can open, and what can be done", async (each) => {
-  const { user } = await mount();
+])("the window of $name says what they have, and what can be done", async (each) => {
+  const riley = { id: "riley-1", email: "riley@example.test", display_name: "Riley" };
+  const { user } = await mount({
+    accounts: [...accounts, { ...riley, is_admin: false, households: ["Known"] }],
+  });
   await user.click(pencil(each.name));
   const window = box(`Edit ${each.name}`);
 
@@ -114,17 +123,18 @@ test.each([
   expect(document.activeElement).toBe(pencil(each.name));
 });
 
-// What an Admin who stops being one is left with. Their households are the ones they have a role in.
+// What an Admin who stops being one is left with. Their households are the ones they have a role in,
+// which may not open them: a Viewer's last day can have passed, and the list doesn't say.
 test.each([
   {
     how: "an older role",
     households: ["Known"],
-    left: "Admin Two can still open Known, with the role they had there.",
+    left: "Admin Two goes back to the role they had in Known.",
   },
   {
     how: "two households",
     households: ["Known", "Other"],
-    left: "Admin Two can still open Known and Other, with the role they had in each.",
+    left: "Admin Two goes back to the roles they had in Known and Other.",
   },
   {
     how: "none",
