@@ -143,6 +143,34 @@ test.each(["Close", "Escape"])("%s with something typed asks first", async (way)
   expect(color().value).toBe("");
 });
 
+test.each([
+  ["off", { off: true }],
+  ["waiting", { waiting: true }],
+])("while the window's Save is %s, the question's is too, and it stays open", async (_why, given) => {
+  const { user, change } = await show();
+  await user.type(color(), "Red");
+  await user.click(button("Close"));
+  const save = within(question()!).getByRole("button", { name: "Save" });
+  expect(save.getAttribute("aria-disabled")).toBe("false");
+
+  change(given);
+  expect(save.getAttribute("aria-disabled")).toBe("true");
+  await user.click(save);
+  expect(onSave).not.toHaveBeenCalled();
+  expect(question()).not.toBeNull();
+
+  await user.click(within(question()!).getByRole("button", { name: "Cancel" }));
+  expect(question()).toBeNull();
+  expect(color().value).toBe("Red");
+
+  change({ off: false, waiting: false });
+  await user.click(button("Close"));
+  change(given);
+  await user.click(within(question()!).getByRole("button", { name: "Discard" }));
+  expect(windowOpen()).toBeNull();
+  expect(onSave).not.toHaveBeenCalled();
+});
+
 test("what's lost is looked at as it closes", async () => {
   const { user } = await show({ wouldLose: () => true });
 

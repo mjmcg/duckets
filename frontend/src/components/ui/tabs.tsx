@@ -70,7 +70,14 @@ export function Tabs<T extends string>({
           </button>
         ))}
       </div>
-      <div aria-labelledby={tabId(open)} id={`${id}-panel`} key={open} role="tabpanel">
+      {/* In the Tab order: some have nothing to press. */}
+      <div
+        aria-labelledby={tabId(open)}
+        id={`${id}-panel`}
+        key={open}
+        role="tabpanel"
+        tabIndex={0}
+      >
         {children}
       </div>
     </>
