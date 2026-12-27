@@ -1,4 +1,5 @@
 import type { UseQueryResult } from "@tanstack/react-query";
+import { LoaderCircle, Pencil } from "lucide-react";
 import {
   type FocusEvent,
   Fragment,
@@ -69,15 +70,20 @@ export type SignInRow = {
   email: string;
   isAdmin?: boolean; // has the tag
   line: string; // what they can open or do
+  onEdit?: (pencil: HTMLElement) => void; // the cursor comes back to it
 };
 
 export function SignInCard({
+  busy = null,
   headingRef,
   list,
+  off = false,
   rows,
 }: {
+  busy?: string | null; // the row something is being done to
   headingRef: RefObject<HTMLHeadingElement | null>; // for a cursor with nowhere else to go
   list: UseQueryResult;
+  off?: boolean; // nothing can be changed just now
   rows: SignInRow[];
 }) {
   const { user } = useAuth();
@@ -90,7 +96,7 @@ export function SignInCard({
       </div>
       <ListState list={list} what="who can sign in" />
       <ul>
-        {rows.map(({ id, name, email, isAdmin, line }) => (
+        {rows.map(({ id, name, email, isAdmin, line, onEdit }) => (
           <li className={rowClasses} key={id}>
             <div className="min-w-0 flex-1 wrap-anywhere">
               <p className="flex flex-wrap items-center gap-x-2 font-semibold">
@@ -103,6 +109,34 @@ export function SignInCard({
               <p className="text-small text-ink-muted">{line}</p>
             </div>
             {id === user?.id ? <span className={tagClasses}>You</span> : null}
+            {onEdit ? (
+              <button
+                aria-disabled={off}
+                aria-label={`Edit ${name}, ${email}`}
+                className={`-mr-2 grid min-h-control min-w-control shrink-0 place-items-center rounded-control border text-ink-muted ${
+                  busy === id
+                    ? "cursor-progress border-transparent"
+                    : off
+                      ? "cursor-not-allowed border-line bg-sunk" // as Button looks then
+                      : "border-transparent hover:bg-sunk hover:text-ink"
+                }`}
+                type="button"
+                onClick={(event) => {
+                  if (!off) onEdit(event.currentTarget);
+                }}
+              >
+                {busy === id ? (
+                  <LoaderCircle
+                    aria-hidden="true"
+                    className="motion-safe:animate-spin"
+                    size={18}
+                    strokeWidth={1.9}
+                  />
+                ) : (
+                  <Pencil aria-hidden="true" size={18} strokeWidth={1.9} />
+                )}
+              </button>
+            ) : null}
           </li>
         ))}
       </ul>

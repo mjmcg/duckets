@@ -1,0 +1,118 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+import { ApiError, type ConfirmationWords } from "../../api/client";
+import { confirmAction } from "../../auth/ConfirmDialog";
+import { authErrorMessage } from "../../auth/messages";
+import { refetchAfterWrite } from "../../households/HouseholdContext";
+
+export type UsersTab = "household" | "server";
+
+// The page's lists, and the person's own households. Every change can show in any of them.
+type List = "people" | "invites" | "accounts" | "adminInvites" | "households";
+
+export const accessChanged = "This person's access changed. Nothing was sent.";
+
+// The check before a request stopped it. `cause` is why that check couldn't be made, if it couldn't.
+export class NotSent extends Error {}
+
+type Change<T> = {
+  name: string; // what `busy` says while it's under way
+  tab: UsersTab; // where it says how it went
+  what?: ConfirmationWords; // with it, "Confirm it's you" is asked first
+  // Given `what` for its requests: the server may ask again, and that says what it's for too.
+  send: (what?: ConfirmationWords) => Promise<T>;
+  said?: string;
+  done?: (answer: T) => void;
+  failed?: (error: unknown) => void;
+  words?: (error: unknown) => string | null; // null: `after` says it
+  // Once everything has been read again. `current`: whether that list was.
+  after?: (error: unknown, current: (list: List) => boolean) => void;
+};
+
+// Nothing here goes through TanStack's mutations: they'd keep a link that's shown once.
+export function useUserChange(keys: Record<List, readonly unknown[]>) {
+  const queryClient = useQueryClient();
+  const [busy, setBusy] = useState<string | null>(null);
+  // One change at a time: true from the press until every list has been read again.
+  const [changing, setChanging] = useState(false);
+  const inFlight = useRef(false);
+  const [said, setSaid] = useState<{ tab: UsersTab; text: string } | null>(null);
+  const [failure, setFailure] = useState<{ tab: UsersTab; text: string } | null>(null);
+  const here = useRef(true);
+
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
+
+  function forget() {
+    setSaid(null);
+    setFailure(null);
+  }
+
+  async function run<T>({
+    name,
+    tab,
+    what,
+    send,
+    said: text,
+    done,
+    failed,
+    words = userErrorMessage,
+    after,
+  }: Change<T>) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setChanging(true);
+    setBusy(name);
+    forget();
+    let confirmed = false;
+    let error: unknown = null;
+    const action = () => {
+      confirmed = true;
+      return send(what);
+    };
+    try {
+      const answer = await (what ? confirmAction(what, action) : action());
+      if (here.current) {
+        done?.(answer);
+        if (text) setSaid({ tab, text });
+      }
+    } catch (caught) {
+      error = caught;
+      // A confirmation that's cancelled isn't a failure.
+      if (confirmed && here.current) {
+        failed?.(caught);
+        const why = words(caught);
+        if (why) setFailure({ tab, text: why });
+      }
+    }
+    setBusy(null);
+    if (confirmed && here.current && !(error instanceof NotSent)) {
+      // All of them, at once: each says itself if it can't be read again.
+      const lists = Object.keys(keys) as List[];
+      const read = await Promise.all(
+        lists.map((list) => refetchAfterWrite(queryClient, keys[list])),
+      );
+      if (here.current) after?.(error, (list) => read[lists.indexOf(list)]);
+    }
+    inFlight.current = false;
+    setChanging(false);
+  }
+
+  return { busy, changing, said, failure, here, run, forget, setSaid, setFailure };
+}
+
+export type UserChanges = ReturnType<typeof useUserChange>;
+
+export function userErrorMessage(error: unknown): string {
+  if (error instanceof NotSent) return error.cause ? authErrorMessage(error.cause) : accessChanged;
+  const words = authErrorMessage(error);
+  const refused = error instanceof ApiError && error.status >= 400 && error.status < 500;
+  // The words for "no reason given" say to try again, which could do it twice.
+  return !refused && words === authErrorMessage(null)
+    ? "Duckets didn't get an answer, so this may have been done. Check what's shown here before you try again."
+    : words;
+}
