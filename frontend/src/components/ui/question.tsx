@@ -21,7 +21,6 @@ export function Question({
   title: string;
   pending?: boolean;
   closeButton?: boolean; // for a window to fill in: it's wider, with an X beside its title
-
   returnFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
   children: ReactNode;
@@ -80,6 +79,8 @@ function useDialogFocus({
   onClose: () => void;
 }) {
   const dialogRef = useRef<HTMLElement | null>(null);
+  // On its way from one control to the next, when nothing has the cursor. That can be drawn.
+  const movingRef = useRef(false);
   const onCloseRef = useRef(onClose);
   const pendingRef = useRef(pending);
   onCloseRef.current = onClose;
@@ -115,6 +116,7 @@ function useDialogFocus({
     // The cursor can still get behind it, coming in from the browser's own buttons.
     let last: HTMLElement = initial ?? dialog;
     const bringBack = (event: FocusEvent) => {
+      movingRef.current = false;
       const target = event.target as HTMLElement;
       if (dialog.contains(target)) {
         last = target;
@@ -124,8 +126,13 @@ function useDialogFocus({
       }
     };
     document.addEventListener("focusin", bringBack);
+    const leave = (event: FocusEvent) => {
+      movingRef.current = event.relatedTarget !== null;
+    };
+    dialog.addEventListener("focusout", leave);
 
     return () => {
+      dialog.removeEventListener("focusout", leave);
       document.removeEventListener("keydown", containFocus, true);
       document.removeEventListener("focusin", bringBack);
       // Read as it closes: the answer can change where the cursor goes.
@@ -140,6 +147,7 @@ function useDialogFocus({
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog || !isTopmostDialog(dialog)) return;
+    if (movingRef.current) return;
     if (focusableControls(dialog).includes(document.activeElement as HTMLElement)) return;
     const initial = dialog.querySelector<HTMLElement>("[data-dialog-initial-focus]");
     if (initial && !initial.matches(":disabled")) initial.focus();

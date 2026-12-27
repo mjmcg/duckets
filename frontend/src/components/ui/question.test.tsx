@@ -1,6 +1,7 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createRef, type ReactNode, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { expect, test, vi } from "vitest";
 import { Question } from "./question";
 
@@ -83,6 +84,28 @@ test("Tab is left to the browser except at the first and last control", () => {
   expect(focused()).toBe("First");
   expect(press(true)).toBe(false);
   expect(focused()).toBe("Save");
+});
+
+// A browser draws a change made on leaving a field before the next one has the cursor.
+test("drawn while the cursor is between two fields, it doesn't take the cursor", () => {
+  function Form() {
+    const [left, setLeft] = useState(false);
+    return (
+      <Question title="Add member" onClose={() => undefined}>
+        <input aria-label="Name" data-dialog-initial-focus />
+        <input aria-label="Ticker" onBlur={() => flushSync(() => setLeft(true))} />
+        <button>{left ? "Left" : "Save"}</button>
+      </Question>
+    );
+  }
+  render(<Form />);
+  const name = screen.getByLabelText("Name");
+  const taken = vi.fn();
+  screen.getByLabelText("Ticker").focus();
+  name.addEventListener("focus", taken);
+  act(() => screen.getByRole("button", { name: "Save" }).focus());
+  expect(focused()).toBe("Left");
+  expect(taken).not.toHaveBeenCalled();
 });
 
 test("a cursor put behind the question comes back to where it was in it", () => {
