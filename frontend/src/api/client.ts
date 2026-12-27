@@ -11,6 +11,8 @@ export class ApiError extends Error {
     message: string,
     public readonly retryAfter: number | null = null,
     public readonly ticket: string | null = null,
+    // What still uses the thing a 409 `in_use` wouldn't remove, and how many of each.
+    public readonly uses: Readonly<Record<string, number>> = {},
   ) {
     super(message);
     this.name = "ApiError";
@@ -127,12 +129,25 @@ async function responseError(response: Response): Promise<ApiError> {
         typeof payload.ticket === "string"
           ? payload.ticket
           : null;
+      const uses =
+        response.status === 409 &&
+        detail.code === "in_use" &&
+        "uses" in detail &&
+        typeof detail.uses === "object" &&
+        !Array.isArray(detail.uses)
+          ? Object.fromEntries(
+              Object.entries(detail.uses ?? {}).filter(
+                (use): use is [string, number] => Number.isInteger(use[1]) && use[1] > 0,
+              ),
+            )
+          : {};
       return new ApiError(
         response.status,
         detail.code,
         detail.message,
         retryAfter(response),
         ticket,
+        uses,
       );
     }
   }
