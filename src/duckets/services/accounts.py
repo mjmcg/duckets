@@ -1,5 +1,7 @@
 """Read and update the household's account mappings and security names without committing."""
 
+import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
@@ -69,6 +71,7 @@ class AccountRow:
     one_owner: bool
     to_check: bool
     holds_investments: bool
+    version: str
 
 
 @dataclass(frozen=True)
@@ -142,6 +145,43 @@ def _to_check(session: Session, account: Account, with_securities: set[int]) -> 
     )
 
 
+def _version(account: Account) -> str:
+    """What the account stores, as one opaque text: an edit sends back the one it started from.
+
+    A hash can be guessed at, so it has only what a reader can see: names as they're shown, and
+    not `notes`. What's worked out from prices or the day isn't in it either.
+    """
+    stored = [
+        mask_numbers(account.name),
+        mask_numbers(account.imported_name),
+        account.name_set_by_user,
+        sorted((owner.person_id, str(owner.share)) for owner in account.owners),
+        account.kind,
+        account.plan_type,
+        account.account_type,
+        account.tracking_mode,
+        [
+            (
+                part.kind,
+                part.bucket.key,
+                part.balance,
+                part.source_note,
+                part.as_of,
+                part.last_checked,
+            )
+            for part in sorted(account.sources, key=lambda part: part.id)
+        ],
+        account.opening_mode,
+        account.beneficiary_id,
+        account.employer_id,
+        account.is_included,
+        account.is_closed,
+        account.access_rule,
+        account.mapping_confirmed,
+    ]
+    return hashlib.sha256(json.dumps(stored, default=str).encode()).hexdigest()
+
+
 def _account_row(
     session: Session,
     account: Account,
@@ -181,6 +221,7 @@ def _account_row(
         one_owner=account.kind is not None and KINDS[account.kind].one_owner,
         to_check=_to_check(session, account, with_securities),
         holds_investments=account.id in with_securities,
+        version=_version(account),
     )
 
 
@@ -348,12 +389,21 @@ def _apply_kind(session: Session, account: Account, changes: Mapping[str, object
         account.mapping_confirmed = True
 
 
-def update_account(
-    session: Session, account_id: int, changes: Mapping[str, object], today: date
-) -> AccountRow:
+def _get_account(session: Session, account_id: int) -> Account:
     account = session.get(Account, account_id) if _sqlite_id(account_id) else None
     if account is None:
         raise LookupError("Account not found.")
+    return account
+
+
+def account_version(session: Session, account_id: int) -> str:
+    return _version(_get_account(session, account_id))
+
+
+def update_account(
+    session: Session, account_id: int, changes: Mapping[str, object], today: date
+) -> AccountRow:
+    account = _get_account(session, account_id)
 
     with session.begin_nested(), session.no_autoflush:
         for field, value in changes.items():

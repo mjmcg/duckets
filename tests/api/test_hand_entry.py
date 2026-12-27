@@ -563,10 +563,10 @@ def test_delete_employer_in_use_conflict(api_client, api_db, demo_ids, hh):
 
 def test_delete_employer_used_only_by_account(api_client, api_db, demo_ids, hh):
     employer_id = _second_employer(api_client, hh)
-    account = _json(
-        api_client.patch(f"{hh}/accounts/{demo_ids.checking}", json={"employer_id": employer_id}),
-        200,
-    )
+    rows = _json(api_client.get(f"{hh}/accounts"), 200)["accounts"]
+    version = next(row["version"] for row in rows if row["id"] == demo_ids.checking)
+    fields = {"version": version, "employer_id": employer_id}
+    account = _json(api_client.patch(f"{hh}/accounts/{demo_ids.checking}", json=fields), 200)
     assert account["employer_id"] == employer_id
 
     body = _json(api_client.delete(f"{hh}/employers/{employer_id}"), 409)

@@ -35,6 +35,7 @@ class _Owner(_Input):
 
 
 class _AccountPatch(_Input):
+    version: str
     name: str | None = None
     owners: list[_Owner] | None = None
     is_included: bool | None = None
@@ -70,7 +71,8 @@ def list_accounts(session: DbSession) -> JSONResponse:
 
 @router.patch("/accounts/{account_id}", dependencies=[needs(Need.WRITE)])
 def update_account(account_id: int, patch: _AccountPatch, session: DbSession) -> JSONResponse:
-    changes = patch.model_dump(exclude_unset=True, exclude={"name", "owners", "sources"})
+    apart = {"version", "name", "owners", "sources"}
+    changes = patch.model_dump(exclude_unset=True, exclude=apart)
     if "name" in patch.model_fields_set:
         changes["name"] = patch.name
     if "owners" in patch.model_fields_set:
@@ -83,6 +85,11 @@ def update_account(account_id: int, patch: _AccountPatch, session: DbSession) ->
     if mix is not None and "tax_part" in changes:
         raise ValueError("Send either a tax type or the amounts, not both.")
     try:
+        # In the write's own transaction, so nothing can change the account in between.
+        if accounts.account_version(session, account_id) != patch.version:
+            return error_response(
+                409, "changed_since_opened", "This account has changed since you opened it."
+            )
         if mix is not None:
             # The type first, because it decides which parts fit, and the check last. All or none.
             last = {"confirmed": changes.pop("confirmed")} if "confirmed" in changes else {}
