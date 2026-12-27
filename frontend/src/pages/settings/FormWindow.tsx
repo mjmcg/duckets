@@ -136,7 +136,14 @@ export function FormWindow({
             >
               Save
             </Button>
-            <Button onClick={onClose}>Discard</Button>
+            <Button
+              onClick={() => {
+                flushSync(() => setAsking(false)); // first here too, or the cursor is lost with both
+                onClose();
+              }}
+            >
+              Discard
+            </Button>
             <Button onClick={() => setAsking(false)}>Cancel</Button>
           </div>
         </Question>

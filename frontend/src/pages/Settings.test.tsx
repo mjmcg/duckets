@@ -135,7 +135,7 @@ test.each([
 const addresses = [
   ["/h/maple/settings/general", "General", "General"],
   ["/h/maple/settings/appearance", "Appearance", "Appearance"],
-  ["/h/maple/settings/security", "Security", "My security"],
+  ["/h/maple/settings/security", "Security", "Security"],
   ["/h/maple/settings/household", "Household", "Household"],
   ["/h/maple/settings/household/new", "Household", "Create a household"],
   ["/h/maple/settings/data-sources", "Data sources", "Data sources"],
@@ -143,7 +143,7 @@ const addresses = [
   ["/h/maple/settings/people", "Users", "People & roles"],
   ["/h/maple/settings/log", "Logs", "Logs"],
   ["/settings/appearance", "Appearance", "Appearance"],
-  ["/me/security", "Security", "My security"],
+  ["/me/security", "Security", "Security"],
   ["/admin/users", "Users", "Duckets Admin"],
   ["/admin/log", "Logs", "Logs"],
 ] as const;
