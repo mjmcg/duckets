@@ -4,9 +4,11 @@ import { flushSync } from "react-dom";
 import { api, ApiError } from "../../api/client";
 import { useAuth } from "../../auth/AuthGate";
 import { needed } from "../../auth/ConfirmDialog";
+import { authErrorMessage } from "../../auth/messages";
 import { Tabs, useTab } from "../../components/ui/tabs";
 import {
   adminDirectoryQueryKey,
+  type AdminDirectoryUser,
   type Household,
   householdKey,
   householdPath,
@@ -16,9 +18,18 @@ import { type HouseholdRole, type Person, roleName, roleWords } from "./access";
 import { AdminsOnly, isTurnedAway, useTurnedAway } from "./AdminsOnly";
 import { Said } from "./parts";
 import { SignInCard, TabCards } from "./UserCards";
-import { AskFirst, PersonWindow } from "./UserWindows";
+import {
+  absoluteLink,
+  AccountWindow,
+  AskFirst,
+  DeleteWindow,
+  LinkBox,
+  type OneTimeLink,
+  PersonWindow,
+  whatsLeft,
+} from "./UserWindows";
 import { useOpenHousehold } from "./useRole";
-import { accessChanged, NotSent, useUserChange } from "./useUserChange";
+import { accessChanged, NotSent, userErrorMessage, useUserChange } from "./useUserChange";
 
 const tabs = [
   { value: "household", label: "Household" },
@@ -27,7 +38,24 @@ const tabs = [
 
 const retry = (failures: number, error: Error) => !isTurnedAway(error) && failures < 1;
 
-type Open = { window: "person" | "remove" | "sign-out"; person: Person };
+// Each holds who it opened with, whatever a list says since.
+type Open =
+  | { window: "person" | "remove" | "sign-out"; person: Person }
+  | { window: "account" | "delete"; account: AdminDirectoryUser };
+
+// The answers to a delete that say it can't have begun.
+const nothingDeleted = ["not_allowed", "unknown_user", "cannot_delete_self", "household_busy"];
+
+function deletedMessage(error: unknown, listCurrent: boolean): string {
+  if (error instanceof ApiError && nothingDeleted.includes(error.code)) {
+    return `${authErrorMessage(error)} Nothing was deleted.`;
+  }
+  return `Duckets couldn't finish deleting this account. It may have been removed from some households. ${
+    listCurrent ? "The list below is current." : "The list couldn't be refreshed."
+  }`;
+}
+
+const accountPath = ({ id }: AdminDirectoryUser) => `/api/admin/users/${encodeURIComponent(id)}`;
 
 // Read, and not from before.
 const isCurrent = (list: UseQueryResult) => list.isSuccess && list.fetchStatus === "idle";
@@ -51,6 +79,7 @@ function UsersPage({ household }: { household?: Household }) {
   const pressedRef = useRef<HTMLElement | null>(null); // where the cursor goes as a window closes
   const toTabRef = useRef(false);
   const [open, setOpen] = useState<Open | null>(null);
+  const [link, setLink] = useState<OneTimeLink | null>(null); // nowhere else, and only while it's shown
 
   // All four lists are held here, not in a tab: a change shows on both, so both are read again.
   const id = household?.id ?? "";
@@ -102,21 +131,30 @@ function UsersPage({ household }: { household?: Household }) {
   const peopleOff = changing || !isCurrent(people);
 
   // A window goes once a list that's current says it's about someone who has changed.
-  const target = listed.find((each) => each.id === open?.person.id);
-  const outdated =
-    open !== null &&
-    !peopleOff &&
-    (!canManage || !target || (target.role === "admin") !== (open.person.role === "admin"));
+  // Not "Delete account?": that reads the list again itself, before it sends anything.
+  const accountsOff = changing || !isCurrent(accounts);
+  const directory = accounts.data?.users ?? [];
+  let outdated = false;
+  if (open && "person" in open) {
+    const now = listed.find((each) => each.id === open.person.id);
+    outdated =
+      !peopleOff &&
+      (!canManage || !now || (now.role === "admin") !== (open.person.role === "admin"));
+  } else if (open?.window === "account") {
+    const now = directory.find((each) => each.id === open.account.id);
+    outdated = !accountsOff && now?.is_admin !== open.account.is_admin;
+  }
   useEffect(() => {
     if (!outdated) return;
     setOpen(null);
-    setFailure((now) => now ?? { tab: "household", text: accessChanged });
-  }, [outdated, setFailure]);
+    setFailure((now) => now ?? { tab, text: accessChanged });
+  }, [outdated, tab, setFailure]);
 
   if (turnedAway || !user) return null;
 
   function openWindow(next: Open, pressed: HTMLElement) {
     forget();
+    pressed.focus(); // Safari doesn't, and the cursor would be lost if this goes
     pressedRef.current = pressed;
     setOpen(next);
   }
@@ -207,15 +245,89 @@ function UsersPage({ household }: { household?: Household }) {
     });
   }
 
+  function changeAdmin(account: AdminDirectoryUser) {
+    flushSync(() => setOpen(null));
+    const { email, display_name: name } = account;
+    const admin = !account.is_admin;
+    void run({
+      name: account.id,
+      tab: "server",
+      what: admin
+        ? needed`make ${email} (${name}) an Admin, who can open every household on this server`
+        : needed`stop ${email} (${name}) being an Admin`,
+      send: (words) => api.send("PATCH", accountPath(account), { admin }, words),
+      said: admin ? `${name} is now an Admin.` : `${name} is no longer an Admin. ${whatsLeft(account)}`,
+    });
+  }
+
+  function makeResetLink(account: AdminDirectoryUser) {
+    flushSync(() => setOpen(null));
+    const { email, display_name: name } = account;
+    void run({
+      name: account.id,
+      tab: "server",
+      what: needed`make a link that resets sign-in for ${email} (${name})`,
+      send: async (words) => {
+        const path = `${accountPath(account)}/reset`;
+        const made = await api.send<{ link: string }>("POST", path, undefined, words);
+        return absoluteLink(made.link, "/reset/");
+      },
+      done: (url) =>
+        setLink({
+          title: "Reset link ready",
+          label: "Reset link",
+          email,
+          works: "It works once and expires in 24 hours.",
+          url,
+        }),
+      words: authErrorMessage, // trying again is safe: a new link ends the last one
+    });
+  }
+
+  function deleteAccount(account: AdminDirectoryUser) {
+    const { email, display_name: name } = account;
+    void run({
+      name: account.id,
+      tab: "server",
+      what: needed`delete the account for ${email} (${name})`,
+      send: async (words) => {
+        const { data, error, isSuccess } = await accounts.refetch({ cancelRefetch: true });
+        if (!isSuccess) throw new NotSent("unread", { cause: error ?? "unread" });
+        const now = data.users.find((each) => each.id === account.id);
+        if (data.users.find(isMe)?.is_admin !== true || !now || isMe(now) || now.email !== email) {
+          throw new NotSent("changed");
+        }
+        if (!here.current) return;
+        await api.send("DELETE", accountPath(account), undefined, words);
+      },
+      said: `Deleted ${name}'s account.`,
+      done: () => setOpen(null),
+      failed: (error) => {
+        // It stays open, with what's typed, only if the list couldn't be read before it.
+        if (!(error instanceof NotSent && error.cause)) setOpen(null);
+      },
+      words: (error) => (error instanceof NotSent ? userErrorMessage(error) : null),
+      after: (error, current) => {
+        if (error) {
+          setFailure({ tab: "server", text: deletedMessage(error, current("accounts")) });
+        }
+        if (!error || !current("accounts")) toHeading();
+      },
+    });
+  }
+
   const server = (
     <TabCards
       about="Everyone who can sign in to this server, in any household."
       headingRef={headingRef}
     >
       <SignInCard
+        busy={busy}
         headingRef={headingRef}
         list={accounts}
-        rows={(accounts.data?.users ?? []).map((account) => ({
+        off={accountsOff}
+        quiet={open?.window === "delete" && failure !== null}
+        rows={directory.map((account) => ({
           id: account.id,
           name: account.display_name,
           email: account.email,
@@ -223,6 +335,9 @@ function UsersPage({ household }: { household?: Household }) {
           line: account.is_admin
             ? "Every household"
             : account.households.join(", ") || "No households",
+          onEdit: isMe(account)
+            ? undefined
+            : (pencil) => openWindow({ window: "account", account }, pencil),
         }))}
       />
     </TabCards>
@@ -304,6 +419,28 @@ function UsersPage({ household }: { household?: Household }) {
         >
           They have to sign in again on every device.
         </AskFirst>
+      ) : null}
+      {open?.window === "account" ? (
+        <AccountWindow
+          {...windowProps}
+          account={open.account}
+          changes={changes}
+          off={accountsOff}
+          onAdmin={() => changeAdmin(open.account)}
+          onDelete={() => setOpen({ ...open, window: "delete" })}
+          onReset={() => makeResetLink(open.account)}
+        />
+      ) : null}
+      {open?.window === "delete" ? (
+        <DeleteWindow
+          {...windowProps}
+          account={open.account}
+          changes={changes}
+          onDelete={() => deleteAccount(open.account)}
+        />
+      ) : null}
+      {link ? (
+        <LinkBox link={link} returnFocusRef={pressedRef} onClose={() => setLink(null)} />
       ) : null}
     </>
   );

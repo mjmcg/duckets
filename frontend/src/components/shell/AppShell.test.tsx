@@ -560,7 +560,8 @@ describe("the menu on a phone", () => {
       },
     });
     await open("/admin/users", 375);
-    await user.click(await screen.findByRole("button", { name: "Reset sign-in for Riley" }));
+    await user.click(await screen.findByRole("button", { name: "Edit Riley, riley@example.test" }));
+    await user.click(screen.getByRole("button", { name: "Make reset link" }));
     await user.type(await screen.findByLabelText("Current password"), "a-made-up-password{Enter}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await user.click(menuButton());
@@ -574,7 +575,7 @@ describe("the menu on a phone", () => {
     // While it's copying, the question ignores Escape. So does the menu under it.
     const copied = held<void>();
     vi.spyOn(navigator.clipboard, "writeText").mockReturnValue(copied.promise);
-    await user.click(screen.getByRole("button", { name: "Copy" }));
+    await user.click(screen.getByRole("button", { name: "Copy link" }));
     await user.keyboard("{Escape}");
     expect(question.isConnected).toBe(true);
     expect(sliding()).not.toBeNull();
@@ -1012,16 +1013,18 @@ describe("signing out", () => {
       other: (path) => {
         if (path === "/api/admin/users") return Response.json({ users: [riley] });
         if (path === "/api/auth/confirm") return signedOut();
-        if (/\/(reset|invites)$/.test(path)) return link.promise;
+        // A copy each: the page reads the invites at the same address.
+        if (/\/(reset|invites)$/.test(path)) return link.promise.then((made) => made.clone());
       },
     });
     await open("/admin/users");
     if (what === "a reset link") {
-      await user.click(await screen.findByRole("button", { name: "Reset sign-in for Riley" }));
+      await user.click(await screen.findByRole("button", { name: "Edit Riley, riley@example.test" }));
+      await user.click(screen.getByRole("button", { name: "Make reset link" }));
     } else {
       await screen.findByText("Riley");
       await user.click(screen.getByRole("button", { name: "Invite Admin" }));
-      await user.type(screen.getByLabelText("Admin email"), "new@example.test{Enter}");
+      await user.type(screen.getByLabelText("Email"), "new@example.test{Enter}");
     }
     await user.type(await screen.findByLabelText("Current password"), "a-made-up-password{Enter}");
     await waitFor(() => expect(screen.queryByLabelText("Current password")).toBeNull());

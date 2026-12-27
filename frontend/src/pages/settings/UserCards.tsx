@@ -78,12 +78,14 @@ export function SignInCard({
   headingRef,
   list,
   off = false,
+  quiet = false,
   rows,
 }: {
   busy?: string | null; // the row something is being done to
   headingRef: RefObject<HTMLHeadingElement | null>; // for a cursor with nowhere else to go
   list: UseQueryResult;
   off?: boolean; // nothing can be changed just now
+  quiet?: boolean; // the window in front says already that the list can't be read
   rows: SignInRow[];
 }) {
   const { user } = useAuth();
@@ -94,7 +96,7 @@ export function SignInCard({
           Can sign in
         </h3>
       </div>
-      <ListState list={list} what="who can sign in" />
+      {quiet ? null : <ListState list={list} what="who can sign in" />}
       <ul>
         {rows.map(({ id, name, email, isAdmin, line, onEdit }) => (
           <li className={rowClasses} key={id}>

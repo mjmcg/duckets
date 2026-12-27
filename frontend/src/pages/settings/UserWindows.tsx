@@ -1,8 +1,9 @@
 import { type ReactNode, type RefObject, useRef, useState } from "react";
 import { Link } from "react-router";
 import { Button, linkClasses } from "../../components/ui/button";
-import { ListField, TextField } from "../../components/ui/field";
+import { ErrorMessage, ListField, TextField } from "../../components/ui/field";
 import { Question } from "../../components/ui/question";
+import type { AdminDirectoryUser } from "../../households/HouseholdContext";
 import { type HouseholdRole, type Person, roleName } from "./access";
 import { FormWindow } from "./FormWindow";
 import { Email } from "./UserCards";
@@ -222,6 +223,218 @@ export function PersonWindow({
   );
 }
 
+const names = new Intl.ListFormat("en-GB"); // "Kim, Lee and Sam"
+
+// What someone can open without being an Admin.
+export function whatsLeft({ display_name: name, households }: AdminDirectoryUser): string {
+  return households.length === 0
+    ? `${name} can't open any household until you invite them.`
+    : `${name} can still open ${names.format(households)}, with the role they had ${
+        households.length === 1 ? "there" : "in each"
+      }.`;
+}
+
+// What someone can do on the server. Nothing's typed here: each button asks, or opens the next step.
+export function AccountWindow({
+  account,
+  off,
+  returnFocusRef,
+  onAdmin,
+  onReset,
+  onDelete,
+  onClose,
+}: WindowProps & {
+  account: AdminDirectoryUser;
+  onAdmin: () => void;
+  onReset: () => void;
+  onDelete: () => void;
+}) {
+  const { display_name: name, email, is_admin: isAdmin, households } = account;
+  const action = (words: string, about: string, act: () => void, kind?: "remove") => (
+    <Button
+      aria-describedby={about}
+      aria-disabled={off}
+      kind={kind}
+      size="small"
+      onClick={() => {
+        if (!off) act();
+      }}
+    >
+      {words}
+    </Button>
+  );
+  return (
+    <Question closeButton returnFocusRef={returnFocusRef} title={`Edit ${name}`} onClose={onClose}>
+      <WindowEmail>{email}</WindowEmail>
+      <div className="mt-3 space-y-3">
+        {isAdmin ? (
+          <WindowRow
+            action={action("Stop being an Admin", "user-admin", onAdmin)}
+            id="user-admin"
+            more={`Without it, ${whatsLeft(account)}`}
+            title="Admin"
+          >
+            Can open every household on this server, and change everything.
+          </WindowRow>
+        ) : (
+          <WindowRow
+            action={action("Make an Admin", "user-admin", onAdmin)}
+            id="user-admin"
+            title="Not an Admin"
+          >
+            {households.length
+              ? `Can open ${names.format(households)} only.`
+              : "Can't open any household yet."}{" "}
+            An Admin can open every household on this server, and change everything.
+          </WindowRow>
+        )}
+        <WindowRow
+          action={action("Make reset link", "user-reset", onReset)}
+          id="user-reset"
+          title="Reset how they sign in"
+        >
+          Makes a link for someone who's locked out. When they use it, their old password, passkeys
+          and codes stop working, and they're signed out everywhere.
+        </WindowRow>
+        <WindowRow
+          action={action("Delete account", "user-delete", onDelete, "remove")}
+          id="user-delete"
+          title="Delete account"
+        >
+          Removes them from this server.
+        </WindowRow>
+      </div>
+    </Question>
+  );
+}
+
+export function DeleteWindow({
+  account,
+  changes: { busy, failure },
+  returnFocusRef,
+  onDelete,
+  onClose,
+}: Omit<WindowProps, "off"> & { account: AdminDirectoryUser; onDelete: () => void }) {
+  const [typed, setTyped] = useState("");
+  const deleting = busy !== null;
+  return (
+    <Question
+      pending={deleting}
+      returnFocusRef={returnFocusRef}
+      title={`Delete account for ${account.display_name}?`}
+      onClose={onClose}
+    >
+      <p className="mt-2 text-small text-ink-muted">
+        Type <Email>{account.email}</Email> to continue. Deleting an account can't be undone.
+      </p>
+      <form
+        className="mt-5 space-y-4"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (typed === account.email) onDelete();
+        }}
+      >
+        <TextField
+          autoComplete="off"
+          data-dialog-initial-focus
+          disabled={deleting}
+          id="delete-account-email"
+          label="Type the account email"
+          value={typed}
+          onChange={(event) => setTyped(event.target.value)}
+        />
+        {failure ? <ErrorMessage>{failure.text}</ErrorMessage> : null}
+        <div className="flex flex-wrap gap-3">
+          <Button disabled={deleting} onClick={onClose}>
+            Keep account
+          </Button>
+          <Button
+            disabled={deleting || typed !== account.email}
+            kind="danger"
+            type="submit"
+            working={deleting}
+          >
+            {deleting ? "Deleting…" : "Delete account"}
+          </Button>
+        </div>
+      </form>
+    </Question>
+  );
+}
+
+// A link that's shown once. It's here and nowhere else: when the box closes, it's gone.
+export type OneTimeLink = {
+  title: string;
+  label: string;
+  email: string; // who it's for
+  works: string; // what it does, and for how long
+  url: string;
+};
+
+// The server gives its path. Anything else could lead to another site.
+export function absoluteLink(path: string, prefix: "/invite/" | "/reset/"): string {
+  if (!path.startsWith(prefix) || path.includes("\\")) {
+    throw new Error("The link was not usable");
+  }
+  return new URL(path, window.location.origin).href;
+}
+
+export function LinkBox({
+  link: { title, label, email, works, url },
+  returnFocusRef,
+  onClose,
+}: {
+  link: OneTimeLink;
+  returnFocusRef: RefObject<HTMLElement | null>;
+  onClose: () => void;
+}) {
+  // Kept here, so it goes with the box: a late result can't speak for the next link.
+  const [copying, setCopying] = useState(false);
+  const [copied, setCopied] = useState<string | null>(null);
+
+  async function copy() {
+    setCopying(true);
+    setCopied(null);
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied("Link copied.");
+    } catch {
+      setCopied("Couldn't copy. Select the link and copy it.");
+    } finally {
+      setCopying(false);
+    }
+  }
+
+  return (
+    // Open until the copy ends: a second link's copy could finish first, and lose to this one.
+    <Question pending={copying} returnFocusRef={returnFocusRef} title={title} onClose={onClose}>
+      <p className="mt-2 mb-5 text-pretty">
+        Send this link to <Email>{email}</Email>. {works} Duckets won't show it again.
+      </p>
+      <TextField
+        data-dialog-initial-focus
+        id="user-link"
+        label={label}
+        readOnly
+        value={url}
+        onFocus={(event) => event.currentTarget.select()}
+      />
+      <div className="mt-4 flex flex-wrap gap-2">
+        <Button disabled={copying} kind="main" working={copying} onClick={() => void copy()}>
+          {copying ? "Copying…" : "Copy link"}
+        </Button>
+        <Button disabled={copying} onClick={onClose}>
+          Done
+        </Button>
+      </div>
+      {/* Always here, so what it says is read out. */}
+      <p className="mt-3 text-small" role="status">
+        {copied}
+      </p>
+    </Question>
+  );
+}
+
 function WindowEmail({ children }: { children: string }) {
   return (
     <p className="-mt-2 text-small text-ink-muted">
@@ -235,20 +448,23 @@ function WindowRow({
   title,
   id,
   action,
+  more,
   children,
 }: {
   title: string;
   id: string;
   action: ReactNode;
+  more?: string; // what the button would leave
   children: ReactNode;
 }) {
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-line pt-3">
       <div className="min-w-0 flex-1 basis-56">
         <p className="font-semibold">{title}</p>
-        <p className="text-small text-pretty text-ink-muted" id={id}>
-          {children}
-        </p>
+        <div className="space-y-1 text-small text-pretty text-ink-muted" id={id}>
+          <p>{children}</p>
+          {more ? <p>{more}</p> : null}
+        </div>
       </div>
       {action}
     </div>

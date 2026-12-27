@@ -95,7 +95,7 @@ test("an Editor's and a Viewer's window has the role, Remove and Sign out everyw
     expect(window.getByRole("button", { name: "Remove" })).not.toBeNull();
     const out = window.getByRole("button", { name: `Sign out ${name} everywhere` });
     const beside = window.getByText("On every device, in every household. They can sign in again.");
-    expect(out.getAttribute("aria-describedby")).toBe(beside.id);
+    expect(out.getAttribute("aria-describedby")).toBe(beside.parentElement!.id);
     await user.keyboard("{Escape}");
     expect(document.activeElement).toBe(pencil(name));
   }
