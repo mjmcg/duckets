@@ -217,6 +217,25 @@ describe("who owns it", () => {
     expect(bodies()).toEqual([{ owners: owns(2), kind: "hsa", confirmed: true }]);
   });
 
+  test("with no type chosen, Both is there only if the account as it is can be joint", async () => {
+    const sweep = account("Sweep", { kind: "fsa", owners: owns(1), holds_investments: true });
+    const { bodies } = await start("Sweep", { accounts: [sweep, account("New", { kind: null })] });
+    expect(shown("How it's taxed")).toBe("Choose…");
+    expect(ownersThere()).toEqual(["Alex*", "Sam"]);
+    await choose("How it's taxed", "Taxable");
+    await own("Both");
+    await choose("How it's taxed", "Choose…");
+    expect(ownersThere()).toEqual(["Alex", "Sam"]);
+    expect(wrong()).toEqual(["This kind of account can't be joint. Pick Alex or Sam."]);
+    await save();
+    expect(bodies()).toEqual([]);
+
+    await userEvent.click(box().getByRole("button", { name: "Discard" }));
+    await userEvent.click(box().getByRole("button", { name: "Close" }));
+    await edit("New");
+    expect(ownersThere()).toEqual(["Alex", "Sam", "Both"]);
+  });
+
   test("three owners show as text, and stay unless another is picked", async () => {
     const three = [1, 2, 3].map((person_id) => ({ person_id, share: "0.3333" }));
     const { bodies, store } = await start("Fund", {
@@ -1030,5 +1049,33 @@ describe("a mix", () => {
     await save();
     expect(bodies()).toEqual([{ kind: "retirement", plan_type: null, confirmed: true }]);
     expect(store.accounts[0].sources).toHaveLength(2);
+  });
+
+  test("two parts and no kind: back from a mix to no type doesn't ask, and keeps what's typed", async () => {
+    const loose = account("Work", {
+      kind: null,
+      sources: [source("pre_tax", "70"), source("roth", "30")],
+    });
+    await start("Work", { accounts: [loose] });
+    await choose("How it's taxed", "A mix…");
+    await type("Pre-tax ($)", "80");
+    await choose("How it's taxed", "Choose…");
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(shown("How it's taxed")).toBe("Choose…");
+    await choose("How it's taxed", "A mix…");
+    expect(field("Pre-tax ($)").value).toBe("80");
+  });
+
+  test("a plan the row took away comes back from the window too", async () => {
+    const work = account("Work", { ...checked, ...retirement("409a", source("pre_tax")) });
+    const { store } = serveAccounts({ accounts: [work] });
+    await openPage();
+    await view("All");
+    await pick("Work", "Taxable");
+    await edit("Work");
+    await choose("How it's taxed", "Tax-deferred");
+    await save();
+    expect(shut()).toBe(true);
+    expect(store.accounts[0].plan_type).toBe("409a");
   });
 });

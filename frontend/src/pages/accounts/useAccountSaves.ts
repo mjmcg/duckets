@@ -25,6 +25,8 @@ export type Saving = {
   isStale: boolean; // refused: the account has changed since. The row and the window each say it.
   failure: string | null; // any other
   had: Owner[]; // the last owners it had, for when the server clears them
+  // A plan that a save here took from it, to offer again only while it still has this version.
+  tookPlan: { plan: string; version: string } | null;
 };
 const nothing: Saving = {
   waiting: false,
@@ -33,6 +35,7 @@ const nothing: Saving = {
   isStale: false,
   failure: null,
   had: [],
+  tookPlan: null,
 };
 
 export type AccountSaves = ReturnType<typeof useAccountSaves>;
@@ -49,6 +52,11 @@ export function useAccountSaves() {
 
   const set = (id: number, change: Partial<Saving>) =>
     setSavings((now) => ({ ...now, [id]: { ...(now[id] ?? nothing), ...change } }));
+
+  const planOf = ({ id, version }: Account) => {
+    const took = savings[id]?.tookPlan;
+    return took?.version === version ? took.plan : null;
+  };
 
   const readAgain = () => void queryClient.invalidateQueries({ queryKey });
 
@@ -70,12 +78,16 @@ export function useAccountSaves() {
     if (going.current.has(id)) return false;
     going.current.add(id);
     const had = owners.length > 0 ? owners : (savings[id]?.had ?? []);
-    set(id, { ...nothing, waiting: true, had });
+    const plan = account.plan_type ?? planOf(account);
+    set(id, { ...nothing, waiting: true, had, tookPlan: savings[id]?.tookPlan ?? null });
     const timer = setTimeout(() => set(id, { late: true }), answerWithin);
-    let ended: Partial<Saving> = { saved: true };
+    let ended: Partial<Saving>;
     try {
       // Even with nothing to change, or it would be called saved when someone has changed it.
-      await put(await household.send("PATCH", `/accounts/${id}`, { version, ...sent }));
+      const now = await household.send<Account>("PATCH", `/accounts/${id}`, { version, ...sent });
+      await put(now);
+      const isTaken = plan !== null && now.plan_type === null;
+      ended = { saved: true, tookPlan: isTaken ? { plan, version: now.version } : null };
     } catch (error) {
       readAgain();
       if (error instanceof ApiError && error.code === "changed_since_opened") {
@@ -96,6 +108,7 @@ export function useAccountSaves() {
 
   return {
     save,
+    planOf,
     // An account as the server has it now, if that can be read. Its own reading: another account's
     // save can cancel the page's.
     read: (id: number) =>

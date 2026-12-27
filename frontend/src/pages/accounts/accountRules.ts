@@ -114,7 +114,7 @@ export function cardOf(account: Account): Card {
   return ["mortgage", "loan", "asset"].includes(account.kind ?? "") ? "property" : "investing";
 }
 
-// What a choice other than a mix sends. `had` is the plan the account had when the page opened.
+// What a choice other than a mix sends. `had` is a plan this page took from it.
 export function taxChange(account: Account, choice: Choice, had: string | null): Sent {
   const retirement = (part: Part): Sent => ({
     kind: "retirement",
@@ -140,7 +140,9 @@ export function taxChange(account: Account, choice: Choice, had: string | null):
   }
 }
 
-export const hasOneOwner = (choice: Choice) => choice !== "taxable" && choice !== "";
+// With no type chosen, it's what the account is.
+export const hasOneOwner = (account: Account, choice: Choice | null) =>
+  choice ? choice !== "taxable" : account.one_owner;
 
 export type OwnerProblem = "joint" | "dependent" | null;
 export function ownerProblem(
@@ -164,7 +166,7 @@ export function pressTax(
   const finishes =
     choiceOf(account) === "" &&
     owners.length > 0 &&
-    !ownerProblem(hasOneOwner(choice), choice === "529", owners, isDependent);
+    !ownerProblem(hasOneOwner(account, choice), choice === "529", owners, isDependent);
   return { ...taxChange(account, choice, had), ...(finishes ? { confirmed: true } : {}) };
 }
 

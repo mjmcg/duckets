@@ -24,7 +24,6 @@ type Kept = {
   card: CardKey;
   taxed: boolean; // it asks how the account is taxed
   isNew: boolean; // to check then, or since
-  plan: string | null; // kept through a switch too: a wrong press can take it from the account
 };
 
 // The same map when there's nothing to add.
@@ -32,16 +31,14 @@ function keep(kept: Map<number, Kept>, accounts: Account[], switched = false) {
   const next = new Map(kept);
   let changed = switched;
   for (const account of accounts) {
-    const { id, kind, to_check, plan_type } = account;
+    const { id, kind, to_check } = account;
     const had = kept.get(id);
-    const plan = plan_type ?? had?.plan ?? null;
     if (had && !switched) {
-      const isNew = had.isNew || to_check;
-      if (isNew === had.isNew && plan === had.plan) continue;
-      next.set(id, { ...had, isNew, plan });
+      if (had.isNew || !to_check) continue;
+      next.set(id, { ...had, isNew: true });
     } else {
       const card = cardOf(account);
-      next.set(id, { card, taxed: card === "investing" || kind === "fsa", isNew: to_check, plan });
+      next.set(id, { card, taxed: card === "investing" || kind === "fsa", isNew: to_check });
     }
     changed = true;
   }
@@ -97,9 +94,9 @@ export function CheckAccounts() {
               </h2>
               <p className="mt-0.5 max-w-[62ch] text-pretty text-ink-muted">
                 {toCheck > 0
-                  ? `Say who owns ${toCheck > 1 ? "each one" : "it"}. Both means half each. ${
-                      toCheck > 1 ? "They already count" : "It already counts"
-                    } in your totals.${
+                  ? `Say who owns ${toCheck > 1 ? "each one" : "it"}.${
+                      adults.length === 2 ? " Both means half each." : ""
+                    }${
                       people.length > adults.length
                         ? " For a dependent's own account, use the pencil."
                         : ""
@@ -135,7 +132,6 @@ export function CheckAccounts() {
                   account={account}
                   key={account.id}
                   people={people}
-                  plan={kept.get(account.id)!.plan}
                   quiet={open?.account.id === account.id}
                   saves={saves}
                   taxed={kept.get(account.id)!.taxed}
@@ -166,7 +162,6 @@ export function CheckAccounts() {
           account={accounts.find(({ id }) => id === open.account.id) ?? open.account}
           asMix={open.asMix}
           people={people}
-          plan={kept.get(open.account.id)!.plan}
           saves={saves}
           onClose={() => setOpen(null)}
         />

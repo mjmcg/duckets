@@ -1,5 +1,5 @@
 import { LoaderCircle, Pencil } from "lucide-react";
-import { useId, useState } from "react";
+import { type KeyboardEvent, useId, useState } from "react";
 import { ErrorMessage, ListField } from "../../components/ui/field";
 import { formatMoney } from "../../lib/format";
 import { NOT_YET } from "../settings/answers";
@@ -23,7 +23,6 @@ import { pickOne, sharesOf, taxNames, typeName } from "./words";
 export function AccountRow({
   account,
   taxed,
-  plan,
   people,
   saves,
   quiet,
@@ -31,7 +30,6 @@ export function AccountRow({
 }: {
   account: Account;
   taxed: boolean; // whether it asks how the account is taxed
-  plan: string | null; // the one it had when the page opened
   people: Person[];
   saves: AccountSaves;
   quiet: boolean; // its window is open, and says how a save went
@@ -60,6 +58,7 @@ export function AccountRow({
   if (!message && choice === "" && owners.length > 0) {
     message = "Choose how it's taxed to finish checking it.";
   }
+  const messageId = message ? `${id}-message` : undefined;
 
   const isEven = owners.every(({ share }) => sameNumber(share, "0.5"));
   const facts = [
@@ -72,13 +71,22 @@ export function AccountRow({
   ].filter(Boolean);
 
   const send = (picked: Choice, from = account) =>
-    void saves.save(from, pressTax(from, picked, plan, isDependent));
+    void saves.save(from, pressTax(from, picked, saves.planOf(from), isDependent));
 
   function pick(picked: Choice) {
     if (waiting || picked === choice) return;
     if (picked === "mix") onEdit(true);
     else if (account.sources.length > 1) setLeaving({ to: picked, from: account });
     else send(picked);
+  }
+
+  // On a closed list these keys choose, and here choosing saves each one they pass. So they open it.
+  function openByKey(event: KeyboardEvent<HTMLSelectElement>) {
+    const { key, ctrlKey, altKey, metaKey, currentTarget: list } = event;
+    const chooses = /^(Arrow(Up|Down|Left|Right)|Home|End|Page(Up|Down)|\S)$/u.test(key);
+    if (!chooses || ctrlKey || altKey || metaKey || !list.showPicker) return;
+    event.preventDefault();
+    if (!waiting) list.showPicker();
   }
 
   return (
@@ -90,12 +98,14 @@ export function AccountRow({
       {choice === "" || (taxed && choice !== null) ? (
         <div className="w-44 shrink-0 @max-[43rem]:order-2 @max-[43rem]:w-full">
           <ListField
+            aria-describedby={messageId}
             aria-disabled={waiting}
             id={`${id}-tax`}
             label={`How ${name} is taxed`}
             labelHidden
             value={choice}
             onChange={(event) => pick(event.target.value as Choice)}
+            onKeyDown={openByKey}
           >
             {choice === "" ? <option value="">{taxNames[""]}</option> : null}
             {offered(account).map((each) => (
@@ -112,12 +122,14 @@ export function AccountRow({
           both={!account.one_owner}
           className="w-60 shrink-0 @max-[43rem]:order-3 @max-[43rem]:w-full"
           dependents={people.filter((person) => person.is_dependent && person.id === owner)}
+          describedBy={messageId}
           label={`Who owns ${name}`}
           owner={owner}
           waiting={waiting}
           onPress={(picked) => {
             const sent = pressOwner(account, picked, adults);
             if (sent) void saves.save(account, sent);
+            else saves.forget(account.id); // it's as they want it, so "Try again" no longer holds
           }}
         />
       ) : null}
@@ -143,7 +155,7 @@ export function AccountRow({
       </button>
       {message ? (
         <div className="flex basis-full justify-end @max-[43rem]:order-4 @max-[43rem]:justify-start">
-          <ErrorMessage>{message}</ErrorMessage>
+          <ErrorMessage id={messageId}>{message}</ErrorMessage>
         </div>
       ) : null}
       {/* Always drawn, so what it says is read out. */}

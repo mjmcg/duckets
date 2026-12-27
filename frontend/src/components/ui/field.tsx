@@ -22,11 +22,11 @@ const look =
   "aria-invalid:border-danger aria-invalid:outline-1 aria-invalid:outline-offset-0 aria-invalid:outline-danger aria-invalid:focus:outline-2 " +
   "disabled:bg-sunk disabled:text-ink-muted aria-disabled:bg-sunk aria-disabled:text-ink-muted";
 
-function describe({ id, help, error }: FrameProps, errorId?: string) {
+function describe({ id, help, error }: FrameProps, errorId?: string, given?: string) {
   return {
     "aria-invalid": error || errorId ? true : undefined,
     "aria-describedby":
-      [help && `${id}-help`, error && `${id}-error`, errorId].filter(Boolean).join(" ") ||
+      [help && `${id}-help`, error && `${id}-error`, errorId, given].filter(Boolean).join(" ") ||
       undefined,
   };
 }
@@ -112,7 +112,7 @@ export function ListField({
     <Frame {...field} labelHidden={labelHidden}>
       <select
         {...select}
-        {...describe(field)}
+        {...describe(field, undefined, select["aria-describedby"])}
         className={look}
         onChange={(event) => {
           if (error) clearError?.();

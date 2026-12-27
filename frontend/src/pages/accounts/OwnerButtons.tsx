@@ -53,14 +53,10 @@ export function OwnerButtons({
     ...dependents.map(({ id, name }) => ({ value: id, name })),
   ];
   return (
-    <div
-      aria-describedby={describedBy}
-      aria-label={label}
-      className={`flex flex-wrap gap-2 ${className}`}
-      role="group"
-    >
+    <div aria-label={label} className={`flex flex-wrap gap-2 ${className}`} role="group">
       {choices.map(({ value, name }) => (
         <PressButton
+          aria-describedby={describedBy}
           aria-disabled={waiting}
           className="min-w-[calc((100%-1.05rem)/3)]"
           key={value}

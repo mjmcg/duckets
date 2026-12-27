@@ -86,7 +86,7 @@ export function ownerWrong(typed: Typed, account: Account, people: Person[]): Ow
   let owners = typeof owner === "number" ? [owner] : [];
   if (owner === "both") owners = people.filter((one) => !one.is_dependent).map(({ id }) => id);
   if (owner === "several") owners = account.owners.map(({ person_id }) => person_id);
-  return ownerProblem(tax !== null && hasOneOwner(tax), tax === "529", owners, (id) =>
+  return ownerProblem(hasOneOwner(account, tax), tax === "529", owners, (id) =>
     people.some((person) => person.id === id && person.is_dependent),
   );
 }
@@ -130,7 +130,7 @@ export function mistakes(
   return wrong;
 }
 
-// For what has no mistakes. `had` is the plan the account had when the page opened.
+// For what has no mistakes. `had` is a plan this page took from the account.
 export function toSend(
   typed: Typed,
   start: Typed,

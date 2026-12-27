@@ -247,6 +247,24 @@ describe("the page", () => {
     expect(rowWords("College")).toContain("For Emma");
   });
 
+  const pencil = " For a dependent's own account, use the pencil.";
+  test.each([
+    ["one adult", [alex], ""],
+    ["two", [alex, sam], " Both means half each."],
+    ["three", [alex, sam, kim], ""],
+    ["one and a dependent", [alex, emma], pencil],
+    ["two and a dependent", [alex, sam, emma], ` Both means half each.${pencil}`],
+  ])("with %s, it's explained in no more words than are true", async (_name, people, rest) => {
+    const [one, two] = [account("Fund"), account("Other")];
+    const { change } = serveAccounts({ accounts: [one, two], people });
+    await openPage();
+    const words = () => page().getByRole("heading", { level: 2 }).nextElementSibling?.textContent;
+    expect(words()).toBe(`Say who owns each one.${rest}`);
+    change(two.id, checked);
+    await readAgain();
+    await waitFor(() => expect(words()).toBe(`Say who owns it.${rest}`));
+  });
+
   test("the tax types are explained, with FSA only where it's offered", async () => {
     serveAccounts({ accounts: [account("Fund", { holds_investments: true })] });
     await openPage();
@@ -523,6 +541,140 @@ describe("how it's taxed", () => {
     expect(store.accounts[0].plan_type).toBeNull();
   });
 
+  // A plan comes back only if this page took it away, and nobody has changed the account since.
+  const work = () => account("Work", { ...retirement("409a", source("pre_tax")), ...checked });
+  const roth: Partial<Account> = { plan_type: null, sources: [source("roth")] };
+
+  test("a plan someone else took away isn't put back", async () => {
+    const one = work();
+    const { change, store } = serveAccounts({ accounts: [one] });
+    await openPage();
+    await view("All");
+    change(one.id, roth);
+    await readAgain();
+    await waitFor(() => expect(taxShown("Work")).toBe("Roth"));
+    await pick("Work", "Tax-deferred");
+    expect(taxShown("Work")).toBe("Tax-deferred");
+    expect(store.accounts[0].plan_type).toBeNull();
+  });
+
+  test("a plan this page took away isn't put back once someone else changes the account", async () => {
+    const one = work();
+    const { change, store } = serveAccounts({ accounts: [one] });
+    await openPage();
+    await view("All");
+    await pick("Work", "Taxable");
+    change(one.id, { owners: owns(2) });
+    await readAgain();
+    await waitFor(() => expect(owners("Work")).toContain("Sam*"));
+    await pick("Work", "Tax-deferred");
+    expect(taxShown("Work")).toBe("Tax-deferred");
+    expect(store.accounts[0].plan_type).toBeNull();
+  });
+
+  test("a plan stays through another change made here, and one that's refused", async () => {
+    let no = false;
+    const { store } = serveAccounts({
+      accounts: [work()],
+      answer: (method) =>
+        method === "PATCH" && no ? refused(503, "household_busy", "Busy.") : undefined,
+    });
+    await openPage();
+    await view("All");
+    await pick("Work", "Taxable");
+    await press("Work", "Sam");
+    no = true;
+    await pick("Work", "Tax-deferred");
+    expect(said("Work")).toEqual(["Busy."]);
+    no = false;
+    await pick("Work", "Tax-deferred");
+    expect(store.accounts[0]).toMatchObject({ plan_type: "409a", owners: owns(2) });
+  });
+
+  test("a plan taken away by a save that had no answer isn't put back", async () => {
+    let isLost = true;
+    const made = serveAccounts({
+      accounts: [work()],
+      answer: (method, path, body) => {
+        if (method !== "PATCH" || !isLost) return undefined;
+        made.carryOut(method, path, body);
+        return lost();
+      },
+    });
+    await openPage();
+    await view("All");
+    await pick("Work", "Taxable");
+    expect(taxShown("Work")).toBe("Taxable");
+    isLost = false;
+    await pick("Work", "Tax-deferred");
+    expect(taxShown("Work")).toBe("Tax-deferred");
+    expect(made.store.accounts[0].plan_type).toBeNull();
+  });
+
+  // jsdom has no picker, and its lists don't change by key: check.mjs tries this in a browser.
+  describe("by keyboard", () => {
+    const opened = vi.fn();
+    beforeEach(() => {
+      opened.mockClear();
+      Object.defineProperty(HTMLSelectElement.prototype, "showPicker", {
+        configurable: true,
+        value: opened,
+      });
+    });
+    afterEach(() => void Reflect.deleteProperty(HTMLSelectElement.prototype, "showPicker"));
+    // Whether the browser is left to do what it does with the key.
+    const isLeft = (key: string, held = {}) => fireEvent.keyDown(tax("Fund")!, { key, ...held });
+
+    test.each([
+      "ArrowDown",
+      "ArrowUp",
+      "ArrowLeft",
+      "ArrowRight",
+      "Home",
+      "End",
+      "PageUp",
+      "PageDown",
+      "r",
+      "5",
+    ])("%s opens the list, and doesn't choose", async (key) => {
+      serveAccounts({ accounts: [account("Fund")] });
+      await openPage();
+      expect(isLeft(key)).toBe(false);
+      expect(opened).toHaveBeenCalledTimes(1);
+    });
+
+    test("the other keys do what they did", async () => {
+      serveAccounts({ accounts: [account("Fund")] });
+      await openPage();
+      for (const key of ["Tab", "Escape", "Enter", " ", "Shift", "F5"]) {
+        expect(isLeft(key), key).toBe(true);
+      }
+      for (const held of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
+        expect(isLeft("ArrowDown", held)).toBe(true);
+        expect(isLeft("r", held)).toBe(true);
+      }
+      expect(opened).not.toHaveBeenCalled();
+    });
+
+    test("it doesn't open while the row waits", async () => {
+      serveAccounts({
+        accounts: [account("Fund")],
+        answer: (method) => (method === "PATCH" ? held().answer : undefined),
+      });
+      await openPage();
+      await press("Fund", "Alex");
+      expect(isLeft("ArrowDown")).toBe(false);
+      expect(opened).not.toHaveBeenCalled();
+    });
+
+    test("a browser that can't open it is left to its own way", async () => {
+      Reflect.deleteProperty(HTMLSelectElement.prototype, "showPicker");
+      serveAccounts({ accounts: [account("Fund")] });
+      await openPage();
+      expect(isLeft("ArrowDown")).toBe(true);
+    });
+  });
+
   const mix = () => account("Work", { ...retirement("401k", source("pre_tax", "70"), source("roth", "30")), ...checked });
   const loose = () => account("Work", { kind: null, sources: [source("pre_tax", "70"), source("roth", "30")] });
   test.each<[string, () => Account, string]>([
@@ -622,6 +774,51 @@ describe("a row that isn't saved", () => {
     await press("Fund", "Sam");
     expect(said("Fund")).toEqual([]);
     expect(owners("Fund")).toContain("Sam*");
+  });
+
+  test("pressing the owner it already shows clears what it says, and sends nothing", async () => {
+    let no = true;
+    const fund = account("Fund", checked);
+    const { change, sent } = serveAccounts({
+      accounts: [fund],
+      answer: (method) =>
+        method === "PATCH" && no ? refused(503, "household_busy", "Busy. Try again.") : undefined,
+    });
+    await openPage();
+    await view("All");
+    await press("Fund", "Sam");
+    expect(said("Fund")).toEqual(["Busy. Try again."]);
+    await press("Fund", "Alex");
+    expect(said("Fund")).toEqual([]);
+
+    no = false;
+    change(fund.id, { owners: owns(1, 2) });
+    await press("Fund", "Sam");
+    expect(said("Fund")).toEqual([CHANGED]);
+    await press("Fund", "Both");
+    expect(said("Fund")).toEqual([]);
+    expect(rowWords("Fund")).not.toContain("Saved");
+    expect(sent()).toHaveLength(2);
+  });
+
+  test("what the row says is tied to its list and its owner buttons, and marks neither wrong", async () => {
+    serveAccounts({
+      accounts: [account("Fund")],
+      answer: (method) =>
+        method === "PATCH" ? refused(503, "household_busy", "Busy. Try again.") : undefined,
+    });
+    await openPage();
+    const controls = () => [
+      tax("Fund")!,
+      ...["Alex", "Sam", "Both"].map((name) => row("Fund").getByRole("button", { name })),
+    ];
+    const describedBy = () => controls().map((each) => each.getAttribute("aria-describedby"));
+    expect(describedBy()).toEqual([null, null, null, null]);
+    await press("Fund", "Alex");
+    expect(describedBy().map((id) => document.getElementById(id ?? "")?.textContent)).toEqual(
+      Array(4).fill("Busy. Try again."),
+    );
+    expect(tax("Fund")!.getAttribute("aria-invalid")).toBeNull();
   });
 
   test("two presses in a row work, before the list is read again", async () => {

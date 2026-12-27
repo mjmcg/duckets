@@ -108,7 +108,7 @@ describe("how it's taxed", () => {
     expect(taxChange(made(change), choice, null)).toEqual(sent);
   });
 
-  test("the plan it had when the page opened comes back, if it fits", () => {
+  test("a plan the page took away comes back, if it fits", () => {
     const bank = made({ kind: "brokerage" });
     expect(taxChange(bank, "deferred", "401k")).toMatchObject({ plan_type: "401k" });
     expect(taxChange(bank, "deferred", "409a")).toMatchObject({ plan_type: "409a" });

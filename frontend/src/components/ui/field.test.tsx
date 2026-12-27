@@ -130,6 +130,21 @@ test("fields that share one message are each marked and tied to it, after their 
   expect([one, two].map((each) => each.getAttribute("aria-invalid"))).toEqual([null, null]);
 });
 
+test("a list keeps a description it's given, after its own, and isn't marked wrong for it", () => {
+  const list = (help?: string) => (
+    <>
+      <ListField aria-describedby="row" help={help} id="made-up" label="Role" />
+      <ErrorMessage id="row">That didn't save.</ErrorMessage>
+    </>
+  );
+  const { rerender } = render(list("Pick one."));
+  const field = screen.getByLabelText("Role");
+  expect(described(field)).toEqual(["Pick one.", "That didn't save."]);
+  expect(field.getAttribute("aria-invalid")).toBeNull();
+  rerender(list());
+  expect(described(field)).toEqual(["That didn't save."]);
+});
+
 test("a text field drops its message as soon as someone types, and keeps what they typed", async () => {
   const user = userEvent.setup();
   const clear = vi.fn();

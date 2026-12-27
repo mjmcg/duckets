@@ -51,14 +51,12 @@ const openings = [
 export function AccountWindow({
   account: accountNow,
   asMix,
-  plan,
   people: peopleNow,
   saves,
   onClose,
 }: {
   account: Account;
   asMix: boolean; // opened by choosing "A mix…"
-  plan: string | null; // the one it had when the page opened
   people: Person[];
   saves: AccountSaves;
   onClose: () => void;
@@ -94,7 +92,7 @@ export function AccountWindow({
     mix: wrongAmounts(typed.mix, storedMix(account)),
   };
   const { tax } = typed;
-  const oneOwner = tax !== null && hasOneOwner(tax);
+  const oneOwner = hasOneOwner(account, tax);
   const calls = account.source_label === "Quicken" ? "Quicken" : "the file";
 
   // Read when it matters: a browser sends no event for a date that's only begun.
@@ -122,7 +120,8 @@ export function AccountWindow({
 
   function pickTax(picked: Choice) {
     if (waiting) return;
-    if (account.sources.length > 1 && picked !== "mix" && (tax === "mix" || tax === "")) {
+    const isOneType = picked !== "mix" && picked !== "";
+    if (account.sources.length > 1 && isOneType && (tax === "mix" || tax === "")) {
       setLeaving(picked);
     } else {
       type({ tax: picked }, "share", "mix", "asOf");
@@ -160,7 +159,8 @@ export function AccountWindow({
       inputs?.[about[first]?.indexOf(true) ?? 0]?.focus();
       return;
     }
-    const saved = await saves.save(account, toSend(typed, start, account, people, plan));
+    const sent = toSend(typed, start, account, people, saves.planOf(account));
+    const saved = await saves.save(account, sent);
     if (saved && openRef.current) onClose();
   }
 
