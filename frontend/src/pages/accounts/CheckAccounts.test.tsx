@@ -18,6 +18,7 @@ import {
   page,
   pick,
   press,
+  readAgain,
   retirement,
   row,
   rowWords,
@@ -40,8 +41,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const DIDNT = "That didn't save. Try again.";
-const MAYBE = "Duckets didn't answer, so this may not be saved.";
+const MAYBE = "Duckets didn't answer, so this may not be saved. Try again.";
+const CHANGED = "This account has changed. Choose again.";
 const FINISH = "Choose how it's taxed to finish checking it.";
 const JOINT = "This kind of account can't be joint. Pick Alex or Sam.";
 
@@ -585,43 +586,85 @@ describe("a row that isn't saved", () => {
     expect(owners("Fund")).toContain("Alex*");
   });
 
-  test("no answer, but saved: it goes on as if answered", async () => {
+  test.each([
+    ["it was saved", true],
+    ["it wasn't", false],
+  ])("no answer, and %s: it may not be saved, and the next press works", async (_what, isSaved) => {
+    let isLost = true;
     const made = serveAccounts({
-      accounts: [account("Fund", { owners: owns(1, 2) })],
+      accounts: [account("Fund")],
       answer: (method, path, body) => {
-        if (method !== "PATCH") return undefined;
-        made.carryOut(method, path, body);
+        if (method !== "PATCH" || !isLost) return undefined;
+        if (isSaved) made.carryOut(method, path, body);
         return lost();
       },
     });
     await openPage();
-    await pick("Fund", "HSA");
-    expect(said("Fund")).toEqual([JOINT]); // what the answer would have told it
     await press("Fund", "Alex");
+    expect(said("Fund")).toEqual([MAYBE]);
+    expect(owners("Fund")).toEqual([isSaved ? "Alex*" : "Alex", "Sam", "Both"]); // it's read again
+    isLost = false;
+    await press("Fund", "Sam");
     expect(said("Fund")).toEqual([]);
-    expect(owners("Fund")).toEqual(["Alex*", "Sam"]);
+    expect(owners("Fund")).toContain("Sam*");
   });
 
-  test("no answer, and not saved", async () => {
-    serveAccounts({
+  test("changed since it was read: the press is refused, the row shows it, and the next works", async () => {
+    const fund = account("Fund", checked);
+    const { change, store } = serveAccounts({ accounts: [fund] });
+    await openPage();
+    await view("All");
+    change(fund.id, { owners: owns(1, 2) });
+    await press("Fund", "Sam");
+    expect(said("Fund")).toEqual([CHANGED]);
+    expect(owners("Fund")).toContain("Both*");
+    expect(store.accounts[0].owners).toEqual(owns(1, 2));
+    await press("Fund", "Sam");
+    expect(said("Fund")).toEqual([]);
+    expect(owners("Fund")).toContain("Sam*");
+  });
+
+  test("two presses in a row work, before the list is read again", async () => {
+    let reads = 0;
+    const { store } = serveAccounts({
       accounts: [account("Fund")],
-      answer: (method) => (method === "PATCH" ? lost() : undefined),
+      answer: (method, path) =>
+        method === "GET" && path.endsWith("/accounts") && (reads += 1) > 1 ? held().answer : undefined,
     });
     await openPage();
     await press("Fund", "Alex");
-    expect(said("Fund")).toEqual([DIDNT]);
-    expect(owners("Fund")).toEqual(["Alex", "Sam", "Both"]);
+    await press("Fund", "Sam");
+    expect(said("Fund")).toEqual([]);
+    expect(store.accounts[0].owners).toEqual(owns(2));
   });
 
-  test("no answer, checked before and still to check: it didn't save", async () => {
-    const { sent } = serveAccounts({
-      accounts: [account("Fund", { ...checked, sources: [] })],
-      answer: (method) => (method === "PATCH" ? lost() : undefined),
-    });
+  test("a mix the page hasn't seen isn't replaced: it's refused, and then asked about", async () => {
+    const work = account("Work", { ...checked, ...retirement("401k", source("pre_tax")) });
+    const { change, store } = serveAccounts({ accounts: [work] });
     await openPage();
-    await press("Fund", "Alex");
-    expect(sent().map(([, , body]) => body)).toEqual([{ confirmed: true }]);
-    expect(said("Fund")).toEqual([DIDNT]);
+    await view("All");
+    change(work.id, { sources: [source("pre_tax", "70"), source("roth", "30")] });
+    await pick("Work", "Roth");
+    expect(said("Work")).toEqual([CHANGED]);
+    expect(taxShown("Work")).toBe("A mix…");
+    await pick("Work", "Roth");
+    expect(screen.queryByRole("dialog", { name: "Change Work to Roth?" })).not.toBeNull();
+    expect(store.accounts[0].sources).toHaveLength(2);
+  });
+
+  test("a mix that changes while it's asked about isn't removed", async () => {
+    const split = [source("pre_tax", "70"), source("roth", "30")];
+    const work = account("Work", { ...checked, ...retirement("401k", ...split) });
+    const { change, store } = serveAccounts({ accounts: [work] });
+    await openPage();
+    await view("All");
+    await pick("Work", "Roth");
+    change(work.id, { sources: [source("pre_tax", "80"), source("roth", "20")] });
+    await readAgain(); // the row has it, and the question was about the one before
+    await userEvent.click(screen.getByRole("button", { name: "Change" }));
+    await settle();
+    expect(said("Work")).toEqual([CHANGED]);
+    expect(store.accounts[0].sources.map(({ balance }) => balance)).toEqual(["80", "20"]);
   });
 
   test("a card with investments keeps its new owner, though it can't be checked off here", async () => {
@@ -635,7 +678,7 @@ describe("a row that isn't saved", () => {
     expect(heading()).toBe("1 account to check");
   });
 
-  test("no answer, and the list can't be read: it may not be saved, until the list says it is", async () => {
+  test("no answer, and the list can't be read: it may not be saved, and the page says so too", async () => {
     let down = false;
     const made = serveAccounts({
       accounts: [account("Fund")],
@@ -658,7 +701,6 @@ describe("a row that isn't saved", () => {
     down = false;
     await userEvent.click(page().getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(owners("Fund")).toContain("Alex*"));
-    expect(said("Fund")).toEqual([]);
   });
 
   test("after 15 seconds it says so and still waits; the other rows work", async () => {

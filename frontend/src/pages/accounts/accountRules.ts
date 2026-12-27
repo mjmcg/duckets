@@ -23,6 +23,7 @@ export type Account = {
   one_owner: boolean;
   to_check: boolean;
   holds_investments: boolean;
+  version: string; // goes back with a change, which is refused if the account has changed since
 };
 
 export type Sent = Partial<{
@@ -315,19 +316,5 @@ export function holdsParts(account: Account, sent: Source[]): boolean {
         (source) => source.kind === kind && sameNumber(source.balance ?? "", balance ?? ""),
       ),
     )
-  );
-}
-
-// Whether an account is as a change would leave it, except for a mix's date: the list has none.
-export function holds(account: Account, sent: Sent): boolean {
-  const { owners, sources, confirmed, tax_part: part, name, ...rest } = sent;
-  return (
-    (!owners || sameOwners(account.owners, owners)) &&
-    (!sources || holdsParts(account, sources.sources)) &&
-    // One that was confirmed before can be to check again.
-    (!confirmed || (account.mapping_confirmed && !account.to_check)) &&
-    (!part || (account.sources.length === 1 && account.sources[0].kind === part)) &&
-    (name === undefined || (name === null ? !account.name_set_by_user : account.name === name)) &&
-    Object.entries(rest).every(([field, value]) => account[field as keyof Account] === value)
   );
 }

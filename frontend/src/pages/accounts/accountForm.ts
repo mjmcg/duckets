@@ -58,8 +58,7 @@ export function typedFrom(account: Account, adults: Person[]): Typed {
   };
 }
 
-// `start` is what the window opened with, what Discard loaded, or what a save of theirs left. What
-// isn't typed isn't sent, so what someone else changed meanwhile isn't put back.
+// `start` is the account as the window opened with it, or as Discard loaded it.
 function changes(typed: Typed, start: Typed, half: boolean) {
   return {
     name: typed.name.trim() !== start.name.trim(),
@@ -131,8 +130,7 @@ export function mistakes(
   return wrong;
 }
 
-// For what has no mistakes, and an account whose owners and tax type are still `start`'s. `had` is
-// the plan the account had when the page opened.
+// For what has no mistakes. `had` is the plan the account had when the page opened.
 export function toSend(
   typed: Typed,
   start: Typed,
@@ -146,7 +144,7 @@ export function toSend(
 
   const name = typed.name.trim();
   if (changed.name && !name && account.name_set_by_user) sent.name = null;
-  if (changed.name && name && name !== account.name) sent.name = name;
+  if (changed.name && name) sent.name = name;
 
   if (changed.owner && typed.owner !== null && typed.owner !== "several") {
     const owners = ownersFor(typed.owner, adults, typed.shares.map(fractionOf));
@@ -169,10 +167,8 @@ export function toSend(
     Object.assign(sent, taxChange(account, typed.tax!, had));
   }
 
-  if (changed.opening && typed.opening !== account.opening_mode) sent.opening_mode = typed.opening;
-  if (changed.beneficiary && typed.beneficiary !== account.beneficiary_id) {
-    sent.beneficiary_id = typed.beneficiary;
-  }
+  if (changed.opening) sent.opening_mode = typed.opening;
+  if (changed.beneficiary) sent.beneficiary_id = typed.beneficiary;
 
   // They've looked at all of it, so what's complete is checked off.
   const complete =

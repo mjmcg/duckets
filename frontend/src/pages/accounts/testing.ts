@@ -1,5 +1,5 @@
 // A made-up server for Check accounts' tests: it keeps what it's sent and refuses what Duckets does.
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { open, page, refused, type Row, serve, settle } from "../settings/testing";
 import type { Account, Owner } from "./accountRules";
@@ -59,6 +59,7 @@ export function account(name: string, change: Partial<Account> = {}): Account {
     one_owner: false,
     to_check: true,
     holds_investments: false,
+    version: "",
     ...change,
   };
 }
@@ -92,7 +93,11 @@ export function serveAccounts({
         each.kind === null ||
         (each.holds_investments && cannotHold.includes(each.kind)) ||
         (one_owner && each.owners.length > 1));
-    return { ...each, one_owner, to_check };
+    // What it stores, and not what's worked out from prices or the day.
+    const version = JSON.stringify(each, (key, value: unknown) =>
+      ["value", "to_check", "version"].includes(key) ? undefined : value,
+    );
+    return { ...each, one_owner, to_check, version };
   };
   const store = { accounts: accounts.map(facts), people };
   const dependent = (id: number) => people.some((one) => one.id === id && one.is_dependent);
@@ -100,8 +105,11 @@ export function serveAccounts({
 
   function patch(
     at: number,
-    { owners, kind, plan_type, tax_part, sources, confirmed, name, ...plain }: Row,
+    { version, owners, kind, plan_type, tax_part, sources, confirmed, name, ...plain }: Row,
   ) {
+    if (version !== store.accounts[at].version) {
+      return refused(409, "changed_since_opened", "This account has changed since you opened it.");
+    }
     const now: Account = { ...store.accounts[at], ...plain };
     const before = { ...now };
     if (owners) now.owners = owners as Owner[];
@@ -136,11 +144,11 @@ export function serveAccounts({
       }
     }
     if (sources) {
-      const mix = (sources as { sources: Row[] }).sources;
+      const { sources: mix, as_of } = sources as { sources: Row[]; as_of: string };
       if (mix.some((part) => !parts.includes(part.kind as string))) {
         return no("This kind of account can't have that tax type.");
       }
-      now.sources = mix.map((part) => ({ ...source("whole"), ...part }));
+      now.sources = mix.map((part) => ({ ...source("whole"), ...part, as_of }));
     }
     if (confirmed) {
       if (!now.owners.length) return no("Pick an owner first.");
@@ -170,8 +178,13 @@ export function serveAccounts({
   return {
     store,
     carryOut,
-    // [method, account's id, body], in order.
-    sent: () => sent.map(({ method, path, body }) => [method, Number(/accounts\/(\d+)/.exec(path)?.[1]), body]),
+    // [method, account's id, body], in order. The version isn't in it: `patch` checks that.
+    sent: () =>
+      sent.map(({ method, path, body: { version: _, ...body } }) => [
+        method,
+        Number(/accounts\/(\d+)/.exec(path)?.[1]),
+        body,
+      ]),
     change: (id: number, now: Partial<Account>) => {
       store.accounts = store.accounts.map((each) => (each.id === id ? facts({ ...each, ...now }) : each));
     },
@@ -179,6 +192,12 @@ export function serveAccounts({
 }
 
 export const openPage = () => open("/h/maple/imports/check");
+// The page reads the list again. A reading that's under way would do instead, so that ends first.
+export const readAgain = async () => {
+  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
+  act(() => void window.dispatchEvent(new Event("visibilitychange")));
+  await settle();
+};
 
 const rowOf = (name: string) =>
   page()

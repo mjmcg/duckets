@@ -5,7 +5,6 @@ import {
   type Choice,
   choiceOf,
   fractionOf,
-  holds,
   mixParts,
   mixProblem,
   offered,
@@ -39,6 +38,7 @@ const base: Account = {
   one_owner: false,
   to_check: true,
   holds_investments: false,
+  version: "1",
 };
 const part = (kind: string, balance: string | null = null) => ({
   id: 1,
@@ -319,35 +319,4 @@ describe("a mix", () => {
     // Two parts, but not a mix's.
     expect(storedMix(made({ sources: [part("pre_tax", "1"), part("whole", "2")] }))).toBeNull();
   });
-});
-
-test("whether an account holds what was sent, as the server keeps it", () => {
-  const saved = made({
-    ...retirement("401k", "roth"),
-    name: "Work",
-    name_set_by_user: true,
-    owners: [{ person_id: 2, share: "0.40" }, { person_id: 1, share: "0.6" }],
-    mapping_confirmed: true,
-    to_check: false,
-  });
-  const owners = [{ person_id: 1, share: "0.6" }, { person_id: 2, share: "0.4" }];
-  expect(holds(saved, { owners, confirmed: true, name: "Work" })).toBe(true);
-  expect(holds(saved, { kind: "retirement", plan_type: "401k", tax_part: "roth" })).toBe(true);
-  expect(holds(saved, { tax_part: "pre_tax" })).toBe(false);
-  expect(holds(saved, { plan_type: null })).toBe(false);
-  expect(holds(saved, { name: null })).toBe(false);
-  expect(holds(saved, { owners: owners.slice(0, 1) })).toBe(false);
-  expect(holds(saved, { owners: [{ ...owners[0], share: "0.5" }, owners[1]] })).toBe(false);
-  expect(holds({ ...saved, mapping_confirmed: false }, { confirmed: true })).toBe(false);
-  expect(holds({ ...saved, to_check: true }, { confirmed: true })).toBe(false); // confirmed once
-  expect(holds({ ...saved, to_check: true }, { name: "Work" })).toBe(true);
-  const mix = (balance: string) => {
-    const { id: _id, ...roth } = part("roth", balance);
-    return { sources: { sources: [roth], source_note: "x", as_of: "2026-12-01" } };
-  };
-  const mixed = { ...saved, sources: [part("roth", "30.00")] };
-  expect(holds(mixed, { name: "Work", ...mix("30") })).toBe(true);
-  expect(holds(mixed, mix("40"))).toBe(false);
-  expect(holds(saved, { opening_mode: "quicken_lots" })).toBe(false);
-  expect(holds(saved, { beneficiary_id: null })).toBe(true);
 });

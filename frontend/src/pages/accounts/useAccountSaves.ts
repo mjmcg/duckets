@@ -1,9 +1,9 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
-import { api } from "../../api/client";
+import { api, ApiError } from "../../api/client";
 import { householdKey, useHouseholdId } from "../../households/HouseholdContext";
 import { noAnswer, serverWords } from "../settings/answers";
-import { type Account, holds, holdsParts, type Owner, type Sent } from "./accountRules";
+import type { Account, Owner, Sent } from "./accountRules";
 
 type Accounts = { accounts: Account[] };
 const answerWithin = 15_000;
@@ -22,29 +22,18 @@ export type Saving = {
   waiting: boolean;
   late: boolean; // no answer in 15 seconds
   saved: boolean;
-  failure: string | null;
-  unsure: Sent | null; // sent, and nobody knows whether it was saved
+  isStale: boolean; // refused: the account has changed since. The row and the window each say it.
+  failure: string | null; // any other
   had: Owner[]; // the last owners it had, for when the server clears them
 };
 const nothing: Saving = {
   waiting: false,
   late: false,
   saved: false,
+  isStale: false,
   failure: null,
-  unsure: null,
   had: [],
 };
-
-class NotSaved extends Error {
-  constructor(
-    message: string,
-    readonly unsure: Sent | null = null, // what the list may yet show was saved
-    readonly isRefused = false, // Duckets answered, so nothing of it was kept
-  ) {
-    super(message);
-  }
-}
-const DIDNT = "That didn't save. Try again.";
 
 export type AccountSaves = ReturnType<typeof useAccountSaves>;
 
@@ -74,70 +63,48 @@ export function useAccountSaves() {
     readAgain(); // someone else may have changed it before a slow answer came
   }
 
-  // Throws a NotSaved if it isn't saved, or if nobody can tell.
-  async function patch(account: Account, sent: Sent) {
-    const { id } = account;
-    try {
-      await put(await household.send<Account>("PATCH", `/accounts/${id}`, sent));
-    } catch (error) {
-      if (!noAnswer(error)) {
-        readAgain();
-        throw new NotSaved(serverWords(error), null, true);
-      }
-      // Its own reading: another account's save can cancel the page's.
-      const list = await household.get<Accounts>("/accounts").catch(() => null);
-      const now = list?.accounts.find((each) => each.id === id);
-      if (now) await put(now);
-      else readAgain();
-      // It had a mix's amounts before, so their date is what's new, and the list never shows that.
-      const cannotTell = sent.sources !== undefined && holdsParts(account, sent.sources.sources);
-      if (list && !cannotTell && !(now && holds(now, sent))) throw new NotSaved(DIDNT);
-      if (!list || cannotTell) {
-        throw new NotSaved(
-          "Duckets didn't answer, so this may not be saved.",
-          cannotTell ? null : sent,
-        );
-      }
-    }
-  }
-
-  // Saves an account, unless it's being saved. Never throws: how it went is in `of`. Null is that
-  // no answer came, so it may be saved yet.
-  async function save(account: Account, sent: Sent): Promise<boolean | null> {
-    const { id, owners } = account;
+  // Saves an account, unless it's being saved. `account` is what they saw when they chose: if it
+  // has changed since, Duckets refuses. Never throws: how it went is in `of`.
+  async function save(account: Account, sent: Sent): Promise<boolean> {
+    const { id, owners, version } = account;
     if (going.current.has(id)) return false;
     going.current.add(id);
     const had = owners.length > 0 ? owners : (savings[id]?.had ?? []);
     set(id, { ...nothing, waiting: true, had });
     const timer = setTimeout(() => set(id, { late: true }), answerWithin);
-    let failed: NotSaved | null = null;
+    let ended: Partial<Saving> = { saved: true };
     try {
-      if (Object.keys(sent).length > 0) await patch(account, sent);
+      // Even with nothing to change, or it would be called saved when someone has changed it.
+      await put(await household.send("PATCH", `/accounts/${id}`, { version, ...sent }));
     } catch (error) {
-      failed = error instanceof NotSaved ? error : new NotSaved(DIDNT);
+      readAgain();
+      if (error instanceof ApiError && error.code === "changed_since_opened") {
+        ended = { isStale: true };
+      } else {
+        ended = {
+          failure: noAnswer(error)
+            ? "Duckets didn't answer, so this may not be saved. Try again."
+            : serverWords(error),
+        };
+      }
     }
     clearTimeout(timer);
     going.current.delete(id);
-    set(id, {
-      waiting: false,
-      late: false,
-      saved: !failed,
-      failure: failed?.message ?? null,
-      unsure: failed?.unsure ?? null,
-    });
-    return failed ? (failed.isRefused ? false : null) : true;
+    set(id, { waiting: false, late: false, ...ended });
+    return ended.saved === true;
   }
 
   return {
     save,
+    // An account as the server has it now, if that can be read. Its own reading: another account's
+    // save can cancel the page's.
+    read: (id: number) =>
+      household.get<Accounts>("/accounts").then(
+        ({ accounts }) => accounts.find((each) => each.id === id),
+        () => undefined,
+      ),
     // How the last one went has been said.
-    forget: (id: number) => set(id, { saved: false, failure: null, unsure: null }),
-    of(account: Account): Saving {
-      const saving = savings[account.id] ?? nothing;
-      // The list has since shown that it was saved after all.
-      return saving.unsure && holds(account, saving.unsure)
-        ? { ...saving, failure: null, unsure: null }
-        : saving;
-    },
+    forget: (id: number) => set(id, { saved: false, isStale: false, failure: null }),
+    of: ({ id }: Account): Saving => savings[id] ?? nothing,
   };
 }

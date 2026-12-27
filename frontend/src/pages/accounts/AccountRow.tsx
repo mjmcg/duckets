@@ -38,8 +38,9 @@ export function AccountRow({
   onEdit: (asMix: boolean) => void;
 }) {
   const id = useId();
-  const [leaving, setLeaving] = useState<Choice | null>(null); // a mix, for this
-  const { waiting, late, saved, failure, had } = saves.of(account);
+  // A mix, for this, with the account as it was when that was asked.
+  const [leaving, setLeaving] = useState<{ to: Choice; from: Account } | null>(null);
+  const { waiting, late, saved, isStale, failure, had } = saves.of(account);
   const { name, owners } = account;
   const adults = people.filter((person) => !person.is_dependent);
   const choice = choiceOf(account);
@@ -53,7 +54,8 @@ export function AccountRow({
     (owners.length > 0 ? owners : had).map(({ person_id }) => person_id),
     isDependent,
   );
-  let message = quiet ? null : failure;
+  let message = isStale ? "This account has changed. Choose again." : failure;
+  if (quiet) message = null;
   if (!message && problem) message = pickOne(problem, adults);
   if (!message && choice === "" && owners.length > 0) {
     message = "Choose how it's taxed to finish checking it.";
@@ -69,13 +71,13 @@ export function AccountRow({
     owner === "several" || (owner === "both" && !isEven) ? sharesOf(account, people) : null,
   ].filter(Boolean);
 
-  const send = (picked: Choice) =>
-    void saves.save(account, pressTax(account, picked, plan, isDependent));
+  const send = (picked: Choice, from = account) =>
+    void saves.save(from, pressTax(from, picked, plan, isDependent));
 
   function pick(picked: Choice) {
     if (waiting || picked === choice) return;
     if (picked === "mix") onEdit(true);
-    else if (account.sources.length > 1) setLeaving(picked);
+    else if (account.sources.length > 1) setLeaving({ to: picked, from: account });
     else send(picked);
   }
 
@@ -158,8 +160,8 @@ export function AccountRow({
       {leaving ? (
         <LeaveMix
           name={name}
-          to={leaving}
-          onChange={() => send(leaving)}
+          to={leaving.to}
+          onChange={() => send(leaving.to, leaving.from)}
           onClose={() => setLeaving(null)}
         />
       ) : null}
