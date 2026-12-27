@@ -913,9 +913,11 @@ def change_user(
     else:
         next_date = current_date if asked_role == current_role else None
     # Asking for what's stored overwrites nothing newer, and a retry can add a missing link.
-    already_saved = membership is not None and (asked_role, next_date) == (
-        current_role,
-        current_date,
+    # But an Admin's stored role is hidden, so a page that shows it is from before they were one.
+    already_saved = (
+        person["role"] != "admin"
+        and membership is not None
+        and (asked_role, next_date) == (current_role, current_date)
     )
     if not already_saved and was != (person["role"], _date(person["viewer_until"])):
         raise AccessChanged()
