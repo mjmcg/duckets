@@ -500,7 +500,9 @@ test("a list that can't be read before a removal says so, and nothing is sent", 
   await remove(user, "Editor One");
   await confirmIt(user);
 
-  expect(await screen.findByText("Duckets is busy. Try again later.")).not.toBeNull();
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "Duckets is busy. Try again later. Nothing was sent.",
+  );
   expect(writes(calls)).toEqual([]);
 });
 

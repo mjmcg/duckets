@@ -518,7 +518,7 @@ test("a delete that couldn't be checked says so in its question, which stays ope
   await confirmIt(user);
 
   const alert = await question().findByRole("alert");
-  expect(alert.textContent).toBe("Duckets is busy. Try again later.");
+  expect(alert.textContent).toBe("Duckets is busy. Try again later. Nothing was sent.");
   expect(question().getByLabelText<HTMLInputElement>("Type the account email").value).toBe(
     "editor@example.test",
   );

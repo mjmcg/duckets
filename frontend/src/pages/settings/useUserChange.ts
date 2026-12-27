@@ -141,7 +141,7 @@ export function userErrorMessage(error: unknown): string {
     if (!error.cause) return accessChanged;
     return isUnsure(error.cause)
       ? "Duckets couldn't check this person first, so nothing was sent. Try again."
-      : authErrorMessage(error.cause);
+      : `${authErrorMessage(error.cause)} Nothing was sent.`;
   }
   // The words for "no reason given" say to try again, which could do it twice.
   return isUnsure(error)
