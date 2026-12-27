@@ -474,8 +474,8 @@ describe("syncing", () => {
   });
 
   const none = "Duckets got no prices. Try again later.";
-  const counts = (asked: number, missed: number) => () =>
-    Response.json({ fetched: asked - missed, failed: missed, asked, skipped_disabled: false });
+  const counts = (asked: number, missed: number, fetched = asked - missed) => () =>
+    Response.json({ fetched, failed: missed, asked, skipped_disabled: false });
 
   test.each<[string, Answer, string, string[]]>([
     ["worked", counts(5, 0), "", worked],
@@ -485,6 +485,9 @@ describe("syncing", () => {
     ["got none of one", counts(1, 1), none, failed],
     ["missed some", counts(5, 3), "Duckets couldn't get a new price for 3 securities.", worked],
     ["missed one", counts(5, 1), "Duckets couldn't get a new price for 1 security.", worked],
+    ["saved one, though each symbol failed once", counts(1, 1, 1), "Duckets couldn't get a new price for 1 security.", worked],
+    ["saved past prices only", counts(5, 5, 9), "Duckets couldn't get a new price for 5 securities.", worked],
+    ["got an answer that doesn't say what came", () => Response.json({ failed: 5, asked: 5 }), unanswered, unknown],
     ["was told it's busy", () => refusal(503, "household_busy", busy), busy, unknown],
     ["was refused", () => refusal(403, "not_allowed", "You can't do that here."), "You can't do that here.", failed],
     ["got a 500", serverError, wrong, failed],

@@ -61,12 +61,20 @@ async function syncQuicken(householdId: string, late: () => void): Promise<Outco
 async function syncPrices(householdId: string, late: () => void): Promise<Outcome | undefined> {
   const sent = api
     .household(householdId)
-    .send<{ failed: number; asked: number; skipped_disabled: boolean }>("POST", "/prices/refresh");
-  const { failed, asked, skipped_disabled } = await within(sent, syncMinutes * 60_000, late);
-  if (!Number.isInteger(failed) || !Number.isInteger(asked)) return { how: "unanswered" };
+    .send<{ fetched: number; failed: number; asked: number; skipped_disabled: boolean }>(
+      "POST",
+      "/prices/refresh",
+    );
+  const { fetched, failed, asked, skipped_disabled } = await within(
+    sent,
+    syncMinutes * 60_000,
+    late,
+  );
+  if (![fetched, failed, asked].every(Number.isInteger)) return { how: "unanswered" };
   if (skipped_disabled) return undefined; // the row says prices are turned off
   if (failed === 0) return { how: "worked" };
-  if (failed >= asked) {
+  // Two holdings can share a symbol, and past prices can come without today's.
+  if (fetched === 0 && failed >= asked) {
     return { how: "failed", message: "Duckets got no prices. Try again later." };
   }
   const missed = `${failed} ${failed === 1 ? "security" : "securities"}`;
