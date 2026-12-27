@@ -145,7 +145,10 @@ function TimeZone({ saved }: { saved: string }) {
             label="Time zone"
             value={shown}
             onChange={(event) => {
-              if (!waiting) setPicked(event.target.value);
+              if (waiting) return;
+              const zone = event.target.value;
+              setPicked(zone === saved ? null : zone);
+              if (zone === saved) setDiscarded(last?.id); // or one that failed would come back
             }}
           >
             {zonesByArea([saved, shown]).map(([area, zones]) => (

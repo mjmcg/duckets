@@ -112,6 +112,19 @@ test("Save and Discard show once another zone is picked, and Discard puts it bac
   expect(sent).toEqual([]);
 });
 
+test("the saved zone picked again isn't kept: a change by someone else shows, with nothing to save", async () => {
+  const { store } = serve();
+  await open(GENERAL);
+  choose(CENTRAL);
+  choose(EASTERN);
+  expect(button("Save")).toBeNull();
+
+  store.settings.time_zone = PACIFIC;
+  act(() => void window.dispatchEvent(new Event("visibilitychange"))); // back to this tab
+  await waitFor(() => expect(shown()).toBe("Pacific Time"));
+  for (const name of ["Save", "Discard"]) expect(button(name)).toBeNull();
+});
+
 test("only Save saves, and says so with the cursor on the list", async () => {
   const user = userEvent.setup();
   const { sent, store } = serve();
@@ -306,6 +319,17 @@ test("another zone can be picked after a save that failed, and Discard still goe
   press("Discard");
   expect(shown()).toBe("Eastern Time");
   expect(button("Save")).toBeNull();
+});
+
+test("picking the saved zone after a save that failed is the same as Discard", async () => {
+  serve({ answer: (method) => (method === "PUT" ? lost() : undefined) });
+  await open(GENERAL);
+  save(CENTRAL);
+  await page().findByRole("alert");
+  choose(EASTERN);
+  expect(shown()).toBe("Eastern Time");
+  for (const name of ["Save", "Discard"]) expect(button(name)).toBeNull();
+  expect(page().queryByRole("alert")).toBeNull();
 });
 
 test("leaving after a save that failed drops the zone picked", async () => {
