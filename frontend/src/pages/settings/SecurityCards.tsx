@@ -57,7 +57,7 @@ export function PasswordCard({
   return (
     <Card aria-label="Password" className="py-1!">
       <div className={`${rowClasses} flex-wrap border-t-0!`}>
-        <div className="min-w-0 flex-1 basis-48">
+        <div className="min-w-0 flex-1 basis-36">
           <p className="font-semibold">Password</p>
           <p className="text-small text-ink-muted">
             {hasPassword ? "Set." : "Not set. You sign in with a passkey."}
@@ -74,7 +74,7 @@ export function PasswordCard({
       </div>
       {hasPassword ? (
         <div className={`${rowClasses} flex-wrap`} onFocus={keepCursor}>
-          <div className="min-w-0 flex-1 basis-48">
+          <div className="min-w-0 flex-1 basis-36">
             <p className="font-semibold">Authenticator codes</p>
             <p className="text-small text-ink-muted">
               {codesOn ? "On. Duckets asks for a code after your password." : "Off."}
@@ -225,8 +225,8 @@ export function SessionsCard({
           const started = formatDateTime(session.started_at);
           const ending = busy === session.id;
           return (
-            <li className={`${rowClasses} first:border-t-0`} key={session.id}>
-              <div className="min-w-0 flex-1 wrap-anywhere">
+            <li className={`${rowClasses} flex-wrap first:border-t-0`} key={session.id}>
+              <div className="min-w-0 flex-1 basis-36 wrap-anywhere">
                 <p className="font-semibold">{session.device}</p>
                 <p className="text-small text-ink-muted">
                   Signed in {started} · Last used {formatDateTime(session.last_used_at)}

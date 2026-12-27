@@ -143,7 +143,7 @@ function Log({
 
   return (
     <div className="space-y-2.5">
-      <p className="max-w-[62ch] text-pretty text-ink-muted wrap-anywhere">{about}</p>
+      <p className="text-pretty text-ink-muted wrap-anywhere">{about}</p>
       {log.isPending ? <p>Loading…</p> : null}
       {log.isSuccess && events.length === 0 ? (
         <p ref={emptyRef} tabIndex={-1}>
