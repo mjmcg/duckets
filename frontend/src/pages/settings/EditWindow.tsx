@@ -1,5 +1,6 @@
-import { type FormEvent, useId, useRef, useState } from "react";
-import { ApiError } from "../../api/client";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { ApiError, isPageLeaving } from "../../api/client";
 import { Button } from "../../components/ui/button";
 import { Choices } from "../../components/ui/choices";
 import { ErrorMessage, TextField } from "../../components/ui/field";
@@ -42,6 +43,7 @@ export function EditWindow({
   const [failure, setFailure] = useState<string | null>(null);
   const [gone, setGone] = useState(false); // someone else has removed it
   const [sending, setSending] = useState<"save" | "remove" | null>(null);
+  const [asking, setAsking] = useState(false); // about what's typed, before it's closed
   const [round, setRound] = useState(0); // a new form after Discard, or a half-typed date stays
   const sendingRef = useRef(false);
   const triedRef = useRef(false);
@@ -57,6 +59,18 @@ export function EditWindow({
   const readHalf = (): Half => ({
     birth_date: input("birth_date")?.validity.badInput === true,
     planned_retirement: input("planned_retirement")?.validity.badInput === true,
+  });
+
+  const wouldLose = () => !gone && isChanged(typed, readHalf(), row);
+
+  // The browser's own question. Never when Duckets is leaving by itself: a session that has ended
+  // isn't held up.
+  useEffect(() => {
+    const ask = (event: BeforeUnloadEvent) => {
+      if (!isPageLeaving() && wouldLose()) event.preventDefault();
+    };
+    window.addEventListener("beforeunload", ask);
+    return () => window.removeEventListener("beforeunload", ask);
   });
 
   // The messages of the other fields stay while they're true.
@@ -150,12 +164,12 @@ export function EditWindow({
   }
 
   const hadRetirement = row && "planned_retirement" in row && row.planned_retirement;
-  return (
+  const editing = (
     <Question
       closeButton
       pending={sending !== null}
       title={`${row ? "Edit" : "Add"} ${noun}`}
-      onClose={onClose}
+      onClose={() => (wouldLose() ? setAsking(true) : onClose())}
     >
       <form
         className="space-y-3.5"
@@ -263,5 +277,35 @@ export function EditWindow({
         </div>
       </form>
     </Question>
+  );
+
+  // Beside the window, not in it: closing both would lose the cursor.
+  return (
+    <>
+      {editing}
+      {asking ? (
+        <Question title="Save your changes?" onClose={() => setAsking(false)}>
+          <p className="mt-1.5">
+            {row
+              ? `You changed “${row.name}” and haven't saved it.`
+              : `You started adding ${kind === "people" ? "a member" : "an employer"} and haven't saved it.`}
+          </p>
+          <div className="mt-5 flex flex-wrap gap-2">
+            <Button
+              kind="main"
+              onClick={() => {
+                // Closed first: it gives the cursor back, and Save may put it on a mistake.
+                flushSync(() => setAsking(false));
+                void save();
+              }}
+            >
+              Save
+            </Button>
+            <Button onClick={onClose}>Discard</Button>
+            <Button onClick={() => setAsking(false)}>Cancel</Button>
+          </div>
+        </Question>
+      ) : null}
+    </>
   );
 }
