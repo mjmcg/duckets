@@ -146,7 +146,11 @@ export function MemberCards() {
                       <button
                         aria-disabled={waiting}
                         aria-label={`Edit ${row.name}`}
-                        className="-mr-2 grid min-h-control min-w-control shrink-0 place-items-center rounded-control text-ink-muted hover:bg-sunk hover:text-ink aria-disabled:cursor-not-allowed"
+                        className={`-mr-2 grid min-h-control min-w-control shrink-0 place-items-center rounded-control border text-ink-muted ${
+                          waiting
+                            ? "cursor-not-allowed border-line bg-sunk" // as Button looks then
+                            : "border-transparent hover:bg-sunk hover:text-ink"
+                        }`}
                         data-place={pencilOf(kind, row)}
                         type="button"
                         onClick={() => openWindow(kind, row)}

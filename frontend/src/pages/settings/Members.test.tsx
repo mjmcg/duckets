@@ -943,10 +943,12 @@ function serveHeld(more: object = {}) {
 }
 
 const waits = (name: string) => pageButton(name)!.getAttribute("aria-disabled") === "true";
+const WAITING_LOOK = ["border", "border-line", "bg-sunk", "text-ink-muted", "cursor-not-allowed"];
 const doneWaiting = async () => {
   await waitFor(() => expect(screen.queryByText(NOT_YET)).toBeNull());
   for (const name of ["Add a member", "Edit Sam", "Add an employer", "Edit City Schools"]) {
     expect(waits(name)).toBe(false);
+    expect(pageButton(name)!.classList.contains("bg-sunk")).toBe(false);
   }
 };
 
@@ -982,6 +984,7 @@ test.each(lateAnswers)("%s, with the window closed after 15 seconds: the page wa
   expect(page().getByText(NOT_YET).getAttribute("role")).toBe("status");
   for (const name of ["Add a member", "Edit Sam", "Add an employer", "Edit City Schools"]) {
     expect(waits(name)).toBe(true);
+    expect([...pageButton(name)!.classList]).toEqual(expect.arrayContaining(WAITING_LOOK));
     await user.click(pageButton(name)!);
     expect(dialog()).toBeNull();
   }
