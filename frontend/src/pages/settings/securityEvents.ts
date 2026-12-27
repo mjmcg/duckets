@@ -1,15 +1,7 @@
-import { useInfiniteQuery } from "@tanstack/react-query";
-import { useEffect } from "react";
-import { api, ApiError, pageNavigation } from "../api/client";
-import { authErrorMessage } from "../auth/messages";
-import { Button } from "../components/ui/button";
-import { ErrorMessage } from "../components/ui/field";
-import { householdKey, householdPath, useHouseholdId } from "../households/HouseholdContext";
-import { formatDateTime } from "../lib/format";
-import { accessDenied, roleName } from "./PeopleAccess";
+import { roleName } from "../PeopleAccess";
 
-// A household's events carry names, the install's carry emails, an address and an outcome.
-type SecurityEvent = {
+// A household's events carry names, the server's carry emails, an address and an outcome.
+export type SecurityEvent = {
   id: number;
   at: string;
   actor_kind: "user" | "maintenance";
@@ -26,12 +18,11 @@ type SecurityEvent = {
   detail: string | null;
 };
 
-type LogPage = { events: SecurityEvent[]; next: number | null };
-
 type Sentence = (who: string, whom: string, event: SecurityEvent) => string;
+export type Sentences = Map<string, Sentence>;
 
 // Keyed by the action, then ":" and the detail when it says which kind.
-const householdSentences = new Map<string, Sentence>([
+export const householdSentences: Sentences = new Map<string, Sentence>([
   ["household_created", (who) => `${who} created this household.`],
   ["invite_removed", (who) => `${who} removed an invite.`],
   ...(["editor", "viewer"] as const).flatMap((role): [string, Sentence][] => [
@@ -53,7 +44,7 @@ const householdSentences = new Map<string, Sentence>([
 const self = ({ actor_id, subject_id }: SecurityEvent) => actor_id === subject_id;
 
 // A refused event only matches a "refused" key, so it can't read as a success.
-const installSentences = new Map<string, Sentence>([
+export const serverSentences: Sentences = new Map<string, Sentence>([
   ["signed_in:password", (who) => `${who} signed in with a password.`],
   ["signed_in:passkey", (who) => `${who} signed in with a passkey.`],
   ["signed_in:code", (who) => `${who} signed in with a password and code.`],
@@ -119,11 +110,7 @@ const installSentences = new Map<string, Sentence>([
 // Their detail is a value to show or hide, not a kind of the action.
 const detailIsValue = new Set(["command_run", "household_removed", "session_ended"]);
 
-function describe(
-  event: SecurityEvent,
-  sentences: Map<string, Sentence>,
-  unnamed: string,
-): string {
+export function describe(event: SecurityEvent, sentences: Sentences, unnamed: string): string {
   const who =
     event.actor_kind === "maintenance"
       ? "A command on the server"
@@ -142,130 +129,4 @@ function describe(
   ]
     .filter(Boolean)
     .join(" ");
-}
-
-type Props = {
-  heading: string;
-  subtitle: string;
-  address: string;
-  queryKey: readonly unknown[];
-  sentences: Map<string, Sentence>;
-  unnamed: string;
-  // Where to send someone the error says may not read this log.
-  awayTo: (error: unknown) => string | undefined;
-};
-
-function SecurityLog({
-  heading,
-  subtitle,
-  address,
-  queryKey,
-  sentences,
-  unnamed,
-  awayTo,
-}: Props) {
-  const log = useInfiniteQuery({
-    queryKey,
-    queryFn: ({ pageParam }) =>
-      api.get<LogPage>(pageParam === null ? address : `${address}?before=${pageParam}`),
-    initialPageParam: null as number | null,
-    getNextPageParam: (page) => page.next,
-    retry: (failureCount, error) => awayTo(error) === undefined && failureCount < 1,
-  });
-  const destination = awayTo(log.error);
-
-  useEffect(() => {
-    if (destination !== undefined) pageNavigation.load(destination);
-  }, [destination]);
-
-  if (destination !== undefined) return null;
-
-  const events = log.data?.pages.flatMap((page) => page.events) ?? [];
-
-  return (
-    <div className="mx-auto w-full max-w-4xl space-y-6">
-      <div>
-        <h1 className="text-headline font-semibold tracking-tight">{heading}</h1>
-        <p className="mt-2 text-small text-ink-muted">{subtitle}</p>
-      </div>
-      {log.isPending ? <p className="text-small text-ink-muted">Loading…</p> : null}
-      {log.isSuccess && events.length === 0 ? <p>Nothing recorded yet.</p> : null}
-      {events.length > 0 ? (
-        <ul className="divide-y divide-line rounded-card border border-line bg-card">
-          {events.map((event) => (
-            <li key={event.id} className="break-words p-4">
-              <p>{describe(event, sentences, unnamed)}</p>
-              <p className="mt-1 text-small text-ink-muted">
-                {[formatDateTime(event.at), event.device, event.address]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </p>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      {log.isError ? (
-        <div className="space-y-2">
-          <ErrorMessage>{authErrorMessage(log.error)}</ErrorMessage>
-          <Button
-            disabled={log.isFetching}
-            working={log.isFetching}
-            onClick={() =>
-              void (log.isFetchNextPageError
-                ? log.fetchNextPage({ cancelRefetch: false })
-                : log.refetch({ cancelRefetch: false }))
-            }
-          >
-            {log.isFetching ? "Trying again…" : "Try again"}
-          </Button>
-        </div>
-      ) : null}
-      {log.hasNextPage ? (
-        <Button
-          disabled={log.isFetching}
-          working={log.isFetchingNextPage}
-          // A second click joins the request already running; here and in "Try again".
-          onClick={() => void log.fetchNextPage({ cancelRefetch: false })}
-        >
-          Show more
-        </Button>
-      ) : null}
-    </div>
-  );
-}
-
-export function HouseholdLog() {
-  const householdId = useHouseholdId();
-  return (
-    <SecurityLog
-      heading="Security log"
-      subtitle="Who changed what in this household. Sign-ins are in the Admin's log."
-      address={`/api/households/${encodeURIComponent(householdId)}/security-log`}
-      queryKey={householdKey(householdId, "security-log")}
-      sentences={householdSentences}
-      unnamed="Someone"
-      awayTo={(error) => {
-        if (!accessDenied(error)) return undefined;
-        return (error as ApiError).status === 404 ? "/" : householdPath(householdId);
-      }}
-    />
-  );
-}
-
-export function InstallLog() {
-  return (
-    <SecurityLog
-      heading="Sign-in log"
-      subtitle="Sign-ins, and changes to accounts and Admins."
-      address="/api/admin/security-log"
-      queryKey={["admin", "security-log"]}
-      sentences={installSentences}
-      unnamed="an unknown email"
-      awayTo={(error) =>
-        error instanceof ApiError && error.status === 403 && error.code === "not_allowed"
-          ? "/me/security"
-          : undefined
-      }
-    />
-  );
 }

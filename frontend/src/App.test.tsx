@@ -165,9 +165,9 @@ test("routes a signed-out person to sign in instead of loading households", asyn
 test.each([
   ["/me/security", "My security"],
   ["/admin/users", "Duckets Admin"],
-  ["/admin/log", "Sign-in log"],
+  ["/admin/log", "Logs"],
   ["/h/known/settings/people", "People & roles"],
-  ["/h/known/settings/log", "Security log"],
+  ["/h/known/settings/log", "Logs"],
   ["/h/known/settings/security", "My security"],
   ["/h/known/settings", "General"],
   ["/h/known/settings/not-built-yet", "General"],
