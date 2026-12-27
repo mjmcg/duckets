@@ -59,7 +59,9 @@ function ListState({ list, what }: { list: UseQueryResult; what: string }) {
         aria-disabled={reading}
         size="small"
         working={reading}
-        onClick={() => void list.refetch()}
+        onClick={() => {
+          if (!reading) void list.refetch(); // it would cancel the one under way
+        }}
       >
         {reading ? "Trying again…" : "Try again"}
       </Button>

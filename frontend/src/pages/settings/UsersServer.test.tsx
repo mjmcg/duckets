@@ -6,6 +6,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { pageNavigation } from "../../api/client";
 import {
+  type Account,
   accounts,
   accountsKey,
   accountsPath,
@@ -274,19 +275,38 @@ test.each([
   expect(said()).toBe("");
 });
 
+const accountsWith = (id: string, change: Partial<Account>) =>
+  accounts.map((each) => (each.id === id ? { ...each, ...change } : each));
+
 test.each([
-  ["has gone", withoutEditor],
+  ["has gone", withoutEditor, "Editor One", "editor@example.test"],
   [
     "has another email",
-    accounts.map((each) => (each.id === "editor-1" ? { ...each, email: "new@example.test" } : each)),
+    accountsWith("editor-1", { email: "new@example.test" }),
+    "Editor One",
+    "editor@example.test",
+  ],
+  [
+    "has become an Admin",
+    accountsWith("editor-1", { is_admin: true }),
+    "Editor One",
+    "editor@example.test",
+  ],
+  [
+    "is no longer an Admin",
+    accountsWith("admin-2", { is_admin: false }),
+    "Admin Two",
+    "admin-two@example.test",
   ],
   [
     "is for someone else to delete: you're no longer an Admin",
-    accounts.map((each) => (each.id === "user-1" ? { ...each, is_admin: false } : each)),
+    accountsWith("user-1", { is_admin: false }),
+    "Editor One",
+    "editor@example.test",
   ],
-])("a delete confirmed for an account that %s sends nothing", async (_how, now) => {
+])("a delete confirmed for an account that %s sends nothing", async (_how, now, name, email) => {
   const { user, state, calls } = await mount();
-  await deleteEditor(user);
+  await askToDelete(user, name, email);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   state.accounts = now;
   await confirmIt(user);
@@ -296,6 +316,17 @@ test.each([
   );
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(writes(calls)).toEqual([]);
+});
+
+test("a delete goes on when only their name or their households have changed", async () => {
+  const { user, state, calls } = await mount();
+  await deleteEditor(user);
+  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  state.accounts = accountsWith("editor-1", { display_name: "Editor 1", households: [] });
+  await confirmIt(user);
+
+  await waitFor(() => expect(said()).toBe("Deleted Editor One's account."));
+  expect(writes(calls)).toHaveLength(1);
 });
 
 // As when an earlier change ends just then: it cancels the list's reads, and reads it again.

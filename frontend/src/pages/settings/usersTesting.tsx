@@ -190,7 +190,10 @@ export function serveUsers({
       const now = state.people.find((each) => each.id === id);
       if (!now) return refusal(404, "unknown_user");
       const { role, viewer_until } = now;
-      if (JSON.stringify(body.was) !== JSON.stringify({ role, viewer_until })) {
+      // As Duckets does: asking for what's saved already is fine, whatever `was` says, but not for
+      // someone who's an Admin by now.
+      const saved = role !== "admin" && body.role === role && body.viewer_until === viewer_until;
+      if (!saved && JSON.stringify(body.was) !== JSON.stringify({ role, viewer_until })) {
         return refusal(409, "access_changed");
       }
       state.people = state.people.map((each) =>

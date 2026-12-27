@@ -11,6 +11,7 @@ import {
   button,
   card,
   heading,
+  held,
   invitesPath,
   listPaths,
   mountUsers,
@@ -245,6 +246,32 @@ test.each([
     expect(document.activeElement).toBe(heading());
   },
 );
+
+test("Try again does nothing while it's trying", async () => {
+  const user = userEvent.setup();
+  const again = held();
+  let answers: (() => Response | Promise<Response>) | undefined;
+  const { calls } = serveUsers({
+    handle: ({ path }) => (path === peoplePath ? answers?.() : undefined),
+  });
+  const { queryClient } = mountUsers("household");
+  await screen.findByText("Editor One");
+  answers = () => refusal(503, "household_busy");
+  await act(() => queryClient.refetchQueries({ queryKey: peopleKey }));
+  answers = () => again.answer;
+  const before = reads(calls, peoplePath).length;
+  await user.click(await screen.findByRole("button", { name: "Try again" }));
+  await user.click(await screen.findByRole("button", { name: "Trying again…" }));
+  await settle();
+  expect(reads(calls, peoplePath)).toHaveLength(before + 1);
+
+  // It wasn't cancelled: its answer is what's shown.
+  const answer = people.filter(({ id }) => id !== "editor-1");
+  await act(async () => again.release(Response.json({ users: answer })));
+  await waitFor(() => expect(screen.queryByText("Editor One")).toBeNull());
+  expect(card().queryByRole("alert")).toBeNull();
+  expect(reads(calls, peoplePath)).toHaveLength(before + 1);
+});
 
 test("offline, a list that waits to be read again says it may be out of date", async () => {
   serveUsers();

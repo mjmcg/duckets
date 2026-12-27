@@ -283,7 +283,9 @@ test("a Save with no answer says it may have been done, and saving again can't d
   await user.click(button("Save"));
   await confirmIt(user);
   await waitFor(() => expect(editing("Editor One")).toBeNull());
-  expect(page().getByRole("alert").textContent).toMatch(/^This person's role or last day has/);
+  expect(said()).toBe("Editor One is now a Viewer.");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(writes(calls)).toHaveLength(2);
 });
 
 test("a Save sends one request with no read just before it, and says what it did", async () => {

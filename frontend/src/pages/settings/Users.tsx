@@ -328,7 +328,8 @@ function UsersPage({ household }: { household?: Household }) {
       send: async (words) => {
         const users = await readFirst<AdminDirectoryUser>("/api/admin/users");
         const now = users.find((each) => each.id === account.id);
-        if (users.find(isMe)?.is_admin !== true || !now || isMe(now) || now.email !== email) {
+        const same = now?.email === email && now.is_admin === account.is_admin;
+        if (users.find(isMe)?.is_admin !== true || !now || isMe(now) || !same) {
           throw new NotSent("changed");
         }
         if (!here.current) return;
