@@ -3,7 +3,7 @@ import { useRef, useState } from "react";
 import { api } from "../../api/client";
 import { householdKey, useHouseholdId } from "../../households/HouseholdContext";
 import { noAnswer, serverWords } from "../settings/answers";
-import { type Account, holds, type Owner, type Sent } from "./accountRules";
+import { type Account, holds, holdsParts, type Owner, type Sent } from "./accountRules";
 
 type Accounts = { accounts: Account[] };
 const answerWithin = 15_000;
@@ -89,9 +89,9 @@ export function useAccountSaves() {
       const now = list?.accounts.find((each) => each.id === id);
       if (now) await put(now);
       else readAgain();
-      if (list && !(now && holds(now, sent))) throw new NotSaved(DIDNT);
-      // It had all of this before: only a mix's date is new, and the list never shows that.
-      const cannotTell = holds(account, sent);
+      // It had a mix's amounts before, so their date is what's new, and the list never shows that.
+      const cannotTell = sent.sources !== undefined && holdsParts(account, sent.sources.sources);
+      if (list && !cannotTell && !(now && holds(now, sent))) throw new NotSaved(DIDNT);
       if (!list || cannotTell) {
         throw new NotSaved(
           "Duckets didn't answer, so this may not be saved.",

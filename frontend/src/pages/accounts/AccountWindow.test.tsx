@@ -1024,11 +1024,39 @@ describe("a mix", () => {
     await settle();
     expect(wrong()).toEqual([MAYBE]);
     expect(date().value).toBe("2026-12-01");
-    // With something else in the same request, that tells for all of it.
+    // The same with something else in the request, whatever the list says of that.
     await type("Name", "Other");
     await save();
     expect(bodies()[1]).toEqual({ name: "Other", ...amounts("70", "30") });
-    await waitFor(() => expect(wrong()).toEqual([DIDNT]));
+    await settle();
+    expect(wrong()).toEqual([MAYBE]);
+  });
+
+  test.each([
+    ["someone else gave it the same name", false],
+    ["it was saved", true],
+  ])("a new date and a name, no answer, and %s: the date may not be saved", async (_what, isSaved) => {
+    let isLost = true;
+    const it = mixed(checked);
+    const made = await start("Work", {
+      accounts: [it],
+      answer: (method, path, body) => {
+        if (method !== "PATCH" || !isLost) return undefined;
+        if (isSaved) made.carryOut(method, path, body);
+        else made.change(it.id, { name: "Other" });
+        return lost();
+      },
+    });
+    await type("Name", "Other");
+    setDate("2026-12-01");
+    await save();
+    await waitFor(() => expect(wrong()).toEqual([MAYBE]));
+    expect(rowWords("Other")).not.toBeNull();
+    expect([field("Name").value, date().value]).toEqual(["Other", "2026-12-01"]);
+    isLost = false;
+    await save();
+    expect(made.bodies()).toEqual([{ name: "Other", ...amounts("70", "30") }, amounts("70", "30")]);
+    expect(shut()).toBe(true);
   });
 
   test("two parts with no amounts and no kind: a mix asks for them", async () => {
