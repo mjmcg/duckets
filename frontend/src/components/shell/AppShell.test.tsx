@@ -31,15 +31,15 @@ function stubServer({
   signOut = () => new Response(null, { status: 204 }),
   other = () => undefined,
 }: {
-  other?: (path: string) => Promise<Response> | Response | undefined;
+  other?: (path: string, method: string) => Promise<Response> | Response | undefined;
   isAdmin?: boolean;
   households?: Household[];
   list?: () => Promise<Response> | Response;
   signOut?: () => Promise<Response> | Response;
 } = {}) {
-  const fetch = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
-    const answer = other(path);
+    const answer = other(path, init?.method ?? "GET");
     if (answer) return answer;
     if (path === "/api/auth/state") {
       return Response.json({ setup_needed: false, signed_in: true });
@@ -1006,15 +1006,19 @@ describe("signing out", () => {
   ])("%s that arrives %s is never drawn", async (what, when) => {
     const user = userEvent.setup();
     const link = held<Response>();
+    const linkAsked: string[] = [];
     const answer = held<Response>();
     const riley = { id: "user-2", email: "riley@example.test", display_name: "Riley", is_admin: false, households: [] };
     stubServer({
       signOut: () => answer.promise,
-      other: (path) => {
+      other: (path, method) => {
         if (path === "/api/admin/users") return Response.json({ users: [riley] });
         if (path === "/api/auth/confirm") return signedOut();
-        // A copy each: the page reads the invites at the same address.
-        if (/\/(reset|invites)$/.test(path)) return link.promise.then((made) => made.clone());
+        if (path === "/api/admin/invites" && method === "GET") return Response.json({ invites: [] });
+        if (/\/(reset|invites)$/.test(path)) {
+          linkAsked.push(`${method} ${path}`);
+          return link.promise;
+        }
       },
     });
     await open("/admin/users");
@@ -1028,6 +1032,11 @@ describe("signing out", () => {
     }
     await user.type(await screen.findByLabelText("Current password"), "a-made-up-password{Enter}");
     await waitFor(() => expect(screen.queryByLabelText("Current password")).toBeNull());
+    await waitFor(() =>
+      expect(linkAsked).toEqual([
+        what === "a reset link" ? "POST /api/admin/users/user-2/reset" : "POST /api/admin/invites",
+      ]),
+    );
     await signOut();
     const arrives = () =>
       act(async () => {
