@@ -59,6 +59,14 @@ test("a list is found by its name and keeps its choices", async () => {
   expect(change).toHaveBeenCalledWith("owner");
 });
 
+test("a list can keep its name for a screen reader without showing it", () => {
+  const { rerender } = render(<ListField id="made-up" label="How Fund is taxed" labelHidden />);
+  expect(screen.getByRole("combobox", { name: "How Fund is taxed" })).not.toBeNull();
+  expect(screen.getByText("How Fund is taxed").className).toBe("sr-only");
+  rerender(<ListField id="made-up" label="How Fund is taxed" />);
+  expect(screen.getByText("How Fund is taxed").className).not.toContain("sr-only");
+});
+
 test("a field that can be left empty says so in its name", () => {
   render(<TextField id="made-up" label="Stock ticker" optional />);
   expect(screen.getByRole("textbox", { name: "Stock ticker (optional)" })).not.toBeNull();

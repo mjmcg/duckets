@@ -33,14 +33,18 @@ function describe({ id, help, error }: FrameProps) {
 function Frame({
   id,
   label,
+  labelHidden,
   optional,
   help,
   error,
   children,
-}: FrameProps & { children: ReactNode }) {
+}: FrameProps & { labelHidden?: boolean; children: ReactNode }) {
   return (
     <div className="min-w-0 space-y-1">
-      <label className="block text-small font-semibold wrap-anywhere" htmlFor={id}>
+      <label
+        className={labelHidden ? "sr-only" : "block text-small font-semibold wrap-anywhere"}
+        htmlFor={id}
+      >
         {label}
         {optional && (
           <>
@@ -87,16 +91,20 @@ export function TextField({
 
 export function ListField({
   label,
+  labelHidden,
   optional,
   help,
   error,
   clearError,
   onChange,
   ...select
-}: Omit<ComponentProps<"select">, "className"> & FieldProps) {
+}: Omit<ComponentProps<"select">, "className"> &
+  FieldProps & {
+    labelHidden?: boolean; // only for a screen reader, where what's beside the list names it
+  }) {
   const field = { id: select.id, label, optional, help, error };
   return (
-    <Frame {...field}>
+    <Frame {...field} labelHidden={labelHidden}>
       <select
         {...select}
         {...describe(field)}
