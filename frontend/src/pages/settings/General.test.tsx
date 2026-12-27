@@ -354,6 +354,48 @@ test("when only a later reading shows it was saved, Save and Discard go then", a
 
 const waits = () => zones().getAttribute("aria-disabled") === "true";
 
+test("after a save the settings are read again, so a later change to the zone shows", async () => {
+  let written = false;
+  serve({
+    answer: (method, path) => {
+      if (method === "PUT") written = true;
+      return method === "GET" && written && path.endsWith("/settings/household")
+        ? Response.json({ time_zone: PACIFIC }) // someone else's
+        : undefined;
+    },
+  });
+  await open(GENERAL);
+  save(CENTRAL);
+  await says(changed("Central Time"));
+  await waitFor(() => expect(shown()).toBe("Pacific Time"));
+  expect(button("Save")).toBeNull();
+});
+
+test("a save doesn't wait for the settings to be read again, and is still saved if that fails", async () => {
+  const slow = held();
+  let written = false;
+  let reads = 0;
+  serve({
+    answer: (method, path) => {
+      if (method === "PUT") written = true;
+      if (method !== "GET" || !written || !path.endsWith("/settings/household")) return undefined;
+      reads += 1;
+      return slow.answer;
+    },
+  });
+  await open(GENERAL);
+  save(CENTRAL);
+  await says(changed("Central Time"));
+  expect(reads).toBe(1);
+  expect(waits()).toBe(false);
+
+  slow.release(refused(403, "household_unavailable", "text"));
+  await settle();
+  expect(page().getByText(changed("Central Time"))).not.toBeNull();
+  expect(shown()).toBe("Central Time");
+  expect(page().queryByRole("alert")).toBeNull();
+});
+
 function serveHeld() {
   const slow = held();
   const made = serve({ answer: (method) => (method === "PUT" ? slow.answer : undefined) });

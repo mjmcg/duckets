@@ -63,6 +63,8 @@ function useChange() {
         if (!row) return saved ? now && [...now.filter(({ id }) => id !== saved.id), saved] : now;
         return now?.flatMap((each) => (each.id !== row.id ? [each] : saved ? [saved] : []));
       });
+      // Someone else may have changed it before a slow answer came. The save doesn't wait for this.
+      void queryClient.invalidateQueries({ queryKey: key });
       return (saved ?? row)!;
     } catch (error) {
       if (!noAnswer(error) && !isGone(error)) throw error;

@@ -85,6 +85,8 @@ function useSaveZone() {
         });
       await queryClient.cancelQueries({ queryKey: key });
       queryClient.setQueryData<HouseholdSettings>(key, (now) => now && { ...now, ...settings });
+      // Someone else may have changed it before a slow answer came. The save doesn't wait for this.
+      void queryClient.invalidateQueries({ queryKey: key });
       return recalculated ? null : NOT_WORKED_OUT;
     } catch (error) {
       const read = await refetchAfterWrite(queryClient, key).catch(() => false);

@@ -108,6 +108,17 @@ export function serve({
     return Response.json(rows[at]);
   }
 
+  // What a test's own answer says was saved is there when it's read next.
+  async function keep(path: string, answer: Response) {
+    const saved = (await answer.clone().json().catch(() => null)) as Row | null;
+    if (!saved) return;
+    if (path.endsWith("/settings/household")) store.settings = { ...store.settings, ...saved };
+    const rows = store.lists[/\/(people|employers)/.exec(path)?.[1] ?? ""];
+    if (!rows) return;
+    const at = rows.findIndex(({ id }) => id === (saved.deleted ?? saved.id));
+    rows.splice(at < 0 ? rows.length : at, 1, ...("deleted" in saved ? [] : [saved]));
+  }
+
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -115,7 +126,9 @@ export function serve({
       const path = String(input);
       const body = init?.body ? (JSON.parse(String(init.body)) as Row) : {};
       if (method !== "GET") sent.push({ method, path, body });
-      return (await answer(method, path, body)) ?? respond(method, path, body);
+      const own = await answer(method, path, body);
+      if (own?.ok && method !== "GET") await keep(path, own);
+      return own ?? respond(method, path, body);
     }),
   );
   return { store, sent };

@@ -892,6 +892,53 @@ test("a member already there with the same values isn't taken for the one being 
   expect((await inside().findByRole("alert")).textContent).toBe(LOST);
 });
 
+test.each([
+  ["people", alex],
+  ["employers", northwind],
+])("after a save the list of %s is read again, so a later change shows", async (kind, row) => {
+  let written = false;
+  serve({
+    ...everyone,
+    answer: (method, path) => {
+      if (method === "PUT") written = true;
+      return method === "GET" && written && path.endsWith(`/${kind}`)
+        ? Response.json({ [kind]: [{ ...row, name: "Theirs" }] }) // someone else's
+        : undefined;
+    },
+  });
+  await open(HOUSEHOLD);
+  await edit(row.name);
+  fill(NAME, "Mine");
+  await user.click(button("Save")!);
+  await closed();
+  await waitFor(() => expect(pageButton("Edit Theirs")).not.toBeNull());
+  expect(pageButton("Edit Mine")).toBeNull();
+});
+
+test("a save doesn't wait for the list to be read again, and is still saved if that fails", async () => {
+  const slow = held();
+  let written = false;
+  serve({
+    ...everyone,
+    answer: (method, path) => {
+      if (method === "PUT") written = true;
+      return method === "GET" && written && path === PEOPLE ? slow.answer : undefined;
+    },
+  });
+  await open(HOUSEHOLD);
+  await edit("Alex");
+  fill(NAME, "Alexis");
+  await user.click(button("Save")!);
+  await closed();
+  await focusedOn("Edit Alexis");
+  expect(waits("Edit Sam")).toBe(false);
+
+  slow.release(refused(403, "household_unavailable", "text"));
+  expect((await page().findByRole("alert")).textContent).toBe("Duckets can't read the members.");
+  expect(page().queryByText(LOST)).toBeNull();
+  expect(pageButton("Edit Alexis")).not.toBeNull();
+});
+
 test("a 500, and a list that can't be read after it, say it may not be saved", async () => {
   let down = false;
   serve({
