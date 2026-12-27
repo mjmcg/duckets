@@ -68,6 +68,7 @@ class AccountRow:
     beneficiary_id: int | None
     one_owner: bool
     to_check: bool
+    holds_investments: bool
 
 
 @dataclass(frozen=True)
@@ -179,6 +180,7 @@ def _account_row(
         beneficiary_id=account.beneficiary_id,
         one_owner=account.kind is not None and KINDS[account.kind].one_owner,
         to_check=_to_check(session, account, with_securities),
+        holds_investments=account.id in with_securities,
     )
 
 
@@ -400,10 +402,6 @@ def update_account(
         if account.institution_id is not None
         else None
     )
-    # Investments only make an open account of a kind that can't hold them "to check".
-    securities_matter = (
-        not account.is_closed and account.kind is not None and not KINDS[account.kind].securities
-    )
     return _account_row(
         session,
         account,
@@ -411,7 +409,7 @@ def update_account(
         latest_engine_run(session),
         today,
         _holding_origins(session, account.id),
-        _with_securities(session, account.id) if securities_matter else set(),
+        _with_securities(session, account.id),
     )
 
 

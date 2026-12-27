@@ -158,6 +158,7 @@ def test_accounts_list_shape(api_client, api_db, demo_ids, hh):
         "beneficiary_id": None,
         "one_owner": False,
         "to_check": False,
+        "holds_investments": True,
         "institution": None,
         "tracking_mode": "holdings",
         "opening_mode": "full_history",
@@ -603,15 +604,11 @@ def test_beneficiary_rules(api_client, api_db, demo_ids, hh):
     refuse(not_529, beneficiary_id=other)
 
 
-@pytest.mark.parametrize("record", ["lot", "holding", "activity"])
-def test_securities_block_kind(api_client, api_db, demo_ids, record, hh):
-    account_id = demo_ids.checking
-    message = "This account holds investments, so it can't be that kind."
-    _store(api_db, account_id, "brokerage", owners=[demo_ids.alex])
-    security_id = api_db.scalars(select(Security.id).order_by(Security.id)).first()
+def _add_investment(db, account_id, record):
+    security_id = db.scalars(select(Security.id).order_by(Security.id)).first()
     ids = {"account_id": account_id, "security_id": security_id}
     ten = Decimal("10")
-    api_db.add(
+    db.add(
         {
             "lot": lambda: Lot(
                 origin="quicken",
@@ -630,7 +627,31 @@ def test_securities_block_kind(api_client, api_db, demo_ids, record, hh):
             ),
         }[record]()
     )
+    db.commit()
+
+
+@pytest.mark.parametrize("record", ["lot", "holding", "activity", None])
+@pytest.mark.parametrize("kind", ["bank", "brokerage", None])
+def test_holds_investments(api_client, api_db, demo_ids, record, kind, hh):
+    account_id = demo_ids.checking
+    _store(api_db, account_id, kind, owners=[demo_ids.alex], part=("taxable", "whole"))
+    if record is not None:
+        _add_investment(api_db, account_id, record)
+    holds = record is not None
+    assert _listed(api_client, hh, account_id)["holds_investments"] is holds
+    # The answer to a change says so too, whatever the kind allows and though it's closed.
+    assert _patch(api_client, hh, account_id, notes="x")["holds_investments"] is holds
+    api_db.get_one(Account, account_id).is_closed = True
     api_db.commit()
+    assert _patch(api_client, hh, account_id, notes="y")["holds_investments"] is holds
+
+
+@pytest.mark.parametrize("record", ["lot", "holding", "activity"])
+def test_securities_block_kind(api_client, api_db, demo_ids, record, hh):
+    account_id = demo_ids.checking
+    message = "This account holds investments, so it can't be that kind."
+    _store(api_db, account_id, "brokerage", owners=[demo_ids.alex])
+    _add_investment(api_db, account_id, record)
     for kind, rule in KINDS.items():
         if not rule.securities:
             _refuse(api_client, api_db, hh, account_id, message, kind=kind)
@@ -674,16 +695,9 @@ def test_list_looks_for_securities_once(api_db, demo_ids):
 
 
 @pytest.mark.parametrize(
-    ("kind", "closed", "looks"),
-    [
-        ("brokerage", False, 0),
-        ("bank", True, 0),
-        (None, False, 0),
-        ("bank", False, 1),
-    ],
+    ("kind", "closed"), [("brokerage", False), ("bank", True), (None, False), ("bank", False)]
 )
-def test_change_reads_no_securities_when_kind_allows_them(api_db, demo_ids, kind, closed, looks):
-    # An account that does hold investments, so a look that's left out would show in the answer.
+def test_change_looks_for_one_accounts_securities_once(api_db, demo_ids, kind, closed):
     account_id = demo_ids.joint_brokerage
     _store(api_db, account_id, kind, owners=[demo_ids.alex], part=("taxable", "whole"))
     api_db.get_one(Account, account_id).is_closed = closed
@@ -692,7 +706,8 @@ def test_change_reads_no_securities_when_kind_allows_them(api_db, demo_ids, kind
     with _looks_for_securities(api_db) as queries:
         row = accounts.update_account(api_db, account_id, {"notes": "x"}, DEMO_TODAY)
 
-    assert len(queries) == looks
+    [query] = queries
+    assert "activity.account_id = ?" in query
     listed = accounts.list_accounts(api_db, DEMO_TODAY)
     assert row == next(other for other in listed if other.id == account_id)
     assert row.to_check is (not closed and kind != "brokerage")
