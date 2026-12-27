@@ -32,7 +32,7 @@ export function Popup({
   open: boolean;
   place: string; // classes: which side of the button it's on, and where it grows from
   width?: string; // a class
-  onOpenChange:(open: boolean) => void;
+  onOpenChange: (open: boolean) => void;
   children: ReactNode;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);

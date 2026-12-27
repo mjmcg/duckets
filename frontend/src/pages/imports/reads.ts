@@ -36,6 +36,11 @@ export function useHouseholdSettings(householdId: string) {
   });
 }
 
+// "1 holding", "2,140 holdings"
+export function counted(count: number, one: string, many = `${one}s`): string {
+  return `${count.toLocaleString("en-US")} ${count === 1 ? one : many}`;
+}
+
 // The answer, or a failure once the time is up. The request itself goes on: `late` runs when it ends.
 export function within<T>(answer: Promise<T>, ms: number, late?: () => void): Promise<T> {
   return new Promise((resolve, reject) => {
