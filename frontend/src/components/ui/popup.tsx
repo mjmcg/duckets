@@ -21,6 +21,7 @@ export function Popup({
   label,
   open,
   place,
+  width = "w-60",
   onOpenChange,
   children,
 }: {
@@ -30,7 +31,8 @@ export function Popup({
   label: string;
   open: boolean;
   place: string; // classes: which side of the button it's on, and where it grows from
-  onOpenChange: (open: boolean) => void;
+  width?: string; // a class
+  onOpenChange:(open: boolean) => void;
   children: ReactNode;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
@@ -86,7 +88,7 @@ export function Popup({
       />
       <div
         aria-label={label}
-        className={`absolute z-10 max-h-[60dvh] w-60 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-control border border-line bg-card p-1.5 text-ink shadow-popover outline-none transition-[opacity,scale,display] transition-discrete ease-out ${
+        className={`absolute z-10 max-h-[60dvh] ${width} max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-control border border-line bg-card p-1.5 text-ink shadow-popover outline-none transition-[opacity,scale,display] transition-discrete ease-out ${
           open
             ? "duration-(--duration-fast) starting:scale-97 starting:opacity-0"
             : "scale-97 opacity-0 duration-(--duration-leave)"

@@ -1,7 +1,43 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { formatDate, formatDateTime, formatMoney, formatPercent, formatUnits } from "./format";
+import {
+  formatDate,
+  formatDateTime,
+  formatMoney,
+  formatPercent,
+  formatSince,
+  formatUnits,
+} from "./format";
+
+// By the calendar in New York, where it's 9:30 in the evening: already the 27th in UTC.
+test.each([
+  ["a moment ago", "2026-12-27T02:29:00+00:00", "today at 9:29 PM"],
+  ["early today", "2026-12-26T05:01:00+00:00", "today at 12:01 AM"],
+  ["two minutes before that", "2026-12-26T04:59:00+00:00", "yesterday at 11:59 PM"],
+  ["early yesterday", "2026-12-25T05:00:00+00:00", "yesterday at 12:00 AM"],
+  ["the day before", "2026-12-25T04:59:00+00:00", "2 days ago"],
+  ["9 days ago", "2026-12-17T21:05:00+00:00", "9 days ago"],
+  ["30 days ago, before the clocks changed too", "2026-11-26T21:05:00+00:00", "30 days ago"],
+  ["31 days ago", "2026-11-25T21:05:00+00:00", "Nov 25, 2026"],
+  ["another year", "2025-01-02T03:00:00+00:00", "Jan 1, 2025"],
+  ["later today, by a clock that's ahead", "2026-12-27T02:45:00+00:00", "today at 9:45 PM"],
+  ["tomorrow, by a clock that's ahead", "2026-12-28T02:45:00+00:00", "today at 9:45 PM"],
+])("says when %s was", (_name, iso, expected) => {
+  vi.stubEnv("TZ", "America/New_York");
+  vi.useFakeTimers({ now: new Date("2026-12-27T02:30:00Z"), toFake: ["Date"] });
+
+  expect(formatSince(iso)).toBe(expected);
+});
+
+test("counts days by the calendar when a day has 23 hours", () => {
+  vi.stubEnv("TZ", "America/New_York");
+  vi.useFakeTimers({ now: new Date("2026-03-09T04:10:00Z"), toFake: ["Date"] }); // 12:10 AM
+
+  expect(formatSince("2026-03-08T04:50:00+00:00")).toBe("2 days ago"); // the 7th, 11:50 PM
+  expect(formatSince("2026-03-08T05:10:00+00:00")).toBe("yesterday at 12:10 AM");
+});
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
