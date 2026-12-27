@@ -515,14 +515,8 @@ describe("syncing", () => {
     expect(shows()).toEqual(icon);
   });
 
-  test.each([
-    ["Quicken", quickenNow, "quicken"],
-    ["prices", pricesNow, "refresh"],
-  ] as const)("a sync of %s that never ends is given up after 5 minutes, and a late answer is read", async (_name, name, which) => {
-    const { home } = stubServer();
-    const answer = held<Response>();
-    home[which] = () => answer.promise;
-    await openSync();
+  // Presses, and waits until the page stops waiting. The real clock is back after it.
+  async function giveUpOn(name: string) {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     fireEvent.click(button(name));
     await act(() => vi.advanceTimersByTimeAsync(299_000));
@@ -532,13 +526,96 @@ describe("syncing", () => {
     expect(texts().join()).toContain(unanswered);
     expect(waiting(name)).toBe(false);
     expect(sync().getAttribute("aria-label")).toBe("Sync");
+    vi.useRealTimers();
+  }
+  const fine = () => Response.json({ ok: true, message: "", reason: null });
+  const notFound = () => Response.json({ ok: false, message: missing, reason: "file_missing" });
+  const noFigures = () =>
+    Response.json({ ok: false, message: "No figures.", reason: "not_recalculated" });
+
+  test.each<[string, "quicken" | "refresh", () => Response, string, string[]]>([
+    ["Quicken worked", "quicken", fine, "", worked],
+    ["Quicken failed", "quicken", notFound, missing, failed],
+    // Its read is saved as one that worked.
+    ["Quicken has no new figures", "quicken", noFigures, "No figures.", failed],
+    ["Quicken got a 500", "quicken", serverError, wrong, failed],
+    ["prices worked", "refresh", counts(5, 0), "", worked],
+    ["prices missed some", "refresh", counts(5, 3), "Duckets couldn't get a new price for 3 securities.", worked],
+    ["no prices came", "refresh", counts(5, 5), none, failed],
+    ["prices lost their answer too", "refresh", proxyPage, unanswered, unknown],
+  ])("given up on after 5 minutes, a late answer is the answer: %s", async (_name, which, late, says, icon) => {
+    const { home } = stubServer();
+    const answer = held<Response>();
+    home[which] = () => answer.promise;
+    await openSync();
+    await giveUpOn(which === "quicken" ? quickenNow : pricesNow);
+    await shut();
 
     home.runs = [read(2, { started_at: ago(0) }), read(1)];
     home.prices.last_refreshed = ago(0);
-    await act(async () => answer.release(Response.json({ ok: true, message: "", fetched: 1, failed: 0, asked: 1 })));
-    await act(() => vi.advanceTimersByTimeAsync(100));
-    expect(texts().join()).not.toContain(unanswered);
-    expect(texts().join()).toMatch(name === quickenNow ? /Last read today/ : /Updated today/);
+    await act(async () => answer.release(late()));
+    await settle();
+    expect(shows()).toEqual(icon); // with its window shut, too
+    await userEvent.click(sync());
+    await settle();
+    const [quicken, prices] = texts();
+    expect(which === "quicken" ? quicken : prices).toMatch(/(read|Updated) today at \d+:\d\d [AP]M/);
+    expect((which === "quicken" ? quicken : prices)!.split(/ [AP]M/)[1]).toBe(says);
+  });
+
+  test("a late answer while everything is still being read again isn't lost", async () => {
+    const { home } = stubServer();
+    const answer = held<Response>();
+    home.quicken = () => answer.promise;
+    await openSync();
+    home.imports = never;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    fireEvent.click(button(quickenNow));
+    await act(() => vi.advanceTimersByTimeAsync(301_000));
+    expect(texts()[0]).toBe("QuickenSyncing…");
+    await act(async () => answer.release(notFound()));
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expect(texts()[0]).toBe(`QuickenLast read 9 days ago${missing}`);
+    expect(sync().getAttribute("aria-label")).toBe(failed[1]);
+  });
+
+  test.each<[string, string, string]>([
+    ["that connection was pressed again: it changes nothing", quickenNow, ""],
+    ["Sync all was pressed: it changes nothing", "Sync all", ""],
+    ["only the other one was pressed: it's still the answer", pricesNow, missing],
+  ])("a late answer after %s", async (_name, next, says) => {
+    const { home } = stubServer();
+    const answer = held<Response>();
+    home.quicken = () => answer.promise;
+    await openSync();
+    await giveUpOn(quickenNow);
+
+    home.quicken = fine;
+    await userEvent.click(button(next));
+    await settle();
+    await act(async () => answer.release(notFound()));
+    await settle();
+    expect(texts()[0]).toBe(`QuickenLast read 9 days ago${says}`);
+    await shut();
+    expect(shows()).toEqual(says ? failed : worked);
+  });
+
+  test("a late answer while the same one runs again changes nothing", async () => {
+    const { home } = stubServer();
+    const [first, second] = [held<Response>(), held<Response>()];
+    home.quicken = () => first.promise;
+    await openSync();
+    await giveUpOn(quickenNow);
+    home.quicken = () => second.promise;
+    await userEvent.click(button(quickenNow));
+    await act(async () => first.release(notFound()));
+    await settle();
+    expect(texts()[0]).toBe("QuickenSyncing…");
+    await act(async () => second.release(fine()));
+    await settle();
+    expect(texts()[0]).toBe("QuickenLast read 9 days ago");
+    await shut();
+    expect(shows()).toEqual(worked);
   });
 
   test("when reading again never ends, the row still says how it went", async () => {
@@ -553,10 +630,10 @@ describe("syncing", () => {
     expect(waiting(quickenNow)).toBe(false);
   });
 
-  test.each<[string, object, string, string[]]>([
-    ["worked", read(2, { started_at: ago(0) }), "Last read today", worked],
-    ["failed", failedRead(2), missing, failed],
-  ])("with no answer, a new read that %s is what it goes by", async (_name, run, says, icon) => {
+  test.each<[string, object, RegExp, string[]]>([
+    ["failed: red", failedRead(2), new RegExp(`^QuickenLast read 9 days agoThe last sync failed. ${missing}${unanswered}$`), failed],
+    ["worked: no check", read(2, { started_at: ago(0) }), new RegExp(`^QuickenLast read today at .*M${unanswered}$`), unknown],
+  ])("with no answer, when the newest saved read %s", async (_name, run, says, icon) => {
     const { home } = stubServer();
     home.quicken = () => {
       home.runs = [run, read(1)];
@@ -565,25 +642,9 @@ describe("syncing", () => {
     await openSync();
     await userEvent.click(button(quickenNow));
     await settle();
-    expect(texts()[0]).toContain(says);
-    expect(texts()[0]).not.toContain(unanswered);
+    expect(texts()[0]).toMatch(says);
     await shut();
     expect(shows()).toEqual(icon);
-  });
-
-  test("with no answer, and no reads known before, an old read isn't taken for this one", async () => {
-    const { home } = stubServer();
-    home.imports = serverError;
-    home.quicken = noConnection;
-    await openSync();
-    await userEvent.click(button(quickenNow));
-    await settle();
-    home.imports = undefined;
-    await userEvent.click(button("Try again"));
-    await settle();
-    expect(texts()[0]).toBe(`QuickenLast read 9 days ago${unanswered}`);
-    await shut();
-    expect(shows()).toEqual(unknown);
   });
 
   test("the file was cleared meanwhile: its row goes, and the cursor stays in reach", async () => {
@@ -614,75 +675,97 @@ describe("syncing", () => {
     expect(shows()).toEqual(worked);
   });
 
-  test("a failure here stays red until a newer read that worked is seen", async () => {
+  test("a failure here stays red until its next press, though a newer read or update worked", async () => {
     const { home } = stubServer();
-    home.quicken = serverError;
+    home.quicken = noFigures;
+    home.refresh = counts(5, 5);
     await openSync();
-    await userEvent.click(button(quickenNow));
+    await userEvent.click(button("Sync all"));
     await settle();
-    await userEvent.click(button(pricesNow));
-    await settle();
-    expect(sync().getAttribute("aria-label")).toBe(failed[1]);
+    await shut();
 
     home.runs = [read(2, { started_at: ago(0) }), read(1)];
-    await userEvent.click(button(pricesNow));
+    home.prices.last_refreshed = ago(0);
+    home.quicken = fine;
+    await userEvent.click(sync());
     await settle();
-    expect(texts()[0]).toMatch(/^QuickenLast read today at \d+:\d\d [AP]M$/);
-    await shut();
-    expect(shows()).toEqual(worked);
-  });
-
-  test("a failure here isn't cleared by an old read, when the reads couldn't be had", async () => {
-    const { home } = stubServer();
-    home.imports = serverError;
-    home.quicken = serverError;
-    await openSync();
+    expect(texts()[1]).toMatch(new RegExp(`^Market pricesUpdated today at .*M${none}$`));
     await userEvent.click(button(quickenNow));
     await settle();
-    home.imports = undefined;
-    await userEvent.click(button("Try again"));
+    expect(texts()[0]).toMatch(/^QuickenLast read today at \d+:\d\d [AP]M$/);
+    expect(sync().getAttribute("aria-label")).toBe(failed[1]); // the prices
+
+    home.refresh = counts(5, 0);
+    home.quicken = noFigures;
+    await userEvent.click(button(quickenNow));
     await settle();
-    expect(texts()[0]).toContain(wrong);
+    await userEvent.click(button(pricesNow)); // reads everything again
+    await settle();
+    expect(texts()[0]).toMatch(/^QuickenLast read today at .*MNo figures\.$/);
+    expect(texts()[1]).toMatch(/^Market pricesUpdated today at \d+:\d\d [AP]M$/);
     await shut();
     expect(shows()).toEqual(failed);
   });
 
-  test("prices that failed here stay red until a newer update is seen", async () => {
+  test.each<[string, Answer, string, string[]]>([
+    ["a failure: still red", noFigures, "No figures.", failed],
+    ["no answer: still no check", noConnection, "", unknown],
+    ["one that worked: still a check", fine, "", worked],
+  ])("busy after %s, and says it's busy", async (_name, before, kept, icon) => {
     const { home } = stubServer();
-    home.refresh = counts(5, 5);
-    await openSync();
-    await userEvent.click(button(pricesNow));
-    await settle();
-    await shut();
-    await userEvent.click(sync());
-    await settle();
-    expect(texts()[1]).toContain(none);
-
-    await shut();
-    home.prices.last_refreshed = ago(0);
-    await userEvent.click(sync());
-    await settle();
-    expect(texts()[1]).toMatch(/^Market pricesUpdated today at \d+:\d\d [AP]M$/);
-    await shut();
-    expect(shows()).toEqual(worked);
-  });
-
-  test("the next press takes a failure away, and busy after one shows no check", async () => {
-    const { home } = stubServer();
-    home.quicken = () => Response.json({ ok: false, message: "No figures.", reason: "not_recalculated" });
+    home.quicken = before;
     await openSync();
     await userEvent.click(button(quickenNow));
     await settle();
+
     const answer = held<Response>();
     home.quicken = () => answer.promise;
     await userEvent.click(button(quickenNow));
     expect(texts()[0]).toBe("QuickenSyncing…");
     await act(async () => answer.release(Response.json({ ok: false, message: busy, reason: "busy" })));
     await settle();
-    expect(texts()[0]).not.toContain("No figures.");
+    expect(texts()[0]).toBe(`QuickenLast read 9 days ago${kept}${busy}`);
+    expect(panel().getByText(busy).closest(".text-danger")).toBeNull();
     await shut();
-    // The figures still aren't worked out, though the read itself worked.
+    expect(shows()).toEqual(icon);
+
+    home.quicken = fine;
+    await userEvent.click(sync());
+    await userEvent.click(button(quickenNow));
+    await settle();
+    expect(texts()[0]).toBe("QuickenLast read 9 days ago");
+    await shut();
+    expect(shows()).toEqual(worked);
+  });
+
+  test("a late answer after a change of household shows nowhere else", async () => {
+    const { home, other } = stubServer({ households: [maple, cedar] });
+    other.runs = [];
+    const answer = held<Response>();
+    home.quicken = () => answer.promise;
+    window.history.replaceState({ key: "0" }, "", "/h/cedar");
+    window.history.pushState({ key: "1" }, "", "/h/maple");
+    render(<App queryClient={new QueryClient({ defaultOptions: { queries: { retry: false } } })} />);
+    await waitFor(() => expect(shows()).toEqual(worked));
+    await userEvent.click(sync());
+    await settle();
+    await giveUpOn(quickenNow);
+
+    await act(async () => {
+      const popped = new Promise((resolve) =>
+        window.addEventListener("popstate", resolve, { once: true }),
+      );
+      window.history.back();
+      await popped;
+    });
+    await settle();
+    await act(async () => answer.release(notFound()));
+    await settle();
+    expect(window.location.pathname).toBe("/h/cedar");
     expect(shows()).toEqual(unknown);
+    await userEvent.click(sync());
+    await settle();
+    expect(texts()[0]).toBe("QuickenNot read yet");
   });
 
   test("one household's sync never shows in another, and is read again when it's opened", async () => {

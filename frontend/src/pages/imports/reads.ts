@@ -19,11 +19,9 @@ export type ImportRun = {
 // `GET /imports` gives the newest 50.
 export const listedImports = 50;
 
-export const importsKey = (householdId: string) => householdKey(householdId, "imports");
-
 export function useImports(householdId: string) {
   return useQuery({
-    queryKey: importsKey(householdId),
+    queryKey: householdKey(householdId, "imports"),
     queryFn: () => api.household(householdId).get<{ imports: ImportRun[] }>("/imports"),
   });
 }

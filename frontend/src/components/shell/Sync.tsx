@@ -12,64 +12,44 @@ import { api } from "../../api/client";
 import { householdKey } from "../../households/HouseholdContext";
 import { formatSince } from "../../lib/format";
 import {
-  importsKey,
   listedImports,
   refusalOf,
   useHouseholdSettings,
   useImports,
   within,
-  type ImportRun,
 } from "../../pages/imports/reads";
 import { Button } from "../ui/button";
 import { Popup } from "../ui/popup";
 
 type PriceStatus = { enabled: boolean; last_refreshed: string | null; securities: number };
-type Imports = { imports: ImportRun[] };
 type Connection = "quicken" | "prices";
 
-// How a sync from this page went.
+// How a sync from this page went. It counts until that connection's next press, or a reload.
 type Outcome = {
-  how: "worked" | "failed" | "unanswered" | "busy";
+  how?: "worked" | "failed" | "unanswered";
   message?: string;
+  busy?: string; // its last press found Duckets busy, which says nothing about the one before
 };
-// It counts until a read or update past this mark is seen: a newer one that worked, for a failure,
-// or any newer one, for no answer.
-type Seen = Outcome & { until: number; unsure?: boolean };
 
 const syncMinutes = 5;
 const unansweredWords = "Duckets didn't answer. The sync may still be going.";
 
-// Marks: a Quicken read's id, or when prices were last updated. 0 is none yet.
-const quickenMark = ({ imports }: Imports, onlyWorked: boolean) =>
-  imports.find((run) => run.source === "quicken" && (!onlyWorked || run.status === "ok"))?.id ?? 0;
-const priceMark = ({ last_refreshed }: PriceStatus) => Date.parse(last_refreshed ?? "") || 0;
-
-function counts(seen: Seen | undefined, mark: (onlyWorked: boolean) => number | undefined) {
-  return seen && (mark(seen.how === "failed") ?? 0) <= seen.until ? seen : undefined;
-}
-
-async function syncQuicken(householdId: string, late: () => void): Promise<Outcome> {
-  const sent = api
+async function syncQuicken(householdId: string): Promise<Outcome> {
+  const { ok, message, reason } = await api
     .household(householdId)
     .send<{ ok: boolean; message: string; reason: string | null }>("POST", "/imports/quicken");
-  const { ok, message, reason } = await within(sent, syncMinutes * 60_000, late);
   if (ok === true) return { how: "worked" };
   if (ok !== false) return { how: "unanswered" };
-  return { how: reason === "busy" ? "busy" : "failed", message };
+  return reason === "busy" ? { busy: message } : { how: "failed", message };
 }
 
-async function syncPrices(householdId: string, late: () => void): Promise<Outcome | undefined> {
-  const sent = api
+async function syncPrices(householdId: string): Promise<Outcome | undefined> {
+  const { fetched, failed, asked, skipped_disabled } = await api
     .household(householdId)
     .send<{ fetched: number; failed: number; asked: number; skipped_disabled: boolean }>(
       "POST",
       "/prices/refresh",
     );
-  const { fetched, failed, asked, skipped_disabled } = await within(
-    sent,
-    syncMinutes * 60_000,
-    late,
-  );
   if (![fetched, failed, asked].every(Number.isInteger)) return { how: "unanswered" };
   if (skipped_disabled) return undefined; // the row says prices are turned off
   if (failed === 0) return { how: "worked" };
@@ -85,7 +65,8 @@ function whyNot(error: unknown): Outcome | undefined {
   const refusal = refusalOf(error);
   // Reading again takes the row away.
   if (refusal?.code === "no_quicken_path") return undefined;
-  if (refusal) return { how: refusal.status === 503 ? "busy" : "failed", message: refusal.message };
+  if (refusal?.status === 503) return { busy: refusal.message };
+  if (refusal) return { how: "failed", message: refusal.message };
   if ((error as { status?: number }).status === 500) {
     return {
       how: "failed",
@@ -149,16 +130,16 @@ export function Sync({
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
   const [running, setRunning] = useState<Connection | null>(null);
-  const [seen, setSeen] = useState<Partial<Record<Connection, Seen>>>({});
+  const [seen, setSeen] = useState<Partial<Record<Connection, Outcome>>>({});
   const runningRef = useRef(false);
+  const lastPress = useRef<Partial<Record<Connection, object>>>({});
   const buttonRef = useRef<HTMLButtonElement>(null);
   const cursorIn = useRef(false);
   const { key } = useLocation();
   const settings = useHouseholdSettings(householdId);
   const imports = useImports(householdId);
-  const pricesKey = householdKey(householdId, "prices", "status");
   const status = useQuery({
-    queryKey: pricesKey,
+    queryKey: householdKey(householdId, "prices", "status"),
     queryFn: () => api.household(householdId).get<PriceStatus>("/prices/status"),
     enabled: open, // it looks at every holding
   });
@@ -175,49 +156,36 @@ export function Sync({
   const readAgain = () =>
     queryClient.invalidateQueries({ queryKey: householdKey(householdId) });
 
-  // Infinity when it isn't known: then nothing read later can be told from what was there before.
-  function markNow(connection: Connection, onlyWorked: boolean): number {
-    if (connection === "prices") {
-      const prices = queryClient.getQueryData<PriceStatus>(pricesKey);
-      return prices ? priceMark(prices) : Infinity;
-    }
-    const list = queryClient.getQueryState<Imports>(importsKey(householdId));
-    return list?.status === "success" && !list.isInvalidated && list.data
-      ? quickenMark(list.data, onlyWorked)
-      : Infinity;
-  }
-
   async function sync(...connections: Connection[]) {
     if (runningRef.current) return;
     runningRef.current = true;
-    const before = { quicken: quickenSeen, prices: pricesSeen };
+    const before = seen;
+    const press = {};
+    for (const connection of connections) lastPress.current[connection] = press;
     setSeen(({ ...kept }) => {
-      for (const pressed of connections) delete kept[pressed];
+      for (const connection of connections) delete kept[connection];
       return kept;
     });
     // One after the other: each needs the household's writer.
     for (const connection of connections) {
       setRunning(connection);
-      const mark = markNow(connection, false);
+      const settle = (outcome?: Outcome) => {
+        if (lastPress.current[connection] !== press) return;
+        const now = outcome && "busy" in outcome ? { ...before[connection], ...outcome } : outcome;
+        setSeen((known) => ({ ...known, [connection]: now }));
+      };
       const start = connection === "quicken" ? syncQuicken : syncPrices;
-      const outcome = await start(householdId, () => void readAgain()).catch(whyNot);
+      const answer = start(householdId).catch(whyNot);
+      const late = () =>
+        void answer.then((outcome) => {
+          settle(outcome);
+          void readAgain();
+        });
+      const unanswered = (): Outcome => ({ how: "unanswered" });
+      // Before everything is read again: a late answer can come meanwhile, and it counts.
+      settle(await within(answer, syncMinutes * 60_000, late).catch(unanswered));
       // Offline, a read waits for the connection, so the row doesn't wait for the read.
       await within(readAgain(), 15_000).catch(() => undefined);
-      if (outcome) {
-        const until = {
-          failed: () => markNow(connection, true),
-          unanswered: () => mark,
-          worked: () => Infinity,
-          busy: () => Infinity,
-        }[outcome.how]();
-        // Busy settles nothing about a sync before it that failed or went unanswered, and that may
-        // be known only here.
-        const last = before[connection];
-        const unsure =
-          outcome.how === "busy" &&
-          (last?.how === "failed" || last?.how === "unanswered" || last?.unsure === true);
-        setSeen((known) => ({ ...known, [connection]: { ...outcome, until, unsure } }));
-      }
     }
     runningRef.current = false;
     setRunning(null);
@@ -229,18 +197,14 @@ export function Sync({
   const lastWorked = reads?.find((run) => run.status === "ok");
   const lastFailed = reads?.[0]?.status === "failed" ? reads[0] : undefined;
   const prices = status.isError ? undefined : status.data;
-  const quickenSeen =
-    fileSet === false ? undefined : counts(seen.quicken, (only) => runs && quickenMark(runs, only));
-  const pricesSeen = counts(seen.prices, () => prices && priceMark(prices));
+  const failedBefore = fileSet && lastFailed;
 
   function known(): "failed" | "worked" | "unknown" {
-    const here = [quickenSeen, pricesSeen];
-    if (here.some((each) => each?.how === "failed")) return "failed";
-    const unanswered = quickenSeen?.how === "unanswered";
-    if (fileSet && lastFailed && !unanswered) return "failed";
-    if (here.some((each) => each?.how === "unanswered" || each?.unsure)) return "unknown";
+    const here = [fileSet === false ? undefined : seen.quicken?.how, seen.prices?.how];
+    if (failedBefore || here.includes("failed")) return "failed";
+    if (here.includes("unanswered")) return "unknown";
     if (settings.isError || imports.isError || status.isError) return "unknown";
-    return (fileSet && lastWorked) || pricesSeen?.how === "worked" ? "worked" : "unknown";
+    return (fileSet && lastWorked) || here.includes("worked") ? "worked" : "unknown";
   }
   const state = running ? "syncing" : known();
   const Icon =
@@ -282,19 +246,19 @@ export function Sync({
     connection: Connection,
     title: string,
     says: string,
-    outcome: Seen | undefined,
     again: (() => void) | undefined,
-    failedBefore?: string,
+    saved?: string,
   ) {
     const now = running === connection;
-    const failed = outcome?.how === "failed";
-    const message = outcome?.how === "unanswered" ? unansweredWords : outcome?.message;
+    const { how, message, busy } = seen[connection] ?? {};
+    const failed = how === "failed";
+    const note = busy ?? (how === "unanswered" ? unansweredWords : failed ? undefined : message);
     return (
       <Row
         again={now ? undefined : again}
         name={title}
-        note={now || failed ? undefined : message}
-        problem={now ? undefined : failed ? message : failedBefore}
+        note={now ? undefined : note}
+        problem={now ? undefined : failed ? message : saved}
         says={now ? "Syncing…" : says}
       >
         {offered.includes(connection) ? (
@@ -352,23 +316,19 @@ export function Sync({
               "quicken",
               "Quicken",
               quickenSays(),
-              quickenSeen,
               settings.isError || imports.isError
                 ? () => {
                     if (settings.isError) void settings.refetch();
                     if (imports.isError) void imports.refetch();
                   }
                 : undefined,
-              fileSet && lastFailed && quickenSeen?.how !== "unanswered"
-                ? `The last sync failed. ${lastFailed.message ?? ""}`
-                : undefined,
+              failedBefore ? `The last sync failed. ${failedBefore.message ?? ""}` : undefined,
             )
           : null}
         {row(
           "prices",
           "Market prices",
           pricesSay(),
-          pricesSeen,
           status.isError ? () => void status.refetch() : undefined,
         )}
         {offered.length > 1 ? (
