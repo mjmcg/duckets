@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import UTC, date, datetime, timedelta
@@ -73,7 +74,7 @@ def test_read_quicken_without_path_is_409(api_client, hh):
 def test_read_quicken_calls_pipeline(quicken_client, tmp_path, monkeypatch):
     def fake_read(household, settings, *, record):
         assert callable(record)
-        assert household is quicken_client.household
+        assert household.factory is quicken_client.household.factory
         assert settings is quicken_client.app.state.settings
         return ReadResult(7, 8, 2, "Read Quicken: 12345678 added; 2 differences.", True)
 
@@ -236,6 +237,54 @@ def test_a_sync_that_cannot_be_logged_reads_nothing(quicken_client, monkeypatch,
     assert "Zanzibar" not in caplog.text
     assert quicken_client.get(f"{quicken_client.hh}/imports").json() == {"imports": []}
     assert not quicken_client.household.write_lock.locked()
+
+
+def test_a_sync_is_checked_again_before_its_row_and_the_file(
+    api_app, client_as, household_id, hh, tmp_path, monkeypatch
+):
+    editor = client_as("editor")
+    household = api_app.state.households.open(household_id)
+    with household.writing(), household.factory() as session:
+        set_quicken_path(session, tmp_path / "absent.quicken")
+        session.commit()
+    opened = []
+    read_bundle = pipeline._read_bundle
+
+    def open_bundle(bundle):
+        opened.append(bundle)
+        return read_bundle(bundle)
+
+    class DemotingLock:
+        """The writer, reached just after the person stopped being an Editor."""
+
+        def __init__(self):
+            self._lock = threading.Lock()
+
+        def acquire(self, *args, **kwargs):
+            with household.factory() as session:
+                session.execute(
+                    text("UPDATE membership SET role = 'viewer' WHERE user_id = :user_id"),
+                    {"user_id": editor.user_id},
+                )
+                session.commit()
+            return self._lock.acquire(*args, **kwargs)
+
+        def release(self):
+            self._lock.release()
+
+    monkeypatch.setattr(pipeline, "_read_bundle", open_bundle)
+    monkeypatch.setattr(household, "write_lock", DemotingLock())
+
+    refused = editor.post(f"{hh}{QUICKEN}")
+
+    assert refused.status_code == 403
+    assert refused.json()["error"]["code"] == "not_allowed"
+    assert opened == []
+    with household.factory() as session:
+        assert session.scalar(text("SELECT COUNT(*) FROM security_event")) == 0
+        assert _count(session, ImportRun) == 0
+    with household.writing(timeout=0):
+        pass
 
 
 def test_read_lock_released_after_error(quicken_client, tmp_path, monkeypatch):

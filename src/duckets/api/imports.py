@@ -44,9 +44,14 @@ AppSettings = Annotated[Settings, Depends(get_settings)]
 OpenedHousehold = Annotated[OpenHousehold, Depends(get_household)]
 
 
-class _AdmittedHousehold:
+class _CheckedHousehold:
+    """A household whose writer checks the person again before anything is done with it."""
+
     def __init__(
-        self, request: Request, household: OpenHousehold, admission: deps.WriteAdmission
+        self,
+        request: Request,
+        household: OpenHousehold,
+        admission: deps.WriteAdmission | None = None,
     ) -> None:
         self._request = request
         self._household = household
@@ -56,7 +61,8 @@ class _AdmittedHousehold:
     @contextmanager
     def writing(self, timeout: float | None = None) -> Iterator[None]:
         with self._household.writing(timeout=timeout):
-            self._admission.release()
+            if self._admission is not None:
+                self._admission.release()
             check_again(self._request)
             yield
 
@@ -69,7 +75,8 @@ def read_quicken(
         record_household(session, actor(request), "quicken_sync_started")
 
     try:
-        result = read_quicken_now(household, settings, record=record)
+        checked = _CheckedHousehold(request, household)
+        result = read_quicken_now(checked, settings, record=record)
     except QuickenPathNotSet:
         return error_response(409, "no_quicken_path", "No Quicken file is set.")
     return respond(
@@ -95,8 +102,8 @@ def refresh_prices(
     else:
         admission = deps.acquire_write_admission(request, household)
         try:
-            admitted = _AdmittedHousehold(request, household, admission)
-            result = refresh_prices_now(admitted, settings, wait=deps.WRITE_WAIT_SECONDS)
+            checked = _CheckedHousehold(request, household, admission)
+            result = refresh_prices_now(checked, settings, wait=deps.WRITE_WAIT_SECONDS)
         finally:
             admission.release()
     return respond(
