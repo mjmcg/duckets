@@ -137,8 +137,8 @@ const bar = () => within(screen.getByRole("banner"));
 const sync = () => bar().getByRole("button", { name: /^Sync($|,)/ });
 const panel = () => within(screen.getByRole("group", { name: "Sync" }));
 const button = (name: string) => panel().getByRole("button", { name });
-const quickenNow = "Sync Quicken now";
-const pricesNow = "Sync Market prices now";
+const quickenNow = "Sync now, Quicken";
+const pricesNow = "Sync now, Market prices";
 const texts = () => panel().getAllByRole("status").map((row) => row.textContent);
 const waiting = (name: string) => button(name).getAttribute("aria-disabled") === "true";
 
@@ -308,6 +308,18 @@ describe("the rows", () => {
       pricesNow,
       "Sync all",
     ]);
+  });
+
+  // Someone using their voice says the words they see.
+  test("each Sync now button's name starts with the words on it", async () => {
+    stubServer();
+    await openSync();
+    const named = panel().getAllByRole("button").filter((each) => each.hasAttribute("aria-label"));
+    expect(named).toHaveLength(2);
+    for (const each of named) {
+      expect(each.textContent).toBe("Sync now");
+      expect(each.getAttribute("aria-label")!.startsWith(each.textContent!)).toBe(true);
+    }
   });
 
   test.each<[string, (home: ReturnType<typeof data>) => void, string[]]>([

@@ -264,7 +264,7 @@ export function Sync({
         {offered.includes(connection) ? (
           <Button
             aria-disabled={running !== null}
-            aria-label={`Sync ${title} now`}
+            aria-label={`Sync now, ${title}`}
             className="shrink-0"
             size="small"
             working={now}
