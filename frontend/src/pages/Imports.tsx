@@ -31,7 +31,7 @@ export function Imports() {
         </div>
       ) : null}
       {toCheck > 0 ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-line bg-card px-5 py-4 shadow-card">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-line bg-info-subtle px-5 py-4 shadow-card">
           <div>
             <p className="font-semibold">{counted(toCheck, "new account")} to check</p>
             <p className="text-ink-muted">Say who owns {toCheck === 1 ? "it" : "each one"}.</p>

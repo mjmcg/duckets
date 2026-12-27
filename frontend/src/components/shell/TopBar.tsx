@@ -22,8 +22,8 @@ export function usePageTitle() {
 }
 
 // 40px to press, or the control size (44px) on a phone or by touch, with a 36px outline in the middle.
-// On a phone they keep those sizes when the text grows (the header holds the control size), or four
-// of them would leave no room for the title.
+// On a phone they, and the space around them, keep those sizes when the text grows (the header holds
+// the control size), or four of them would leave no room for the title.
 const barButton =
   "relative isolate grid size-10 min-h-control min-w-control shrink-0 place-items-center rounded-control max-tablet:size-[44px]";
 const outline =
@@ -86,7 +86,7 @@ export function TopBar({
   const checking = title === "Check accounts";
 
   return (
-    <header className="sticky top-0 z-10 flex min-h-12 items-center gap-1 border-b border-line bg-ground pr-4 pl-3 max-tablet:pr-1.5 max-tablet:pl-1 max-tablet:[--control-height:44px]">
+    <header className="sticky top-0 z-10 flex min-h-12 items-center gap-1 border-b border-line bg-ground pr-4 pl-3 max-tablet:gap-[4px] max-tablet:pr-[6px] max-tablet:pl-[4px] max-tablet:[--control-height:44px]">
       <button
         aria-expanded={menuOpen}
         aria-label={menuLabel}
@@ -98,7 +98,7 @@ export function TopBar({
       >
         <PanelLeft aria-hidden="true" size={20} strokeWidth={1.9} />
       </button>
-      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 px-1.5 py-1">
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 px-1.5 py-1 max-tablet:px-[6px]">
         {checking && canImport ? (
           <>
             <Link

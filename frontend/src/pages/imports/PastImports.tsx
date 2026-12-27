@@ -84,24 +84,29 @@ export function PastImports() {
             return (
               <li
                 key={run.id}
-                className="grid grid-cols-[1fr_auto] items-center gap-x-4 gap-y-0.5 py-2 tablet:min-h-10.5 tablet:grid-cols-[11rem_5rem_1fr_auto]"
+                className="flex flex-wrap items-center gap-x-4 gap-y-0.5 py-2 tablet:grid tablet:min-h-10.5 tablet:grid-cols-[11rem_5rem_1fr_auto]"
                 ref={index === shownFirst ? nextRef : undefined}
                 tabIndex={index === shownFirst ? -1 : undefined}
               >
-                <p className="text-ink-muted">{when}</p>
-                <p className="font-semibold">{run.source === "quicken" ? "Quicken" : "File"}</p>
+                <div className="flex w-full flex-wrap justify-between gap-x-4 tablet:contents">
+                  <p className="text-ink-muted">{when}</p>
+                  <p className="font-semibold max-tablet:order-first">
+                    {run.source === "quicken" ? "Quicken" : "File"}
+                  </p>
+                </div>
                 {run.status === "failed" ? (
                   <p className="flex gap-1.5 font-semibold text-danger">
                     <CircleAlert aria-hidden="true" className="mt-1 size-4 shrink-0" />
                     Failed
                   </p>
                 ) : (
-                  <p className="wrap-anywhere">{whatChanged(run)}</p>
+                  <p className="flex-1 basis-40">{whatChanged(run)}</p>
                 )}
                 {warnings.length > 0 ? (
                   <Button
                     aria-expanded={opened === run.id}
                     aria-label={`${label}, ${when}`}
+                    className="-mr-3 justify-self-end whitespace-nowrap"
                     kind="quiet"
                     size="small"
                     onClick={() => setOpened(opened === run.id ? null : run.id)}
@@ -110,10 +115,12 @@ export function PastImports() {
                   </Button>
                 ) : null}
                 {run.message ? (
-                  <p className="col-span-full text-ink-muted wrap-anywhere">{run.message}</p>
+                  <p className="col-span-full w-full text-ink-muted wrap-anywhere tablet:col-start-3">
+                    {run.message}
+                  </p>
                 ) : null}
                 {opened === run.id ? (
-                  <ul className="col-span-full list-disc pb-1 pl-4.5 text-ink-muted wrap-anywhere">
+                  <ul className="col-span-full w-full list-disc pb-1 pl-4.5 text-ink-muted wrap-anywhere tablet:col-start-3">
                     {warnings.map((warning, line) => (
                       <li key={line}>{warning}</li>
                     ))}
@@ -125,7 +132,7 @@ export function PastImports() {
         </ul>
       ) : null}
       {!all && runs.length > shownFirst ? (
-        <Button className="mt-2" kind="quiet" onClick={() => setAll(true)}>
+        <Button className="mt-1 -ml-4" kind="quiet" onClick={() => setAll(true)}>
           Show more
         </Button>
       ) : null}

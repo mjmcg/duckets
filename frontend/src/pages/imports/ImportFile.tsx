@@ -198,8 +198,8 @@ export function ImportFile() {
           {view.problem ? head(<ErrorMessage>{view.problem}</ErrorMessage>) : null}
           {view.said
             ? head(
-                <p className="flex gap-1.5 font-semibold">
-                  <Check aria-hidden="true" className="mt-0.5 shrink-0 text-link" size={18} />
+                <p className="flex gap-1.5 font-semibold text-change-up">
+                  <Check aria-hidden="true" className="mt-0.5 shrink-0" size={18} />
                   {view.said}
                 </p>,
               )
@@ -251,9 +251,9 @@ export function ImportFile() {
               {`This file has ${counted(total, "mistake")}, so nothing was imported.`}
             </ErrorMessage>,
           )}
-          <ul className="divide-y divide-line">
+          <ul className="max-w-140 divide-y divide-line border-t border-line">
             {lines.map(({ line, message }, index) => (
-              <li className="flex gap-4 py-1.5" key={index}>
+              <li className="flex gap-4 py-2" key={index}>
                 <span className="min-w-18 shrink-0 font-semibold">Line {line}</span>
                 <span className="min-w-0 wrap-anywhere">{message}</span>
               </li>
@@ -318,11 +318,11 @@ export function ImportFile() {
       <>
         {head(name)}
         {view.lost ? <p>Duckets didn't answer. This is what's left to import.</p> : null}
-        <ul className="divide-y divide-line">
+        <ul className="max-w-140 divide-y divide-line border-t border-line">
           {accounts.map((account, index) => (
-            <li className="flex flex-wrap justify-between gap-x-4 py-1.5" key={index}>
-              <span className="min-w-0 font-semibold wrap-anywhere">{account.name}</span>
-              <span className="text-ink-muted">
+            <li className="flex flex-wrap gap-x-3.5 py-2" key={index}>
+              <span className="min-w-32.5 font-semibold wrap-anywhere">{account.name}</span>
+              <span className="flex-1 basis-50 text-ink-muted">
                 {account.state === "new" ? "New account" : "Already in Duckets"}
               </span>
             </li>

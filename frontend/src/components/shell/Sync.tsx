@@ -103,8 +103,9 @@ function Row({
   children: ReactNode;
 }) {
   return (
-    <div className="flex items-start gap-3 border-b border-line px-2.5 py-2.5 last:border-b-0">
-      <div className="min-w-0 flex-1">
+    // The button goes under the words when large text leaves them no room.
+    <div className="flex flex-wrap items-start gap-x-3 gap-y-1.5 border-b border-line px-2.5 py-2.5 last:border-b-0">
+      <div className="min-w-0 flex-1 basis-40">
         <div className="wrap-anywhere" role="status">
           <p className="font-medium">{name}</p>
           <p className="text-small text-ink-muted">{says}</p>
@@ -325,7 +326,7 @@ export function Sync({
       label="Sync"
       open={open}
       // On a phone, as far right as the gear beside it: it's nearly as wide as the screen.
-      place="top-full right-0 mt-1.5 origin-top-right max-tablet:-right-[calc(var(--control-height)+0.25rem)]"
+      place="top-full right-0 mt-1.5 origin-top-right max-tablet:-right-[calc(var(--control-height)+4px)]"
       width="w-85"
       onOpenChange={setOpen}
     >
