@@ -35,6 +35,37 @@ def test_get_users_lists_people_and_trusted_admin(api_client, hh, admin_user_id)
     ]
 
 
+@pytest.mark.parametrize(
+    "path",
+    ["/access/users", "/access/invites", "/access/users/{user_id}/sessions", "/security-log"],
+)
+def test_an_admin_demoted_while_the_household_opens_reads_nothing(
+    api_app, client_as, household_id, hh, admin_user_id, monkeypatch, path
+):
+    _admin_with_role(api_app, household_id, None)  # The last Admin can't stop being one.
+    client = client_as("admin")
+    url = f"{hh}{path.format(user_id=client_as('viewer').user_id)}"
+    assert client.get(url).status_code == 200
+    open_household = api_app.state.households.open
+
+    def open_and_demote(opened_id):
+        household = open_household(opened_id)
+        api_app.state.directory.set_admin(admin_user_id, False)
+        return household
+
+    monkeypatch.setattr(api_app.state.households, "open", open_and_demote)
+
+    response = client.get(url)
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "not_allowed"
+
+
+@pytest.mark.parametrize("path", ["/accounts", "/imports", "/settings/household"])
+def test_a_viewer_still_reads_what_viewers_may(client_as, hh, path):
+    assert client_as("viewer").get(f"{hh}{path}").status_code == 200
+
+
 def test_people_with_one_name_are_told_apart_by_email(api_app, api_client, household_id, hh):
     directory = api_app.state.directory
     editor_id = _person_with(api_app, household_id, *EDITOR)

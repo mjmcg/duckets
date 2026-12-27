@@ -90,7 +90,7 @@ class ApiNoStoreMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not scope.get("path", "").startswith("/api/"):
+        if scope["type"] != "http" or not f"{scope.get('path', '')}/".startswith("/api/"):
             await self.app(scope, receive, send)
             return
 

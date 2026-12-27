@@ -615,6 +615,7 @@ def test_unknown_api_path_is_json_404(built_client, path):
     response = built_client.get(path)
     assert response.status_code == 404
     assert response.json() == {"error": {"code": "not_found", "message": "Not Found"}}
+    assert response.headers["cache-control"] == "no-store"
 
 
 def test_frontend_not_built_message(client):
@@ -761,6 +762,7 @@ def test_unexpected_error_has_fixed_body_and_security_headers(app, caplog):
     assert response.status_code == 500
     assert response.text == "Internal Server Error"
     assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["cache-control"] == "no-store"
     assert "Synthetic private response detail" not in response.text
     assert "Unexpected error: RuntimeError" in caplog.text
     assert "Synthetic private response detail" not in caplog.text
