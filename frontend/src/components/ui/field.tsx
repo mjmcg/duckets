@@ -2,7 +2,13 @@ import { CircleAlert } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
 import { ApiError } from "../../api/client";
 
-type FrameProps = { id: string; label: string; help?: ReactNode; error?: string | null };
+type FrameProps = {
+  id: string;
+  label: string;
+  optional?: boolean; // says so after the label
+  help?: ReactNode;
+  error?: string | null;
+};
 
 // A message is about the value that was sent, so it goes at the first change: the field calls
 // `clearError`, which every field with an `error` must have.
@@ -24,11 +30,24 @@ function describe({ id, help, error }: FrameProps) {
   };
 }
 
-function Frame({ id, label, help, error, children }: FrameProps & { children: ReactNode }) {
+function Frame({
+  id,
+  label,
+  optional,
+  help,
+  error,
+  children,
+}: FrameProps & { children: ReactNode }) {
   return (
     <div className="min-w-0 space-y-1">
       <label className="block text-small font-semibold wrap-anywhere" htmlFor={id}>
         {label}
+        {optional && (
+          <>
+            {" "}
+            <span className="font-normal text-ink-muted">(optional)</span>
+          </>
+        )}
       </label>
       {children}
       {help && (
@@ -43,13 +62,14 @@ function Frame({ id, label, help, error, children }: FrameProps & { children: Re
 
 export function TextField({
   label,
+  optional,
   help,
   error,
   clearError,
   onChange,
   ...input
 }: Omit<ComponentProps<"input">, "className"> & FieldProps) {
-  const field = { id: input.id, label, help, error };
+  const field = { id: input.id, label, optional, help, error };
   return (
     <Frame {...field}>
       <input
@@ -67,13 +87,14 @@ export function TextField({
 
 export function ListField({
   label,
+  optional,
   help,
   error,
   clearError,
   onChange,
   ...select
 }: Omit<ComponentProps<"select">, "className"> & FieldProps) {
-  const field = { id: select.id, label, help, error };
+  const field = { id: select.id, label, optional, help, error };
   return (
     <Frame {...field}>
       <select

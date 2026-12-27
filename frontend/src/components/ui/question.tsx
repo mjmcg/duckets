@@ -1,3 +1,4 @@
+import { X } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 
@@ -12,12 +13,14 @@ export const questionCard =
 export function Question({
   title,
   pending = false,
+  closeButton = false,
   returnFocusRef,
   onClose,
   children,
 }: {
   title: string;
   pending?: boolean;
+  closeButton?: boolean; // for a window to fill in: it's wider, with an X beside its title
   returnFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
   children: ReactNode;
@@ -33,14 +36,32 @@ export function Question({
       <section
         aria-labelledby={titleId}
         aria-modal="true"
-        className={questionCard}
+        className={`${questionCard} ${closeButton ? "max-w-[30rem]!" : ""}`}
         ref={dialogRef}
         role="dialog"
         tabIndex={-1}
       >
-        <h2 className="text-heading font-semibold" id={titleId}>
-          {title}
-        </h2>
+        <div className={closeButton ? "-mt-2 -mr-2.5 mb-2.5 flex items-center gap-2" : ""}>
+          <h2 className="min-w-0 flex-1 text-heading font-semibold" id={titleId}>
+            {title}
+          </h2>
+          {closeButton ? (
+            <button
+              aria-disabled={pending}
+              aria-label="Close"
+              className="grid min-h-control min-w-control shrink-0 place-items-center rounded-control text-ink-muted hover:bg-sunk hover:text-ink aria-disabled:cursor-not-allowed"
+              type="button"
+              onClick={() => {
+                if (!pending) onClose();
+              }}
+              // Keeps the cursor in its field: a message shown on leaving that would move this
+              // button away before the press ends.
+              onMouseDown={(event) => event.preventDefault()}
+            >
+              <X aria-hidden="true" size={20} strokeWidth={1.9} />
+            </button>
+          ) : null}
+        </div>
         {children}
       </section>
     </div>
@@ -58,6 +79,8 @@ function useDialogFocus({
   onClose: () => void;
 }) {
   const dialogRef = useRef<HTMLElement | null>(null);
+  // On its way from one control to the next, when nothing has the cursor. That can be drawn.
+  const movingRef = useRef(false);
   const onCloseRef = useRef(onClose);
   const pendingRef = useRef(pending);
   onCloseRef.current = onClose;
@@ -80,26 +103,38 @@ function useDialogFocus({
         return;
       }
       if (event.key !== "Tab") return;
-      event.preventDefault();
       const currentControls = focusableControls(dialog);
-      if (currentControls.length === 0) {
-        dialog.focus();
-        return;
-      }
       const activeIndex = currentControls.indexOf(document.activeElement as HTMLElement);
-      const nextIndex = event.shiftKey
-        ? activeIndex <= 0
-          ? currentControls.length - 1
-          : activeIndex - 1
-        : activeIndex < 0 || activeIndex === currentControls.length - 1
-          ? 0
-          : activeIndex + 1;
-      currentControls[nextIndex]?.focus();
+      const end = event.shiftKey ? 0 : currentControls.length - 1;
+      // Between the ends it's the browser's: it goes through a date's month, day and year.
+      if (activeIndex >= 0 && activeIndex !== end) return;
+      event.preventDefault();
+      (currentControls.at(event.shiftKey ? -1 : 0) ?? dialog).focus();
     };
     document.addEventListener("keydown", containFocus, true);
 
+    // The cursor can still get behind it, coming in from the browser's own buttons.
+    let last: HTMLElement = initial ?? dialog;
+    const bringBack = (event: FocusEvent) => {
+      movingRef.current = false;
+      const target = event.target as HTMLElement;
+      if (dialog.contains(target)) {
+        last = target;
+      } else if (isTopmostDialog(dialog)) {
+        last.focus();
+        if (!dialog.contains(document.activeElement)) dialog.focus(); // it's gone, or off
+      }
+    };
+    document.addEventListener("focusin", bringBack);
+    const leave = (event: FocusEvent) => {
+      movingRef.current = event.relatedTarget !== null;
+    };
+    dialog.addEventListener("focusout", leave);
+
     return () => {
+      dialog.removeEventListener("focusout", leave);
       document.removeEventListener("keydown", containFocus, true);
+      document.removeEventListener("focusin", bringBack);
       // Read as it closes: the answer can change where the cursor goes.
       const told = returnFocusRef?.current;
       const restoreFocus = told && !told.closest("[inert]") ? told : opener;
@@ -112,6 +147,7 @@ function useDialogFocus({
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog || !isTopmostDialog(dialog)) return;
+    if (movingRef.current) return;
     if (focusableControls(dialog).includes(document.activeElement as HTMLElement)) return;
     const initial = dialog.querySelector<HTMLElement>("[data-dialog-initial-focus]");
     if (initial && !initial.matches(":disabled")) initial.focus();
@@ -121,11 +157,10 @@ function useDialogFocus({
   return dialogRef;
 }
 
+// In the page's order. One selector, not a list of them: jsdom gives a list's matches one by one.
 function focusableControls(dialog: HTMLElement): HTMLElement[] {
   return Array.from(
-    dialog.querySelectorAll<HTMLElement>(
-      "button:not(:disabled), input:not(:disabled), select:not(:disabled), a[href]",
-    ),
+    dialog.querySelectorAll<HTMLElement>(":is(button, input, select, a[href]):not(:disabled)"),
   );
 }
 

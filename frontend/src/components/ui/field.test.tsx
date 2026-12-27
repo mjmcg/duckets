@@ -59,6 +59,11 @@ test("a list is found by its name and keeps its choices", async () => {
   expect(change).toHaveBeenCalledWith("owner");
 });
 
+test("a field that can be left empty says so in its name", () => {
+  render(<TextField id="made-up" label="Stock ticker" optional />);
+  expect(screen.getByRole("textbox", { name: "Stock ticker (optional)" })).not.toBeNull();
+});
+
 // jsdom draws nothing: the width itself is checked in a browser.
 test("a long name in a field's label wraps", () => {
   render(<TextField id="made-up" label="New name for Desk key" />);

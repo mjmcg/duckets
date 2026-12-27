@@ -113,7 +113,6 @@ test("shows the open household, and lists them by name with that one checked", a
 
   const button = await householdButton("Alpha");
   expect(button.textContent).toBe("Alpha");
-  expect(screen.getByText("Household")).not.toBeNull();
   await userEvent.click(button);
   const links = within(list()!).getAllByRole("link");
   expect(links.map((link) => link.textContent)).toEqual(["Alpha", "Beta"]);
@@ -126,17 +125,16 @@ test("isn't there for someone with one household", async () => {
   renderHousehold("/h/a/settings");
 
   expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
-  expect(screen.queryByText("Household")).toBeNull();
   expect(screen.queryByRole("button")).toBeNull();
 });
 
-test("choosing another household opens its Settings", async () => {
+test("choosing another household opens its Household page", async () => {
   stubHouseholds({ id: "a/b", name: "Alpha" }, beta);
   renderHousehold("/h/a%2Fb/settings/not-built-yet?x=1#fragment", <LocationPage />);
 
   await choose("Alpha", "Beta");
 
-  await waitFor(() => expect(screen.getByText("/h/b/settings")).not.toBeNull());
+  await waitFor(() => expect(screen.getByText("/h/b/settings/household")).not.toBeNull());
 });
 
 test("the cursor is on the household button of the page drawn afresh", async () => {

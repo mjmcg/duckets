@@ -110,6 +110,39 @@ test("preserves a rate-limit wait and a top-level sign-in ticket", async () => {
   });
 });
 
+function refusedWith(status: number, error: object) {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ error }, { status })));
+  return api.send("DELETE", "/api/x").catch((reason: unknown) => reason as ApiError);
+}
+
+test("a 409 in_use says what uses it, and nothing else the server sent", async () => {
+  const error = (await refusedWith(409, {
+    code: "in_use",
+    message: "server text",
+    uses: { accounts: 2, grants: 1, zero: 0, less: -1, part: 1.5, text: "3", none: null, list: [1] },
+    path: "/made/up",
+  })) as ApiError;
+
+  expect(error.uses).toEqual({ accounts: 2, grants: 1 });
+  expect(Object.keys(error).sort()).toEqual(
+    ["code", "name", "retryAfter", "status", "ticket", "uses"],
+  );
+});
+
+test.each([
+  ["another code", 409, "taken", { accounts: 1 }],
+  ["another status", 422, "in_use", { accounts: 1 }],
+  ["a list", 409, "in_use", [1, 2]],
+  ["text", 409, "in_use", "accounts"],
+  ["null", 409, "in_use", null],
+  ["nothing", 409, "in_use", undefined],
+])("uses is empty with %s", async (_name, status, code, uses) => {
+  const error = (await refusedWith(status, { code, message: "server text", uses })) as ApiError;
+
+  expect(error).toMatchObject({ status, code, message: "server text" });
+  expect(error.uses).toEqual({});
+});
+
 test("a signed_out response redirects to a safe sign-in next path", async () => {
   const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
   window.history.replaceState({}, "", "/h/known/accounts?tab=value#detail");

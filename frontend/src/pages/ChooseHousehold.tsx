@@ -35,12 +35,13 @@ export function ChooseHousehold() {
   if (households.length === 0) {
     if (!user?.is_admin) {
       return (
-        <div>
-          <p>You're not in a household yet. Ask an Admin to invite you.</p>
-          <Button className="mt-2" size="small" onClick={() => void signOut()}>
+        <section className="max-w-[40rem] rounded-card border border-line bg-card p-3.5 shadow-card">
+          <h2 className="text-title font-bold">You're not in a household yet</h2>
+          <p className="mt-0.5 text-ink-muted">Ask an Admin to invite you.</p>
+          <Button className="mt-3.5" onClick={() => void signOut()}>
             Sign out
           </Button>
-        </div>
+        </section>
       );
     }
     return <Navigate to="/households/new" replace />;

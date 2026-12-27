@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { SignOutProvider } from "../auth/SignOutButton";
 import { HouseholdLayout } from "../households/HouseholdContext";
-import { CreateHousehold } from "./CreateHousehold";
+import { CreateForm } from "./CreateHousehold";
 
 type Household = { id: string; name: string };
 
@@ -36,7 +36,8 @@ function renderCreate(strictMode = false, retry: false | number = false) {
 
   function LocationPage() {
     const location = useLocation();
-    return <h1>{location.pathname}</h1>;
+    // Without the end of the Household page's address: it's the only page of a household here.
+    return <h1>{location.pathname.replace(/\/settings\/household$/, "")}</h1>;
   }
 
   const page = (
@@ -44,8 +45,8 @@ function renderCreate(strictMode = false, retry: false | number = false) {
       <MemoryRouter initialEntries={["/households/new"]}>
         <Routes>
           <Route path="/" element={<LocationPage />} />
-          <Route path="/households/new" element={<CreateHousehold />} />
-          <Route path="/h/:householdId" element={<LocationPage />} />
+          <Route path="/households/new" element={<CreateForm />} />
+          <Route path="/h/:householdId/settings/household" element={<LocationPage />} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>
@@ -71,9 +72,9 @@ function renderCreateWithLayout() {
         <LocationPage />
         <SignOutProvider>
           <Routes>
-            <Route path="/households/new" element={<CreateHousehold />} />
+            <Route path="/households/new" element={<CreateForm />} />
             <Route path="/h/:householdId" element={<HouseholdLayout />}>
-              <Route index element={<h1>Household ready</h1>} />
+              <Route path="settings/household" element={<h1>Household ready</h1>} />
             </Route>
           </Routes>
         </SignOutProvider>
@@ -90,6 +91,17 @@ function listCalls(fetch: ReturnType<typeof vi.fn>) {
   return fetch.mock.calls.filter(
     ([input, init]) => String(input) === "/api/households" && init?.method !== "POST",
   );
+}
+
+// What the field itself says is wrong: undefined when nothing is.
+function underTheName() {
+  const name = screen.getByLabelText("Name");
+  const ids = name.getAttribute("aria-describedby")?.split(" ") ?? [];
+  const alert = ids
+    .map((id) => document.getElementById(id))
+    .find((words) => words?.getAttribute("role") === "alert");
+  expect(name.getAttribute("aria-invalid")).toBe(alert ? "true" : null);
+  return alert?.textContent;
 }
 
 beforeEach(() => {
@@ -116,19 +128,22 @@ test("create household validates the name and navigates to it", async () => {
   vi.stubGlobal("fetch", fetch);
   renderCreate();
 
-  await user.click(screen.getByRole("button", { name: "Create" }));
-  expect(screen.getByText("Enter a name of 1 to 100 characters.")).not.toBeNull();
+  await user.click(screen.getByRole("button", { name: "Create household" }));
+  expect(underTheName()).toBe("Enter a name.");
+  expect(document.activeElement).toBe(screen.getByLabelText("Name"));
   expect(postCalls(fetch)).toHaveLength(0);
 
   fireEvent.change(screen.getByLabelText("Name"), {
     target: { value: "😀".repeat(101) },
   });
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  expect(underTheName()).toBeUndefined();
+  await user.click(screen.getByRole("button", { name: "Create household" }));
+  expect(underTheName()).toBe("Enter a name of 1 to 100 characters.");
   expect(postCalls(fetch)).toHaveLength(0);
 
   const validName = "😀".repeat(100);
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: validName } });
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
   expect(await screen.findByRole("heading", { name: "/h/1111111111111111" })).not.toBeNull();
   expect(postCalls(fetch)).toHaveLength(1);
@@ -145,7 +160,7 @@ test("the name is trimmed before sending", async () => {
   renderCreate();
 
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "  Everyday  " } });
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
   expect(await screen.findByRole("heading", { name: "/h/2222222222222222" })).not.toBeNull();
   expect(postCalls(fetch)[0]?.[1]?.body).toBe(JSON.stringify({ name: "Everyday" }));
@@ -165,7 +180,7 @@ test("the confirmation says which household it creates", async () => {
           id: "user-1",
           email: "alex@example.test",
           display_name: "Alex",
-          is_admin: false,
+          is_admin: true,
           has_password: true,
           totp_on: false,
         });
@@ -185,7 +200,7 @@ test("the confirmation says which household it creates", async () => {
   fireEvent.change(await screen.findByLabelText("Name"), {
     target: { value: " Maple\u2028Street " },
   });
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   expect(screen.getByText(/^This is needed to/).textContent).toBe(
@@ -210,7 +225,7 @@ test("create still navigates after StrictMode replays its effect", async () => {
   renderCreate(true);
 
   await user.type(screen.getByLabelText("Name"), "Strict mode");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
   expect(
     await screen.findByRole("heading", { name: "/h/3333333333333333" }),
@@ -228,7 +243,7 @@ test("while a household is created, its name can't change and the button says so
   );
   renderCreate();
   const name = screen.getByLabelText<HTMLInputElement>("Name");
-  const create = screen.getByRole<HTMLButtonElement>("button", { name: "Create" });
+  const create = screen.getByRole<HTMLButtonElement>("button", { name: "Create household" });
   await user.type(name, "Everyday{Enter}");
 
   await waitFor(() => expect(create.textContent).toBe("Creating…"));
@@ -242,7 +257,7 @@ test("while a household is created, its name can't change and the button says so
       Response.json({ error: { code: "household_name_taken", message: "" } }, { status: 409 }),
     ),
   );
-  expect(create.textContent).toBe("Create");
+  expect(create.textContent).toBe("Create household");
   expect(create.disabled).toBe(false);
   expect(name.readOnly).toBe(false);
 });
@@ -262,13 +277,15 @@ test("a taken name shows the fixed message", async () => {
   renderCreate();
 
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Shared" } });
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
-  expect(
-    await screen.findByText("A household with that name already exists."),
-  ).not.toBeNull();
+  await screen.findByRole("alert");
+  expect(underTheName()).toBe("Another household already has that name. Use a different one.");
+  expect(document.activeElement).toBe(screen.getByLabelText("Name"));
   expect(listCalls(fetch)).toHaveLength(1);
   expect(screen.queryByText("Shared")).toBeNull();
+  await user.type(screen.getByLabelText("Name"), "2");
+  expect(underTheName()).toBeUndefined();
 });
 
 test("a failed create shows the fixed message without the name", async () => {
@@ -286,14 +303,15 @@ test("a failed create shows the fixed message without the name", async () => {
   renderCreate();
 
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Private name" } });
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
   expect(
     await screen.findByText("The household couldn't be created. Try again."),
   ).not.toBeNull();
+  expect(underTheName()).toBeUndefined(); // it isn't about the name
   expect(listCalls(fetch)).toHaveLength(2);
   expect(screen.queryByText("Private name")).toBeNull();
-  expect(screen.getByRole("button", { name: "Create" })).not.toHaveProperty("disabled", true);
+  expect(screen.getByRole("button", { name: "Create household" })).not.toHaveProperty("disabled", true);
 });
 
 test("a hidden name character has its own message and is not sent", async () => {
@@ -305,11 +323,9 @@ test("a hidden name character has its own message and is not sent", async () => 
   fireEvent.change(screen.getByLabelText("Name"), {
     target: { value: "A\u200b household" },
   });
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
-  expect(
-    screen.getByText("Names can't contain hidden or control characters."),
-  ).not.toBeNull();
+  expect(underTheName()).toBe("Names can't contain hidden or control characters.");
   expect(postCalls(fetch)).toHaveLength(0);
 });
 
@@ -328,13 +344,12 @@ test("a server invalid response shows the combined name message without a re-rea
   renderCreate();
 
   await user.type(screen.getByLabelText("Name"), "A name");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
-  expect(
-    await screen.findByText(
-      "Enter a name of 1 to 100 characters, without hidden or control characters.",
-    ),
-  ).not.toBeNull();
+  await screen.findByRole("alert");
+  expect(underTheName()).toBe(
+    "Enter a name of 1 to 100 characters, without hidden or control characters.",
+  );
   expect(listCalls(fetch)).toHaveLength(1);
 });
 
@@ -350,7 +365,7 @@ test.each([409, 422])(
     renderCreate();
 
     await user.type(screen.getByLabelText("Name"), "Certain");
-    await user.click(screen.getByRole("button", { name: "Create" }));
+    await user.click(screen.getByRole("button", { name: "Create household" }));
 
     expect(
       await screen.findByText("The household couldn't be created. Try again."),
@@ -384,7 +399,7 @@ test("a network error re-reads the list and finds a NFC-insensitive name", async
   );
 
   await user.type(screen.getByLabelText("Name"), "Cafe\u0301 plan");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
   expect(await screen.findByRole("heading", { name: "/h/abcdef0123456789" })).not.toBeNull();
   expect(listRequestCount).toBe(2);
@@ -410,7 +425,7 @@ test("a network error with no matching household shows the existing failure", as
   );
 
   await user.type(screen.getByLabelText("Name"), "Not listed");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
   expect(
     await screen.findByText("The household couldn't be created. Try again."),
@@ -438,7 +453,7 @@ test("an uncertain create never opens an older household with the same name", as
   );
 
   await user.type(screen.getByLabelText("Name"), "same name");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
   expect(
     await screen.findByText("The household couldn't be created. Try again."),
@@ -474,7 +489,7 @@ test("an uncertain create requires exactly one new matching id", async () => {
   await waitFor(() => expect(queryClient.getQueryData(["households"])).not.toBeUndefined());
 
   await user.type(screen.getByLabelText("Name"), "new name");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
   expect(
     await screen.findByText("The household couldn't be created. Try again."),
@@ -501,7 +516,7 @@ test("re-reads the list while offline after an uncertain create with none loaded
   act(() => onlineManager.setOnline(false));
 
   await user.type(screen.getByLabelText("Name"), "Created before read");
-  const create = screen.getByRole("button", { name: "Create" });
+  const create = screen.getByRole("button", { name: "Create household" });
   await user.click(create);
   await waitFor(() => expect(listRequestCount).toBe(2));
   expect((await screen.findByRole("alert")).textContent).toBe(
@@ -547,7 +562,7 @@ test("an uncertain create retries a failed recovery list read and finds the hous
   await screen.findByRole("link", { name: "Cancel" });
 
   await user.type(screen.getByLabelText("Name"), "Saved household");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
   expect(
     await screen.findByRole("heading", { name: "/h/bbbbbbbbbbbbbbbb" }, { timeout: 3000 }),
@@ -580,7 +595,7 @@ test("a cached-list recovery that starts offline retries after reconnecting", as
   act(() => onlineManager.setOnline(false));
 
   await user.type(screen.getByLabelText("Name"), "Saved while offline");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
   await waitFor(() => expect(listRequestCount).toBe(2));
 
   act(() => onlineManager.setOnline(true));
@@ -623,7 +638,7 @@ test("a cached-list recovery that starts online retries after going offline", as
   await screen.findByRole("link", { name: "Cancel" });
 
   await user.type(screen.getByLabelText("Name"), "Saved before offline");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
   await waitFor(() => expect(listRequestCount).toBe(2));
 
   act(() => onlineManager.setOnline(false));
@@ -656,7 +671,7 @@ test("takes pre-create ids from the cache at submit", async () => {
   await screen.findByRole("link", { name: "Cancel" });
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Shared" } });
 
-  const create = screen.getByRole("button", { name: "Create" });
+  const create = screen.getByRole("button", { name: "Create household" });
   act(() => {
     queryClient.setQueryData(["households"], { households: [existing, refreshed] });
     fireEvent.click(create);
@@ -692,7 +707,7 @@ test.each([
     await waitFor(() => expect(queryClient.getQueryData(["households"])).toBeDefined());
 
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "New name" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create household" }));
 
     expect(await screen.findByRole("heading", { name: "/h/abcdef0123456789" })).not.toBeNull();
     expect(listRequestCount).toBe(2);
@@ -713,7 +728,7 @@ test("rejects a malformed id returned by the recovery list", async () => {
   await waitFor(() => expect(queryClient.getQueryData(["households"])).toBeDefined());
 
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "New name" } });
-  fireEvent.click(screen.getByRole("button", { name: "Create" }));
+  fireEvent.click(screen.getByRole("button", { name: "Create household" }));
 
   expect((await screen.findByRole("alert")).textContent).toBe(
     "The household couldn't be created. Try again.",
@@ -735,7 +750,7 @@ test("recovers while offline", async () => {
   await waitFor(() => expect(queryClient.getQueryData(["households"])).toBeDefined());
 
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Offline" } });
-  const create = screen.getByRole("button", { name: "Create" });
+  const create = screen.getByRole("button", { name: "Create household" });
   fireEvent.click(create);
   expect(create).toHaveProperty("disabled", true);
 
@@ -783,7 +798,7 @@ test("an uncertain create cancels a pre-create list read and starts another", as
   await waitFor(() => expect(listRequestCount).toBe(2));
 
   await user.type(screen.getByLabelText("Name"), "Recovered");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
   expect(await screen.findByRole("heading", { name: "/h/abcdef0123456789" })).not.toBeNull();
   expect(listRequestCount).toBe(3);
@@ -824,7 +839,7 @@ test.each([
   await waitFor(() => expect(queryClient.getQueryData(["households"])).not.toBeUndefined());
 
   await user.type(screen.getByLabelText("Name"), "Recovered");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
   expect(await screen.findByRole("heading", { name: "/h/abcdef0123456789" })).not.toBeNull();
   expect(listRequestCount).toBe(2);
@@ -854,7 +869,7 @@ test("Cancel during a held create refreshes the list without navigating late", a
   await screen.findByRole("link", { name: "Cancel" });
 
   await user.type(screen.getByLabelText("Name"), "Created late");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
   await waitFor(() => expect(postCalls(fetch)).toHaveLength(1));
   await user.click(screen.getByRole("link", { name: "Cancel" }));
   expect(screen.getByRole("heading", { name: "/" })).not.toBeNull();
@@ -882,7 +897,7 @@ test("Create is disabled while sending", async () => {
   renderCreate();
 
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Only once" } });
-  const button = screen.getByRole("button", { name: "Create" });
+  const button = screen.getByRole("button", { name: "Create household" });
   fireEvent.click(button);
   fireEvent.click(button);
 
@@ -911,9 +926,9 @@ test("a successful create opens its loading page without waiting for the list", 
   await waitFor(() => expect(listRequestCount).toBe(1));
 
   fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Wait for list" } });
-  fireEvent.click(screen.getByRole("button", { name: "Create" }));
+  fireEvent.click(screen.getByRole("button", { name: "Create household" }));
 
-  expect(await screen.findByText("/h/6666666666666666")).not.toBeNull();
+  expect(await screen.findByText("/h/6666666666666666/settings/household")).not.toBeNull();
   expect(screen.getByText("Loading…")).not.toBeNull();
   expect(screen.queryByRole("heading", { name: "No such household" })).toBeNull();
   await act(async () => {
@@ -950,7 +965,7 @@ test("a create cancels a pending list read before refetching", async () => {
   renderCreateWithLayout();
 
   await user.type(screen.getByLabelText("Name"), "New household");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
   await waitFor(() => expect(postCalls(fetch)).toHaveLength(1));
   await waitFor(() => expect(listRequestCount).toBeGreaterThanOrEqual(2));
   await act(async () => {
@@ -960,7 +975,7 @@ test("a create cancels a pending list read before refetching", async () => {
   expect(
     await screen.findByText("Duckets can't read the household list."),
   ).not.toBeNull();
-  expect(screen.getByText("/h/7777777777777777")).not.toBeNull();
+  expect(screen.getByText("/h/7777777777777777/settings/household")).not.toBeNull();
   expect(screen.queryByRole("heading", { name: "No such household" })).toBeNull();
   expect(postCalls(fetch)).toHaveLength(1);
 
@@ -1002,12 +1017,12 @@ test("a create whose list refetch fails lands on the new household's recovery st
 
   expect(await screen.findByRole("link", { name: "Cancel" })).not.toBeNull();
   await user.type(screen.getByLabelText("Name"), "New household");
-  await user.click(screen.getByRole("button", { name: "Create" }));
+  await user.click(screen.getByRole("button", { name: "Create household" }));
 
   expect(
     await screen.findByText("Duckets can't read the household list."),
   ).not.toBeNull();
-  expect(screen.getByText("/h/7777777777777777")).not.toBeNull();
+  expect(screen.getByText("/h/7777777777777777/settings/household")).not.toBeNull();
   expect(screen.queryByRole("heading", { name: "No such household" })).toBeNull();
   expect(postCalls(fetch)).toHaveLength(1);
   expect(listRequestCount).toBeGreaterThanOrEqual(2);

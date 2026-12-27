@@ -98,7 +98,7 @@ function stubServer() {
     }
     const [, id, rest] = /^\/api\/households\/(\w+)(\/.+)$/.exec(path) ?? [];
     if (rest === "/settings/household") {
-      return server.readSettings?.() ?? Response.json({ quicken_path_set: server.fileSet });
+      return server.readSettings?.() ?? Response.json({ time_zone: "America/New_York", quicken_path_set: server.fileSet });
     }
     if (id === "cedar" && rest === "/imports") return Response.json({ imports: [] });
     if (id === "cedar" && rest === "/accounts") return Response.json({ accounts: [] });
