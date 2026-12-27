@@ -140,11 +140,11 @@ const addresses = [
   ["/h/maple/settings/household/new", "Household", "Create a household"],
   ["/h/maple/settings/data-sources", "Data sources", "Data sources"],
   ["/h/maple/settings/market-data", "Market data", "Market data"],
-  ["/h/maple/settings/people", "Users", "People & roles"],
+  ["/h/maple/settings/people", "Users", "Users"],
   ["/h/maple/settings/log", "Logs", "Logs"],
   ["/settings/appearance", "Appearance", "Appearance"],
   ["/me/security", "Security", "Security"],
-  ["/admin/users", "Users", "Duckets Admin"],
+  ["/admin/users", "Users", "Users"],
   ["/admin/log", "Logs", "Logs"],
 ] as const;
 const inPage = (heading: string) =>

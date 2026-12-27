@@ -31,15 +31,15 @@ function stubServer({
   signOut = () => new Response(null, { status: 204 }),
   other = () => undefined,
 }: {
-  other?: (path: string) => Promise<Response> | Response | undefined;
+  other?: (path: string, method: string) => Promise<Response> | Response | undefined;
   isAdmin?: boolean;
   households?: Household[];
   list?: () => Promise<Response> | Response;
   signOut?: () => Promise<Response> | Response;
 } = {}) {
-  const fetch = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
-    const answer = other(path);
+    const answer = other(path, init?.method ?? "GET");
     if (answer) return answer;
     if (path === "/api/auth/state") {
       return Response.json({ setup_needed: false, signed_in: true });
@@ -351,8 +351,6 @@ describe("the menu on a phone", () => {
     await user.click(person());
 
     await user.tab();
-    expect(document.activeElement).toBe(screen.getByRole("link", { name: "Duckets Admin" }));
-    await user.tab();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Sign out" }));
     await user.tab();
     expect(document.activeElement).toBe(menu().getByRole("link", { name: "Duckets, go to Home" }));
@@ -435,7 +433,6 @@ describe("the menu on a phone", () => {
   });
 
   test.each([
-    ["a page without a household", "/h/maple", "/admin/users", ["Alex: your menu", "Duckets Admin"]],
     ["Home, by way of /", "/me/security", "/h/maple", ["Home"]],
   ])("choosing %s closes it and keeps the cursor", async (_name, from, to, clicks) => {
     stubServer({ households: [maple, cedar] });
@@ -563,7 +560,8 @@ describe("the menu on a phone", () => {
       },
     });
     await open("/admin/users", 375);
-    await user.click(await screen.findByRole("button", { name: "Reset sign-in for Riley" }));
+    await user.click(await screen.findByRole("button", { name: "Edit Riley, riley@example.test" }));
+    await user.click(screen.getByRole("button", { name: "Make reset link" }));
     await user.type(await screen.findByLabelText("Current password"), "a-made-up-password{Enter}");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await user.click(menuButton());
@@ -577,7 +575,7 @@ describe("the menu on a phone", () => {
     // While it's copying, the question ignores Escape. So does the menu under it.
     const copied = held<void>();
     vi.spyOn(navigator.clipboard, "writeText").mockReturnValue(copied.promise);
-    await user.click(screen.getByRole("button", { name: "Copy" }));
+    await user.click(screen.getByRole("button", { name: "Copy link" }));
     await user.keyboard("{Escape}");
     expect(question.isConnected).toBe(true);
     expect(sliding()).not.toBeNull();
@@ -776,7 +774,7 @@ describe("the top bar", () => {
 });
 
 describe("the person's menu", () => {
-  test("has the name, the email, Duckets Admin for an Admin, and Sign out", async () => {
+  test("has the name, the email and Sign out, for an Admin too", async () => {
     stubServer();
     await open("/h/maple");
     await userEvent.click(person());
@@ -784,59 +782,17 @@ describe("the person's menu", () => {
     const panel = within(personMenu()!);
     expect(panel.getByText("Alex")).not.toBeNull();
     expect(panel.getByText("alex@example.test")).not.toBeNull();
-    expect(panel.getByRole("link", { name: "Duckets Admin" }).getAttribute("href")).toBe(
-      "/admin/users",
-    );
-    expect(panel.getAllByRole("link")).toHaveLength(1);
+    expect(panel.queryAllByRole("link")).toEqual([]);
     expect(names(panel.getAllByRole("button"))).toEqual(["Sign out"]);
   });
 
-  test("has no Duckets Admin for anyone else", async () => {
+  test("has no link for anyone else", async () => {
     stubServer({ isAdmin: false });
     await open("/h/maple");
     await userEvent.click(person());
 
     expect(within(personMenu()!).queryAllByRole("link")).toEqual([]);
     expect(within(personMenu()!).getByRole("button", { name: "Sign out" })).not.toBeNull();
-  });
-
-  test("shows Duckets Admin as soon as a later check makes the person an Admin", async () => {
-    let isAdmin = false;
-    stubServer({
-      other: (path) =>
-        path === "/api/auth/me"
-          ? Response.json({
-              id: "user-1",
-              email: "alex@example.test",
-              display_name: "Alex",
-              is_admin: isAdmin,
-              has_password: true,
-              totp_on: false,
-            })
-          : undefined,
-    });
-    window.history.replaceState({}, "", "/h/maple");
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(<App queryClient={queryClient} />);
-    await drawn();
-    await userEvent.click(person());
-    expect(within(personMenu()!).queryByRole("link", { name: "Duckets Admin" })).toBeNull();
-
-    isAdmin = true;
-    await act(() => queryClient.refetchQueries({ queryKey: ["auth", "snapshot"] }));
-    await settle();
-
-    expect(within(personMenu()!).getByRole("link", { name: "Duckets Admin" })).not.toBeNull();
-  });
-
-  test("closes when Duckets Admin is chosen", async () => {
-    stubServer();
-    await open("/me/security");
-    await userEvent.click(person());
-    await userEvent.click(screen.getByRole("link", { name: "Duckets Admin" }));
-
-    expect(window.location.pathname).toBe("/admin/users");
-    expect(personMenu()).toBeNull();
   });
 
   test("closes on browser Back", async () => {
@@ -1050,26 +1006,37 @@ describe("signing out", () => {
   ])("%s that arrives %s is never drawn", async (what, when) => {
     const user = userEvent.setup();
     const link = held<Response>();
+    const linkAsked: string[] = [];
     const answer = held<Response>();
     const riley = { id: "user-2", email: "riley@example.test", display_name: "Riley", is_admin: false, households: [] };
     stubServer({
       signOut: () => answer.promise,
-      other: (path) => {
+      other: (path, method) => {
         if (path === "/api/admin/users") return Response.json({ users: [riley] });
         if (path === "/api/auth/confirm") return signedOut();
-        if (/\/(reset|invites)$/.test(path)) return link.promise;
+        if (path === "/api/admin/invites" && method === "GET") return Response.json({ invites: [] });
+        if (/\/(reset|invites)$/.test(path)) {
+          linkAsked.push(`${method} ${path}`);
+          return link.promise;
+        }
       },
     });
     await open("/admin/users");
     if (what === "a reset link") {
-      await user.click(await screen.findByRole("button", { name: "Reset sign-in for Riley" }));
+      await user.click(await screen.findByRole("button", { name: "Edit Riley, riley@example.test" }));
+      await user.click(screen.getByRole("button", { name: "Make reset link" }));
     } else {
       await screen.findByText("Riley");
       await user.click(screen.getByRole("button", { name: "Invite Admin" }));
-      await user.type(screen.getByLabelText("Admin email"), "new@example.test{Enter}");
+      await user.type(screen.getByLabelText("Email"), "new@example.test{Enter}");
     }
     await user.type(await screen.findByLabelText("Current password"), "a-made-up-password{Enter}");
     await waitFor(() => expect(screen.queryByLabelText("Current password")).toBeNull());
+    await waitFor(() =>
+      expect(linkAsked).toEqual([
+        what === "a reset link" ? "POST /api/admin/users/user-2/reset" : "POST /api/admin/invites",
+      ]),
+    );
     await signOut();
     const arrives = () =>
       act(async () => {

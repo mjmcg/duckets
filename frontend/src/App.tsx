@@ -1,14 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useEffect, useState, type ReactNode } from "react";
+import { useState } from "react";
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useParams } from "react-router";
 import { AcceptInvite } from "./auth/AcceptInvite";
-import { AuthGate, useAuth } from "./auth/AuthGate";
+import { AuthGate } from "./auth/AuthGate";
 import { isDecodablePath } from "./auth/navigation";
 import { ResetSignIn } from "./auth/ResetSignIn";
 import { SignIn } from "./auth/SignIn";
 import { SignOutProvider } from "./auth/SignOutButton";
 import { Setup } from "./auth/Setup";
-import { ApiError, pageNavigation } from "./api/client";
+import { ApiError } from "./api/client";
 import { AppShell } from "./components/shell/AppShell";
 import {
   HouseholdLayout,
@@ -16,12 +16,10 @@ import {
   useCanImport,
   useHouseholdId,
 } from "./households/HouseholdContext";
-import { AdminUsers } from "./pages/AdminUsers";
 import { CheckAccounts } from "./pages/CheckAccounts";
 import { ChooseHousehold } from "./pages/ChooseHousehold";
 import { CreateHousehold } from "./pages/CreateHousehold";
 import { Imports } from "./pages/Imports";
-import { PeopleAccess } from "./pages/PeopleAccess";
 import { Placeholder } from "./pages/Placeholder";
 import { Settings } from "./pages/Settings";
 import { Appearance } from "./pages/settings/Appearance";
@@ -30,6 +28,7 @@ import { General } from "./pages/settings/General";
 import { HouseholdPage } from "./pages/settings/HouseholdPage";
 import { Logs } from "./pages/settings/Logs";
 import { Security } from "./pages/settings/Security";
+import { Users } from "./pages/settings/Users";
 
 type Props = {
   queryClient?: QueryClient;
@@ -72,14 +71,7 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
                   <Route path="/settings/*" element={<Appearance />} />
                   <Route path="/households/new" element={<CreateHousehold />} />
                   <Route path="/me/security" element={<Security />} />
-                  <Route
-                    path="/admin/users"
-                    element={
-                      <AdminRoute>
-                        <AdminUsers />
-                      </AdminRoute>
-                    }
-                  />
+                  <Route path="/admin/users" element={<Users />} />
                   <Route path="/admin/log" element={<Logs />} />
                 </Route>
                 <Route path="/h/:householdId" element={<HouseholdLayout />}>
@@ -95,7 +87,7 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
                     <Route path="settings/household/new" element={<CreateHousehold />} />
                     <Route path="settings/data-sources" element={<DataSources />} />
                     <Route path="settings/market-data" element={<MarketData />} />
-                    <Route path="settings/people" element={<PeopleAccess />} />
+                    <Route path="settings/people" element={<Users />} />
                     <Route path="settings/log" element={<Logs />} />
                     <Route path="settings/security" element={<Security />} />
                   </Route>
@@ -119,15 +111,4 @@ function InviteRoute() {
 function ImportersOnly() {
   const householdId = useHouseholdId();
   return useCanImport() ? <Outlet /> : <Navigate to={householdPath(householdId)} replace />;
-}
-
-function AdminRoute({ children }: { children: ReactNode }) {
-  const { user } = useAuth();
-
-  useEffect(() => {
-    if (user && !user.is_admin) pageNavigation.load("/me/security");
-  }, [user]);
-
-  if (!user?.is_admin) return null;
-  return children;
 }

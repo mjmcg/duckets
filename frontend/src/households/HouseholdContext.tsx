@@ -61,6 +61,7 @@ export async function refetchAfterWrite(
 
 export function useAdminDirectory() {
   const { user } = useAuth();
+  const householdId = useOptionalHouseholdId();
   const directory = useQuery({
     queryKey: adminDirectoryQueryKey,
     queryFn: () => api.get<AdminDirectory>("/api/admin/users"),
@@ -79,9 +80,9 @@ export function useAdminDirectory() {
       directory.error.status === 403 &&
       directory.error.code === "not_allowed"
     ) {
-      pageNavigation.load("/me/security");
+      pageNavigation.load(householdId === undefined ? "/me/security" : householdPath(householdId));
     }
-  }, [directory.error]);
+  }, [directory.error, householdId]);
 
   return directory;
 }

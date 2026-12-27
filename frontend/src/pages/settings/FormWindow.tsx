@@ -126,8 +126,10 @@ export function FormWindow({
           <p className="mt-1.5">{unsaved}</p>
           <div className="mt-5 flex flex-wrap gap-2">
             <Button
+              aria-disabled={waiting || off}
               kind="main"
               onClick={() => {
+                if (waiting || off) return;
                 // Closed first: that gives the cursor back to the window, and saving may put it on
                 // a mistake.
                 flushSync(() => setAsking(false));

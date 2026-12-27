@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { Link, MemoryRouter } from "react-router";
@@ -95,14 +95,29 @@ test("another key, or one pressed with Alt or Command, is the browser's", async 
   expect(openTab()).toBe("Pear");
 });
 
-test("only the open tab is in the Tab order", async () => {
+test("Tab goes to the open tab, its panel and what's in it", async () => {
   const user = show();
   screen.getByRole("link", { name: "Its plums" }).focus();
 
   await user.tab();
   expect(document.activeElement).toBe(tab("Pear"));
   await user.tab();
+  const panel = screen.getByRole("tabpanel");
+  expect(document.activeElement).toBe(panel);
+  expect(panel.className).not.toContain("outline-none");
+  await user.tab();
   expect(document.activeElement).toBe(screen.getByRole("button", { name: "Save" }));
+});
+
+test("a panel with nothing to press in it is reached with Tab", async () => {
+  const user = show();
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  expect(within(screen.getByRole("tabpanel")).queryByRole("button")).toBeNull();
+  tab("Pear").focus();
+
+  await user.tab();
+
+  expect(document.activeElement).toBe(screen.getByRole("tabpanel", { name: "Pear" }));
 });
 
 test.each([
