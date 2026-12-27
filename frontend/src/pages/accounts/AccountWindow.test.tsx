@@ -832,6 +832,43 @@ describe("a mix", () => {
     );
   });
 
+  describe.each(["the row", "the window"])("an account with no type and no tax part, from %s", (from) => {
+    async function begin() {
+      const made = serveAccounts({ accounts: [account("Work", { kind: null, sources: [] })] });
+      await openPage();
+      if (from === "the row") {
+        await pick("Work", "A mix…");
+      } else {
+        await edit("Work");
+        await choose("How it's taxed", "A mix…");
+      }
+      await own("Alex");
+      return made;
+    }
+
+    test("with nothing typed it isn't sent, and says what's missing", async () => {
+      const { sent, store } = await begin();
+      await save();
+      expect(sent()).toEqual([]);
+      expect(wrong()).toEqual([
+        "Enter at least two amounts. If it's all one kind, pick that kind above.",
+        "Enter the date on the statement.",
+      ]);
+      expect(store.accounts[0].to_check).toBe(true);
+    });
+
+    test("with two amounts and a date it saves once, with them", async () => {
+      const { sent, store } = await begin();
+      await fill();
+      await save();
+      expect(sent().map(([, , body]) => body)).toEqual([
+        { owners: owns(1), kind: "retirement", plan_type: null, ...amounts(), confirmed: true },
+      ]);
+      expect(shut()).toBe(true);
+      expect(store.accounts[0].sources).toHaveLength(2);
+    });
+  });
+
   test.each([
     ["too few marks them all", "100", "", ["Pre-tax ($)", "Roth ($)", "After-tax ($)"]],
     ["one that's no number is marked alone", "100", "abc", ["Roth ($)"]],

@@ -77,8 +77,9 @@ export const isChanged = (typed: Typed, start: Typed, half: boolean) =>
 // Whether the amounts go too: one's typed, or it wasn't this mix before.
 const sendsMix = (typed: Typed, start: Typed, half: boolean, account: Account) => {
   const changed = changes(typed, start, half);
-  const isNew = changed.tax && typed.tax === "mix" && !holdsParts(account, mixParts(typed.mix));
-  return changed.mix || isNew;
+  // With no part, it would hold the same as nothing typed.
+  const wasMix = account.sources.length > 1 && holdsParts(account, mixParts(typed.mix));
+  return changed.mix || (changed.tax && typed.tax === "mix" && !wasMix);
 };
 
 export function ownerWrong(typed: Typed, account: Account, people: Person[]): OwnerProblem {
