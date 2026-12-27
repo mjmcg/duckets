@@ -50,11 +50,12 @@ function useChange() {
     try {
       const answer = await api
         .household(householdId)
-        .send<Row>(
+        .send<Row | undefined>(
           sent ? (row ? "PUT" : "POST") : "DELETE",
           row ? `/${kind}/${row.id}` : `/${kind}`,
           sent ?? undefined,
         );
+      if (sent && !answer) throw new Error("Duckets' answer is empty");
       const saved = sent ? answer : null;
       await queryClient.cancelQueries({ queryKey: key });
       queryClient.setQueryData<Row[]>(key, (now) => {

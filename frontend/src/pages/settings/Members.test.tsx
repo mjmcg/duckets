@@ -838,6 +838,33 @@ test.each(lostAnswers)("%s says it may not be saved when the lost answer hadn't 
   expect(button("Close")!.getAttribute("aria-disabled")).not.toBe("true");
 });
 
+const empty = (status: number) => new Response(null, { status });
+
+test.each(lostAnswers.slice(0, 2))("an empty answer to %s counts as none: it had worked", async (_, act, happen, where) => {
+  const made = serve({
+    ...everyone,
+    answer: (method, _path, body) => {
+      if (method === "GET") return undefined;
+      happen(made.store.lists, body);
+      return empty(204);
+    },
+  });
+  await open(HOUSEHOLD);
+  await act();
+  await closed();
+  await focusedOn(where);
+  expect(page().queryByRole("alert")).toBeNull();
+});
+
+test.each(lostAnswers.slice(0, 2))("an empty answer to %s counts as none: it hadn't worked", async (_, act) => {
+  serve({ ...everyone, answer: (method) => (method === "GET" ? undefined : empty(200)) });
+  await open(HOUSEHOLD);
+  await act();
+  expect((await inside().findByRole("alert")).textContent).toBe(LOST);
+  expect(rows("Members")).toHaveLength(3);
+  expect(rows("Employers")).toHaveLength(2);
+});
+
 test("a member already there with the same values isn't taken for the one being added", async () => {
   serve({
     employers: [northwind],
