@@ -286,7 +286,7 @@ export const sameMix = (a: Mix, b: Mix) =>
     return a[part] === b[part] || (one !== null && other !== null && sameNumber(one, other));
   });
 
-export const sameOwners =(a: Owner[], b: Owner[]) =>
+export const sameOwners = (a: Owner[], b: Owner[]) =>
   a.length === b.length &&
   a.every((owner) =>
     b.some((other) => other.person_id === owner.person_id && sameNumber(other.share, owner.share)),
