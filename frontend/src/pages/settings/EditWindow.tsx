@@ -48,7 +48,6 @@ export function EditWindow({
   const changed = !gone && isChanged(typed, half, row);
   const removing = waiting && !last?.variables?.sent;
   const saving = waiting && !removing;
-  const trouble = failure ?? (late ? NOT_YET : null);
 
   const input = (field: Field) =>
     formRef.current?.elements.namedItem(field) as HTMLInputElement | null | undefined;
@@ -222,7 +221,11 @@ export function EditWindow({
             )}
           </>
         )}
-        {trouble ? <ErrorMessage>{trouble}</ErrorMessage> : null}
+        {failure ? <ErrorMessage>{failure}</ErrorMessage> : null}
+        {/* Always drawn, so what it says is read out. */}
+        <p className={late ? "text-small" : "sr-only"} role="status">
+          {late ? NOT_YET : null}
+        </p>
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Button
             aria-disabled={!changed || waiting}

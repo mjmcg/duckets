@@ -1018,7 +1018,8 @@ test.each(lateAnswers)("%s answered after 15 seconds waits in the window, then g
   await open(HOUSEHOLD);
   await ready();
   await waitTooLong(start);
-  expect(alerts()).toEqual([NOT_YET]);
+  expect(inside().getByRole("status").textContent).toBe(NOT_YET);
+  expect(alerts()).toEqual([]); // nothing has failed
 
   // Nothing is sent beside it.
   const again = button(how === "Remove" ? "Removing…" : "Saving…")!;
@@ -1058,6 +1059,24 @@ test.each(lateAnswers)("%s, with the window closed after 15 seconds: the page wa
   // The cursor stays where they've put it since.
   expect(document.activeElement).toBe(pageButton(how === "Edit" ? where : "Edit Sam"));
   expect(sent).toHaveLength(1);
+});
+
+test("the window's status is there before it says anything, so its words are read out", async () => {
+  const { release } = serveHeld();
+  await open(HOUSEHOLD);
+  await edit("Alex");
+  const status = inside().getByRole("status");
+  expect(status.textContent).toBe("");
+  fill(NAME, "Alexis");
+  await waitTooLong(() => fireEvent.click(button("Save")!));
+  expect(inside().getByRole("status")).toBe(status);
+  expect(status.textContent).toBe(NOT_YET);
+  expect(status.classList.contains("text-danger")).toBe(false);
+
+  // A real failure is still an alert, and the status is empty again.
+  release(lost());
+  await waitFor(() => expect(alerts()).toEqual([LOST]));
+  expect(status.textContent).toBe("");
 });
 
 test("closing the window on a late Remove puts the cursor where the row's going can't lose it", async () => {
