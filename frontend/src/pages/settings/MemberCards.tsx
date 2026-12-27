@@ -2,9 +2,9 @@ import { Pencil, Plus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../../components/ui/button";
 import { EditWindow } from "./EditWindow";
-import { type Kind, type Row, toSend, typedFrom } from "./memberRules";
+import type { Kind, Row } from "./memberRules";
 import { Card, Said, Unread } from "./parts";
-import { useChange, useRows, whyNot } from "./useMembers";
+import { useRows } from "./useMembers";
 import { useRole } from "./useRole";
 
 const kinds = [
@@ -49,13 +49,8 @@ export function MemberCards() {
   const canEdit = useRole() !== "viewer";
   const lists = { people: useRows("people"), employers: useRows("employers") };
   const [open, setOpen] = useState<{ kind: Kind; row: Row | null } | null>(null);
-  const [removed, setRemoved] = useState<{ kind: Kind; row: Row } | null>(null); // for Undo
-  const [undone, setUndone] = useState(false);
-  const [failure, setFailure] = useState<string | null>(null);
-  const [undoing, setUndoing] = useState(false);
-  const undoingRef = useRef(false);
+  const [removed, setRemoved] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
-  const change = useChange();
 
   // Where the cursor goes once a window has closed: the first of these that's there. A row just
   // added is drawn a moment later, so it waits for that.
@@ -74,30 +69,6 @@ export function MemberCards() {
   function openWindow(kind: Kind, row: Row | null) {
     goTo.current = [];
     setOpen({ kind, row });
-  }
-
-  function say(next: { kind: Kind; row: Row } | null) {
-    setRemoved(next);
-    setUndone(false);
-    setFailure(null);
-  }
-
-  async function undo() {
-    if (undoingRef.current || !removed) return;
-    const { kind, row } = removed;
-    undoingRef.current = true;
-    setUndoing(true);
-    setFailure(null);
-    try {
-      const added = await change(kind, null, toSend(kind, typedFrom(row), row));
-      goTo.current = [pencilOf(kind, added)];
-      say(null);
-      setUndone(true);
-    } catch (error) {
-      setFailure(whyNot(error));
-    }
-    undoingRef.current = false;
-    setUndoing(false);
   }
 
   return (
@@ -158,23 +129,7 @@ export function MemberCards() {
           </Card>
         );
       })}
-      <Said
-        errors={failure ? [failure] : []}
-        text={removed ? `Removed ${removed.row.name}.` : undone ? "Undone." : null}
-      >
-        {removed ? (
-          <Button
-            aria-disabled={undoing}
-            data-place="undo"
-            kind="quiet"
-            size="small"
-            working={undoing}
-            onClick={() => void undo()}
-          >
-            Undo
-          </Button>
-        ) : null}
-      </Said>
+      <Said text={removed ? `Removed ${removed}.` : null} />
       {/* Whatever their role is by now: what's typed stays until they close it. */}
       {open ? (
         <EditWindow
@@ -186,13 +141,13 @@ export function MemberCards() {
             setOpen(null);
           }}
           onRemoved={(row) => {
-            goTo.current = ["undo"];
-            say({ kind: open.kind, row });
+            goTo.current = [`add-${open.kind}`];
+            setRemoved(row.name);
             setOpen(null);
           }}
           onSaved={(saved) => {
             goTo.current = [pencilOf(open.kind, saved)];
-            say(null);
+            setRemoved(null);
             setOpen(null);
           }}
         />

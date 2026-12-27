@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { cedar, held, maple, open, page, serve } from "./testing";
@@ -69,7 +69,7 @@ test("switching from a household where they're an Admin to one where they're a V
   expect(document.activeElement).toBe(switcher());
 });
 
-test("after a switch, nothing of the household before shows: not its members, nor its Undo", async () => {
+test("after a switch, nothing of the household before shows: not its members, nor who was removed", async () => {
   const user = userEvent.setup();
   const person = { birth_date: "1994-06-12", planned_retirement: null, is_dependent: false };
   const slow = held();
@@ -84,12 +84,13 @@ test("after a switch, nothing of the household before shows: not its members, no
   await open(HOUSEHOLD);
   await user.click(page().getByRole("button", { name: "Edit Alex" }));
   await user.click(screen.getByRole("button", { name: "Remove" }));
+  const question = within(screen.getByRole("dialog", { name: "Remove Alex?" }));
+  await user.click(question.getByRole("button", { name: "Remove" }));
   await page().findByText("Removed Alex.");
   await user.click(switcher()!);
   await user.click(page().getByRole("link", { name: "Cedar Lane" }));
 
   expect(page().queryByText(/Alex|Sam/)).toBeNull();
-  expect(page().queryByRole("button", { name: "Undo" })).toBeNull();
   slow.release(Response.json({ people: [{ id: 1, name: "Robin", ...person }] }));
   expect(await page().findByText("Robin")).not.toBeNull();
   expect(page().queryByText(/Alex|Sam/)).toBeNull();

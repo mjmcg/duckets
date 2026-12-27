@@ -79,6 +79,15 @@ async function edit(name: string) {
   await userEvent.click(pageButton(`Edit ${name}`)!);
 }
 
+const asked = () => screen.queryByRole("dialog", { name: /^Remove / });
+const answer = (name: string) =>
+  userEvent.click(within(asked()!).getByRole("button", { name }));
+
+async function remove() {
+  await userEvent.click(button("Remove")!);
+  await answer("Remove");
+}
+
 const lost = () => Promise.reject(new TypeError("Failed to fetch"));
 
 beforeEach(() => localStorage.clear());
@@ -547,8 +556,12 @@ test.each(["Save", "Remove"])("%s, when someone else has removed the member, say
   await open(HOUSEHOLD);
   await edit("Alex");
   store.lists.people.shift();
-  if (how === "Save") fill(NAME, "Alexis");
-  await user.click(button(how)!);
+  if (how === "Save") {
+    fill(NAME, "Alexis");
+    await user.click(button("Save")!);
+  } else {
+    await remove();
+  }
 
   expect((await inside().findByRole("alert")).textContent).toBe("Alex has already been removed.");
   expect(button("Remove")).toBeNull();
@@ -573,72 +586,65 @@ test("Remove is there only while nothing has changed, and not when adding", asyn
   expect(button("Remove")).toBeNull();
 });
 
+const THEM = "This can't be undone. To have them back, you'd add them again.";
+const IT = "This can't be undone. To have it back, you'd add it again.";
+
 test.each([
-  ["Alex", "people", alex],
-  ["Emma", "people", emma],
-  ["Northwind Labs", "employers", northwind],
-  ["City Schools", "employers", schools],
-])("removing %s happens at once, and Undo adds the same values again", async (name, kind, row) => {
+  ["Alex", "people", alex, THEM, "Add a member"],
+  ["Emma", "people", emma, THEM, "Add a member"],
+  ["Northwind Labs", "employers", northwind, IT, "Add an employer"],
+  ["City Schools", "employers", schools, IT, "Add an employer"],
+])("removing %s asks first, then says so with the cursor on Add", async (name, kind, row, words, add) => {
   const user = userEvent.setup();
   const { sent } = serve(everyone);
   await open(HOUSEHOLD);
   await edit(name);
   await user.click(button("Remove")!);
 
+  const question = within(screen.getByRole("dialog", { name: `Remove ${name}?` }));
+  expect(question.getByText(words)).not.toBeNull();
+  expect(question.getAllByRole("button").map((each) => each.textContent)).toEqual([
+    "Remove",
+    "Cancel",
+  ]);
+  expect(asked()!.contains(document.activeElement)).toBe(true);
+  expect(sent).toEqual([]);
+
+  await answer("Remove");
   await closed();
   expect((await page().findByText(`Removed ${name}.`)).getAttribute("role")).toBe("status");
-  await focusedOn("Undo");
+  await focusedOn(add);
   expect(pageButton(`Edit ${name}`)).toBeNull();
-  await user.click(pageButton("Undo")!);
-
-  await waitFor(() => expect(page().getByText("Undone.")).not.toBeNull());
-  await focusedOn(`Edit ${name}`);
   expect(pageButton("Undo")).toBeNull();
-  const base = `/api/households/maple/${kind}`;
   expect(sent).toEqual([
-    { method: "DELETE", path: `${base}/${row.id}`, body: {} },
-    { method: "POST", path: base, body: values(row) },
+    { method: "DELETE", path: `/api/households/maple/${kind}/${row.id}`, body: {} },
   ]);
 });
 
-test("a failed Undo says why and can be pressed again", async () => {
-  const user = userEvent.setup();
-  let posts = 0;
-  const slow = held();
-  const { sent } = serve({
-    ...everyone,
-    answer: (method) => (method === "POST" && (posts += 1) === 1 ? slow.answer : undefined),
-  });
+test.each([
+  ["Cancel", () => answer("Cancel")],
+  ["Escape", () => userEvent.keyboard("{Escape}")],
+])("%s to removing them goes back to the window, with the cursor on Remove", async (_, cancel) => {
+  const { sent } = serve(everyone);
   await open(HOUSEHOLD);
-  await edit("Sam");
-  await user.click(button("Remove")!);
-  await focusedOn("Undo");
-  await user.dblClick(pageButton("Undo")!);
-  slow.release(refused(503, "household_busy", "The household is busy. Try again."));
-  expect((await page().findByRole("alert")).textContent).toBe("The household is busy. Try again.");
-  expect(posts).toBe(1);
-  await focusedOn("Undo");
-  await user.click(pageButton("Undo")!);
-  await focusedOn("Edit Sam");
-  expect(page().queryByRole("alert")).toBeNull();
-  expect(sent).toHaveLength(3);
+  await edit("Alex");
+  await userEvent.click(button("Remove")!);
+  await cancel();
+  expect(asked()).toBeNull();
+  expect(document.activeElement).toBe(button("Remove"));
+  expect(sent).toEqual([]);
 });
 
-test("Undo goes at the next change, not when a window is only opened", async () => {
-  const user = userEvent.setup();
+test("what was removed is said until the next change", async () => {
   serve(everyone);
   await open(HOUSEHOLD);
   await edit("Sam");
-  await user.click(button("Remove")!);
-  await focusedOn("Undo");
-  await edit("Alex");
-  await user.keyboard("{Escape}");
-  expect(pageButton("Undo")).not.toBeNull();
+  await remove();
+  await page().findByText("Removed Sam.");
   await edit("Alex");
   fill(NAME, "Alexis");
-  await user.click(button("Save")!);
+  await userEvent.click(button("Save")!);
   await focusedOn("Edit Alexis");
-  expect(pageButton("Undo")).toBeNull();
   expect(page().queryByText("Removed Sam.")).toBeNull();
 });
 
@@ -703,8 +709,9 @@ test.each<[string, object, string]>([
   });
   await open(HOUSEHOLD);
   await edit(name);
-  await user.click(button("Remove")!);
+  await remove();
   expect((await inside().findByRole("alert")).textContent).toBe(words);
+  expect(document.activeElement).toBe(button("Remove"));
   expect(pageButton(`Edit ${name}`)).not.toBeNull();
   await user.keyboard("{Escape}");
   expect(dialog()).toBeNull();
@@ -742,10 +749,10 @@ const lostAnswers: Lost[] = [
     "Remove",
     async () => {
       await edit("Alex");
-      await user.click(button("Remove")!);
+      await remove();
     },
     ({ people }) => people.shift(),
-    "Undo",
+    "Add a member",
   ],
 ];
 
@@ -772,29 +779,6 @@ test.each(lostAnswers)("%s says it may not be saved when the lost answer hadn't 
   expect((await inside().findByRole("alert")).textContent).toBe(LOST);
   if (how !== "Remove") expect(button("Discard")).not.toBeNull();
   expect(button("Close")!.getAttribute("aria-disabled")).not.toBe("true");
-});
-
-test.each([true, false])("Undo with its answer lost, when it had worked: %s", async (worked) => {
-  const made = serve({
-    ...everyone,
-    answer: (method, _path, body) => {
-      if (method !== "POST") return undefined;
-      if (worked) made.store.lists.people.push({ id: 91, household_id: 1, ...body });
-      return lost();
-    },
-  });
-  await open(HOUSEHOLD);
-  await edit("Alex");
-  await user.click(button("Remove")!);
-  await focusedOn("Undo");
-  await user.click(pageButton("Undo")!);
-  if (worked) {
-    await focusedOn("Edit Alex");
-    expect(page().getByText("Undone.")).not.toBeNull();
-  } else {
-    expect((await page().findByRole("alert")).textContent).toBe(LOST);
-    expect(pageButton("Undo")).not.toBeNull();
-  }
 });
 
 test("a member already there with the same values isn't taken for the one being added", async () => {
@@ -858,10 +842,12 @@ test("names show as typed, in the list, the window and the messages", async () =
   expect(rows("Members")[0]).toContain(name);
   await edit(name);
   await user.click(button("Remove")!);
+  expect(screen.getByRole("dialog", { name: `Remove ${name}?` })).not.toBeNull();
+  await answer("Remove");
   expect((await inside().findByRole("alert")).textContent).toContain(`${name} owns 1 account.`);
   await user.keyboard("{Escape}");
   await edit("<i>Mill</i>");
-  await user.click(button("Remove")!);
+  await remove();
   expect(await page().findByText("Removed <i>Mill</i>.")).not.toBeNull();
   await settle();
   expect(document.querySelector("main b, main i, [role=dialog] b")).toBeNull();

@@ -43,11 +43,12 @@ export function EditWindow({
   const [failure, setFailure] = useState<string | null>(null);
   const [gone, setGone] = useState(false); // someone else has removed it
   const [sending, setSending] = useState<"save" | "remove" | null>(null);
-  const [asking, setAsking] = useState(false); // about what's typed, before it's closed
+  const [asking, setAsking] = useState<"close" | "remove" | null>(null);
   const [round, setRound] = useState(0); // a new form after Discard, or a half-typed date stays
   const sendingRef = useRef(false);
   const triedRef = useRef(false);
   const formRef = useRef<HTMLFormElement>(null);
+  const removeRef = useRef<HTMLButtonElement>(null);
   const kindId = useId();
   const change = useChange();
   const noun = kind === "people" ? "member" : "employer";
@@ -169,7 +170,7 @@ export function EditWindow({
       closeButton
       pending={sending !== null}
       title={`${row ? "Edit" : "Add"} ${noun}`}
-      onClose={() => (wouldLose() ? setAsking(true) : onClose())}
+      onClose={() => (wouldLose() ? setAsking("close") : onClose())}
     >
       <form
         className="space-y-3.5"
@@ -268,8 +269,11 @@ export function EditWindow({
               aria-disabled={sending !== null}
               className="ml-auto"
               kind="remove"
+              ref={removeRef}
               working={sending === "remove"}
-              onClick={() => void remove()}
+              onClick={() => {
+                if (!sendingRef.current) setAsking("remove");
+              }}
             >
               {sending === "remove" ? "Removing…" : "Remove"}
             </Button>
@@ -279,30 +283,48 @@ export function EditWindow({
     </Question>
   );
 
+  // An answer closes its question first: that gives the cursor back to the window, and what's done
+  // next may put it on a mistake.
+  const answer = (then: () => Promise<void>) => () => {
+    flushSync(() => setAsking(null));
+    void then();
+  };
+  const them = kind === "people" ? "them" : "it";
+
   // Beside the window, not in it: closing both would lose the cursor.
   return (
     <>
       {editing}
-      {asking ? (
-        <Question title="Save your changes?" onClose={() => setAsking(false)}>
+      {asking === "remove" ? (
+        <Question
+          returnFocusRef={removeRef}
+          title={`Remove ${row?.name}?`}
+          onClose={() => setAsking(null)}
+        >
+          <p className="mt-1.5">
+            This can't be undone. To have {them} back, you'd add {them} again.
+          </p>
+          <div className="mt-5 flex flex-wrap gap-2">
+            <Button kind="danger" onClick={answer(remove)}>
+              Remove
+            </Button>
+            <Button onClick={() => setAsking(null)}>Cancel</Button>
+          </div>
+        </Question>
+      ) : null}
+      {asking === "close" ? (
+        <Question title="Save your changes?" onClose={() => setAsking(null)}>
           <p className="mt-1.5">
             {row
               ? `You changed “${row.name}” and haven't saved it.`
               : `You started adding ${kind === "people" ? "a member" : "an employer"} and haven't saved it.`}
           </p>
           <div className="mt-5 flex flex-wrap gap-2">
-            <Button
-              kind="main"
-              onClick={() => {
-                // Closed first: it gives the cursor back, and Save may put it on a mistake.
-                flushSync(() => setAsking(false));
-                void save();
-              }}
-            >
+            <Button kind="main" onClick={answer(save)}>
               Save
             </Button>
             <Button onClick={onClose}>Discard</Button>
-            <Button onClick={() => setAsking(false)}>Cancel</Button>
+            <Button onClick={() => setAsking(null)}>Cancel</Button>
           </div>
         </Question>
       ) : null}
