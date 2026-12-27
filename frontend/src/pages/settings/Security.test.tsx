@@ -125,7 +125,7 @@ const renderSecurity = () => mountSecurity().queryClient;
 
 function stubPasskeyCreation() {
   const create = vi.fn(
-    async (): Promise<Credential> =>
+    async (_options?: CredentialCreationOptions): Promise<Credential> =>
       ({
         id: "created-passkey",
         rawId: Uint8Array.from([1]).buffer,
@@ -2080,6 +2080,115 @@ test("while the browser asks for the passkey its window can't be closed, and the
   expect(await screen.findByText("Added Laptop key.")).not.toBeNull();
 });
 
+const goBack = () =>
+  act(async () => {
+    const popped = new Promise((resolve) =>
+      window.addEventListener("popstate", resolve, { once: true }),
+    );
+    window.history.back();
+    await popped;
+  });
+
+// With `late`, a browser that doesn't listen makes the passkey anyway.
+test.each(
+  [
+    {
+      how: "by a link",
+      leave: (browserUser: BrowserUser) =>
+        browserUser.click(main().getByRole("link", { name: "Appearance" })),
+    },
+    { how: "by Back to another page", leave: goBack },
+    { how: "when the page is taken down", leave: null },
+  ].flatMap((row) => [false, true].map((late) => ({ ...row, late }))),
+)("leaving $how ends the browser's passkey prompt (late: $late)", async ({ leave, late }) => {
+  const create = stubPasskeyCreation();
+  const passkey = await create();
+  create.mockClear();
+  let answerPrompt!: (passkey: Credential) => void;
+  create.mockImplementation(
+    (options) =>
+      new Promise<Credential>((resolve, reject) => {
+        answerPrompt = resolve;
+        if (late) return;
+        options?.signal?.addEventListener("abort", () => reject(options.signal?.reason));
+      }),
+  );
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) =>
+    request.path === "/api/auth/passkeys/options" ? passkeyOptions() : undefined,
+  );
+  const { view } = mountSecurity(false, "/h/maple/settings/appearance");
+  await browserUser.click(await screen.findByRole("link", { name: "Security" }));
+  await ready();
+  await addPasskey(browserUser);
+  await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+  const signal = create.mock.calls[0][0]?.signal;
+
+  if (leave) {
+    await leave(browserUser);
+    await screen.findByRole("heading", { name: "Appearance" });
+  } else view.unmount();
+  if (late) await act(async () => answerPrompt(passkey));
+  await settle();
+
+  expect(signal?.aborted).toBe(true);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  if (leave) {
+    await browserUser.click(main().getByRole("link", { name: "Security" }));
+    await ready();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/^Added Laptop key/)).toBeNull();
+  }
+  expect(asksFor(calls, "POST", "/api/auth/passkeys")).toHaveLength(0);
+});
+
+test("a passkey's name is sent without spaces at its ends, new or changed", async () => {
+  stubPasskeyCreation();
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) => {
+    if (request.path === "/api/auth/passkeys/options") return passkeyOptions();
+    return request.method === "PATCH" ||
+      (request.method === "POST" && request.path === "/api/auth/passkeys")
+      ? noContent()
+      : undefined;
+  });
+  renderSecurity();
+  await ready();
+
+  const typed = await namePasskey(browserUser, "  Laptop key ");
+  expect(typed.value).toBe("  Laptop key "); // not while it's typed
+  await browserUser.click(button("Add passkey"));
+  await confirmCurrent(browserUser);
+  expect((await screen.findByText(/^Added Laptop key/)).textContent).toBe("Added Laptop key.");
+  expect(asksFor(calls, "POST", "/api/auth/passkeys")[0].body?.name).toBe("Laptop key");
+  await waitFor(() => expect(tabButtons().off).toEqual([]));
+
+  await browserUser.click(button(/^Edit Desk key/));
+  await browserUser.type(field("Edit passkey", "Name"), " two {Enter}");
+  await screen.findByText("Name saved.");
+  expect(asksFor(calls, "PATCH", "/api/auth/passkeys/key-1")[0].body).toEqual({
+    name: "Desk key two",
+  });
+});
+
+test("spaces at the ends of a passkey's name are nothing to save, or to ask about", async () => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch();
+  renderSecurity();
+  await ready();
+
+  await browserUser.click(button(/^Edit Desk key/));
+  await browserUser.type(field("Edit passkey", "Name"), "  {Enter}");
+  expect(isOff(button("Save"))).toBe(true);
+  expect(button("Remove")).not.toBeNull();
+  await browserUser.keyboard("{Escape}");
+
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(writes(calls)).toHaveLength(0);
+});
+
 test("going back while a window waits doesn't close it", async () => {
   const browserUser = userEvent.setup();
   installFetch((request) =>
@@ -2091,13 +2200,7 @@ test("going back while a window waits doesn't close it", async () => {
   await ready();
   await renameDeskKey(browserUser);
 
-  await act(async () => {
-    const popped = new Promise((resolve) =>
-      window.addEventListener("popstate", resolve, { once: true }),
-    );
-    window.history.back();
-    await popped;
-  });
+  await goBack();
 
   expect(screen.getByRole("tab", { selected: true }).textContent).toBe("Active sessions");
   expect(box("Edit passkey")).not.toBeNull();

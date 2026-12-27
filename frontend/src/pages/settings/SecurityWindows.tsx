@@ -244,19 +244,24 @@ export function PasskeyWindow({
   const [unnamed, setUnnamed] = useState(false);
   const nameRef = useRef<HTMLInputElement>(null);
   const { busy, changing, failure, forget, here, run } = changes;
-  const changed = name !== (passkey?.name ?? "");
+  const trimmed = name.trim(); // what's sent: the server refuses spaces at the ends
+  const changed = passkey ? trimmed !== passkey.name : name !== "";
   const added = passkey ? formatDateTime(passkey.created_at) : "";
   const address = passkey ? `/api/auth/passkeys/${encodeURIComponent(passkey.id)}` : "";
 
+  // Ends the browser's prompt when the page goes: Duckets wouldn't save a passkey made after that.
+  const promptRef = useRef<AbortController | null>(null);
+  useEffect(() => () => promptRef.current?.abort(), []);
+
   function save() {
-    setUnnamed(!name.trim());
-    if (!name.trim()) {
+    setUnnamed(!trimmed);
+    if (!trimmed) {
       forget();
       nameRef.current?.focus();
     } else if (passkey) {
       void run({
         name: "save",
-        send: () => api.send("PATCH", address, { name }),
+        send: () => api.send("PATCH", address, { name: trimmed }),
         said: "Name saved.",
         done: onClose,
         read: ["passkeys"],
@@ -277,17 +282,18 @@ export function PasskeyWindow({
           what,
         );
         if (!here.current) return;
-        const made = await createPasskey(options);
+        promptRef.current = new AbortController();
+        const made = await createPasskey(options, promptRef.current.signal);
         if (!here.current) return;
         read.push("passkeys");
         addedRef.current = await api.send<{ id: string }>(
           "POST",
           "/api/auth/passkeys",
-          { challenge_id: options.challenge_id, name, passkey: made },
+          { challenge_id: options.challenge_id, name: trimmed, passkey: made },
           what,
         );
       },
-      said: `Added ${name}.`,
+      said: `Added ${trimmed}.`,
       done: onClose,
       read,
     });
