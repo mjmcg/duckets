@@ -81,12 +81,35 @@ const rawFields = (source: string) => [
   ...source.matchAll(/<(?:input|select|textarea)\b(?:[^<]*?\sclassName="([^"]*)")?/g),
 ];
 
+// A radio button fills its label, which has the edge. The chosen one's edge is the accent.
+const radioEdge = (source: string, field: RegExpMatchArray) => {
+  const [tag = ""] = /^<input\b[^<]*?type="radio"[^<]*?\/>/.exec(source.slice(field.index)) ?? [];
+  if (!tag) return undefined;
+  const before = source.slice(0, field.index);
+  const label = before.slice(before.lastIndexOf("<label"));
+  return (/^<label\b[^<]*?\sclassName="([^"]*)"/.exec(label)?.[1] ?? "").replace(
+    /(?<!\S)has-checked:border-accent(?!\S)/,
+    "",
+  );
+};
+
+it("looks for a radio button's edge on its label, and no other field's", () => {
+  const edge = "border border-field-line bg-card";
+  const read = (source: string) => radioEdge(source, rawFields(source)[0]);
+  expect(read(`<label className="${edge}"><input type="radio" /></label>`)).toBe(edge);
+  expect(read(`<label className="${edge}">A</label><label><input type="radio" /></label>`)).toBe("");
+  expect(read(`<label className="${edge}"><input type="checkbox" /></label>`)).toBeUndefined();
+});
+
 it("gives every field an edge that shows", () => {
   // Every field is read, and only its own tag: one without plain-text classes has none here.
   const fields = screens
     .filter(([file]) => file !== SHARED)
     .flatMap(([file, source]) =>
-      rawFields(source).map(([, classes = ""]) => ({ file, classes })),
+      rawFields(source).map((field) => ({
+        file,
+        classes: radioEdge(source, field) ?? field[1] ?? "",
+      })),
     );
   const faint = fields.filter(({ classes }) => !hasEdge(classes.split(/\s+/)));
   expect(faint, `${faint.length} of ${fields.length} fields`).toEqual([]);
