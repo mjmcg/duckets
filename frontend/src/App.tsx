@@ -21,15 +21,15 @@ import { CheckAccounts } from "./pages/CheckAccounts";
 import { ChooseHousehold } from "./pages/ChooseHousehold";
 import { CreateHousehold } from "./pages/CreateHousehold";
 import { Imports } from "./pages/Imports";
-import { MySecurity } from "./pages/MySecurity";
 import { PeopleAccess } from "./pages/PeopleAccess";
 import { Placeholder } from "./pages/Placeholder";
-import { HouseholdLog, InstallLog } from "./pages/SecurityLog";
 import { Settings } from "./pages/Settings";
 import { Appearance } from "./pages/settings/Appearance";
 import { DataSources, MarketData } from "./pages/settings/Connections";
 import { General } from "./pages/settings/General";
 import { HouseholdPage } from "./pages/settings/HouseholdPage";
+import { Logs } from "./pages/settings/Logs";
+import { Security } from "./pages/settings/Security";
 
 type Props = {
   queryClient?: QueryClient;
@@ -71,7 +71,7 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
                 <Route element={<Settings />}>
                   <Route path="/settings/*" element={<Appearance />} />
                   <Route path="/households/new" element={<CreateHousehold />} />
-                  <Route path="/me/security" element={<MySecurity />} />
+                  <Route path="/me/security" element={<Security />} />
                   <Route
                     path="/admin/users"
                     element={
@@ -80,14 +80,7 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
                       </AdminRoute>
                     }
                   />
-                  <Route
-                    path="/admin/log"
-                    element={
-                      <AdminRoute>
-                        <InstallLog />
-                      </AdminRoute>
-                    }
-                  />
+                  <Route path="/admin/log" element={<Logs />} />
                 </Route>
                 <Route path="/h/:householdId" element={<HouseholdLayout />}>
                   <Route index element={<Placeholder />} />
@@ -103,8 +96,8 @@ export function App({ queryClient: suppliedQueryClient }: Props = {}) {
                     <Route path="settings/data-sources" element={<DataSources />} />
                     <Route path="settings/market-data" element={<MarketData />} />
                     <Route path="settings/people" element={<PeopleAccess />} />
-                    <Route path="settings/log" element={<HouseholdLog />} />
-                    <Route path="settings/security" element={<MySecurity />} />
+                    <Route path="settings/log" element={<Logs />} />
+                    <Route path="settings/security" element={<Security />} />
                   </Route>
                 </Route>
               </Route>

@@ -1,10 +1,11 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { beforeEach, expect, test, vi } from "vitest";
-import { pageNavigation } from "../api/client";
-import { HouseholdLog, InstallLog } from "./SecurityLog";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { pageNavigation, resetPageNavigationForTests } from "../../api/client";
+import { HouseholdLog, ServerLog } from "./Logs";
+import { cedar, maple, open, page, serve as serveApp, settle } from "./testing";
 
 const AT = "2026-12-22T12:38:00+00:00";
 
@@ -42,10 +43,14 @@ const blair = { subject_id: "user-2", subject_name: "Blair" };
 const blairEmail = { subject_id: "user-2", subject_email: "blair@example.test" };
 const nobody = { actor_id: null, actor_email: null, outcome: "refused" };
 const command = { actor_kind: "maintenance", actor_id: null, session_id: null };
+const unreadable = "Duckets can't read this log right now.";
 
 const pages = {
-  household: { component: HouseholdLog, address: "/h/known/settings/log" },
-  install: { component: InstallLog, address: "/admin/log" },
+  household: {
+    component: () => <HouseholdLog household={{ id: "known", name: "Known" }} />,
+    address: "/h/known/settings/log",
+  },
+  install: { component: ServerLog, address: "/admin/log" },
 };
 
 type Kind = keyof typeof pages;
@@ -80,7 +85,7 @@ function held() {
   return { response, release };
 }
 
-// Both clicks in one act(), so the button can't disable itself between them.
+// Both clicks in one act(), so the button can't turn itself off between them.
 async function clickTwice(name: string) {
   const button = screen.getByRole("button", { name });
   await act(async () => {
@@ -115,6 +120,8 @@ async function entries(): Promise<string[]> {
 beforeEach(() => {
   vi.stubEnv("TZ", "America/New_York");
 });
+
+afterEach(() => onlineManager.setOnline(true));
 
 test.each([
   [{ action: "household_created" }, "Alex created this household."],
@@ -324,7 +331,7 @@ test("a failed show more keeps the entries", async () => {
 
   await user.click(await screen.findByRole("button", { name: "Show more" }));
 
-  expect((await screen.findByRole("alert")).textContent).toBe("Duckets is busy. Try again later.");
+  expect((await screen.findByRole("alert")).textContent).toBe(unreadable);
   expect(await entries()).toEqual(["alex@example.test signed out."]);
 
   await user.click(screen.getByRole("button", { name: "Try again" }));
@@ -336,6 +343,7 @@ test("a failed show more keeps the entries", async () => {
     ]),
   );
   expect(screen.queryByRole("alert")).toBeNull();
+  expect(document.activeElement?.textContent).toContain("set a password.");
   expect(requests.slice(1)).toEqual([
     "/api/admin/security-log?before=102",
     "/api/admin/security-log?before=102",
@@ -373,7 +381,7 @@ test("two clicks on try again after a failed show more ask once", async () => {
   await clickTwice("Try again");
 
   const working = await screen.findByRole("button", { name: "Trying again…" });
-  expect(working).toHaveProperty("disabled", true);
+  expect(working.getAttribute("aria-disabled")).toBe("true");
   expect(working.querySelector("svg")).not.toBeNull();
   expect(requests.slice(3)).toEqual(["/api/admin/security-log?before=102"]);
   next.release(answer([{ ...installEvent, id: 101, action: "password_set" }]));
@@ -475,12 +483,43 @@ test("a failed first read can be tried again", async () => {
   mount("household", retrying());
   const user = userEvent.setup();
 
-  expect((await screen.findByRole("alert")).textContent).toBe("Duckets is busy. Try again later.");
+  expect((await screen.findByRole("alert")).textContent).toBe(unreadable);
   expect(screen.queryByText("Nothing recorded yet.")).toBeNull();
   await user.click(screen.getByRole("button", { name: "Try again" }));
 
   expect(await entries()).toEqual(["Alex created this household."]);
   expect(screen.queryByRole("alert")).toBeNull();
+  // Try again has gone, and the cursor with it.
+  expect(document.activeElement).toBe(screen.getByRole("listitem"));
+});
+
+test("a log tried again and found empty keeps the cursor on the page", async () => {
+  serve(refusal(503, "household_busy"), refusal(503, "household_busy"), answer([]));
+  mount("household", retrying());
+
+  await userEvent.setup().click(await screen.findByRole("button", { name: "Try again" }));
+
+  await waitFor(() =>
+    expect(document.activeElement).toBe(screen.getByText("Nothing recorded yet.")),
+  );
+});
+
+test("offline, a log says it can't be read, and is read when the connection's back", async () => {
+  onlineManager.setOnline(false);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      if (!onlineManager.isOnline()) throw new TypeError("Failed to fetch");
+      return answer([householdEvent]);
+    }),
+  );
+  mount("household", retrying());
+
+  expect((await screen.findByRole("alert")).textContent).toBe(unreadable);
+  expect(screen.queryByText("Loading…")).toBeNull();
+
+  act(() => onlineManager.setOnline(true));
+  expect(await entries()).toEqual(["Alex created this household."]);
 });
 
 test("the last page has no show more", async () => {
@@ -494,23 +533,20 @@ test("the last page has no show more", async () => {
 test.each([
   [
     "household",
-    "Security log",
-    "Who changed what in this household. Sign-ins are in the Admin's log.",
+    "Who changed what in Known. For another household, switch to it first.",
     "/api/households/known/security-log",
   ],
   [
     "install",
-    "Sign-in log",
-    "Sign-ins, and changes to accounts and Admins.",
+    "Sign-ins, and changes to accounts and Admins. The same for every household.",
     "/api/admin/security-log",
   ],
-] as const)("nothing recorded yet: %s", async (kind, heading, subtitle, path) => {
+] as const)("nothing recorded yet: %s", async (kind, subtitle, path) => {
   const requests = serve(answer([]));
   mount(kind);
 
   expect(screen.getByText("Loading…")).not.toBeNull();
   expect(await screen.findByText("Nothing recorded yet.")).not.toBeNull();
-  expect(screen.getByRole("heading", { name: heading })).not.toBeNull();
   expect(screen.getByText(subtitle)).not.toBeNull();
   expect(screen.queryByText("Loading…")).toBeNull();
   expect(requests).toEqual([path]);
@@ -576,3 +612,270 @@ test("the address and device show only when there are any", async () => {
     "Dec 22, 2026, 7:38 AM",
   ]);
 });
+
+// Made-up events, newest first, down to number 1.
+const many = (from: number, count: number) =>
+  Array.from({ length: count }, (_, at) => ({
+    ...installEvent,
+    id: from - at,
+    actor_email: `person-${from - at}@example.test`,
+  }));
+const sentence = (id: number) => `person-${id}@example.test signed out.`;
+const showMore = () => screen.queryByRole("button", { name: "Show more" });
+
+test("ten at a time, with the cursor on the first new one", async () => {
+  const requests = serve(answer(many(25, 25)));
+  mount("install");
+  const user = userEvent.setup();
+  expect(await entries()).toHaveLength(10);
+
+  await user.click(showMore()!);
+  expect(await entries()).toHaveLength(20);
+  expect(document.activeElement?.firstElementChild?.textContent).toBe(sentence(15));
+
+  await user.click(showMore()!);
+  expect(await entries()).toHaveLength(25);
+  expect(document.activeElement?.firstElementChild?.textContent).toBe(sentence(5));
+  expect(showMore()).toBeNull();
+  expect(requests).toHaveLength(1);
+});
+
+test("the server is asked again only for the 101st, and only once", async () => {
+  const next = held();
+  const requests = serve(answer(many(125, 100), 26), next.response);
+  mount("install");
+  const user = userEvent.setup();
+  await entries();
+  for (let shown = 20; shown <= 100; shown += 10) {
+    await user.click(showMore()!);
+    expect(await entries()).toHaveLength(shown);
+  }
+  expect(requests).toHaveLength(1);
+
+  const button = showMore()!;
+  await clickTwice("Show more");
+  await user.click(button);
+  expect(button.getAttribute("aria-disabled")).toBe("true");
+  expect(document.activeElement).toBe(button); // it waits there
+  expect(requests.slice(1)).toEqual(["/api/admin/security-log?before=26"]);
+
+  next.release(answer(many(25, 25)));
+  await waitFor(async () => expect(await entries()).toHaveLength(110));
+  expect(document.activeElement?.firstElementChild?.textContent).toBe(sentence(25));
+  await user.click(showMore()!);
+  expect(await entries()).toHaveLength(120);
+  await user.click(showMore()!);
+  expect(await entries()).toHaveLength(125);
+  expect(showMore()).toBeNull();
+  expect(requests).toHaveLength(2);
+});
+
+test.each(["Show more", "Try again"])(
+  "after a failed next page, %s shows ten more, with the cursor on the first",
+  async (name) => {
+    const requests = serve(
+      answer(many(125, 100), 26),
+      refusal(503, "household_busy"),
+      refusal(503, "household_busy"),
+      answer(many(25, 25)),
+    );
+    mount("install", retrying());
+    const user = userEvent.setup();
+    await entries();
+    for (let shown = 20; shown <= 100; shown += 10) await user.click(showMore()!);
+    await user.click(showMore()!);
+    expect((await screen.findByRole("alert")).textContent).toBe(unreadable);
+    expect(await entries()).toHaveLength(100);
+
+    await user.click(screen.getByRole("button", { name }));
+
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(await entries()).toHaveLength(110);
+    expect(document.activeElement?.firstElementChild?.textContent).toBe(sentence(25));
+    expect(requests).toHaveLength(4);
+  },
+);
+
+test.each([
+  { where: "on another entry", move: () => screen.getAllByRole("listitem")[3].focus(), at: 122 },
+  { where: "nowhere", move: () => showMore()!.blur(), at: 25 },
+])("a slow Show more finds the cursor $where", async ({ move, at }) => {
+  const next = held();
+  serve(answer(many(125, 100), 26), next.response);
+  mount("install");
+  const user = userEvent.setup();
+  await entries();
+  for (let shown = 20; shown <= 110; shown += 10) await user.click(showMore()!);
+
+  act(move);
+  next.release(answer(many(25, 25)));
+
+  await waitFor(async () => expect(await entries()).toHaveLength(110));
+  expect(document.activeElement?.firstElementChild?.textContent).toBe(sentence(at));
+});
+
+test("a slow Try again leaves a cursor that's been moved", async () => {
+  const next = held();
+  serve(
+    answer(many(3, 3)),
+    refusal(503, "household_busy"),
+    refusal(503, "household_busy"),
+    next.response,
+  );
+  const queryClient = retrying();
+  mount("install", queryClient);
+  await entries();
+  await act(() => queryClient.invalidateQueries());
+  await userEvent.setup().click(await screen.findByRole("button", { name: "Try again" }));
+
+  act(() => screen.getAllByRole("listitem")[2].focus());
+  next.release(answer(many(3, 3)));
+
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  expect(document.activeElement?.firstElementChild?.textContent).toBe(sentence(1));
+});
+
+test("a refused entry is marked in words, and only that one", async () => {
+  serve(
+    answer([
+      { ...installEvent, id: 2, action: "signed_in", detail: "code_needed", outcome: "refused" },
+      { ...installEvent, id: 1 },
+    ]),
+  );
+  mount("install");
+
+  const [refused, other] = await screen.findAllByRole("listitem");
+  const mark = screen.getByRole("img", { name: "Refused" });
+  expect(refused.contains(mark)).toBe(true);
+  expect(refused.firstElementChild!.classList).toContain("font-semibold");
+  expect(other.firstElementChild!.classList).not.toContain("font-semibold");
+});
+
+// The whole page, in the app.
+
+const serverPath = "/api/admin/security-log";
+const maplePath = "/api/households/maple/security-log";
+
+// `logs` answers each log; what's asked for is kept.
+function serveLogs(
+  given: Parameters<typeof serveApp>[0] = {},
+  logs: (path: string, times: number) => Response | Promise<Response> = (path) =>
+    answer([path === serverPath ? installEvent : householdEvent]),
+) {
+  const asked: string[] = [];
+  serveApp({
+    ...given,
+    answer: (_method, path) => {
+      if (path === "/api/admin/users") return Response.json({ users: [] });
+      if (!path.includes("/security-log")) return undefined;
+      asked.push(path);
+      return logs(path, asked.filter((each) => each === path).length);
+    },
+  });
+  return asked;
+}
+
+const tab = (name: string) => page().getByRole("tab", { name });
+const openTab = () => page().getByRole("tab", { selected: true }).textContent;
+
+test("Logs opens on Server, and reads each log when its tab is first opened", async () => {
+  const asked = serveLogs();
+  await open("/h/maple/settings/log");
+  const user = userEvent.setup();
+
+  expect(page().getByRole("heading", { level: 2, name: "Logs" })).not.toBeNull();
+  expect(page().getByRole("heading", { level: 3, name: "Security log" })).not.toBeNull();
+  expect(page().getByRole("tablist", { name: "Security log" })).not.toBeNull();
+  expect(page().getAllByRole("tab").map(({ textContent }) => textContent)).toEqual([
+    "Household",
+    "Server",
+  ]);
+  expect(openTab()).toBe("Server");
+  expect(await page().findByText("alex@example.test signed out.")).not.toBeNull();
+  expect(asked).toEqual([serverPath]);
+
+  await user.click(tab("Household"));
+
+  expect(await page().findByText("Alex created this household.")).not.toBeNull();
+  expect(page().queryByText("alex@example.test signed out.")).toBeNull();
+  expect(
+    page().getByText("Who changed what in Maple Street. For another household, switch to it first."),
+  ).not.toBeNull();
+  expect(asked).toEqual([serverPath, maplePath]);
+});
+
+test("with no household open there's only the server's log, and no tabs", async () => {
+  const asked = serveLogs({ households: [] });
+  await open("/admin/log");
+
+  expect(page().getByRole("heading", { level: 2, name: "Logs" })).not.toBeNull();
+  expect(await page().findByText("alex@example.test signed out.")).not.toBeNull();
+  expect(page().queryByRole("tab")).toBeNull();
+  expect(page().queryByRole("tabpanel")).toBeNull();
+  expect(asked).toEqual([serverPath]);
+});
+
+test.each([
+  ["/h/maple/settings/log?tab=household", "Household"],
+  ["/h/maple/settings/log?tab=server", "Server"],
+  ["/h/maple/settings/log?tab=attic", "Server"],
+])("%s opens on %s", async (address, name) => {
+  const asked = serveLogs();
+  await open(address);
+
+  expect(openTab()).toBe(name);
+  await waitFor(() => expect(asked).toEqual([name === "Server" ? serverPath : maplePath]));
+});
+
+test("a link to the page while it's open on the other tab goes to the usual one", async () => {
+  serveLogs();
+  await open("/h/maple/settings/log");
+  const user = userEvent.setup();
+
+  for (const _time of [1, 2]) {
+    await user.click(tab("Household"));
+    expect(openTab()).toBe("Household");
+    await user.click(page().getByRole("link", { name: "Logs" }));
+    expect(openTab()).toBe("Server");
+  }
+});
+
+test.each([
+  ["editor", "/h/maple/settings/log", "/h/maple"],
+  ["viewer", "/h/maple/settings/log?tab=household", "/h/maple"],
+  ["viewer", "/h/maple/settings/log?tab=server", "/h/maple"],
+  ["editor", "/admin/log", "/me/security"],
+])("no log is asked for by an %s at %s", async (role, address, destination) => {
+  const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+  const asked = serveLogs({ role, households: [{ ...maple, role }, cedar] });
+  window.history.replaceState({}, "", address);
+  const { App } = await import("../../App");
+  render(<App />);
+
+  await waitFor(() => expect(assign.mock.calls).toEqual([[destination]]));
+  act(() => resetPageNavigationForTests()); // so that a request it would still make goes out
+  await settle();
+  expect(asked).toEqual([]);
+  expect(screen.queryByRole("heading", { name: "Security log" })).toBeNull();
+});
+
+test.each([
+  ["Server", "/h/maple/settings/log", [maple], "/h/maple"],
+  ["Household", "/h/maple/settings/log?tab=household", [maple], "/h/maple"],
+  ["server's only", "/admin/log", [], "/me/security"],
+])(
+  "someone who stops being an Admin with the page open is sent away at the next refusal (%s)",
+  async (_tab, address, households, destination) => {
+    const assign = vi.spyOn(pageNavigation, "assign").mockImplementation(() => undefined);
+    serveLogs({ households }, (_path, times) =>
+      times === 1 ? answer([{ ...installEvent, ...householdEvent }]) : refusal(403, "not_allowed"),
+    );
+    await open(address);
+    await page().findByRole("list", { name: "Security log" });
+
+    await returnToTab();
+
+    await waitFor(() => expect(assign.mock.calls).toEqual([[destination]]));
+    expect(screen.queryByRole("list", { name: "Security log" })).toBeNull();
+  },
+);

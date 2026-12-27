@@ -106,9 +106,13 @@ function credentialJson(credential: PublicKeyCredential): JsonCredential {
   return result;
 }
 
-export async function createPasskey(options: JsonOptions): Promise<RegistrationJSON> {
+export async function createPasskey(
+  options: JsonOptions,
+  signal?: AbortSignal,
+): Promise<RegistrationJSON> {
   const credential = await navigator.credentials.create({
     publicKey: publicKeyOptions(options) as unknown as PublicKeyCredentialCreationOptions,
+    signal,
   });
   if (credential === null) throw new Error("Passkey creation was cancelled");
   return credentialJson(credential as PublicKeyCredential);

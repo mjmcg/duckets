@@ -1,11 +1,10 @@
-import { type FormEvent, useEffect, useId, useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { isPageLeaving } from "../../api/client";
 import { Button } from "../../components/ui/button";
 import { Choices } from "../../components/ui/choices";
-import { ErrorMessage, TextField } from "../../components/ui/field";
+import { TextField } from "../../components/ui/field";
 import { Question } from "../../components/ui/question";
-import { NOT_YET } from "./answers";
+import { FormWindow } from "./FormWindow";
 import {
   type Field,
   type Half,
@@ -38,8 +37,7 @@ export function EditWindow({
   const [typed, setTyped] = useState(() => typedFrom(row));
   const [half, setHalf] = useState<Half>({});
   const [wrong, setWrong] = useState<Mistakes>({});
-  const [asking, setAsking] = useState<"close" | "remove" | null>(null);
-  const [round, setRound] = useState(0); // a new form after Discard, or a half-typed date stays
+  const [asking, setAsking] = useState(false); // about Remove
   const triedRef = useRef(false);
   const formRef = useRef<HTMLFormElement>(null);
   const removeRef = useRef<HTMLButtonElement>(null);
@@ -47,7 +45,6 @@ export function EditWindow({
   const noun = kind === "people" ? "member" : "employer";
   const changed = !gone && isChanged(typed, half, row);
   const removing = waiting && !last?.variables?.sent;
-  const saving = waiting && !removing;
 
   const input = (field: Field) =>
     formRef.current?.elements.namedItem(field) as HTMLInputElement | null | undefined;
@@ -55,18 +52,6 @@ export function EditWindow({
   const readHalf = (): Half => ({
     birth_date: input("birth_date")?.validity.badInput === true,
     planned_retirement: input("planned_retirement")?.validity.badInput === true,
-  });
-
-  const wouldLose = () => !gone && isChanged(typed, readHalf(), row);
-
-  // The browser's own question. Never when Duckets is leaving by itself: a session that has ended
-  // isn't held up.
-  useEffect(() => {
-    const ask = (event: BeforeUnloadEvent) => {
-      if (!isPageLeaving() && wouldLose()) event.preventDefault();
-    };
-    window.addEventListener("beforeunload", ask);
-    return () => window.removeEventListener("beforeunload", ask);
   });
 
   // The messages of the other fields stay while they're true.
@@ -108,20 +93,15 @@ export function EditWindow({
   });
 
   function discard() {
-    if (waiting) return;
     setTyped(typedFrom(row));
     setHalf({});
     setWrong({});
     forget();
     triedRef.current = false;
-    setRound(round + 1);
   }
 
-  function save(event?: FormEvent) {
-    event?.preventDefault();
-    if (waiting || gone) return;
+  function save() {
     const now = readHalf();
-    if (!isChanged(typed, now, row)) return;
     const found = mistakes(kind, typed, now, row, rows);
     triedRef.current = true;
     setHalf(now);
@@ -136,27 +116,45 @@ export function EditWindow({
   }
 
   const hadRetirement = row && "planned_retirement" in row && row.planned_retirement;
-  const editing = (
-    <Question
-      closeButton
-      pending={waiting && !late}
-      title={`${row ? "Edit" : "Add"} ${noun}`}
-      // What's been sent isn't asked about: it may be saved already, and the page says how it went.
-      onClose={() => (!waiting && wouldLose() ? setAsking("close") : onClose())}
-    >
-      <form
-        className="space-y-3.5"
-        key={round}
-        noValidate
-        ref={formRef}
-        onMouseDown={(event) => {
-          // The cursor stays in its field: a message shown on leaving that would move what's
-          // pressed away before the press ends.
-          if ((event.target as Element).closest("button, [role=radiogroup]")) {
-            event.preventDefault();
-          }
-        }}
-        onSubmit={save}
+  const them = kind === "people" ? "them" : "it";
+
+  // The question is beside the window, not in it: closing both would lose the cursor.
+  return (
+    <>
+      <FormWindow
+        changed={changed}
+        extra={
+          row && !changed && !gone ? (
+            <Button
+              aria-disabled={waiting}
+              className="ml-auto"
+              kind="remove"
+              ref={removeRef}
+              working={removing}
+              onClick={() => {
+                if (!waiting) setAsking(true);
+              }}
+            >
+              {removing ? "Removing…" : "Remove"}
+            </Button>
+          ) : null
+        }
+        failure={failure}
+        formRef={formRef}
+        late={late}
+        saveLabel={row ? "Save" : `Add ${noun}`}
+        title={`${row ? "Edit" : "Add"} ${noun}`}
+        unsaved={
+          row
+            ? `You changed “${row.name}” and haven't saved it.`
+            : `You started adding ${kind === "people" ? "a member" : "an employer"} and haven't saved it.`
+        }
+        waiting={waiting}
+        working={waiting && !removing && "Saving…"}
+        wouldLose={() => !gone && isChanged(typed, readHalf(), row)}
+        onClose={onClose}
+        onDiscard={discard}
+        onSave={save}
       >
         {kind === "employers" ? (
           <>
@@ -221,89 +219,30 @@ export function EditWindow({
             )}
           </>
         )}
-        {failure ? <ErrorMessage>{failure}</ErrorMessage> : null}
-        {/* Always drawn, so what it says is read out. */}
-        <p className={late ? "text-small" : "sr-only"} role="status">
-          {late ? NOT_YET : null}
-        </p>
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <Button
-            aria-disabled={!changed || waiting}
-            kind="main"
-            type="submit"
-            working={saving}
-          >
-            {saving ? "Saving…" : row ? "Save" : `Add ${noun}`}
-          </Button>
-          {changed ? (
-            <Button aria-disabled={waiting} onClick={discard}>
-              Discard
-            </Button>
-          ) : null}
-          {row && !changed && !gone ? (
-            <Button
-              aria-disabled={waiting}
-              className="ml-auto"
-              kind="remove"
-              ref={removeRef}
-              working={removing}
-              onClick={() => {
-                if (!waiting) setAsking("remove");
-              }}
-            >
-              {removing ? "Removing…" : "Remove"}
-            </Button>
-          ) : null}
-        </div>
-      </form>
-    </Question>
-  );
-
-  // An answer closes its question first: that gives the cursor back to the window, and what's done
-  // next may put it on a mistake.
-  const answer = (then: () => void) => () => {
-    flushSync(() => setAsking(null));
-    then();
-  };
-  const them = kind === "people" ? "them" : "it";
-
-  // Beside the window, not in it: closing both would lose the cursor.
-  return (
-    <>
-      {editing}
-      {asking === "remove" ? (
+      </FormWindow>
+      {asking ? (
         <Question
           returnFocusRef={removeRef}
           title={`Remove ${row?.name}?`}
-          onClose={() => setAsking(null)}
+          onClose={() => setAsking(false)}
         >
           <p className="mt-1.5">
             This can't be undone. To have {them} back, you'd add {them} again.
           </p>
           <div className="mt-5 flex flex-wrap gap-2">
-            <Button kind="danger" onClick={answer(() => start({ kind, row, sent: null }))}>
+            <Button
+              kind="danger"
+              onClick={() => {
+                flushSync(() => setAsking(false)); // first, so the cursor is back in the window
+                start({ kind, row, sent: null });
+              }}
+            >
               Remove
             </Button>
             {/* The cursor starts here: Enter pressed twice removes nobody. */}
-            <Button data-dialog-initial-focus onClick={() => setAsking(null)}>
+            <Button data-dialog-initial-focus onClick={() => setAsking(false)}>
               Cancel
             </Button>
-          </div>
-        </Question>
-      ) : null}
-      {asking === "close" ? (
-        <Question title="Save your changes?" onClose={() => setAsking(null)}>
-          <p className="mt-1.5">
-            {row
-              ? `You changed “${row.name}” and haven't saved it.`
-              : `You started adding ${kind === "people" ? "a member" : "an employer"} and haven't saved it.`}
-          </p>
-          <div className="mt-5 flex flex-wrap gap-2">
-            <Button kind="main" onClick={answer(() => save())}>
-              Save
-            </Button>
-            <Button onClick={onClose}>Discard</Button>
-            <Button onClick={() => setAsking(null)}>Cancel</Button>
           </div>
         </Question>
       ) : null}

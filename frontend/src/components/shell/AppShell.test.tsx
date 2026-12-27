@@ -198,7 +198,7 @@ describe("the menu", () => {
     stubServer({ households: [maple, cedar] });
     await open("/me/security");
 
-    expect(await screen.findByRole("heading", { name: "My security" })).not.toBeNull();
+    expect(await screen.findByRole("heading", { name: "Security" })).not.toBeNull();
     await settle();
     for (const link of menu().getAllByRole("link")) {
       expect(link.getAttribute("href")).toBe("/");
