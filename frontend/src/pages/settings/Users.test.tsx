@@ -180,9 +180,11 @@ test("a long email can wrap after its @ and its dots", async () => {
   const shown = (await screen.findByText("Editor One")).closest("p")!.nextElementSibling!;
 
   expect(shown.textContent).toBe(email); // what's copied is the email as it is
+  // A browser would break after a hyphen too: a part that has one is a box that stays whole.
+  const whole = (part: string) => `<span class="inline-block">${part}</span>`;
   expect(shown.innerHTML.split("<wbr>")).toEqual([
-    "a-very-long-first-name.",
-    "and-a-longer-last-name@",
+    whole("a-very-long-first-name."),
+    whole("and-a-longer-last-name@"),
     "mail.",
     "example.",
     "test",

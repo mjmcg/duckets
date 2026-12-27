@@ -24,7 +24,8 @@ export function Email({ children = "" }: { children?: string }) {
   return children.split(/(?<=[@.])/).map((part, at) => (
     <Fragment key={at}>
       {at > 0 ? <wbr /> : null}
-      {part}
+      {/* Or the browser breaks after the hyphen, where the whole part would fit on the next line. */}
+      {part.includes("-") ? <span className="inline-block">{part}</span> : part}
     </Fragment>
   ));
 }
