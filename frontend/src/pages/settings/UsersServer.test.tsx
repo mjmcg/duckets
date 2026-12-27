@@ -878,6 +878,16 @@ test("a reset link survives a same-account recheck and copies only on request", 
 
   await act(() => queryClient.refetchQueries({ queryKey: ["auth", "snapshot"] }));
   expect(screen.getByRole("dialog", { name: "Reset link ready" })).not.toBeNull();
+  const kept = () =>
+    JSON.stringify([
+      queryClient.getQueryCache().getAll().map(({ state }) => state.data),
+      queryClient.getMutationCache().getAll().map(({ state }) => state),
+      { ...localStorage },
+      { ...sessionStorage },
+      window.history.state,
+      window.location.href,
+    ]);
+  expect(kept()).not.toContain("for-editor-1");
 
   act(() => input.focus());
   await user.tab({ shift: true });
@@ -887,6 +897,8 @@ test("a reset link survives a same-account recheck and copies only on request", 
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(document.activeElement).toBe(pencil("Editor One"));
+  expect(kept()).not.toContain("for-editor-1");
+  expect(document.documentElement.outerHTML).not.toContain("for-editor-1");
 });
 
 test.each([
