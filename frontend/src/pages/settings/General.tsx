@@ -97,12 +97,21 @@ function useSaveZone() {
 
 function TimeZone({ saved }: { saved: string }) {
   const [picked, setPicked] = useState<string | null>(null); // and not saved
+  const [discarded, setDiscarded] = useState<number>(); // the last save when Discard was pressed
   const listRef = useRef<HTMLDivElement>(null);
   const { saves, waiting, late, start } = useSaves("time zone", useSaveZone());
   const last = saves.at(-1);
+  // One that failed with no answer worked after all if a later reading has its zone.
+  const worked = saves
+    .filter(({ status, error, variables }) =>
+      status === "error" ? noAnswer(error) && variables === saved : status === "success",
+    )
+    .at(-1);
   // Since the last save that worked: one refused after it changes nothing about them.
-  const figures = saves.filter(({ status }) => status === "success").at(-1)?.data ?? null;
-  const shown = (last?.status === "pending" ? last.variables : picked) ?? saved;
+  const figures = worked?.error ? NOT_KNOWN : (worked?.data ?? null);
+  const failed = last?.error && last !== worked && last.id !== discarded ? last : null;
+  const shown =
+    (last?.status === "pending" ? last.variables : (picked ?? failed?.variables)) ?? saved;
 
   // The button pressed goes, and the cursor with it.
   function press(zone: string | null) {
@@ -110,13 +119,14 @@ function TimeZone({ saved }: { saved: string }) {
     listRef.current?.querySelector("select")?.focus();
     setPicked(null);
     if (zone) start(zone);
+    else setDiscarded(last?.id);
   }
 
-  const refusal = !last?.error
+  const refusal = !failed
     ? null
-    : noAnswer(last.error)
+    : noAnswer(failed.error)
       ? "Duckets didn't answer, so the time zone may not be saved."
-      : serverWords(last.error);
+      : serverWords(failed.error);
   let said: string | null = null;
   if (waiting) said = late ? NOT_YET : "Saving…";
   else if (last?.status === "success" && !figures) {

@@ -220,11 +220,14 @@ test("a later choice that's refused doesn't hide that the figures weren't worked
       STALE,
     ]),
   );
+  expect(shown()).toBe("Pacific Time");
+  press("Discard");
   expect(shown()).toBe("Central Time");
+  expect(page().getByRole("alert").textContent).toBe(STALE);
   expect(button("Try again")).not.toBeNull();
 });
 
-test("a refused save puts the list back to what the server says, with its words", async () => {
+test("a refused save keeps the zone picked, and Discard goes back to what the server says", async () => {
   let theirs = EASTERN;
   serve({
     answer: (method, path) => {
@@ -243,8 +246,13 @@ test("a refused save puts the list back to what the server says, with its words"
   expect((await page().findByRole("alert")).textContent).toBe(
     "That <b>zone</b> isn't one Duckets knows.",
   );
-  await waitFor(() => expect(shown()).toBe("Mountain Time"));
-  expect(button("Save")).toBeNull();
+  expect(shown()).toBe("Central Time");
+  expect(button("Save")!.getAttribute("aria-disabled")).not.toBe("true");
+  await userEvent.click(button("Discard")!);
+  expect(shown()).toBe("Mountain Time");
+  expect(document.activeElement).toBe(zones());
+  for (const name of ["Save", "Discard"]) expect(button(name)).toBeNull();
+  expect(page().queryByRole("alert")).toBeNull();
 });
 
 const LOST = "Duckets didn't answer, so the time zone may not be saved.";
@@ -252,13 +260,78 @@ const LOST = "Duckets didn't answer, so the time zone may not be saved.";
 test.each([
   ["the connection fails", lost],
   ["there's a 500", () => new Response("Internal Server Error", { status: 500 })],
-])("when %s and it wasn't saved, says it may not be", async (_, answer) => {
-  serve({ answer: (method) => (method === "PUT" ? answer() : undefined) });
+])("when %s and it wasn't saved, says it may not be, and Save sends it again", async (_, answer) => {
+  let puts = 0;
+  const { sent } = serve({
+    answer: (method) => (method === "PUT" && (puts += 1) === 1 ? answer() : undefined),
+  });
   await open(GENERAL);
   save(CENTRAL);
 
   expect((await page().findByRole("alert")).textContent).toBe(LOST);
+  expect(shown()).toBe("Central Time");
+  expect(button("Discard")).not.toBeNull();
+  press("Save");
+  await says(changed("Central Time"));
+  expect(button("Save")).toBeNull();
+  expect(page().queryByRole("alert")).toBeNull();
+  expect(saves(sent)).toEqual([toMaple(CENTRAL), toMaple(CENTRAL)]);
+});
+
+test("another zone can be picked after a save that failed, and Discard still goes back", async () => {
+  serve({ answer: (method) => (method === "PUT" ? lost() : undefined) });
+  await open(GENERAL);
+  save(CENTRAL);
+  await page().findByRole("alert");
+  choose(PACIFIC);
+  expect(shown()).toBe("Pacific Time");
+  press("Discard");
   expect(shown()).toBe("Eastern Time");
+  expect(button("Save")).toBeNull();
+});
+
+test("leaving after a save that failed drops the zone picked", async () => {
+  serve({ answer: (method) => (method === "PUT" ? lost() : undefined) });
+  await open(GENERAL);
+  save(CENTRAL);
+  await page().findByRole("alert");
+  await goTo("Appearance");
+  await goTo("General");
+  expect(shown()).toBe("Eastern Time");
+  expect(button("Save")).toBeNull();
+  expect(page().queryByRole("alert")).toBeNull();
+});
+
+const NOT_KNOWN =
+  "The time zone is saved, but Duckets didn't say if it worked the figures out again.";
+
+test("when only a later reading shows it was saved, Save and Discard go then", async () => {
+  let readable = true;
+  serve({
+    answer: (method, path) => {
+      if (method === "PUT") {
+        readable = false;
+        return lost();
+      }
+      if (!path.endsWith("/settings/household")) return undefined;
+      if (!readable) return refused(403, "household_unavailable", "text");
+      return Response.json({ time_zone: saved });
+    },
+  });
+  let saved = EASTERN;
+  await open(GENERAL);
+  save(CENTRAL);
+  expect((await page().findByRole("alert")).textContent).toBe(LOST);
+  expect(shown()).toBe("Central Time");
+  expect(button("Save")).not.toBeNull();
+
+  readable = true;
+  saved = CENTRAL;
+  act(() => void window.dispatchEvent(new Event("visibilitychange"))); // back to this tab
+  await waitFor(() => expect(page().getByRole("alert").textContent).toBe(NOT_KNOWN));
+  expect(shown()).toBe("Central Time");
+  for (const name of ["Save", "Discard"]) expect(button(name)).toBeNull();
+  expect(button("Try again")).not.toBeNull();
 });
 
 const waits = () => zones().getAttribute("aria-disabled") === "true";
@@ -270,9 +343,9 @@ function serveHeld() {
 }
 
 test.each([
-  ["saved", () => Response.json({ time_zone: CENTRAL, recalculated: true }), "Central Time"],
-  ["lost", lost, "Eastern Time"],
-])("after 15 seconds it says so and goes on waiting, until it's %s", async (how, answer, zone) => {
+  ["saved", () => Response.json({ time_zone: CENTRAL, recalculated: true })],
+  ["lost", lost],
+])("after 15 seconds it says so and goes on waiting, until it's %s", async (how, answer) => {
   const { sent, release } = serveHeld();
   await open(GENERAL);
   await waitTooLong(() => save(CENTRAL));
@@ -289,7 +362,8 @@ test.each([
   else expect((await page().findByRole("alert")).textContent).toBe(LOST);
   expect(page().queryByText(NOT_YET)).toBeNull();
   expect(waits()).toBe(false);
-  expect(shown()).toBe(zone);
+  expect(shown()).toBe("Central Time");
+  expect(button("Save") !== null).toBe(how === "lost");
   expect(sent).toHaveLength(1);
 });
 
@@ -347,10 +421,9 @@ test("when the answer is lost but it was saved, doesn't claim the figures were w
   await open(GENERAL);
   save(CENTRAL);
 
-  expect((await page().findByRole("alert")).textContent).toBe(
-    "The time zone is saved, but Duckets didn't say if it worked the figures out again.",
-  );
+  expect((await page().findByRole("alert")).textContent).toBe(NOT_KNOWN);
   expect(shown()).toBe("Central Time");
+  for (const name of ["Save", "Discard"]) expect(button(name)).toBeNull();
   await user.click(button("Try again")!);
   await says(changed("Central Time"));
   expect(saves(made.sent)).toEqual([toMaple(CENTRAL), toMaple(CENTRAL)]);
