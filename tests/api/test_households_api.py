@@ -258,6 +258,71 @@ def test_household_list_is_not_sent_to_someone_signed_out_during_the_repeat(list
     assert answer.json()["error"]["code"] == "signed_out"
 
 
+@pytest.fixture
+def list_as_links_are_read(api_app, household_id, monkeypatch):
+    """List an Admin's households while a change happens at the last read of their links."""
+    second_id = api_app.state.households.create("Second household")
+
+    def ask(change, *, role=None):
+        user_id = api_app.state.directory.create_user("person@example.test", "Person")
+        api_app.state.directory.set_admin(user_id, True)
+        if role is not None:
+            api_app.state.directory.add_household(user_id, household_id)
+            _give_role(api_app, household_id, user_id, role)
+        # Before the list is built, for each household, and after.
+        last = 1 + len([household_id, second_id]) + 1
+        _during_each(
+            monkeypatch,
+            api_app.state.directory,
+            "household_ids",
+            *[lambda: None] * (last - 1),
+            partial(change, api_app, household_id, user_id),
+        )
+        with closing(_signed_client(api_app, user_id)) as person:
+            return person.get("/api/households")
+
+    return ask
+
+
+def test_household_list_is_not_sent_to_someone_signed_out_as_links_are_read(list_as_links_are_read):
+    answer = list_as_links_are_read(_sign_out_everywhere)
+
+    assert (answer.status_code, set(answer.json())) == (401, {"error"})
+    assert answer.json()["error"]["code"] == "signed_out"
+
+
+@pytest.mark.parametrize("role", ["editor", None], ids=["now-an-editor", "no-way-in"])
+def test_household_list_leaves_out_what_a_former_admin_lost_as_links_are_read(
+    list_as_links_are_read, household_id, role
+):
+    answer = list_as_links_are_read(_demote, role=role)
+
+    assert _listed(answer) == ({} if role is None else {household_id: role})
+
+
+def test_household_list_leaves_out_one_they_were_added_to_and_removed_from_meanwhile(
+    api_app, client_as, household_id, monkeypatch
+):
+    second_id = api_app.state.households.create("Second household")
+    editor = client_as("editor")
+    first, second = api_app.state.households.households()
+    assert [first.id, second.id] == [household_id, second_id]
+    passes = []
+
+    def gone_through():
+        passes.append("pass")
+        yield first
+        api_app.state.directory.add_household(editor.user_id, second_id)
+        _give_role(api_app, second_id, editor.user_id, "editor")
+        yield second
+        _remove_person(api_app, second_id, editor.user_id)
+
+    monkeypatch.setattr(api_app.state.households, "households", gone_through)
+
+    assert _listed(editor.get("/api/households")) == {household_id: "editor"}
+    assert passes == ["pass"]  # Their links look the same at the end, so nothing is repeated.
+
+
 @pytest.mark.parametrize("admin", [True, False], ids=["admin", "editor"])
 def test_household_list_goes_through_each_once_when_nothing_changed(list_while, admin):
     answer, ids, opened = list_while(member_of=2, admin=admin)

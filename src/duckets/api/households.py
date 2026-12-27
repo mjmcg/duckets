@@ -40,15 +40,15 @@ class _CreateHousehold(_Input):
 def list_households(request: Request) -> JSONResponse:
     directory = _DirectoryRead(request.app.state.directory)
 
-    def access() -> tuple[bool, list[str]]:
-        user = request.state.auth_user
-        return user.is_admin, directory.household_ids(user.id)
-
-    now = access()
+    now = request.state.auth_user.is_admin, directory.household_ids(request.state.auth_user.id)
     while True:
         before = now
+        is_admin, linked = before
         households = []
         for household in request.app.state.households.households():
+            # One added since, and removed again before the end, would leave no sign of either.
+            if not is_admin and household.id not in linked:
+                continue
             try:
                 authority = household_read_authority(
                     request.app.state.households,
@@ -76,8 +76,10 @@ def list_households(request: Request) -> JSONResponse:
                     }
                 )
         # Opening a household can wait, and access can change meanwhile. If it did, start again.
+        # The check comes last: reading the links can wait too.
+        linked = directory.household_ids(request.state.auth_user.id)
         check_again(request)
-        now = access()
+        now = request.state.auth_user.is_admin, linked
         if now == before:
             return respond({"households": households})
 
