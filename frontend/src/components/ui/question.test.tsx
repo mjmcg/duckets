@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createRef, type ReactNode, useRef, useState } from "react";
 import { expect, test, vi } from "vitest";
@@ -56,6 +56,100 @@ test("Tab goes around inside the question, both ways", async () => {
   expect(focused()).toBe("Keep");
   await user.tab({ shift: true });
   expect(focused()).toBe("Delete");
+});
+
+// A date's month, day and year are one field to the page, and the browser goes through them.
+test("Tab is left to the browser except at the first and last control", () => {
+  render(
+    <Question title="Add member" onClose={() => undefined}>
+      <button>First</button>
+      <input aria-label="Birth date" type="date" />
+      <button aria-disabled>Save</button>
+    </Question>,
+  );
+  const press = (shiftKey: boolean) =>
+    fireEvent.keyDown(document.activeElement!, { key: "Tab", shiftKey }); // false: it was stopped
+  const date = screen.getByLabelText("Birth date");
+
+  expect(press(false)).toBe(true);
+  date.focus();
+  expect(press(false)).toBe(true);
+  expect(press(true)).toBe(true);
+  expect(document.activeElement).toBe(date);
+
+  screen.getByRole("button", { name: "Save" }).focus();
+  expect(press(true)).toBe(true);
+  expect(press(false)).toBe(false);
+  expect(focused()).toBe("First");
+  expect(press(true)).toBe(false);
+  expect(focused()).toBe("Save");
+});
+
+test("a cursor put behind the question comes back to where it was in it", () => {
+  const page = (open: boolean) => (
+    <>
+      <a href="/">Home</a>
+      {open && (
+        <Question title="Add member" onClose={() => undefined}>
+          <button>First</button>
+          <input aria-label="Name" />
+        </Question>
+      )}
+    </>
+  );
+  const { rerender } = render(page(true));
+  screen.getByLabelText("Name").focus();
+  screen.getByRole("link", { name: "Home" }).focus();
+  expect(document.activeElement).toBe(screen.getByLabelText("Name"));
+
+  rerender(page(false));
+  screen.getByRole("link", { name: "Home" }).focus();
+  expect(focused()).toBe("Home");
+});
+
+test("with two open, a cursor put in the one under comes back to the top one", () => {
+  render(
+    <>
+      <Question title="Under" onClose={() => undefined}>
+        <button>Under one</button>
+      </Question>
+      <Question title="Top" onClose={() => undefined}>
+        <button>Top one</button>
+      </Question>
+    </>,
+  );
+  screen.getByRole("button", { name: "Under one" }).focus();
+  expect(focused()).toBe("Top one");
+});
+
+test("a window has Close beside its title, which isn't where the cursor starts", async () => {
+  const close = vi.fn();
+  const user = userEvent.setup();
+  const page = (pending: boolean) => (
+    <Question closeButton pending={pending} title="Add member" onClose={close}>
+      <input aria-label="Name" data-dialog-initial-focus />
+    </Question>
+  );
+  const { rerender } = render(page(true));
+  expect(document.activeElement).toBe(screen.getByLabelText("Name"));
+
+  const x = screen.getByRole("button", { name: "Close" });
+  await user.click(x);
+  expect(close).not.toHaveBeenCalled();
+  rerender(page(false));
+  await user.click(x);
+  expect(close).toHaveBeenCalledOnce();
+  // The press leaves the cursor, so leaving a field can't move the button from under it.
+  expect(document.activeElement).toBe(screen.getByLabelText("Name"));
+});
+
+test("a plain question has no Close of its own", () => {
+  render(
+    <Question title="Delete the plan?" onClose={() => undefined}>
+      <button>Keep</button>
+    </Question>,
+  );
+  expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
 });
 
 test("Escape closes it and the cursor goes back where it was", async () => {

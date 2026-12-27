@@ -77,6 +77,7 @@ export function serve({
     if (!kind) throw new Error(`Unexpected fetch: ${method} ${path}`);
     const rows = store.lists[kind];
     if (method === "GET") return Response.json({ [kind]: rows });
+    if (typeof body.symbol === "string") body = { ...body, symbol: body.symbol.toUpperCase() };
     if (method === "POST") {
       const row = { id: (ids += 1), ...body };
       rows.push(row);
