@@ -92,7 +92,7 @@ export function Appearance() {
             aria-describedby="look-mode-help"
             aria-labelledby="look-mode"
             choices={[...modes]}
-            className="max-tablet:grid max-tablet:w-full max-tablet:grid-cols-3"
+            className="max-tablet:w-full max-tablet:*:flex-1"
             value={look.mode}
             onChoose={(mode) => choose({ ...look, mode })}
           />
@@ -116,7 +116,7 @@ export function Appearance() {
                 </span>
               ),
             }))}
-            className="max-tablet:grid max-tablet:grid-cols-2"
+            className="max-tablet:*:flex-[1_1_40%]"
             value={look.textSize}
             onChoose={(textSize) => choose({ ...look, textSize })}
           />

@@ -7,7 +7,8 @@ export type Choice<Value extends string> = {
   picture?: ReactNode; // before the name, always. Without one, the chosen one has a tick
 };
 
-// A few choices side by side, one of them chosen. They're radio buttons, each under its label.
+// A few choices side by side, one of them chosen. They're radio buttons, each under its label. One
+// that doesn't fit with its words whole goes on the next row.
 export function Choices<Value extends string>({
   choices,
   value,
@@ -27,7 +28,7 @@ export function Choices<Value extends string>({
     <div {...group} className={`flex flex-wrap gap-2 ${className}`} role="radiogroup">
       {choices.map((choice) => (
         <label
-          className="relative inline-flex min-h-control cursor-pointer items-center gap-2 rounded-control border border-field-line bg-card px-3.5 py-1 font-medium wrap-anywhere hover:bg-sunk has-checked:border-accent has-checked:bg-row-on has-checked:font-bold has-checked:text-row-ink has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-focus-ring forced-colors:has-checked:outline-2 max-tablet:justify-center max-tablet:px-2"
+          className="relative inline-flex min-h-control cursor-pointer items-center gap-2 rounded-control border border-field-line bg-card px-3.5 py-1 font-medium wrap-break-word hover:bg-sunk has-checked:border-accent has-checked:bg-row-on has-checked:font-bold has-checked:text-row-ink has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-focus-ring forced-colors:has-checked:outline-2 max-tablet:justify-center max-tablet:px-2"
           key={choice.value}
         >
           <input
