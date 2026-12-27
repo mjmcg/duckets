@@ -211,6 +211,9 @@ test.each([
     if (request === "/api/households/known/security-log") {
       return Response.json({ events: [], next: null });
     }
+    if (request === "/api/households/known/settings/household") {
+      return Response.json({ time_zone: "America/New_York" });
+    }
     if (request === "/api/admin/security-log") {
       return Response.json({ events: [], next: null });
     }
