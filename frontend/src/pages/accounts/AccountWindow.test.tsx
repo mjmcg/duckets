@@ -257,6 +257,33 @@ describe("who owns it", () => {
     expect(bodies()).toEqual([]);
   });
 
+  test("shares stay with the two they were typed for, though the members change", async () => {
+    let now = [alex, sam];
+    let no = true;
+    const { bodies } = await start("Fund", {
+      accounts: [account("Fund")],
+      answer: (method, path) => {
+        if (method === "GET" && path.endsWith("/people")) return Response.json({ people: now });
+        return method === "PATCH" && no ? refused(422, "invalid", "An owner was not found.") : undefined;
+      },
+    });
+    await own("Both");
+    await type("Alex's share (%)", "60");
+    await type("Sam's share (%)", "40");
+    now = [kim, { ...kim, id: 4, name: "Lee" }];
+    act(() => void window.dispatchEvent(new Event("visibilitychange")));
+    await waitFor(() => expect(owners("Fund")).toEqual(["Kim", "Lee", "Both"])); // the row behind
+    const typed = [{ owners: shares("0.6", "0.4"), confirmed: true }];
+    await save();
+    expect(bodies()).toEqual(typed);
+    expect(wrong()).toEqual(["An owner was not found."]);
+    expect(ownersThere()).toEqual(["Alex", "Sam", "Both*"]);
+    expect([field("Alex's share (%)").value, field("Sam's share (%)").value]).toEqual(["60", "40"]);
+    no = false;
+    await save();
+    expect(bodies()).toEqual([...typed, ...typed]);
+  });
+
   test("finer shares it already has show whole, and aren't sent unless they're changed", async () => {
     const fine = shares("0.33333", "0.66667");
     const { bodies, store } = await start("Fund", { accounts: [account("Fund", { owners: fine })] });

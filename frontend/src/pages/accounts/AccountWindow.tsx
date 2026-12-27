@@ -48,7 +48,7 @@ export function AccountWindow({
   account,
   asMix,
   plan,
-  people,
+  people: peopleNow,
   saves,
   onClose,
 }: {
@@ -60,6 +60,7 @@ export function AccountWindow({
   onClose: () => void;
 }) {
   const id = useId();
+  const [people] = useState(peopleNow); // as it opened: shares typed for two can't go to two others
   const adults = people.filter((person) => !person.is_dependent);
   const dependents = people.filter((person) => person.is_dependent);
   const [start, setStart] = useState(() => typedFrom(account, adults));
