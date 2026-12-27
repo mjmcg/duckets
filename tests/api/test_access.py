@@ -178,6 +178,21 @@ def _sign_out_everywhere(app, _household_id, user_id):
     sessions.end_all(user_id, by=sessions.list(user_id)[0].id)
 
 
+def _during_each(monkeypatch, owner, name, *changes):
+    """Make each call to `owner.name` last while the next change happens. Return the calls."""
+    real, left, calls = getattr(owner, name), list(changes), []
+
+    def held(*args, **kwargs):
+        calls.append(args)
+        answer = real(*args, **kwargs)
+        if left:
+            left.pop(0)()
+        return answer
+
+    monkeypatch.setattr(owner, name, held)
+    return calls
+
+
 _NOBODY = "0" * 16
 
 # Every household route only an Admin may use: its body, what an Admin gets for a person in the
@@ -467,6 +482,53 @@ def test_the_second_check_does_not_count_as_use(api_app, client_as, household_id
             "SELECT last_used_at FROM session WHERE user_id = ?", (editor.user_id,)
         ).scalar_one()
     assert last_used == old
+
+
+@pytest.mark.parametrize(
+    ("path", "read"),
+    [
+        ("/api/households", lambda app: (app.state.households, "open")),
+    ],
+)
+def test_a_list_checked_again_counts_as_one_use(
+    api_app, client_as, household_id, monkeypatch, path, read
+):
+    admin = client_as("admin")
+    old = (datetime.now(UTC) - timedelta(minutes=2)).isoformat(timespec="microseconds")
+
+    def last_used():
+        with api_app.state.directory.read() as connection:
+            return connection.exec_driver_sql(
+                "SELECT last_used_at FROM session WHERE user_id = ?", (admin.user_id,)
+            ).scalar_one()
+
+    def age_session():
+        with api_app.state.directory.transaction() as connection:
+            connection.exec_driver_sql(
+                "UPDATE session SET last_used_at = ? WHERE user_id = ?", (old, admin.user_id)
+            )
+
+    def note_then_age():
+        used_by_the_first_check.append(last_used())
+        age_session()
+
+    used_by_the_first_check = []
+    age_session()
+    _during_each(monkeypatch, *read(api_app), note_then_age)
+    lookup, touches = api_app.state.sessions.lookup, []
+
+    def recorded(token, now, *, touch=True):
+        touches.append(touch)
+        return lookup(token, now, touch=touch)
+
+    monkeypatch.setattr(api_app.state.sessions, "lookup", recorded)
+
+    assert admin.get(path).status_code == 200
+
+    assert touches == [True, False]
+    [first] = used_by_the_first_check
+    assert first > old
+    assert last_used() == old
 
 
 def test_access_migrations_create_role_and_token_tables(api_app, household_id):
