@@ -281,7 +281,10 @@ export function EditWindow({
             <Button kind="danger" onClick={answer(() => start({ kind, row, sent: null }))}>
               Remove
             </Button>
-            <Button onClick={() => setAsking(null)}>Cancel</Button>
+            {/* The cursor starts here: Enter pressed twice removes nobody. */}
+            <Button data-dialog-initial-focus onClick={() => setAsking(null)}>
+              Cancel
+            </Button>
           </div>
         </Question>
       ) : null}

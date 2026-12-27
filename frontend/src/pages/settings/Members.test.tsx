@@ -692,6 +692,20 @@ test.each([
   expect(sent).toEqual([]);
 });
 
+test.each(["Alex", "Northwind Labs"])("Enter pressed twice on Remove, for %s, sends nothing", async (name) => {
+  const { sent } = serve(everyone);
+  await open(HOUSEHOLD);
+  await edit(name);
+  button("Remove")!.focus();
+  await userEvent.keyboard("{Enter}");
+  expect(document.activeElement).toBe(within(asked()!).getByRole("button", { name: "Cancel" }));
+  await userEvent.keyboard("{Enter}");
+  expect(asked()).toBeNull();
+  expect(document.activeElement).toBe(button("Remove"));
+  await settle();
+  expect(sent).toEqual([]);
+});
+
 test("what was removed is said until the next change", async () => {
   serve(everyone);
   await open(HOUSEHOLD);
