@@ -180,7 +180,7 @@ export function Settings() {
                 return (
                   <Link
                     aria-current={current ? "page" : undefined}
-                    className={`flex items-center rounded-thumb px-2.5 py-1 max-tablet:min-h-14 max-tablet:gap-3 max-tablet:py-1.5 max-tablet:not-first:rounded-none max-tablet:not-first:border-t max-tablet:not-first:border-linetablet:min-h-9 tablet:gap-2.5 pointer-coarse:tablet:min-h-control ${
+                    className={`flex items-center rounded-thumb px-2.5 py-1 max-tablet:min-h-14 max-tablet:gap-3 max-tablet:py-1.5 max-tablet:not-first:rounded-none max-tablet:not-first:border-t max-tablet:not-first:border-line tablet:min-h-9 tablet:gap-2.5 pointer-coarse:tablet:min-h-control ${
                       current ? "bg-nav-current font-bold text-on-ink" : "font-medium hover:bg-sunk"
                     }`}
                     data-page={name}

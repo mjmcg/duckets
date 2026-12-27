@@ -66,6 +66,8 @@ test.each([
   expect(page().queryByText("Only an Admin can change this.") !== null).toBe(told);
   expect(within(document.querySelector("[data-page-body]")!).queryAllByRole("button")).toEqual([]);
   expect(words()).not.toMatch(/duckets households|Stop Duckets/);
+  // Only for those who can use it.
+  expect(words().includes("use Sync")).toBe(told && path === SOURCES);
 });
 
 test("says what each is for, with Sync as plain text", async () => {

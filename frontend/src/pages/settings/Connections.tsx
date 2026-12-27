@@ -8,6 +8,7 @@ type Step = { words: string; options: string }; // what a command is for, and wh
 
 export function DataSources() {
   const household = useOpenHousehold();
+  const role = useRole();
   const settings = useHouseholdSettings();
   const isSet = settings.data?.quicken_path_set;
   return (
@@ -28,7 +29,9 @@ export function DataSources() {
           ]}
         >
           {isSet
-            ? "Duckets reads a copy and never changes your Quicken file. To read it now, use Sync in the top bar."
+            ? `Duckets reads a copy and never changes your Quicken file.${
+                role === "viewer" ? "" : " To read it now, use Sync in the top bar."
+              }`
             : "Once a file is set, Quicken shows up in Sync. Duckets reads a copy and never changes your Quicken file."}
         </Connection>
       ) : (
