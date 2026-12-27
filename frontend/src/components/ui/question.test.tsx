@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useRef, useState } from "react";
+import { createRef, type ReactNode, useRef, useState } from "react";
 import { expect, test, vi } from "vitest";
 import { Question } from "./question";
 
@@ -89,6 +89,63 @@ test("the cursor goes back to the control it's told to", async () => {
   await user.click(screen.getByRole("button", { name: "Open" }));
   await user.keyboard("{Escape}");
 
+  expect(focused()).toBe("Invite");
+});
+
+// As the frame does: the page can be out of reach behind the phone's menu, a question never is.
+function Frame({ behind, children }: { behind: boolean; children: ReactNode }) {
+  return (
+    <>
+      <button>In the menu</button>
+      <div inert={behind}>{children}</div>
+      <div id="questions" />
+      <section aria-modal="true" role="dialog" aria-label="Confirm it's you" />
+    </>
+  );
+}
+
+test("it's drawn in the frame's place for questions, before what confirms it's you", () => {
+  const page = (open: boolean) => (
+    <Frame behind>
+      {open && (
+        <Question title="Delete the plan?" onClose={() => undefined}>
+          <button>Keep</button>
+        </Question>
+      )}
+    </Frame>
+  );
+  const { rerender } = render(page(false));
+  rerender(page(true));
+
+  const question = screen.getByRole("dialog", { name: "Delete the plan?" });
+  expect(question.closest("[inert]")).toBeNull();
+  expect(screen.getAllByRole("dialog").at(-1)).toBe(
+    screen.getByRole("dialog", { name: "Confirm it's you" }),
+  );
+});
+
+test("the cursor goes back where it was when the control it's told to is out of reach", () => {
+  const back = createRef<HTMLButtonElement>();
+  const page = (open: boolean, behind = true) => (
+    <Frame behind={behind}>
+      <button ref={back}>Invite</button>
+      {open && (
+        <Question title="Ready" returnFocusRef={back} onClose={() => undefined}>
+          <button>Close</button>
+        </Question>
+      )}
+    </Frame>
+  );
+  const { rerender } = render(page(false));
+  screen.getByRole("button", { name: "In the menu" }).focus();
+  rerender(page(true));
+  expect(focused()).toBe("Close");
+  rerender(page(false));
+  expect(focused()).toBe("In the menu");
+
+  rerender(page(true));
+  rerender(page(true, false));
+  rerender(page(false, false));
   expect(focused()).toBe("Invite");
 });
 

@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { pageNavigation } from "../api/client";
 import { AuthGate } from "../auth/AuthGate";
+import { SignOutProvider } from "../auth/SignOutButton";
 import { ChooseHousehold } from "./ChooseHousehold";
 
 function LocationPage() {
@@ -37,14 +38,16 @@ function renderChooser() {
   render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={["/"]}>
-        <AuthGate>
-          <Routes>
-            <Route path="/" element={<ChooseHousehold />} />
-            <Route path="/h/:householdId" element={<LocationPage />} />
-            <Route path="/households/new" element={<LocationPage />} />
-            <Route path="/sign-in" element={<LocationPage />} />
-          </Routes>
-        </AuthGate>
+        <SignOutProvider>
+          <AuthGate>
+            <Routes>
+              <Route path="/" element={<ChooseHousehold />} />
+              <Route path="/h/:householdId" element={<LocationPage />} />
+              <Route path="/households/new" element={<LocationPage />} />
+              <Route path="/sign-in" element={<LocationPage />} />
+            </Routes>
+          </AuthGate>
+        </SignOutProvider>
       </MemoryRouter>
     </QueryClientProvider>,
   );

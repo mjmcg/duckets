@@ -1,6 +1,6 @@
 import { Navigate } from "react-router";
 import { useAuth } from "../auth/AuthGate";
-import { SignOutButton } from "../auth/SignOutButton";
+import { useSignOut } from "../auth/SignOutButton";
 import { Button } from "../components/ui/button";
 import { householdPath, useHouseholds } from "../households/HouseholdContext";
 
@@ -15,10 +15,12 @@ function storedHouseholdId(): string | null {
 export function ChooseHousehold() {
   const query = useHouseholds();
   const { user } = useAuth();
+  const signOut = useSignOut();
 
   if (query.isPending) return <p>Loading…</p>;
 
-  if (query.isError && !query.data) {
+  // An empty list from before may be out of date: they may be in one by now.
+  if (query.isError && !query.data?.households.length) {
     return (
       <div>
         <p>Duckets can't read the household list.</p>
@@ -35,7 +37,9 @@ export function ChooseHousehold() {
       return (
         <div>
           <p>You're not in a household yet. Ask an Admin to invite you.</p>
-          <SignOutButton />
+          <Button className="mt-2" size="small" onClick={() => void signOut()}>
+            Sign out
+          </Button>
         </div>
       );
     }

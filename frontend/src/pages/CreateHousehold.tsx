@@ -151,7 +151,7 @@ export function CreateHousehold() {
   }
 
   return (
-    <main className="mx-auto w-full max-w-lg p-6 lg:p-8">
+    <div className="mx-auto w-full max-w-lg">
       <h1 className="text-headline font-semibold tracking-tight">Create a household</h1>
       <form className="mt-6 space-y-4" onSubmit={createHousehold}>
         <TextField
@@ -174,6 +174,6 @@ export function CreateHousehold() {
           )}
         </div>
       </form>
-    </main>
+    </div>
   );
 }

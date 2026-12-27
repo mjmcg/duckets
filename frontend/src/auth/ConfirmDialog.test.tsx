@@ -59,7 +59,9 @@ function installConfirmFetch({
       });
     }
     if (path === "/api/households") {
-      return Response.json({ households: [{ id: "known", name: "Known household" }] });
+      return Response.json({
+        households: [{ id: "known", name: "Known household", role: "admin" }],
+      });
     }
     if (path === "/api/auth/confirm") return confirm(call);
     if (path === "/api/auth/confirm/options") return confirmOptions();
@@ -84,12 +86,17 @@ afterEach(() => {
   localStorage.clear();
 });
 
-async function openWithHistory(previous = "/h/known/accounts") {
+async function openWithHistory(previous = "/h/known/imports") {
   window.history.replaceState({}, "", previous);
   window.history.pushState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
+  // The frame is there first; its Imports comes with the household list.
+  await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
 }
+
+const openPersonMenu = () =>
+  userEvent.click(screen.getByRole("button", { name: "Alex: your menu" }));
 
 async function traverse(go: () => void) {
   await act(async () => {
@@ -132,7 +139,7 @@ test("confirms once and retries the protected request with the same body", async
   });
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
   action.catch(() => undefined);
@@ -171,7 +178,7 @@ test("one confirmation approves one action: a second one answered confirm_requir
   const calls = installTwoActions();
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   const outcomes = Promise.allSettled([
     api.send("POST", "/api/protected", { name: "first" }),
@@ -201,7 +208,7 @@ test("one confirmation approves one action: a second confirmAction is cancelled"
   });
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
   const run = (name: string) =>
     confirmAction(needed`save the ${name} change`, () =>
       api.send("POST", "/api/protected", { name }),
@@ -252,7 +259,7 @@ test.each([
   installConfirmFetch();
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   act().catch(() => undefined);
   const dialog = await screen.findByRole("dialog", { name: "Confirm it's you" });
@@ -275,7 +282,7 @@ test.each([
   installConfirmFetch();
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   confirmAction(needed`remove ${name} from ${"Maple Street"}`, async () => "saved").catch(
     () => undefined,
@@ -300,7 +307,7 @@ test("a second confirm_required ends after one retry", async () => {
   const calls = installConfirmFetch();
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
   action.catch(() => undefined);
@@ -329,7 +336,7 @@ test("confirm_failed stays local and the protected request is not replayed", asy
   });
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
   action.catch(() => undefined);
@@ -360,7 +367,7 @@ test("the confirmation's password can't be changed while it's checked", async ()
   installConfirmFetch({ confirm: () => answer.promise });
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
   confirmAction(needed`save the change`, async () => "saved").catch(() => undefined);
   const password = await screen.findByLabelText<HTMLInputElement>("Current password");
   await user.type(password, "wrong-password{Enter}");
@@ -386,7 +393,7 @@ test("a confirmation that failed for another reason doesn't mark the password", 
   });
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   confirmAction(needed`save the change`, async () => "saved").catch(() => undefined);
   await user.type(await screen.findByLabelText("Current password"), "a-made-up-password{Enter}");
@@ -401,7 +408,7 @@ test("cancelling an intercepted confirmation does not replay the protected reque
   const calls = installConfirmFetch();
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
   action.catch(() => undefined);
@@ -416,7 +423,7 @@ test("explicit confirm cancellation does not run its protected action", async ()
   installConfirmFetch();
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
   const action = vi.fn(async () => "saved");
 
   const confirmation = confirmAction(needed`save the change`,action);
@@ -433,7 +440,8 @@ test("traps confirmation focus and restores the invoking control", async () => {
   installConfirmFetch();
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
+  await openPersonMenu();
   const trigger = screen.getByRole("button", { name: "Sign out" });
   trigger.focus();
 
@@ -458,7 +466,8 @@ test("focuses the passkey action when password confirmation is unavailable", asy
   installConfirmFetch({ hasPassword: false });
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
+  await openPersonMenu();
   const trigger = screen.getByRole("button", { name: "Sign out" });
   trigger.focus();
 
@@ -481,7 +490,7 @@ test("keeps focus in the dialog while confirmation is pending", async () => {
   installConfirmFetch({ confirm: () => confirmation });
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
   action.catch(() => undefined);
@@ -529,7 +538,7 @@ test("keeps focus on a passkey-only dialog while its credential is pending", asy
   installConfirmFetch({ hasPassword: false });
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
   action.catch(() => undefined);
@@ -547,7 +556,7 @@ test("an explicit confirmation prompts again after the previous confirmation", a
   installConfirmFetch();
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
   const action = vi.fn(async () => "saved");
 
   const first = confirmAction(needed`save the change`,action);
@@ -601,7 +610,7 @@ test("a passwordless account can confirm with a passkey", async () => {
   });
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
   action.catch(() => undefined);
@@ -648,7 +657,7 @@ test("a passkey confirmation failure does not replay the protected request", asy
   });
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
   action.catch(() => undefined);
@@ -666,7 +675,7 @@ test("a signed_out response discards a pending confirmation and stale identity",
   installConfirmFetch();
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
   action.catch(() => undefined);
@@ -683,11 +692,12 @@ test("an explicit sign-out discards the open confirmation", async () => {
   installConfirmFetch();
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
   action.catch(() => undefined);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await openPersonMenu();
   await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
 
   await expect(action).rejects.toMatchObject({ code: "confirm_required" });
@@ -778,7 +788,7 @@ test.each([
   [
     "links through two other pages",
     async () => {
-      for (const name of ["Accounts & Imports", "Settings", "Where You Stand"]) {
+      for (const name of ["Imports", "Settings", "Home"]) {
         await userEvent.click(screen.getByRole("link", { name }));
       }
     },
@@ -997,7 +1007,10 @@ test.each([
   ["going Back", goBack],
   [
     "signing out",
-    () => userEvent.click(screen.getByRole("button", { name: "Sign out" })),
+    async () => {
+      await openPersonMenu();
+      await userEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    },
   ],
   [
     "a sign-out in another tab",
@@ -1063,7 +1076,7 @@ test("closing the dialog after a 401 confirmation failure never races a pending 
   });
   window.history.replaceState({}, "", "/h/known");
   render(<App />);
-  await screen.findByRole("heading", { name: "Where You Stand" });
+  await screen.findByRole("heading", { name: "Home" });
 
   const action = api.send("POST", "/api/protected", { value: 1 });
   action.catch(() => undefined);

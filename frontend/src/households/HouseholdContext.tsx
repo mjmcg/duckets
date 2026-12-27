@@ -1,12 +1,11 @@
 import { type QueryClient, useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router";
+import { Link, Outlet, useParams } from "react-router";
 import { useAuth } from "../auth/AuthGate";
 import { api, ApiError, containedPath, pageNavigation } from "../api/client";
-import { AppShell } from "../components/shell/AppShell";
 import { Button } from "../components/ui/button";
 
-export type Household = { id: string; name: string };
+export type Household = { id: string; name: string; role?: string };
 export type AdminDirectoryUser = {
   id: string;
   email: string;
@@ -104,6 +103,22 @@ export function useHouseholds() {
   });
 }
 
+// The household the frame's links lead to. Not one the list doesn't have: they'd lead back to
+// "No such household".
+export function useLinkedHouseholdId(): string | undefined {
+  const householdId = useOptionalHouseholdId();
+  const households = useHouseholds().data?.households;
+  if (households && !households.some(({ id }) => id === householdId)) return undefined;
+  return householdId;
+}
+
+// For what to show: the server checks every request. A missing or unknown role is a Viewer's.
+export function useCanImport(): boolean {
+  const householdId = useOptionalHouseholdId();
+  const role = useHouseholds().data?.households.find(({ id }) => id === householdId)?.role;
+  return role === "admin" || role === "editor";
+}
+
 export function HouseholdLayout() {
   const householdId = useHouseholdId();
   const query = useHouseholds();
@@ -153,5 +168,6 @@ export function HouseholdLayout() {
     );
   }
 
-  return <AppShell key={householdId} />;
+  // Drawn afresh for each household: nothing typed or read in one shows in another.
+  return <Outlet key={householdId} />;
 }

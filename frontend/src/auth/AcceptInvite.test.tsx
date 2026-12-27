@@ -36,7 +36,9 @@ function installInviteFetch({
   invite,
   signedIn = false,
   signedInAs = appUser().email,
-  households = invite.household_name ? [{ id: "known", name: invite.household_name }] : [],
+  households = invite.household_name
+    ? [{ id: "known", name: invite.household_name, role: "editor" }]
+    : [],
   accept = () => Response.json({ id: "user-1" }, { status: signedIn ? 200 : 201 }),
   refreshFailures = 0,
   invitesByPath = {},
@@ -47,7 +49,7 @@ function installInviteFetch({
   invite: Invite;
   signedIn?: boolean;
   signedInAs?: string;
-  households?: Array<{ id: string; name: string }>;
+  households?: Array<{ id: string; name: string; role?: string }>;
   accept?: (call: Call) => Promise<Response> | Response;
   refreshFailures?: number;
   invitesByPath?: Record<string, Invite>;
@@ -451,7 +453,7 @@ test("a signed-in invited account accepts with an empty body", async () => {
   await waitFor(() => expect(screen.queryByLabelText("Display name")).toBeNull());
   await user.click(screen.getByRole("button", { name: "Accept invite" }));
 
-  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
   expect(calls.find(({ method }) => method === "POST")?.body).toEqual({});
   expect(assign).not.toHaveBeenCalled();
 });
@@ -544,9 +546,9 @@ test("signing out from an invite loads the same invite", async () => {
 test.each([
   [
     "a page in the app",
-    "/h/known/accounts",
-    () => screen.findByRole("heading", { name: "Accounts & Imports" }),
-    "/sign-in?next=%2Fh%2Fknown%2Faccounts",
+    "/h/known/imports",
+    () => screen.findByRole("heading", { name: "Imports" }),
+    "/sign-in?next=%2Fh%2Fknown%2Fimports",
   ],
   [
     "a reset link",
@@ -574,14 +576,14 @@ test.each([
 );
 
 test("cancel sends nothing and goes back", async () => {
-  window.history.replaceState({}, "", "/h/known/accounts");
+  window.history.replaceState({}, "", "/h/known/imports");
   window.history.pushState({}, "", invitePath("cancel-token"));
   const { user, posts } = await acceptAsSomeoneElse();
 
   await user.click(screen.getByRole("button", { name: "Cancel" }));
 
-  expect(await screen.findByRole("heading", { name: "Accounts & Imports" })).not.toBeNull();
-  expect(window.location.pathname).toBe("/h/known/accounts");
+  expect(await screen.findByRole("heading", { name: "Imports" })).not.toBeNull();
+  expect(window.location.pathname).toBe("/h/known/imports");
   expect(posts().map(({ path }) => path)).toEqual(["/api/auth/invite/cancel-token"]);
 });
 
@@ -665,7 +667,7 @@ test("a signed-in invite acceptance retries only the auth refresh", async () => 
 
   await user.click(screen.getByRole("button", { name: "Try again" }));
 
-  expect(await screen.findByRole("heading", { name: "Where You Stand" })).not.toBeNull();
+  expect(await screen.findByRole("heading", { name: "Home" })).not.toBeNull();
   expect(calls.filter(({ method }) => method === "POST")).toHaveLength(1);
   expect(window.location.href).not.toContain(token);
 });
@@ -839,12 +841,12 @@ test("the household list is read again after accepting, wherever the person is",
     accept: () => reply.promise,
   });
   const listReads = () => calls.filter(({ path }) => path === "/api/households").length;
-  window.history.replaceState({}, "", "/h/known/accounts");
+  window.history.replaceState({}, "", "/h/known/imports");
   window.history.pushState({}, "", invitePath("list-token"));
   render(<App />);
   await user.click(await screen.findByRole("button", { name: "Accept invite" }));
   await goBack();
-  await screen.findByRole("heading", { name: "Accounts & Imports" });
+  await screen.findByRole("heading", { name: "Imports" });
   await settle();
   const before = listReads();
 
@@ -852,7 +854,7 @@ test("the household list is read again after accepting, wherever the person is",
 
   await waitFor(() => expect(listReads()).toBe(before + 1));
   await settle();
-  expect(window.location.pathname).toBe("/h/known/accounts");
+  expect(window.location.pathname).toBe("/h/known/imports");
 });
 
 test("a household list still being read when the invite is accepted is read afresh", async () => {
@@ -866,7 +868,7 @@ test("a household list still being read when the invite is accepted is read afre
     firstListHeld: firstList.promise,
   });
   const listReads = () => calls.filter(({ path }) => path === "/api/households").length;
-  window.history.replaceState({}, "", "/h/known/accounts");
+  window.history.replaceState({}, "", "/h/known/imports");
   window.history.pushState({}, "", invitePath("early-list-token"));
   render(<App />);
   await user.click(await screen.findByRole("button", { name: "Accept invite" }));
@@ -875,7 +877,7 @@ test("a household list still being read when the invite is accepted is read afre
 
   reply.release(Response.json({ id: "user-1" }));
 
-  expect(await screen.findByRole("heading", { name: "Accounts & Imports" })).not.toBeNull();
+  expect(await screen.findByRole("heading", { name: "Imports" })).not.toBeNull();
   firstList.release();
 });
 

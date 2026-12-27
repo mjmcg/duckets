@@ -1,4 +1,7 @@
-import { useId, useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
+
+export const questionsId = "questions";
 
 // Shared with ConfirmDialog, which takes this look but keeps its own behavior.
 export const questionBackdrop =
@@ -21,8 +24,11 @@ export function Question({
 }) {
   const titleId = useId();
   const dialogRef = useDialogFocus({ pending, returnFocusRef, onClose });
+  // The frame's place for questions, which its phone menu doesn't put out of reach as it does the
+  // page. Not `document.body`: "Confirm it's you" has to stay the last dialog in the document.
+  const [place] = useState(() => document.getElementById(questionsId));
 
-  return (
+  const question = (
     <div className={`${questionBackdrop} z-40`}>
       <section
         aria-labelledby={titleId}
@@ -39,6 +45,7 @@ export function Question({
       </section>
     </div>
   );
+  return place ? createPortal(question, place) : question;
 }
 
 function useDialogFocus({
@@ -94,7 +101,8 @@ function useDialogFocus({
     return () => {
       document.removeEventListener("keydown", containFocus, true);
       // Read as it closes: the answer can change where the cursor goes.
-      const restoreFocus = returnFocusRef?.current ?? opener;
+      const told = returnFocusRef?.current;
+      const restoreFocus = told && !told.closest("[inert]") ? told : opener;
       if (restoreFocus?.isConnected) restoreFocus.focus();
     };
   }, [returnFocusRef]);
@@ -121,7 +129,7 @@ function focusableControls(dialog: HTMLElement): HTMLElement[] {
   );
 }
 
-function isTopmostDialog(dialog: HTMLElement): boolean {
+export function isTopmostDialog(dialog: HTMLElement): boolean {
   const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
   return dialogs.item(dialogs.length - 1) === dialog;
 }
