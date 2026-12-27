@@ -109,6 +109,27 @@ test.each([
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+test("fields that share one message are each marked and tied to it, after their own help", () => {
+  const fields = (errorId?: string) => (
+    <>
+      <TextField errorId={errorId} help="In percent." id="one" label="One" />
+      <TextField errorId={errorId} id="two" label="Two" />
+      <ErrorMessage id="shared">They need to add up to 100%.</ErrorMessage>
+    </>
+  );
+  const { rerender } = render(fields("shared"));
+  const [one, two] = [screen.getByLabelText("One"), screen.getByLabelText("Two")];
+  expect(described(one)).toEqual(["In percent.", "They need to add up to 100%."]);
+  expect(described(two)).toEqual(["They need to add up to 100%."]);
+  expect([one, two].map((each) => each.getAttribute("aria-invalid"))).toEqual(["true", "true"]);
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
+
+  rerender(fields());
+  expect(described(one)).toEqual(["In percent."]);
+  expect(described(two)).toEqual([]);
+  expect([one, two].map((each) => each.getAttribute("aria-invalid"))).toEqual([null, null]);
+});
+
 test("a text field drops its message as soon as someone types, and keeps what they typed", async () => {
   const user = userEvent.setup();
   const clear = vi.fn();

@@ -22,11 +22,12 @@ const look =
   "aria-invalid:border-danger aria-invalid:outline-1 aria-invalid:outline-offset-0 aria-invalid:outline-danger aria-invalid:focus:outline-2 " +
   "disabled:bg-sunk disabled:text-ink-muted aria-disabled:bg-sunk aria-disabled:text-ink-muted";
 
-function describe({ id, help, error }: FrameProps) {
+function describe({ id, help, error }: FrameProps, errorId?: string) {
   return {
-    "aria-invalid": error ? true : undefined,
+    "aria-invalid": error || errorId ? true : undefined,
     "aria-describedby":
-      [help && `${id}-help`, error && `${id}-error`].filter(Boolean).join(" ") || undefined,
+      [help && `${id}-help`, error && `${id}-error`, errorId].filter(Boolean).join(" ") ||
+      undefined,
   };
 }
 
@@ -69,16 +70,20 @@ export function TextField({
   optional,
   help,
   error,
+  errorId,
   clearError,
   onChange,
   ...input
-}: Omit<ComponentProps<"input">, "className"> & FieldProps) {
+}: Omit<ComponentProps<"input">, "className"> &
+  FieldProps & {
+    errorId?: string; // of a message this one shares with other fields, shown beside them
+  }) {
   const field = { id: input.id, label, optional, help, error };
   return (
     <Frame {...field}>
       <input
         {...input}
-        {...describe(field)}
+        {...describe(field, errorId)}
         className={look}
         onChange={(event) => {
           if (error) clearError?.();

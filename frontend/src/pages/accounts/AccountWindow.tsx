@@ -18,6 +18,9 @@ import {
   hasOneOwner,
   offered,
   type Part,
+  storedMix,
+  wrongAmounts,
+  wrongShares,
 } from "./accountRules";
 import { LeaveMix } from "./LeaveMix";
 import { OwnerButtons } from "./OwnerButtons";
@@ -25,6 +28,7 @@ import type { AccountSaves } from "./useAccountSaves";
 import { sharesOf, taxHelp, taxNames } from "./words";
 
 const fields: Field[] = ["name", "owner", "share", "mix", "asOf"]; // as they're drawn
+// In the order of accountRules' parts, which `wrongAmounts` goes by.
 const amounts: { part: Part; label: string }[] = [
   { part: "pre_tax", label: "Pre-tax ($)" },
   { part: "roth", label: "Roth ($)" },
@@ -81,6 +85,11 @@ export function AccountWindow({
   const { waiting, late, failure } = saves.of(account);
   const wrong = mistakes(typed, start, half, account, people);
   const shown = (field: Field) => (told[field] ? wrong[field] : null);
+  // Of the fields that share a message, those it's about.
+  const about: Partial<Record<Field, boolean[]>> = {
+    share: wrongShares(typed.shares),
+    mix: wrongAmounts(typed.mix, storedMix(account)),
+  };
   const { tax } = typed;
   const oneOwner = tax !== null && hasOneOwner(tax);
   const calls = account.source_label === "Quicken" ? "Quicken" : "the file";
@@ -135,7 +144,10 @@ export function AccountWindow({
     const first = fields.find((field) => found[field]);
     if (first) {
       saves.forget(account.id);
-      formRef.current?.querySelector<HTMLElement>(`[data-first="${first}"] :is(input, button)`)?.focus();
+      const inputs = formRef.current?.querySelectorAll<HTMLElement>(
+        `[data-first="${first}"] :is(input, button)`,
+      );
+      inputs?.[about[first]?.indexOf(true) ?? 0]?.focus();
       return;
     }
     const work = workFor(typed, start, account, people, plan);
@@ -234,7 +246,6 @@ export function AccountWindow({
 
         {typed.owner === "both" && !oneOwner && !ownerWrong(typed, account, people) ? (
           <div
-            aria-describedby={shown("share") ? `${id}-share-error` : undefined}
             aria-label="Shares"
             className="space-y-1.5"
             data-first="share"
@@ -245,6 +256,7 @@ export function AccountWindow({
               {adults.map((adult, i) => (
                 <TextField
                   autoComplete="off"
+                  errorId={shown("share") && about.share?.[i] ? `${id}-share-error` : undefined}
                   id={`${id}-share-${i}`}
                   inputMode="decimal"
                   key={adult.id}
@@ -314,7 +326,6 @@ export function AccountWindow({
               Copy these from one statement. Duckets keeps the same split as the balance changes.
             </p>
             <div
-              aria-describedby={shown("mix") ? `${id}-mix-error` : undefined}
               aria-label="Amounts"
               className="space-y-1.5"
               data-first="mix"
@@ -326,6 +337,7 @@ export function AccountWindow({
                   <TextField
                     autoComplete="off"
                     data-dialog-initial-focus={asMix && i === 0 ? true : undefined}
+                    errorId={shown("mix") && about.mix?.[i] ? `${id}-mix-error` : undefined}
                     id={`${id}-${part}`}
                     inputMode="decimal"
                     key={part}

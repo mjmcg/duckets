@@ -47,6 +47,15 @@ const list = (name: string | RegExp) => box().queryByRole<HTMLSelectElement>("co
 const shown = (name: string | RegExp) => list(name)?.selectedOptions[0].textContent;
 const date = () => box().getByLabelText<HTMLInputElement>("Statement date");
 const wrong = () => box().queryAllByRole("alert").map((each) => each.textContent);
+// The fields marked as wrong, each with the words that describe it.
+const marked = () =>
+  box()
+    .getAllByRole<HTMLInputElement>("textbox")
+    .filter((each) => each.getAttribute("aria-invalid") === "true")
+    .map((each) => [
+      each.labels![0].textContent,
+      document.getElementById(each.getAttribute("aria-describedby") ?? "")?.textContent,
+    ]);
 const ownersThere = () =>
   within(box().getByRole("group", { name: "Who owns it" }))
     .getAllByRole("button")
@@ -255,6 +264,23 @@ describe("who owns it", () => {
     expect(wrong()).toEqual([words]);
     expect(document.activeElement).toBe(field("Alex's share (%)"));
     expect(bodies()).toEqual([]);
+  });
+
+  test.each([
+    ["a sum marks both", "50", "49.99", ["Alex", "Sam"]],
+    ["one that's wrong is marked alone", "50", "abc", ["Sam"]],
+    ["two that are wrong are both marked", "0", "33.333", ["Alex", "Sam"]],
+  ])("a mistake in the shares: %s", async (_name, a, b, about) => {
+    await start("Fund", { accounts: [account("Fund", { owners: owns(1, 2) })] });
+    await type("Alex's share (%)", a);
+    await type("Sam's share (%)", b);
+    expect(marked()).toEqual([]); // still typing
+    await save();
+    const labels = about.map((who) => `${who}'s share (%)`);
+    expect(marked()).toEqual(labels.map((label) => [label, ...wrong()]));
+    expect(document.activeElement).toBe(field(labels[0]));
+    await userEvent.type(field("Alex's share (%)"), "1");
+    expect(marked()).toEqual([]);
   });
 
   test("shares stay with the two they were typed for, though the members change", async () => {
@@ -560,6 +586,20 @@ describe("a mix", () => {
     expect(document.activeElement).toBe(
       /date|year/.test(words) ? date() : field("Pre-tax ($)"),
     );
+  });
+
+  test.each([
+    ["too few marks them all", "100", "", ["Pre-tax ($)", "Roth ($)", "After-tax ($)"]],
+    ["one that's no number is marked alone", "100", "abc", ["Roth ($)"]],
+  ])("a mistake in the amounts: %s", async (_name, preTax, roth, labels) => {
+    await start("Work", { accounts: [work("401k", checked)] });
+    await choose("How it's taxed", "A mix…");
+    await fill(preTax, roth, day(0));
+    await save();
+    expect(marked()).toEqual(labels.map((label) => [label, ...wrong()]));
+    expect(document.activeElement).toBe(field(labels[0]));
+    await userEvent.type(field("After-tax ($)"), "1");
+    expect(marked()).toEqual([]);
   });
 
   test("today's date is fine, and a half-typed one is asked for", async () => {

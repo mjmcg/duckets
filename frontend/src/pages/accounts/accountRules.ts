@@ -217,6 +217,10 @@ export function fractionOf(percent: string): string {
   return joined(digits.slice(0, -4), trimmed(digits.slice(-4)));
 }
 
+// Which of them a problem is about: what's wrong by itself, or else all of them together.
+const about = (wrong: boolean[]) => (wrong.includes(true) ? wrong : wrong.map(() => true));
+export const wrongShares = (shares: string[]) => about(shares.map((share) => !hundredths(share)));
+
 export function shareProblem(...shares: string[]): string | null {
   if (shares.some((share) => /^\d+\.\d{3,}$/.test(share.trim()))) {
     return "Enter each share with up to two decimals, like 33.33.";
@@ -253,10 +257,15 @@ function amountOf(typed: string): string | null {
 }
 const isAboveZero = (amount: string) => /[1-9]/.test(amount);
 
-export function mixProblem(typed: Mix, stored: Mix | null): string | null {
-  const amounts = parts.map((part) =>
+const amountsOf = (typed: Mix, stored: Mix | null) =>
+  parts.map((part) =>
     typed[part] && typed[part] === stored?.[part] ? typed[part] : amountOf(typed[part]),
   );
+export const wrongAmounts = (typed: Mix, stored: Mix | null) =>
+  about(amountsOf(typed, stored).map((amount) => amount === null));
+
+export function mixProblem(typed: Mix, stored: Mix | null): string | null {
+  const amounts = amountsOf(typed, stored);
   if (amounts.includes(null)) return "Enter amounts in numbers, like 1,250.00.";
   if (amounts.filter((amount) => isAboveZero(amount!)).length > 1) return null;
   return "Enter at least two amounts. If it's all one kind, pick that kind above.";
