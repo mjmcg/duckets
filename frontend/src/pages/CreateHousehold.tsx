@@ -12,6 +12,7 @@ import {
   useOptionalHouseholdId,
 } from "../households/HouseholdContext";
 import { Card, PageHeading } from "./settings/parts";
+import { useRole } from "./settings/useRole";
 
 type HouseholdList = { households: Household[] };
 
@@ -36,6 +37,18 @@ function createdHouseholdId(payload: unknown): string {
 }
 
 export function CreateHousehold() {
+  const isAdmin = useRole() === "admin";
+  return (
+    <>
+      <PageHeading title="Create a household">
+        Each household keeps its own accounts, members and settings.
+      </PageHeading>
+      <Card>{isAdmin ? <CreateForm /> : <p>Only an Admin can create a household.</p>}</Card>
+    </>
+  );
+}
+
+export function CreateForm() {
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null); // about anything but the name
   const [nameError, setNameError] = useState<string | null>(null);
@@ -167,41 +180,34 @@ export function CreateHousehold() {
   }
 
   return (
-    <>
-      <PageHeading title="Create a household">
-        Each household keeps its own accounts, members and settings.
-      </PageHeading>
-      <Card>
-        <form className="space-y-3.5" onSubmit={createHousehold}>
-          <TextField
-            autoComplete="off"
-            clearError={() => setNameError(null)}
-            error={nameError}
-            help="Everyone in the household sees it."
-            id="household-name"
-            label="Name"
-            type="text"
-            readOnly={sending}
-            ref={nameRef}
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-          />
-          {error && <ErrorMessage>{error}</ErrorMessage>}
-          <div className="flex flex-wrap items-center gap-5">
-            <Button disabled={sending} kind="main" type="submit" working={sending}>
-              {sending ? "Creating…" : "Create household"}
-            </Button>
-            {households && households.length > 0 && (
-              <Link
-                className={linkClasses}
-                to={openId ? householdPath(openId, "/settings/household") : "/"}
-              >
-                Cancel
-              </Link>
-            )}
-          </div>
-        </form>
-      </Card>
-    </>
+    <form className="space-y-3.5" onSubmit={createHousehold}>
+      <TextField
+        autoComplete="off"
+        clearError={() => setNameError(null)}
+        error={nameError}
+        help="Everyone in the household sees it."
+        id="household-name"
+        label="Name"
+        type="text"
+        readOnly={sending}
+        ref={nameRef}
+        value={name}
+        onChange={(event) => setName(event.target.value)}
+      />
+      {error && <ErrorMessage>{error}</ErrorMessage>}
+      <div className="flex flex-wrap items-center gap-5">
+        <Button disabled={sending} kind="main" type="submit" working={sending}>
+          {sending ? "Creating…" : "Create household"}
+        </Button>
+        {households && households.length > 0 && (
+          <Link
+            className={linkClasses}
+            to={openId ? householdPath(openId, "/settings/household") : "/"}
+          >
+            Cancel
+          </Link>
+        )}
+      </div>
+    </form>
   );
 }

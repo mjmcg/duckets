@@ -36,6 +36,7 @@ function installInviteFetch({
   invite,
   signedIn = false,
   signedInAs = appUser().email,
+  isAdmin = invite.role === "admin",
   households = invite.household_name
     ? [{ id: "known", name: invite.household_name, role: "editor" }]
     : [],
@@ -49,6 +50,7 @@ function installInviteFetch({
   invite: Invite;
   signedIn?: boolean;
   signedInAs?: string;
+  isAdmin?: boolean;
   households?: Array<{ id: string; name: string; role?: string }>;
   accept?: (call: Call) => Promise<Response> | Response;
   refreshFailures?: number;
@@ -83,7 +85,7 @@ function installInviteFetch({
       return Response.json({
         ...appUser(),
         email: signedInAs,
-        is_admin: invite.role === "admin",
+        is_admin: isAdmin,
       });
     }
     if (path === "/api/households") {
@@ -750,6 +752,7 @@ test.each(["reply", "refresh"] as const)(
     const calls = installInviteFetch({
       invite: editorInvite,
       signedIn: true,
+      isAdmin: true, // only an Admin has a Name to type
       accept: () => reply.promise,
       refreshHeld: refresh.promise,
     });
@@ -811,6 +814,7 @@ test("accepting doesn't move someone who left and came back to the same invite",
   const calls = installInviteFetch({
     invite: editorInvite,
     signedIn: true,
+    isAdmin: true,
     accept: () => reply.promise,
   });
   const accountReads = () => calls.filter(({ path }) => path === "/api/auth/me").length;
@@ -887,6 +891,7 @@ test("a failed check after accepting keeps what's typed on the next page", async
   installInviteFetch({
     invite: editorInvite,
     signedIn: true,
+    isAdmin: true,
     accept: () => reply.promise,
     refreshFailures: 1,
   });

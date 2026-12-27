@@ -115,6 +115,28 @@ test("New household opens Create a household, and Cancel comes back", async () =
   expect(document.activeElement).toBe(page().getByRole("heading", { name: "Household" }));
 });
 
+test.each([
+  ["editor", `${HOUSEHOLD}/new`],
+  ["viewer", `${HOUSEHOLD}/new`],
+  ["editor", "/households/new"],
+  ["viewer", "/households/new"],
+])("an %s who opens %s reads that only an Admin can, and gets no form", async (role, path) => {
+  const { sent } = serve({ role });
+  await open(path);
+  expect(page().getByRole("heading", { name: "Create a household" })).not.toBeNull();
+  expect(page().getByText("Only an Admin can create a household.")).not.toBeNull();
+  expect(page().queryByRole("textbox")).toBeNull();
+  expect(page().queryByRole("button", { name: "Create household" })).toBeNull();
+  expect(sent).toEqual([]);
+});
+
+test("an Admin gets the form with no household open", async () => {
+  serve();
+  await open("/households/new");
+  expect(page().getByRole("textbox", { name: "Name" })).not.toBeNull();
+  expect(page().queryByText("Only an Admin can create a household.")).toBeNull();
+});
+
 test("creating one opens its Household page, with the cursor on the heading", async () => {
   const user = userEvent.setup();
   const id = "00000000000000aa";

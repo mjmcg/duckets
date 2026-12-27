@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App";
 import { SignOutProvider } from "../auth/SignOutButton";
 import { HouseholdLayout } from "../households/HouseholdContext";
-import { CreateHousehold } from "./CreateHousehold";
+import { CreateForm } from "./CreateHousehold";
 
 type Household = { id: string; name: string };
 
@@ -45,7 +45,7 @@ function renderCreate(strictMode = false, retry: false | number = false) {
       <MemoryRouter initialEntries={["/households/new"]}>
         <Routes>
           <Route path="/" element={<LocationPage />} />
-          <Route path="/households/new" element={<CreateHousehold />} />
+          <Route path="/households/new" element={<CreateForm />} />
           <Route path="/h/:householdId/settings/household" element={<LocationPage />} />
         </Routes>
       </MemoryRouter>
@@ -72,7 +72,7 @@ function renderCreateWithLayout() {
         <LocationPage />
         <SignOutProvider>
           <Routes>
-            <Route path="/households/new" element={<CreateHousehold />} />
+            <Route path="/households/new" element={<CreateForm />} />
             <Route path="/h/:householdId" element={<HouseholdLayout />}>
               <Route path="settings/household" element={<h1>Household ready</h1>} />
             </Route>
@@ -180,7 +180,7 @@ test("the confirmation says which household it creates", async () => {
           id: "user-1",
           email: "alex@example.test",
           display_name: "Alex",
-          is_admin: false,
+          is_admin: true,
           has_password: true,
           totp_on: false,
         });
