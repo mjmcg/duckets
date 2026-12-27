@@ -1,14 +1,60 @@
+import {
+  type MutationState,
+  useMutation,
+  useMutationState,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useEffect, useState } from "react";
 import { ApiError } from "../../api/client";
+import { householdKey, useHouseholdId } from "../../households/HouseholdContext";
 
 const answerWithin = 15_000;
 
-// Stops waiting after 15 seconds. The request goes on, and what it saves later is saved.
-export function answered<T>(request: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>;
-  const tooLong = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("Duckets didn't answer")), answerWithin);
+export const NOT_YET = "Duckets hasn't answered yet. This may still be saved.";
+
+type Save<What, Saved> = MutationState<Saved, Error, What> & { id: number; of: unknown };
+
+// A household's saves, one at a time. They're kept outside the page: one that's started goes on,
+// and everything that saves waits for it, though they leave the page and come back.
+export function useSaves<What, Saved>(of: string, send: (what: What) => Promise<Saved>) {
+  const queryClient = useQueryClient();
+  const household = householdKey(useHouseholdId());
+  const { mutate } = useMutation({
+    mutationKey: [...household, of],
+    mutationFn: send,
+    networkMode: "always", // or one made offline is kept, and sent later
   });
-  return Promise.race([request, tooLong]).finally(() => clearTimeout(timer));
+  const all = useMutationState<Save<What, Saved>>({
+    filters: { mutationKey: household },
+    select: ({ mutationId: id, options, state }) => ({
+      ...state,
+      id,
+      of: options.mutationKey?.at(-1),
+    }),
+  });
+  const going = all.find(({ status }) => status === "pending");
+  const ended = all.filter(({ status }) => status !== "pending").at(-1)?.id ?? 0;
+  const [said, setSaid] = useState(ended);
+  const [late, setLate] = useState<number>();
+
+  useEffect(() => {
+    if (!going) return;
+    const left = going.submittedAt + answerWithin - Date.now();
+    const timer = setTimeout(() => setLate(going.id), Math.max(left, 0));
+    return () => clearTimeout(timer);
+  }, [going?.id]);
+
+  return {
+    // This page's own, the last one last, without those that ended before it was opened.
+    saves: all.filter((save) => save.of === of && save.id > said),
+    waiting: going !== undefined,
+    late: going !== undefined && going.id === late, // no answer in 15 seconds
+    start(what: What) {
+      if (!queryClient.isMutating({ mutationKey: household })) mutate(what);
+    },
+    // How the last one went has been said.
+    forget: () => setSaid(ended),
+  };
 }
 
 // Whether it's unknown what was saved. After any other refusal nothing was: Duckets answered, with

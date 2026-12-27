@@ -1,10 +1,11 @@
 import { Pencil, Plus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../../components/ui/button";
+import { NOT_YET } from "./answers";
 import { EditWindow } from "./EditWindow";
 import type { Kind, Row } from "./memberRules";
 import { Card, Said, Unread } from "./parts";
-import { useRows } from "./useMembers";
+import { useMemberSaves, useRows } from "./useMembers";
 import { useRole } from "./useRole";
 
 const kinds = [
@@ -49,12 +50,18 @@ export function MemberCards() {
   const canEdit = useRole() !== "viewer";
   const lists = { people: useRows("people"), employers: useRows("employers") };
   const [open, setOpen] = useState<{ kind: Kind; row: Row | null } | null>(null);
-  const [removed, setRemoved] = useState<string | null>(null);
+  const saves = useMemberSaves(); // with a window open, only what it has sent
+  const { last, waiting, late, failure, forget } = saves;
   const rootRef = useRef<HTMLDivElement>(null);
 
   // Where the cursor goes once a window has closed: the first of these that's there. A row just
   // added is drawn a moment later, so it waits for that.
   const goTo = useRef<string[]>([]);
+  useEffect(() => {
+    if (!open || last?.status !== "success") return;
+    goTo.current = [last.variables!.sent ? pencilOf(open.kind, last.data!) : `add-${open.kind}`];
+    setOpen(null);
+  }, [open, last]);
   useEffect(() => {
     if (open) return;
     for (const place of goTo.current) {
@@ -67,9 +74,27 @@ export function MemberCards() {
   });
 
   function openWindow(kind: Kind, row: Row | null) {
+    if (waiting) return;
     goTo.current = [];
+    forget();
     setOpen({ kind, row });
   }
+
+  function closeWindow() {
+    if (!open) return;
+    // The row being removed can still go, and the cursor with it.
+    const going = waiting && !last?.variables?.sent;
+    goTo.current = [
+      ...(open.row && !going ? [pencilOf(open.kind, open.row)] : []),
+      `add-${open.kind}`,
+    ];
+    forget();
+    setOpen(null);
+  }
+
+  let said: string | null = null;
+  if (waiting) said = late ? NOT_YET : "Saving…";
+  else if (last?.status === "success" && !last.variables?.sent) said = `Removed ${last.data!.name}.`;
 
   return (
     <div className="space-y-3.5" ref={rootRef}>
@@ -84,6 +109,7 @@ export function MemberCards() {
               <h3 className="text-title font-bold">{title}</h3>
               {canEdit && rows ? (
                 <Button
+                  aria-disabled={waiting}
                   aria-label={add}
                   data-place={`add-${kind}`}
                   size="small"
@@ -113,8 +139,9 @@ export function MemberCards() {
                     </div>
                     {canEdit ? (
                       <button
+                        aria-disabled={waiting}
                         aria-label={`Edit ${row.name}`}
-                        className="-mr-2 grid min-h-control min-w-control shrink-0 place-items-center rounded-control text-ink-muted hover:bg-sunk hover:text-ink"
+                        className="-mr-2 grid min-h-control min-w-control shrink-0 place-items-center rounded-control text-ink-muted hover:bg-sunk hover:text-ink aria-disabled:cursor-not-allowed"
                         data-place={pencilOf(kind, row)}
                         type="button"
                         onClick={() => openWindow(kind, row)}
@@ -129,27 +156,15 @@ export function MemberCards() {
           </Card>
         );
       })}
-      <Said text={removed ? `Removed ${removed}.` : null} />
+      <Said errors={failure && !open ? [failure] : []} text={open ? null : said} />
       {/* Whatever their role is by now: what's typed stays until they close it. */}
       {open ? (
         <EditWindow
           kind={open.kind}
           row={open.row}
           rows={lists[open.kind].data ?? []}
-          onClose={() => {
-            goTo.current = [...(open.row ? [pencilOf(open.kind, open.row)] : []), `add-${open.kind}`];
-            setOpen(null);
-          }}
-          onRemoved={(row) => {
-            goTo.current = [`add-${open.kind}`];
-            setRemoved(row.name);
-            setOpen(null);
-          }}
-          onSaved={(saved) => {
-            goTo.current = [pencilOf(open.kind, saved)];
-            setRemoved(null);
-            setOpen(null);
-          }}
+          saves={saves}
+          onClose={closeWindow}
         />
       ) : null}
     </div>

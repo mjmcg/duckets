@@ -1,14 +1,14 @@
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { ApiError, isPageLeaving } from "../../api/client";
+import { isPageLeaving } from "../../api/client";
 import { Button } from "../../components/ui/button";
 import { Choices } from "../../components/ui/choices";
 import { ErrorMessage, TextField } from "../../components/ui/field";
 import { Question } from "../../components/ui/question";
+import { NOT_YET } from "./answers";
 import {
   type Field,
   type Half,
-  inUse,
   isChanged,
   type Kind,
   type Mistakes,
@@ -17,7 +17,7 @@ import {
   toSend,
   typedFrom,
 } from "./memberRules";
-import { isGone, useChange, whyNot } from "./useMembers";
+import type { MemberSaves } from "./useMembers";
 
 const fields: Field[] = ["name", "birth_date", "planned_retirement", "symbol"]; // as they're drawn
 
@@ -26,33 +26,29 @@ export function EditWindow({
   kind,
   row,
   rows,
+  saves: { last, waiting, late, gone, failure, start, forget },
   onClose,
-  onSaved,
-  onRemoved,
 }: {
   kind: Kind;
   row: Row | null;
   rows: Row[]; // the ones there are, for a name that's taken
+  saves: MemberSaves;
   onClose: () => void;
-  onSaved: (saved: Row) => void;
-  onRemoved: (removed: Row) => void;
 }) {
   const [typed, setTyped] = useState(() => typedFrom(row));
   const [half, setHalf] = useState<Half>({});
   const [wrong, setWrong] = useState<Mistakes>({});
-  const [failure, setFailure] = useState<string | null>(null);
-  const [gone, setGone] = useState(false); // someone else has removed it
-  const [sending, setSending] = useState<"save" | "remove" | null>(null);
   const [asking, setAsking] = useState<"close" | "remove" | null>(null);
   const [round, setRound] = useState(0); // a new form after Discard, or a half-typed date stays
-  const sendingRef = useRef(false);
   const triedRef = useRef(false);
   const formRef = useRef<HTMLFormElement>(null);
   const removeRef = useRef<HTMLButtonElement>(null);
   const kindId = useId();
-  const change = useChange();
   const noun = kind === "people" ? "member" : "employer";
   const changed = !gone && isChanged(typed, half, row);
+  const removing = waiting && !last?.variables?.sent;
+  const saving = waiting && !removing;
+  const trouble = failure ?? (late ? NOT_YET : null);
 
   const input = (field: Field) =>
     formRef.current?.elements.namedItem(field) as HTMLInputElement | null | undefined;
@@ -103,7 +99,7 @@ export function EditWindow({
     error: wrong[field],
     id: `member-${field}`,
     name: field,
-    readOnly: sending !== null,
+    readOnly: waiting,
     value: typed[field],
     onBlur: () => leave(field),
     onChange: (event: { target: HTMLInputElement }) => type(field, event.target.value),
@@ -113,37 +109,18 @@ export function EditWindow({
   });
 
   function discard() {
-    if (sendingRef.current) return;
+    if (waiting) return;
     setTyped(typedFrom(row));
     setHalf({});
     setWrong({});
-    setFailure(null);
+    forget();
     triedRef.current = false;
     setRound(round + 1);
   }
 
-  async function run(what: "save" | "remove", request: () => Promise<void>) {
-    sendingRef.current = true;
-    setSending(what);
-    setFailure(null);
-    try {
-      await request();
-    } catch (error) {
-      if (row && isGone(error)) {
-        setGone(true);
-        setFailure(`${row.name} has already been removed.`);
-      } else {
-        const why = error instanceof ApiError && row ? inUse(kind, row.name, error.uses) : null;
-        setFailure(why ?? whyNot(error));
-      }
-      sendingRef.current = false;
-      setSending(null);
-    }
-  }
-
-  async function save(event?: FormEvent) {
+  function save(event?: FormEvent) {
     event?.preventDefault();
-    if (sendingRef.current || gone) return;
+    if (waiting || gone) return;
     const now = readHalf();
     if (!isChanged(typed, now, row)) return;
     const found = mistakes(kind, typed, now, row, rows);
@@ -152,25 +129,21 @@ export function EditWindow({
     setWrong(found);
     const first = fields.find((field) => found[field]);
     if (first) {
-      setFailure(null);
+      forget();
       input(first)?.focus();
       return;
     }
-    await run("save", async () => onSaved(await change(kind, row, toSend(kind, typed, row))));
-  }
-
-  async function remove() {
-    if (sendingRef.current || !row) return;
-    await run("remove", async () => onRemoved(await change(kind, row, null)));
+    start({ kind, row, sent: toSend(kind, typed, row) });
   }
 
   const hadRetirement = row && "planned_retirement" in row && row.planned_retirement;
   const editing = (
     <Question
       closeButton
-      pending={sending !== null}
+      pending={waiting && !late}
       title={`${row ? "Edit" : "Add"} ${noun}`}
-      onClose={() => (wouldLose() ? setAsking("close") : onClose())}
+      // What's been sent isn't asked about: it may be saved already, and the page says how it went.
+      onClose={() => (!waiting && wouldLose() ? setAsking("close") : onClose())}
     >
       <form
         className="space-y-3.5"
@@ -184,7 +157,7 @@ export function EditWindow({
             event.preventDefault();
           }
         }}
-        onSubmit={(event) => void save(event)}
+        onSubmit={save}
       >
         {kind === "employers" ? (
           <>
@@ -225,7 +198,7 @@ export function EditWindow({
                 className="*:flex-1 *:justify-center"
                 value={typed.is_dependent ? "dependent" : "adult"}
                 onChoose={(choice) => {
-                  if (sendingRef.current) return;
+                  if (waiting) return;
                   setTyped({ ...typed, is_dependent: choice === "dependent" });
                   setHalf({ ...readHalf(), planned_retirement: false });
                   setWrong({ ...wrong, planned_retirement: undefined });
@@ -249,33 +222,33 @@ export function EditWindow({
             )}
           </>
         )}
-        {failure ? <ErrorMessage>{failure}</ErrorMessage> : null}
+        {trouble ? <ErrorMessage>{trouble}</ErrorMessage> : null}
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Button
-            aria-disabled={!changed || sending !== null}
+            aria-disabled={!changed || waiting}
             kind="main"
             type="submit"
-            working={sending === "save"}
+            working={saving}
           >
-            {sending === "save" ? "Saving…" : row ? "Save" : `Add ${noun}`}
+            {saving ? "Saving…" : row ? "Save" : `Add ${noun}`}
           </Button>
           {changed ? (
-            <Button aria-disabled={sending !== null} onClick={discard}>
+            <Button aria-disabled={waiting} onClick={discard}>
               Discard
             </Button>
           ) : null}
           {row && !changed && !gone ? (
             <Button
-              aria-disabled={sending !== null}
+              aria-disabled={waiting}
               className="ml-auto"
               kind="remove"
               ref={removeRef}
-              working={sending === "remove"}
+              working={removing}
               onClick={() => {
-                if (!sendingRef.current) setAsking("remove");
+                if (!waiting) setAsking("remove");
               }}
             >
-              {sending === "remove" ? "Removing…" : "Remove"}
+              {removing ? "Removing…" : "Remove"}
             </Button>
           ) : null}
         </div>
@@ -285,9 +258,9 @@ export function EditWindow({
 
   // An answer closes its question first: that gives the cursor back to the window, and what's done
   // next may put it on a mistake.
-  const answer = (then: () => Promise<void>) => () => {
+  const answer = (then: () => void) => () => {
     flushSync(() => setAsking(null));
-    void then();
+    then();
   };
   const them = kind === "people" ? "them" : "it";
 
@@ -305,7 +278,7 @@ export function EditWindow({
             This can't be undone. To have {them} back, you'd add {them} again.
           </p>
           <div className="mt-5 flex flex-wrap gap-2">
-            <Button kind="danger" onClick={answer(remove)}>
+            <Button kind="danger" onClick={answer(() => start({ kind, row, sent: null }))}>
               Remove
             </Button>
             <Button onClick={() => setAsking(null)}>Cancel</Button>
@@ -320,7 +293,7 @@ export function EditWindow({
               : `You started adding ${kind === "people" ? "a member" : "an employer"} and haven't saved it.`}
           </p>
           <div className="mt-5 flex flex-wrap gap-2">
-            <Button kind="main" onClick={answer(save)}>
+            <Button kind="main" onClick={answer(() => save())}>
               Save
             </Button>
             <Button onClick={onClose}>Discard</Button>

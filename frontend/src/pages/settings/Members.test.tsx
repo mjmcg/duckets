@@ -1,7 +1,20 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { held, never, open, page, refused, type Row, serve, settle } from "./testing";
+import {
+  cedar,
+  held,
+  lost,
+  maple,
+  NOT_YET,
+  open,
+  page,
+  refused,
+  type Row,
+  serve,
+  settle,
+  waitTooLong,
+} from "./testing";
 
 const HOUSEHOLD = "/h/maple/settings/household";
 const PEOPLE = "/api/households/maple/people";
@@ -87,8 +100,6 @@ async function remove() {
   await userEvent.click(button("Remove")!);
   await answer("Remove");
 }
-
-const lost = () => Promise.reject(new TypeError("Failed to fetch"));
 
 beforeEach(() => localStorage.clear());
 afterEach(() => {
@@ -813,19 +824,221 @@ test("a 500, and a list that can't be read after it, say it may not be saved", a
   expect(field(NAME).value).toBe("Alexis");
 });
 
-test("after 15 seconds with no answer, the window can be closed again", async () => {
-  serve({ ...everyone, answer: (method) => (method === "PUT" ? never() : undefined) });
+// What to get ready, what starts it, the server's late answer, and what has the cursor after it.
+type Late = [string, () => Promise<void>, () => void, () => Response, string];
+const lateAnswers: Late[] = [
+  [
+    "Add",
+    async () => {
+      await user.click(pageButton("Add an employer")!);
+      fill(NAME, "Old Mill");
+    },
+    () => fireEvent.click(button("Add employer")!),
+    () => Response.json({ id: 90, name: "Old Mill", symbol: null }, { status: 201 }),
+    "Edit Old Mill",
+  ],
+  [
+    "Edit",
+    async () => {
+      await edit("Alex");
+      fill(NAME, "Alexis");
+    },
+    () => fireEvent.click(button("Save")!),
+    () => Response.json({ ...alex, name: "Alexis" }),
+    "Edit Alexis",
+  ],
+  [
+    "Remove",
+    async () => {
+      await edit("Alex");
+      await user.click(button("Remove")!);
+    },
+    () => fireEvent.click(within(asked()!).getByRole("button", { name: "Remove" })),
+    () => Response.json({ deleted: 1 }),
+    "Add a member",
+  ],
+];
+
+function serveHeld(more: object = {}) {
+  const slow = held();
+  const made = serve({
+    ...everyone,
+    ...more,
+    answer: (method) => (method === "GET" ? undefined : slow.answer),
+  });
+  return { ...made, ...slow };
+}
+
+const waits = (name: string) => pageButton(name)!.getAttribute("aria-disabled") === "true";
+const doneWaiting = async () => {
+  await waitFor(() => expect(screen.queryByText(NOT_YET)).toBeNull());
+  for (const name of ["Add a member", "Edit Sam", "Add an employer", "Edit City Schools"]) {
+    expect(waits(name)).toBe(false);
+  }
+};
+
+test.each(lateAnswers)("%s answered after 15 seconds waits in the window, then goes on", async (how, ready, start, answers, where) => {
+  const { sent, release } = serveHeld();
+  await open(HOUSEHOLD);
+  await ready();
+  await waitTooLong(start);
+  expect(alerts()).toEqual([NOT_YET]);
+
+  // Nothing is sent beside it.
+  const again = button(how === "Remove" ? "Removing…" : "Saving…")!;
+  expect(again.getAttribute("aria-disabled")).toBe("true");
+  await user.click(again);
+  expect(asked()).toBeNull();
+  expect(sent).toHaveLength(1);
+
+  release(answers());
+  await closed();
+  await focusedOn(where);
+  await doneWaiting();
+  expect(sent).toHaveLength(1);
+});
+
+test.each(lateAnswers)("%s, with the window closed after 15 seconds: the page waits, says why, and takes the answer", async (how, ready, start, answers, where) => {
+  const { sent, release } = serveHeld();
+  await open(HOUSEHOLD);
+  await ready();
+  await waitTooLong(start);
+  await user.click(button("Close")!);
+
+  expect(dialog()).toBeNull(); // it was sent, so there's nothing to ask
+  expect(page().getByText(NOT_YET).getAttribute("role")).toBe("status");
+  for (const name of ["Add a member", "Edit Sam", "Add an employer", "Edit City Schools"]) {
+    expect(waits(name)).toBe(true);
+    await user.click(pageButton(name)!);
+    expect(dialog()).toBeNull();
+  }
+
+  pageButton(how === "Edit" ? "Edit Alex" : "Edit Sam")!.focus();
+  release(answers());
+  await waitFor(() => expect(pageButton(where)).not.toBeNull());
+  await doneWaiting();
+  expect(page().queryByText("Removed Alex.") !== null).toBe(how === "Remove");
+  // The cursor stays where they've put it since.
+  expect(document.activeElement).toBe(pageButton(how === "Edit" ? where : "Edit Sam"));
+  expect(sent).toHaveLength(1);
+});
+
+test("closing the window on a late Remove puts the cursor where the row's going can't lose it", async () => {
+  const { release } = serveHeld();
+  await open(HOUSEHOLD);
+  await edit("Alex");
+  await user.click(button("Remove")!);
+  await waitTooLong(lateAnswers[2][2]);
+  await user.click(button("Close")!);
+  await focusedOn("Add a member");
+  release(Response.json({ deleted: 1 }));
+  await page().findByText("Removed Alex.");
+  expect(document.activeElement).toBe(pageButton("Add a member"));
+});
+
+test.each(lateAnswers)("%s that fails after 15 seconds, with the window closed: the list is read again, and the page says so", async (how, ready, start) => {
+  const { store, release } = serveHeld();
+  await open(HOUSEHOLD);
+  await ready();
+  await waitTooLong(start);
+  await user.click(button("Close")!);
+  const theirs = how === "Add" ? { ...schools, name: "Robin" } : { ...sam, name: "Robin" };
+  store.lists[how === "Add" ? "employers" : "people"].push({ ...theirs, id: 50 });
+  release(lost());
+
+  expect((await page().findByRole("alert")).textContent).toBe(LOST);
+  await doneWaiting();
+  expect(pageButton("Edit Robin")).not.toBeNull();
+  expect(pageButton("Edit Alex")).not.toBeNull();
+});
+
+test("a save that fails after 15 seconds with the window open keeps what's typed, and can be sent again", async () => {
+  const { sent, release } = serveHeld();
   await open(HOUSEHOLD);
   await edit("Alex");
   fill(NAME, "Alexis");
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  fireEvent.click(button("Save")!);
-  await act(() => vi.advanceTimersByTimeAsync(14_999));
-  expect(alerts()).toEqual([]);
-  await act(() => vi.advanceTimersByTimeAsync(1));
-  vi.useRealTimers();
+  await waitTooLong(() => fireEvent.click(button("Save")!));
+  release(lost());
   await waitFor(() => expect(alerts()).toEqual([LOST]));
-  expect(button("Close")!.getAttribute("aria-disabled")).not.toBe("true");
+  expect(field(NAME).value).toBe("Alexis");
+  await user.click(button("Save")!);
+  expect(sent).toHaveLength(2);
+});
+
+const goTo = (name: string) => user.click(page().getByRole("link", { name }));
+
+test.each(["answered", "lost"])("leaving and coming back doesn't end the wait: an Add %s after that", async (how) => {
+  const { store, sent, release } = serveHeld();
+  await open(HOUSEHOLD);
+  await lateAnswers[0][1]();
+  await waitTooLong(lateAnswers[0][2]);
+  await user.click(button("Close")!);
+  await goTo("Appearance");
+  // The server has it by now, so the list read on coming back does too.
+  if (how === "answered") store.lists.employers.push({ id: 90, name: "Old Mill", symbol: null });
+  await goTo("Household");
+
+  expect((await page().findByText(NOT_YET)).getAttribute("role")).toBe("status");
+  expect(waits("Add a member")).toBe(true);
+  expect(waits("Edit Sam")).toBe(true);
+  if (how === "answered") await waitFor(() => expect(rows("Employers")).toHaveLength(3));
+
+  release(how === "answered" ? lateAnswers[0][3]() : lost());
+  await doneWaiting();
+  expect(rows("Employers")).toHaveLength(how === "answered" ? 3 : 2); // never twice
+  expect(page().queryAllByRole("alert").map((each) => each.textContent)).toEqual(
+    how === "answered" ? [] : [LOST],
+  );
+  expect(sent).toHaveLength(1);
+});
+
+test("while a member's save waits, the time zone does too", async () => {
+  const { store, sent, release } = serveHeld();
+  await open(HOUSEHOLD);
+  await lateAnswers[1][1]();
+  await waitTooLong(lateAnswers[1][2]);
+  await user.click(button("Close")!);
+  await goTo("General");
+  const zones = await page().findByRole<HTMLSelectElement>("combobox");
+  expect(await page().findByText(NOT_YET)).not.toBeNull();
+  expect(zones.getAttribute("aria-disabled")).toBe("true");
+  fireEvent.change(zones, { target: { value: "America/Chicago" } });
+  expect(zones.value).toBe("America/New_York");
+
+  store.lists.people[0] = { ...alex, name: "Alexis" };
+  release(Response.json({ ...alex, name: "Alexis" }));
+  await waitFor(() => expect(zones.getAttribute("aria-disabled")).not.toBe("true"));
+  expect(page().queryByText(NOT_YET)).toBeNull();
+  await goTo("Household");
+  await waitFor(() => expect(pageButton("Edit Alexis")).not.toBeNull());
+  expect(sent).toHaveLength(1);
+});
+
+test("another household doesn't wait", async () => {
+  serveHeld({ households: [maple, { ...cedar, role: "admin" }] });
+  await open(HOUSEHOLD);
+  await lateAnswers[1][1]();
+  await waitTooLong(lateAnswers[1][2]);
+  await user.click(button("Close")!);
+  await user.click(page().getByRole("button", { name: /Switch household$/ }));
+  await user.click(page().getByRole("link", { name: "Cedar Lane" }));
+  await waitFor(() => expect(pageButton("Add a member")).not.toBeNull());
+  expect(waits("Add a member")).toBe(false);
+  expect(page().queryByText(NOT_YET)).toBeNull();
+});
+
+test("what went wrong is said once: in the window, and not by the page after it", async () => {
+  serve({ ...everyone, answer: (method) => (method === "PUT" ? lost() : undefined) });
+  await open(HOUSEHOLD);
+  await edit("Alex");
+  fill(NAME, "Alexis");
+  await user.click(button("Save")!);
+  await waitFor(() => expect(alerts()).toEqual([LOST]));
+  await user.click(button("Close")!);
+  const question = within(screen.getByRole("dialog", { name: "Save your changes?" }));
+  await user.click(question.getByRole("button", { name: "Discard" }));
+  await closed();
+  expect(page().queryByText(LOST)).toBeNull();
 });
 
 test("names show as typed, in the list, the window and the messages", async () => {

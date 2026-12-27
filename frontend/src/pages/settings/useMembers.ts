@@ -1,8 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "../../api/client";
 import { householdKey, refetchAfterWrite, useHouseholdId } from "../../households/HouseholdContext";
-import { answered, noAnswer, serverWords } from "./answers";
-import { holds, type Kind, type Row, type Sent } from "./memberRules";
+import { noAnswer, serverWords, useSaves } from "./answers";
+import { holds, inUse, type Kind, type Row, type Sent } from "./memberRules";
 
 export function useRows(kind: Kind) {
   const householdId = useHouseholdId();
@@ -13,43 +13,59 @@ export function useRows(kind: Kind) {
   });
 }
 
-export const isGone = (error: unknown) =>
+// Adds what's sent with no row, changes the row with both, and removes it with nothing sent.
+type Change = { kind: Kind; row: Row | null; sent: Sent | null };
+
+const isGone = (error: unknown) =>
   error instanceof ApiError && error.status === 404 && error.code === "not_found";
 
-export const whyNot = (error: unknown) =>
-  noAnswer(error) ? "Duckets didn't answer, so this may not be saved." : serverWords(error);
+export type MemberSaves = ReturnType<typeof useMemberSaves>;
 
-// Adds what's sent with no row, changes the row with both, and removes it with nothing sent.
+export function useMemberSaves() {
+  const { saves, ...rest } = useSaves("members", useChange());
+  const last = saves.at(-1);
+  const { row, kind } = last?.variables ?? {};
+  const gone = row && isGone(last?.error) ? row : null; // someone else has removed it
+  let failure: string | null = null;
+  if (last?.error) {
+    const { error } = last;
+    const uses = row && kind && error instanceof ApiError ? inUse(kind, row.name, error.uses) : null;
+    if (gone) failure = `${gone.name} has already been removed.`;
+    else if (noAnswer(error)) failure = "Duckets didn't answer, so this may not be saved.";
+    else failure = uses ?? serverWords(error);
+  }
+  return { ...rest, last, gone: gone !== null, failure };
+}
+
 // Answers with the row as the server has it. When no answer comes the list is read again, and
 // decides: it throws only if the change isn't there.
-export function useChange() {
+function useChange() {
   const householdId = useHouseholdId();
   const queryClient = useQueryClient();
 
-  return async (kind: Kind, row: Row | null, sent: Sent | null): Promise<Row> => {
+  return async ({ kind, row, sent }: Change): Promise<Row> => {
     const key = householdKey(householdId, kind);
     const rows = () => queryClient.getQueryData<Row[]>(key) ?? [];
     const before = rows().map(({ id }) => id);
     try {
-      const answer = await answered(
-        api
-          .household(householdId)
-          .send<Row>(
-            sent ? (row ? "PUT" : "POST") : "DELETE",
-            row ? `/${kind}/${row.id}` : `/${kind}`,
-            sent ?? undefined,
-          ),
-      );
+      const answer = await api
+        .household(householdId)
+        .send<Row>(
+          sent ? (row ? "PUT" : "POST") : "DELETE",
+          row ? `/${kind}/${row.id}` : `/${kind}`,
+          sent ?? undefined,
+        );
       const saved = sent ? answer : null;
       await queryClient.cancelQueries({ queryKey: key });
-      queryClient.setQueryData<Row[]>(key, (now = []) => {
-        if (!row) return saved ? [...now, saved] : now;
-        return now.flatMap((each) => (each.id !== row.id ? [each] : saved ? [saved] : []));
+      queryClient.setQueryData<Row[]>(key, (now) => {
+        // The list may have been read since the server saved it.
+        if (!row) return saved ? now && [...now.filter(({ id }) => id !== saved.id), saved] : now;
+        return now?.flatMap((each) => (each.id !== row.id ? [each] : saved ? [saved] : []));
       });
       return (saved ?? row)!;
     } catch (error) {
       if (!noAnswer(error) && !isGone(error)) throw error;
-      const read = await answered(refetchAfterWrite(queryClient, key)).catch(() => false);
+      const read = await refetchAfterWrite(queryClient, key).catch(() => false);
       if (!read || isGone(error)) throw error;
       if (!sent) {
         if (row && !rows().some(({ id }) => id === row.id)) return row;

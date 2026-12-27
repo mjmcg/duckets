@@ -1,7 +1,7 @@
 // A made-up server for the Settings pages' tests, under the whole app.
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { createElement } from "react";
-import { vi } from "vitest";
+import { expect, vi } from "vitest";
 import { App } from "../../App";
 
 export type Row = Record<string, unknown>;
@@ -13,10 +13,25 @@ export const cedar = { id: "cedar", name: "Cedar Lane", role: "viewer" };
 export const refused = (status: number, code: string, message: string, more: object = {}) =>
   Response.json({ error: { code, message, ...more } }, { status });
 
-export const never = () => new Promise<Response>(() => undefined);
+export const NOT_YET = "Duckets hasn't answered yet. This may still be saved.";
+
+// Starts a save and lets 15 seconds go by with no answer. The clock stays there.
+export async function waitTooLong(start: () => void) {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  start();
+  await act(() => vi.advanceTimersByTimeAsync(14_999));
+  expect(screen.queryByText(NOT_YET)).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(101));
+  expect(screen.getByText(NOT_YET)).not.toBeNull();
+  const now = Date.now();
+  vi.useRealTimers();
+  vi.setSystemTime(now);
+}
+
+export const lost = () => Promise.reject<Response>(new TypeError("Failed to fetch"));
 
 export function held() {
-  let release!: (response: Response) => void;
+  let release!: (response: Response | Promise<Response>) => void;
   const answer = new Promise<Response>((resolve) => {
     release = resolve;
   });

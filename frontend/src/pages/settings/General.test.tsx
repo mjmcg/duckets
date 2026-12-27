@@ -1,7 +1,8 @@
+import { onlineManager } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { held, never, open, page, refused, serve } from "./testing";
+import { held, lost, NOT_YET, open, page, refused, serve, settle, waitTooLong } from "./testing";
 
 const GENERAL = "/h/maple/settings/general";
 const EASTERN = "America/New_York";
@@ -23,6 +24,7 @@ const changed = (name: string) => `Time zone changed to ${name}.`;
 
 beforeEach(() => localStorage.clear());
 afterEach(() => {
+  onlineManager.setOnline(true);
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -246,12 +248,11 @@ test("a refused save puts the list back to what the server says, with its words"
 });
 
 const LOST = "Duckets didn't answer, so the time zone may not be saved.";
-const lost: [string, () => Promise<Response> | Response][] = [
-  ["the connection fails", () => Promise.reject(new TypeError("Failed to fetch"))],
-  ["there's a 500", () => new Response("Internal Server Error", { status: 500 })],
-];
 
-test.each(lost)("when %s and it wasn't saved, says it may not be", async (_, answer) => {
+test.each([
+  ["the connection fails", lost],
+  ["there's a 500", () => new Response("Internal Server Error", { status: 500 })],
+])("when %s and it wasn't saved, says it may not be", async (_, answer) => {
   serve({ answer: (method) => (method === "PUT" ? answer() : undefined) });
   await open(GENERAL);
   save(CENTRAL);
@@ -260,24 +261,77 @@ test.each(lost)("when %s and it wasn't saved, says it may not be", async (_, ans
   expect(shown()).toBe("Eastern Time");
 });
 
-test("when no answer comes in 15 seconds, says so and lets them choose again", async () => {
-  let puts = 0;
-  const { sent } = serve({
-    answer: (method) => (method === "PUT" && (puts += 1) === 1 ? never() : undefined),
-  });
-  await open(GENERAL);
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  save(CENTRAL);
-  await act(() => vi.advanceTimersByTimeAsync(14_999));
-  expect(page().queryByRole("alert")).toBeNull();
-  await act(() => vi.advanceTimersByTimeAsync(100));
-  vi.useRealTimers();
+const waits = () => zones().getAttribute("aria-disabled") === "true";
 
+function serveHeld() {
+  const slow = held();
+  const made = serve({ answer: (method) => (method === "PUT" ? slow.answer : undefined) });
+  return { ...made, ...slow };
+}
+
+test.each([
+  ["saved", () => Response.json({ time_zone: CENTRAL, recalculated: true }), "Central Time"],
+  ["lost", lost, "Eastern Time"],
+])("after 15 seconds it says so and goes on waiting, until it's %s", async (how, answer, zone) => {
+  const { sent, release } = serveHeld();
+  await open(GENERAL);
+  await waitTooLong(() => save(CENTRAL));
+
+  expect(page().getByText(NOT_YET).getAttribute("role")).toBe("status");
+  expect(waits()).toBe(true);
+  choose(PACIFIC);
+  press("Save");
+  press("Discard");
+  expect(shown()).toBe("Central Time");
+
+  release(answer());
+  if (how === "saved") await says(changed("Central Time"));
+  else expect((await page().findByRole("alert")).textContent).toBe(LOST);
+  expect(page().queryByText(NOT_YET)).toBeNull();
+  expect(waits()).toBe(false);
+  expect(shown()).toBe(zone);
+  expect(sent).toHaveLength(1);
+});
+
+test("leaving and coming back doesn't end the wait, and they hear how it went", async () => {
+  const { sent, release } = serveHeld();
+  await open(GENERAL);
+  await waitTooLong(() => save(CENTRAL));
+  await goTo("Appearance");
+  await goTo("Household");
+  await says(NOT_YET);
+  expect(button("Add a member")!.getAttribute("aria-disabled")).toBe("true");
+  await goTo("General");
+  await says(NOT_YET);
+  expect(waits()).toBe(true);
+  expect(shown()).toBe("Central Time");
+
+  release(Response.json({ time_zone: CENTRAL, recalculated: false }));
+  expect((await page().findByRole("alert")).textContent).toBe(STALE);
+  expect(waits()).toBe(false);
+  expect(shown()).toBe("Central Time");
+  expect(sent).toHaveLength(1);
+});
+
+test("coming back sooner says it's saving", async () => {
+  serveHeld();
+  await open(GENERAL);
+  save(CENTRAL);
+  await goTo("Appearance");
+  await goTo("General");
+  await says("Saving…");
+  expect(waits()).toBe(true);
+});
+
+test("offline, a save isn't kept to be sent later", async () => {
+  const { sent } = serve({ answer: (method) => (method === "PUT" ? lost() : undefined) });
+  await open(GENERAL);
+  act(() => onlineManager.setOnline(false));
+  save(CENTRAL);
   expect((await page().findByRole("alert")).textContent).toBe(LOST);
-  expect(shown()).toBe("Eastern Time");
-  save(PACIFIC);
-  await says(changed("Pacific Time"));
-  expect(sent).toHaveLength(2);
+  act(() => onlineManager.setOnline(true));
+  await settle();
+  expect(sent).toHaveLength(1);
 });
 
 test("when the answer is lost but it was saved, doesn't claim the figures were worked out", async () => {

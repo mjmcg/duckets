@@ -1,10 +1,10 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { api } from "../../api/client";
 import { Button } from "../../components/ui/button";
 import { ListField } from "../../components/ui/field";
 import { refetchAfterWrite, useHouseholdId } from "../../households/HouseholdContext";
-import { answered, noAnswer, serverWords } from "./answers";
+import { noAnswer, NOT_YET, serverWords, useSaves } from "./answers";
 import { Card, PageHeading, Said, Unread } from "./parts";
 import { type HouseholdSettings, settingsKey, useHouseholdSettings } from "./useHouseholdSettings";
 import { useOpenHousehold, useRole } from "./useRole";
@@ -78,18 +78,16 @@ function useSaveZone() {
 
   return async (zone: string): Promise<string | null> => {
     try {
-      const { recalculated, ...settings } = await answered(
-        api
-          .household(householdId)
-          .send<HouseholdSettings & { recalculated: boolean }>("PUT", "/settings/household", {
-            time_zone: zone,
-          }),
-      );
+      const { recalculated, ...settings } = await api
+        .household(householdId)
+        .send<HouseholdSettings & { recalculated: boolean }>("PUT", "/settings/household", {
+          time_zone: zone,
+        });
       await queryClient.cancelQueries({ queryKey: key });
-      queryClient.setQueryData<HouseholdSettings>(key, (now) => ({ ...now, ...settings }));
+      queryClient.setQueryData<HouseholdSettings>(key, (now) => now && { ...now, ...settings });
       return recalculated ? null : NOT_WORKED_OUT;
     } catch (error) {
-      const read = await answered(refetchAfterWrite(queryClient, key)).catch(() => false);
+      const read = await refetchAfterWrite(queryClient, key).catch(() => false);
       const now = queryClient.getQueryData<HouseholdSettings>(key);
       if (noAnswer(error) && read && now?.time_zone === zone) return NOT_KNOWN;
       throw error;
@@ -99,29 +97,31 @@ function useSaveZone() {
 
 function TimeZone({ saved }: { saved: string }) {
   const [picked, setPicked] = useState<string | null>(null); // and not saved
-  const [figures, setFigures] = useState<string | null>(null); // since the last save that worked
   const listRef = useRef<HTMLDivElement>(null);
-  const saving = useMutation({
-    mutationFn: useSaveZone(),
-    networkMode: "always",
-    onSuccess: setFigures,
-  });
-  const waiting = saving.isPending;
-  const shown = (waiting ? saving.variables : picked) ?? saved;
+  const { saves, waiting, late, start } = useSaves("time zone", useSaveZone());
+  const last = saves.at(-1);
+  // Since the last save that worked: one refused after it changes nothing about them.
+  const figures = saves.filter(({ status }) => status === "success").at(-1)?.data ?? null;
+  const shown = (last?.status === "pending" ? last.variables : picked) ?? saved;
 
   // The button pressed goes, and the cursor with it.
   function press(zone: string | null) {
     if (waiting) return;
     listRef.current?.querySelector("select")?.focus();
     setPicked(null);
-    if (zone) saving.mutate(zone);
+    if (zone) start(zone);
   }
 
-  const refusal = !saving.error
+  const refusal = !last?.error
     ? null
-    : noAnswer(saving.error)
+    : noAnswer(last.error)
       ? "Duckets didn't answer, so the time zone may not be saved."
-      : serverWords(saving.error);
+      : serverWords(last.error);
+  let said: string | null = null;
+  if (waiting) said = late ? NOT_YET : "Saving…";
+  else if (last?.status === "success" && !figures) {
+    said = `Time zone changed to ${zoneName(last.variables!)}.`;
+  }
   return (
     <>
       <Card>
@@ -165,13 +165,7 @@ function TimeZone({ saved }: { saved: string }) {
       </Card>
       <Said
         errors={waiting ? [] : [refusal, figures].filter((words) => words !== null)}
-        text={
-          waiting
-            ? "Saving…"
-            : saving.isSuccess && !figures
-              ? `Time zone changed to ${zoneName(saving.variables)}.`
-              : null
-        }
+        text={said}
       >
         {!waiting && figures ? (
           <Button size="small" onClick={() => press(saved)}>
