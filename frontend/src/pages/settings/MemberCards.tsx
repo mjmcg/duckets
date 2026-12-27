@@ -120,6 +120,11 @@ export function MemberCards() {
                 </Button>
               ) : null}
             </div>
+            {rows && (list.isError || list.fetchStatus === "paused") ? (
+              <div className="border-t border-line py-2.5">
+                <Unread query={list} what={unread} />
+              </div>
+            ) : null}
             {!rows ? (
               <div className="pb-2">
                 <Unread query={list} what={unread} />

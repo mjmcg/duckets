@@ -1,3 +1,4 @@
+import { onlineManager } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -103,6 +104,7 @@ async function remove() {
 
 beforeEach(() => localStorage.clear());
 afterEach(() => {
+  onlineManager.setOnline(true);
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -178,6 +180,50 @@ test("a list that can't be read says so, and never looks empty", async () => {
   readable = true;
   await userEvent.click(card("Members").getByRole("button", { name: "Try again" }));
   await waitFor(() => expect(rows("Members")).toHaveLength(3));
+});
+
+test("a list that can't be read again says so above the rows it had, and can be tried again", async () => {
+  let readable = true;
+  const { store } = serve({
+    ...everyone,
+    answer: (method, path) =>
+      method === "GET" && path === PEOPLE && !readable
+        ? refused(403, "household_unavailable", "text")
+        : undefined,
+  });
+  await open(HOUSEHOLD);
+  expect(page().queryByRole("alert")).toBeNull();
+  readable = false;
+  store.lists.people.pop();
+  act(() => void window.dispatchEvent(new Event("visibilitychange"))); // back to this tab
+
+  const alert = await card("Members").findByRole("alert");
+  expect(alert.textContent).toBe("Duckets can't read the members.");
+  expect(rows("Members")).toHaveLength(3);
+  expect(alert.compareDocumentPosition(card("Members").getAllByRole("listitem")[0])).toBe(
+    Node.DOCUMENT_POSITION_FOLLOWING,
+  );
+  expect(card("Employers").queryByRole("alert")).toBeNull();
+
+  readable = true;
+  await userEvent.click(card("Members").getByRole("button", { name: "Try again" }));
+  await waitFor(() => expect(rows("Members")).toHaveLength(2));
+  expect(page().queryByRole("alert")).toBeNull();
+});
+
+test("a list that can't be read again because the device is offline says so too", async () => {
+  serve(everyone);
+  await open(HOUSEHOLD);
+  act(() => {
+    onlineManager.setOnline(false);
+    window.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect((await card("Members").findByRole("alert")).textContent).toBe(
+    "Duckets can't read the members.",
+  );
+  expect(rows("Members")).toHaveLength(3);
+  act(() => onlineManager.setOnline(true));
+  await waitFor(() => expect(page().queryByRole("alert")).toBeNull());
 });
 
 test("adding a member sends what was typed, then shows the server's row with the cursor on it", async () => {
