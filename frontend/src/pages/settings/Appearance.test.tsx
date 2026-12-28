@@ -1,7 +1,7 @@
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import script from "../../../public/appearance.js?raw";
+import script from "../../../../assets/appearance.js?raw";
 import { Appearance } from "./Appearance";
 
 const MODE = "duckets.appearance.mode";

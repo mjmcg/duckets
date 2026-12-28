@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import page from "../../index.html?raw";
-import script from "../../public/appearance.js?raw";
+import script from "../../../assets/appearance.js?raw";
 
 const root = document.documentElement;
 
