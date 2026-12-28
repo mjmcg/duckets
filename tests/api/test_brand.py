@@ -24,8 +24,13 @@ def test_brand_files_are_the_approved_ones():
 
 def test_the_page_and_the_manifest_name_files_duckets_serves(settings, tmp_path):
     page = (REPO / "frontend" / "index.html").read_text(encoding="utf-8")
-    linked = re.findall(r'<link [^>]*href="(/brand/[^"]+)"', page.partition("</head>")[0])
-    assert len(linked) == 4
+    links = re.findall(r'<link rel="([^"]+)" href="([^"]+)"', page.partition("</head>")[0])
+    assert links == [
+        ("icon", "/brand/favicon.ico"),
+        ("icon", "/brand/favicon.svg"),
+        ("apple-touch-icon", "/brand/apple-touch-icon.png"),
+        ("manifest", "/brand/manifest.webmanifest"),
+    ]
 
     dist = tmp_path / "dist"
     shutil.copytree(ASSETS, dist)
@@ -37,12 +42,15 @@ def test_the_page_and_the_manifest_name_files_duckets_serves(settings, tmp_path)
         assert answer.headers["content-type"] == "application/manifest+json"
         manifest = json.loads(answer.content)
         assert manifest["background_color"] == manifest["theme_color"] == "#112a72"
-        icons = [icon["src"] for icon in manifest["icons"]]
-        assert len(icons) == 3
+        icons = [(icon["src"], icon["sizes"], icon["purpose"]) for icon in manifest["icons"]]
+        assert icons == [
+            ("/brand/icon-192.png", "192x192", "any"),
+            ("/brand/icon-512.png", "512x512", "any"),
+            ("/brand/maskable-512.png", "512x512", "maskable"),
+        ]
 
         # A missing file is answered with the app's own page and 200, so the bytes are what counts.
-        for address in linked + icons:
-            assert address.startswith("/brand/")
+        for address in [href for _, href in links] + [src for src, _, _ in icons]:
             answer = client.get(address)
             assert answer.status_code == 200
             assert answer.content == (ASSETS / address.removeprefix("/")).read_bytes(), address
