@@ -1,6 +1,6 @@
 import { render } from "@testing-library/react";
 import { createElement, Fragment } from "react";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { ListField, TextField } from "../components/ui/field";
 
 // Tailwind drops a class it doesn't know without a word, so a name the theme no longer defines
@@ -44,6 +44,16 @@ it("uses only the theme's class names in every screen", () => {
     oldClasses(source).map((name) => `${file}: ${name}`),
   );
   expect(found, `${found.length} old class names`).toEqual([]);
+});
+
+it("light stays light where a browser darkens pages by itself", async () => {
+  // Read from the disk: Vitest empties a CSS file that's imported, even as text.
+  const { readFileSync } = await vi.importActual<{
+    readFileSync: (path: string, encoding: "utf8") => string;
+  }>("node:fs");
+  const theme = readFileSync("src/theme/duckets-theme.css", "utf8");
+  const schemes = [...theme.matchAll(/^\s*color-scheme:\s*([^;]+);/gm)].map(([, value]) => value);
+  expect(schemes).toEqual(["light only", "dark"]);
 });
 
 // A border class that sets anything but a width above 0 or a line style: no edge, or another color.

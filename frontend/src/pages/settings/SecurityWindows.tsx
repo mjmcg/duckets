@@ -53,6 +53,9 @@ export function PasswordWindow({ changes, returnFocusRef, onClose }: WindowProps
   const changed = current !== "" || fresh !== "";
   const message = failure ? securityErrorMessage(failure) : null;
   const aboutFresh = isNewPasswordError(failure?.error);
+  // Setting a first password can be refused this way too, with no such field to say it at.
+  const aboutCurrent =
+    hasPassword && failure?.error instanceof ApiError && failure.error.code === "sign_in_failed";
 
   // It can go while this is open: from another device, or by a removal nobody saw the answer to.
   useEffect(() => {
@@ -116,7 +119,7 @@ export function PasswordWindow({ changes, returnFocusRef, onClose }: WindowProps
           </Button>
         ) : null
       }
-      failure={aboutFresh ? null : message}
+      failure={aboutFresh || aboutCurrent ? null : message}
       off={changing}
       returnFocusRef={returnFocusRef}
       title={hasPassword ? "Change password" : "Set a password"}
@@ -134,9 +137,18 @@ export function PasswordWindow({ changes, returnFocusRef, onClose }: WindowProps
       {hasPassword ? (
         <TextField
           autoComplete="current-password"
-          clearError={() => setMissing(null)}
+          clearError={() => {
+            setMissing(null);
+            forget();
+          }}
           data-dialog-initial-focus
-          error={missing === "current" ? "Enter your current password." : null}
+          error={
+            missing === "current"
+              ? "Enter your current password."
+              : aboutCurrent
+                ? "That isn't your current password."
+                : null
+          }
           id="security-current-password"
           label="Current password"
           readOnly={busy !== null}
