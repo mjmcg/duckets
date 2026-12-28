@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from duckets.api import deps
 from duckets.api.access import needs
@@ -263,6 +264,8 @@ def test_read_refusal_drops_staging_before_reply(monkeypatch, failure, expected_
                 next_receive,
                 next_send,
             )
+            # A worker lets go of a request just after answering it; one more job waits for that.
+            await run_in_threadpool(int)
             gc.collect()
             assert next_sent[0]["status"] == 204
             assert staged_ref() is None
