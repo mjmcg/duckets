@@ -14,9 +14,9 @@ import {
   type BrowserUser,
   button,
   card,
+  confirmBox,
   confirmIt,
   done,
-  goesOfflineOnceConfirmed,
   heading,
   held,
   isOff,
@@ -32,6 +32,7 @@ import {
   rowOf,
   serveUsers,
   settle,
+  whileOnline,
   writes,
 } from "./usersTesting";
 
@@ -69,12 +70,33 @@ async function choose(user: BrowserUser, name: string, asks: string) {
   await user.click(box(`Edit ${name}`).getByRole("button", { name: asks }));
 }
 
-async function askToDelete(user: BrowserUser, name: string, email: string) {
+const adminQuestion = (name: string, asks: string) =>
+  asks === "Make an Admin"
+    ? { title: `Make ${name} an Admin?`, answer: "Make Admin" }
+    : { title: `Stop ${name} being an Admin?`, answer: "Stop" };
+
+// Makes someone an Admin or stops them being one, and answers its question.
+async function changeAdmin(user: BrowserUser, name: string, asks: string) {
+  await choose(user, name, asks);
+  const { title, answer } = adminQuestion(name, asks);
+  await user.click(box(title).getByRole("button", { name: answer }));
+}
+
+const emails: Record<string, string> = {
+  "Editor One": "editor@example.test",
+  "Admin Two": "admin-two@example.test",
+};
+
+async function typeToDelete(user: BrowserUser, name: string) {
   await choose(user, name, "Delete account");
-  await user.type(question().getByLabelText("Type the account email"), email);
+  await user.type(question().getByLabelText("Type the account email"), emails[name]);
+}
+async function askToDelete(user: BrowserUser, name: string) {
+  await typeToDelete(user, name);
   await user.keyboard("{Enter}");
 }
-const deleteEditor = (user: BrowserUser) => askToDelete(user, "Editor One", "editor@example.test");
+const deleteEditor = (user: BrowserUser) => askToDelete(user, "Editor One");
+const deleteAdmin = (user: BrowserUser) => askToDelete(user, "Admin Two"); // the server asks first
 
 test("your own row has nothing to change or delete, and everyone else's has a pencil", async () => {
   await mount();
@@ -152,6 +174,10 @@ test.each([
   expect(box("Edit Admin Two").getByText(`Without it, ${left}`)).not.toBeNull();
 
   await user.click(button("Stop being an Admin"));
+  const asking = box("Stop Admin Two being an Admin?");
+  expect(screen.getByRole("dialog").textContent).toContain("admin-two@example.test");
+  expect(asking.getByText(left)).not.toBeNull();
+  await user.click(asking.getByRole("button", { name: "Stop" }));
   await confirmIt(user);
 
   await waitFor(() => expect(said()).toBe(`Admin Two is no longer an Admin. ${left}`));
@@ -166,7 +192,7 @@ test.each([
 test("someone made an Admin is one on the Household tab too, without loading again", async () => {
   const { user, calls } = await mount({ at: "server" });
   const households = reads(calls, "/api/households").length;
-  await choose(user, "Casey", "Make an Admin");
+  await changeAdmin(user, "Casey", "Make an Admin");
   await confirmIt(user);
 
   await waitFor(() => expect(said()).toBe("Casey is now an Admin."));
@@ -192,7 +218,7 @@ test("when the tab that isn't showing can't be read again, it says so when it's 
       return failing && path === peoplePath ? refusal(503, "household_busy") : undefined;
     },
   });
-  await choose(user, "Editor One", "Make an Admin");
+  await changeAdmin(user, "Editor One", "Make an Admin");
   await confirmIt(user);
   await waitFor(() => expect(said()).toBe("Editor One is now an Admin."));
   await waitFor(() => expect(isOff(pencil("Editor One"))).toBe(false), { timeout: 3_000 });
@@ -217,10 +243,10 @@ test.each([
   const { user, calls } = await mount({
     handle: ({ method }) => (method === "DELETE" ? refusal(status, code) : undefined),
   });
-  await choose(user, "Editor One", "Delete account");
+  await choose(user, "Admin Two", "Delete account");
   const answer = question().getByRole("button", { name: "Delete account" });
   expect(answer).toHaveProperty("disabled", true);
-  await user.type(question().getByLabelText("Type the account email"), "editor@example.test");
+  await user.type(question().getByLabelText("Type the account email"), "admin-two@example.test");
   await user.click(answer);
   expect(writes(calls)).toEqual([]);
   await confirmIt(user);
@@ -246,7 +272,6 @@ test.each([
     },
   });
   await deleteEditor(user);
-  await confirmIt(user);
 
   expect((await screen.findByRole("alert")).textContent).toBe(
     "Duckets couldn't finish deleting this account. It may have been removed from some households. The list below is current.",
@@ -265,7 +290,7 @@ test.each([
   const { user, calls } = await mount({
     handle: ({ method }) => (method === "PATCH" ? refusal(status, code) : undefined),
   });
-  await choose(user, name, asks);
+  await changeAdmin(user, name, asks);
   await confirmIt(user);
 
   expect((await screen.findByRole("alert")).textContent).toBe(expected);
@@ -279,51 +304,33 @@ const accountsWith = (id: string, change: Partial<Account>) =>
   accounts.map((each) => (each.id === id ? { ...each, ...change } : each));
 
 test.each([
-  ["has gone", withoutEditor, "Editor One", "editor@example.test"],
-  [
-    "has another email",
-    accountsWith("editor-1", { email: "new@example.test" }),
-    "Editor One",
-    "editor@example.test",
-  ],
-  [
-    "has become an Admin",
-    accountsWith("editor-1", { is_admin: true }),
-    "Editor One",
-    "editor@example.test",
-  ],
-  [
-    "is no longer an Admin",
-    accountsWith("admin-2", { is_admin: false }),
-    "Admin Two",
-    "admin-two@example.test",
-  ],
+  ["has gone", withoutEditor, "Editor One"],
+  ["has another email", accountsWith("editor-1", { email: "new@example.test" }), "Editor One"],
+  ["has become an Admin", accountsWith("editor-1", { is_admin: true }), "Editor One"],
+  ["is no longer an Admin", accountsWith("admin-2", { is_admin: false }), "Admin Two"],
   [
     "is for someone else to delete: you're no longer an Admin",
     accountsWith("user-1", { is_admin: false }),
     "Editor One",
-    "editor@example.test",
   ],
-])("a delete confirmed for an account that %s sends nothing", async (_how, now, name, email) => {
-  const { user, state, calls } = await mount();
-  await askToDelete(user, name, email);
-  await screen.findByRole("dialog", { name: "Confirm it's you" });
+])("a delete answered for an account that %s sends nothing", async (_how, now, name) => {
+  const { user, state, calls, refused } = await mount();
+  await typeToDelete(user, name);
   state.accounts = now;
-  await confirmIt(user);
+  await user.keyboard("{Enter}");
 
   expect((await screen.findByRole("alert")).textContent).toBe(
     "This person's access changed. Nothing was sent.",
   );
   expect(screen.queryByRole("dialog")).toBeNull();
-  expect(writes(calls)).toEqual([]);
+  expect([...writes(calls), ...refused]).toEqual([]);
 });
 
 test("a delete goes on when only their name or their households have changed", async () => {
   const { user, state, calls } = await mount();
-  await deleteEditor(user);
-  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await typeToDelete(user, "Editor One");
   state.accounts = accountsWith("editor-1", { display_name: "Editor 1", households: [] });
-  await confirmIt(user);
+  await user.keyboard("{Enter}");
 
   await waitFor(() => expect(said()).toBe("Deleted Editor One's account."));
   expect(writes(calls)).toHaveLength(1);
@@ -344,7 +351,6 @@ test.each(["is cancelled", "ends with old rows"])(
       },
     });
     await deleteEditor(user);
-    await confirmIt(user);
     await waitFor(() => expect(times).toBe(2));
     state.accounts = accounts.map((each) =>
       each.id === "editor-1" ? { ...each, email: "new@example.test" } : each,
@@ -372,13 +378,12 @@ test("someone who's no longer an Admin when a delete is checked sends nothing, a
   const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
   let denied = false;
   const { user, calls } = await mount({
-    handle: ({ path }) => {
-      if (path === "/api/auth/confirm") denied = true;
-      return denied && path === accountsPath ? refusal(403, "not_allowed") : undefined;
-    },
+    handle: ({ path }) =>
+      denied && path === accountsPath ? refusal(403, "not_allowed") : undefined,
   });
-  await deleteEditor(user);
-  await confirmIt(user);
+  await typeToDelete(user, "Editor One");
+  denied = true;
+  await user.keyboard("{Enter}");
 
   await waitFor(() => expect(load).toHaveBeenCalledWith("/me/security"));
   expect(screen.queryByText("Admin Two")).toBeNull();
@@ -392,7 +397,6 @@ test("leaving during the check before a delete sends nothing", async () => {
     handle: ({ path }) => (path === accountsPath && ++times === 2 ? check.answer : undefined),
   });
   await deleteEditor(user);
-  await confirmIt(user);
   await waitFor(() => expect(times).toBe(2));
 
   view.unmount();
@@ -434,9 +438,9 @@ test.each([
   ["Escape", "a click with the focus on the dialog itself"],
 ])("cancelling the confirmation returns the cursor to the delete question (%s, after %s)", async (way, submit) => {
   const { user, calls } = await mount();
-  await choose(user, "Editor One", "Delete account");
-  const input = question().getByLabelText("Type the account email");
-  await user.type(input, "editor@example.test");
+  await choose(user, "Admin Two", "Delete account");
+  const input = question().getByLabelText<HTMLInputElement>("Type the account email");
+  await user.type(input, "admin-two@example.test");
   const answer = question().getByRole("button", { name: "Delete account" });
   if (submit === "Enter") {
     await user.keyboard("{Enter}");
@@ -452,12 +456,13 @@ test.each([
   else await user.click(confirmation.getByRole("button", { name: "Cancel" }));
 
   await waitFor(() => expect(document.activeElement).toBe(input));
+  expect(input.value).toBe("admin-two@example.test");
   expect(writes(calls)).toEqual([]);
 });
 
 test("with the confirmation over the delete question, Tab cycles password, Confirm, Cancel", async () => {
   const { user } = await mount();
-  await deleteEditor(user);
+  await deleteAdmin(user);
   const confirmation = within(await screen.findByRole("dialog", { name: "Confirm it's you" }));
   const password = confirmation.getByLabelText("Current password");
   expect(document.activeElement).toBe(password);
@@ -470,11 +475,11 @@ test("with the confirmation over the delete question, Tab cycles password, Confi
   expect(document.activeElement).toBe(password);
 });
 
-// Answers the first read of the accounts only, so a later one stays under way.
-function holdingRefresh() {
+// Answers the first reads of the accounts only, so a later one stays under way.
+function holdingRefresh(answered = 1) {
   let times = 0;
   return ({ path }: { path: string }) =>
-    path === accountsPath && ++times > 1 ? new Promise<Response>(() => undefined) : undefined;
+    path === accountsPath && ++times > answered ? new Promise<Response>(() => undefined) : undefined;
 }
 
 async function beginRefresh(queryClient: QueryClient) {
@@ -484,8 +489,8 @@ async function beginRefresh(queryClient: QueryClient) {
 }
 
 test("a list refresh leaves the cursor in the confirmation", async () => {
-  const { user, queryClient } = await mount({ handle: holdingRefresh() });
-  await deleteEditor(user);
+  const { user, queryClient } = await mount({ handle: holdingRefresh(2) }); // and the delete's own check
+  await deleteAdmin(user);
   const confirmation = within(await screen.findByRole("dialog", { name: "Confirm it's you" }));
 
   // The row's pencil already waits, for the delete that's being confirmed.
@@ -515,7 +520,6 @@ function failingAfterFirst() {
 test("a delete that couldn't be checked says so in its question, which stays open", async () => {
   const { user, calls } = await mount({ handle: failingAfterFirst() });
   await deleteEditor(user);
-  await confirmIt(user);
 
   const alert = await question().findByRole("alert");
   expect(alert.textContent).toBe("Duckets is busy. Try again later. Nothing was sent.");
@@ -534,9 +538,10 @@ test("a delete that couldn't be checked says so in its question, which stays ope
 test.each(["left open", "closed"])(
   "a delete with no connection fails at once, and isn't sent when it's back (its question %s)",
   async (then) => {
-    const { user, calls } = await mount({ handle: goesOfflineOnceConfirmed });
-    await deleteEditor(user);
-    await confirmIt(user);
+    const { user, calls } = await mount({ handle: whileOnline });
+    await typeToDelete(user, "Admin Two");
+    act(() => onlineManager.setOnline(false));
+    await user.keyboard("{Enter}");
 
     expect((await question().findByRole("alert")).textContent).toBe(
       "Duckets couldn't check this person first, so nothing was sent. Try again.",
@@ -552,7 +557,7 @@ test.each(["left open", "closed"])(
     await waitFor(() => expect(reads(calls, accountsPath)).toHaveLength(sent + 1));
     await settle();
     expect(writes(calls)).toEqual([]);
-    expect(rowOf("Editor One")).not.toBeNull();
+    expect(rowOf("Admin Two")).not.toBeNull();
 
     if (then === "closed") return;
     // What was typed is still there: it can be tried again.
@@ -562,23 +567,26 @@ test.each(["left open", "closed"])(
   },
 );
 
-test("a second confirmation that's cancelled says nothing was deleted", async () => {
-  const { user, calls } = await mount({
-    handle: ({ method }) => (method === "DELETE" ? refusal(403, "confirm_required") : undefined),
-  });
-  await deleteEditor(user);
-  await confirmIt(user);
-  await waitFor(() => expect(writes(calls)).toHaveLength(1)); // so the next one is the server's own
-  await settle();
+test("a delete whose confirmation is cancelled says nothing, and leaves its question as it was", async () => {
+  const { user, calls, refused } = await mount();
+  await deleteAdmin(user);
   await neededTo();
+  expect(refused.map(({ method, path }) => `${method} ${path}`)).toEqual([
+    `DELETE ${accountsPath}/admin-2`,
+  ]);
+  const sent = calls.length;
   await user.keyboard("{Escape}");
-
-  expect((await screen.findByRole("alert")).textContent).toBe(
-    "Confirm your identity to continue. Nothing was deleted.",
-  );
   await settle();
-  expect(rowOf("Editor One")).not.toBeNull();
-  expect(writes(calls)).toHaveLength(1);
+
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(question().getByLabelText<HTMLInputElement>("Type the account email").value).toBe(
+    "admin-two@example.test",
+  );
+  expect(question().getByRole<HTMLButtonElement>("button", { name: "Delete account" }).disabled).toBe(
+    false,
+  );
+  expect(rowOf("Admin Two")).not.toBeNull();
+  expect(calls).toHaveLength(sent); // nothing was deleted, so no list is read again
 });
 
 test("a list that fails behind the delete question still says so when the question doesn't", async () => {
@@ -593,7 +601,6 @@ test("a list that fails behind the delete question still says so when the questi
 test("deleting an account takes the row off both tabs, and the cursor goes to the heading", async () => {
   const { user, calls } = await mount({ at: "server" });
   await deleteEditor(user);
-  await confirmIt(user);
 
   await waitFor(() => expect(screen.queryByText("Editor One")).toBeNull());
   await settle();
@@ -617,7 +624,6 @@ test("an account deleted though the answer was an error leaves the cursor on the
     },
   });
   await deleteEditor(user);
-  await confirmIt(user);
 
   await waitFor(() => expect(screen.queryByText("Editor One")).toBeNull());
   await settle();
@@ -642,7 +648,6 @@ test.each([
     },
   });
   await deleteEditor(user);
-  await confirmIt(user);
 
   await screen.findByText(stale, {}, { timeout: 3_000 });
   await settle();
@@ -653,10 +658,9 @@ test.each([
 
 test("when the account had already gone, the cursor goes to the heading", async () => {
   const { user, state, calls } = await mount();
-  await deleteEditor(user);
-  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await typeToDelete(user, "Editor One");
   state.accounts = withoutEditor;
-  await confirmIt(user);
+  await user.keyboard("{Enter}");
 
   await screen.findByText("This person's access changed. Nothing was sent.");
   await settle();
@@ -682,16 +686,23 @@ test.each(["Keep account", "Escape"])(
   },
 );
 
-test.each([
-  ["goes", withoutEditor, heading],
+test.each(
   [
-    "becomes an Admin",
-    accounts.map((each) => (each.id === "editor-1" ? { ...each, is_admin: true } : each)),
-    () => pencil("Editor One"),
-  ],
-])("someone who %s in another read closes their window, which says why", async (_how, now, cursor) => {
+    { how: "goes", now: withoutEditor, cursor: heading },
+    {
+      how: "becomes an Admin",
+      now: accountsWith("editor-1", { is_admin: true }),
+      cursor: () => pencil("Editor One"),
+    },
+  ].flatMap((each) => ["window", "question"].map((which) => ({ ...each, which }))),
+)("someone who $how in another read closes their $which, which says why", async (each) => {
+  const { now, cursor, which } = each;
   const { user, state, queryClient } = await mount();
   await user.click(pencil("Editor One"));
+  if (which === "question") {
+    await user.click(button("Make an Admin"));
+    expect(box("Make Editor One an Admin?")).not.toBeNull();
+  }
   state.accounts = now;
   await readAccounts(queryClient);
 
@@ -707,7 +718,6 @@ test("a delete that failed returns the cursor to the pencil", async () => {
     handle: ({ method }) => (method === "DELETE" ? serverError() : undefined),
   });
   await deleteEditor(user);
-  await confirmIt(user);
 
   await screen.findByText(/^Duckets couldn't finish deleting this account\./);
   await settle();
@@ -727,7 +737,6 @@ test("after a delete, a cursor moved while the list is read again stays where it
     },
   });
   await deleteEditor(user);
-  await confirmIt(user);
   await waitFor(() => expect(reads(calls, accountsPath)).toHaveLength(3));
   const elsewhere = pencil("Admin Two");
   act(() => elsewhere.focus());
@@ -755,7 +764,6 @@ test("the refresh after a delete is a new read", async () => {
   });
   await waitFor(() => expect(times).toBe(2));
   await user.click(question().getByRole("button", { name: "Delete account" }));
-  await confirmIt(user);
 
   await waitFor(() => expect(times).toBe(4));
   expect(writes(calls)).toHaveLength(1);
@@ -802,7 +810,7 @@ test.each(["Make an Admin", "Make reset link"])(
       handle: (call) =>
         writes([call]).length ? new Promise<Response>(() => undefined) : undefined,
     });
-    await choose(user, "Editor One", asks);
+    await (asks === "Make reset link" ? choose : changeAdmin)(user, "Editor One", asks);
     await confirmIt(user);
     await waitFor(() => expect(writes(calls)).toHaveLength(1));
     expect(document.activeElement).toBe(pencil("Editor One"));
@@ -829,8 +837,10 @@ test.each(
   ]),
 )("cancelling the confirmation returns the cursor and shows no error (%s, %s, %s)", async (name, asks, way) => {
   const { user, calls } = await mount();
-  await choose(user, name, asks);
+  await (asks === "Make reset link" ? choose : changeAdmin)(user, name, asks);
   const confirmation = within(await screen.findByRole("dialog", { name: "Confirm it's you" }));
+  expect(screen.getAllByRole("dialog")).toHaveLength(1); // the question closed first
+  const sent = calls.length;
 
   if (way === "Escape") await user.keyboard("{Escape}");
   else await user.click(confirmation.getByRole("button", { name: "Cancel" }));
@@ -839,41 +849,115 @@ test.each(
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(document.activeElement).toBe(pencil(name));
   expect(screen.queryByRole("alert")).toBeNull();
-  expect(writes(calls)).toEqual([]);
+  expect(calls).toHaveLength(sent); // nothing was done, so no list is read again
 });
 
-test.each([
+// Everything on this tab the server confirms, but for inviting an Admin.
+const confirmed = [
   {
     action: "making an Admin",
-    ask: (user: BrowserUser) => choose(user, "Editor One", "Make an Admin"),
+    ask: (user: BrowserUser) => changeAdmin(user, "Editor One", "Make an Admin"),
     line: "make editor@example.test (Editor One) an Admin, who can open every household on this server",
+    sends: { method: "PATCH", path: editorPath, body: { admin: true } },
   },
   {
     action: "stopping an Admin",
-    ask: (user: BrowserUser) => choose(user, "Admin Two", "Stop being an Admin"),
+    ask: (user: BrowserUser) => changeAdmin(user, "Admin Two", "Stop being an Admin"),
     line: "stop admin-two@example.test (Admin Two) being an Admin",
+    sends: { method: "PATCH", path: `${accountsPath}/admin-2`, body: { admin: false } },
   },
   {
     action: "resetting a sign-in",
     ask: (user: BrowserUser) => choose(user, "Editor One", "Make reset link"),
     line: "make a link that resets sign-in for editor@example.test (Editor One)",
+    sends: { method: "POST", path: `${editorPath}/reset`, body: undefined },
   },
   {
-    action: "deleting an account",
-    ask: deleteEditor,
-    line: "delete the account for editor@example.test (Editor One)",
+    action: "deleting an Admin's account",
+    ask: deleteAdmin,
+    line: "delete the account for admin-two@example.test (Admin Two)",
+    sends: { method: "DELETE", path: `${accountsPath}/admin-2`, body: undefined },
   },
-])("the confirmation, and a second one, say what it's for ($action)", async ({ ask, line }) => {
-  const { user, calls } = await mount({
-    handle: (call) => (writes([call]).length ? refusal(403, "confirm_required") : undefined),
-  });
+];
+
+test.each(confirmed)(
+  "the confirmation says what it's for, and answered, the same request goes once more ($action)",
+  async ({ ask, line, sends }) => {
+    const { user, calls, refused } = await mount();
+    await ask(user);
+    expect(await neededTo()).toBe(`This is needed to ${line}.`);
+    expect(refused).toEqual([sends]);
+    expect(writes(calls)).toEqual([]);
+
+    await confirmIt(user);
+    await waitFor(() => expect(writes(calls)).toHaveLength(1));
+    await settle();
+    expect(writes(calls)).toEqual([sends]);
+    expect(refused).toHaveLength(1);
+    expect(confirmBox()).toBeNull();
+  },
+);
+
+test.each(confirmed)("with nothing to confirm it's sent once, and no box opens ($action)", async ({ ask, sends }) => {
+  const { user, calls } = await mount({ confirmed: true });
   await ask(user);
-  expect(await neededTo()).toBe(`This is needed to ${line}.`);
-  await confirmIt(user);
-  await waitFor(() => expect(writes(calls)).toHaveLength(1)); // so this is the server's own
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  expect(confirmBox()).toBeNull();
   await settle();
 
-  expect(await neededTo()).toBe(`This is needed to ${line}.`);
+  expect(writes(calls)).toEqual([sends]);
+  expect(calls.some(({ path }) => path === "/api/auth/confirm")).toBe(false);
+});
+
+test.each(confirmed)("leaving while confirming sends nothing ($action)", async ({ ask }) => {
+  const confirming = held();
+  const { user, calls, view } = await mount({
+    handle: ({ path }) => (path === "/api/auth/confirm" ? confirming.answer : undefined),
+  });
+  await ask(user);
+  await confirmIt(user);
+
+  view.unmount();
+  await act(async () => confirming.release(done()));
+  await settle();
+
+  expect(writes(calls)).toEqual([]);
+});
+
+test.each([
+  {
+    name: "Editor One",
+    asks: "Make an Admin",
+    says: ["editor@example.test", "They can open every household on this server."],
+  },
+  {
+    name: "Admin Two",
+    asks: "Stop being an Admin",
+    says: ["admin-two@example.test", "Admin Two goes back to the role they had in Known."],
+  },
+])("$asks asks first, says who, and sends once it's answered", async ({ name, asks, says }) => {
+  const { user, calls } = await mount({ confirmed: true });
+  const { title, answer } = adminQuestion(name, asks);
+
+  for (const way of ["Enter", "Escape"]) {
+    await choose(user, name, asks);
+    const asking = box(title);
+    expect(screen.getAllByRole("dialog")).toHaveLength(1); // in place of the window
+    expect(asking.getAllByText(/./, { selector: "p" }).map((each) => each.textContent)).toEqual(says);
+    expect(document.activeElement).toBe(asking.getByRole("button", { name: "Cancel" }));
+    await user.keyboard(`{${way}}`);
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(pencil(name));
+    expect(writes(calls)).toEqual([]);
+  }
+
+  await choose(user, name, asks);
+  await user.click(box(title).getByRole("button", { name: answer }));
+  await waitFor(() => expect(said()).toMatch(/ an Admin\./));
+  await settle();
+  expect(writes(calls)).toHaveLength(1);
+  expect(screen.queryByRole("dialog")).toBeNull();
 });
 
 test("two people with the same name show their own emails", async () => {
@@ -889,6 +973,8 @@ test("two people with the same name show their own emails", async () => {
     await user.click(button(`Edit Pat, ${email}`));
     expect(screen.getByRole("dialog", { name: "Edit Pat" }).textContent).toContain(email);
     await user.click(button("Make an Admin"));
+    expect(screen.getByRole("dialog", { name: "Make Pat an Admin?" }).textContent).toContain(email);
+    await user.click(button("Make Admin"));
     expect(await neededTo()).toBe(
       `This is needed to make ${email} (Pat) an Admin, who can open every household on this server.`,
     );
@@ -914,7 +1000,7 @@ test("a name that looks like another person's email comes after the real one, ea
 // The words are read once: what's sent is what they said, whatever happens on the page behind.
 test("the confirmation still names what it sends after a list refresh and a second click", async () => {
   const { user, state, calls, queryClient } = await mount();
-  await choose(user, "Editor One", "Make an Admin");
+  await changeAdmin(user, "Editor One", "Make an Admin");
   const line = await neededTo();
 
   // Someone else makes them an Admin meanwhile, under another name.
@@ -945,7 +1031,6 @@ test("an uncertain delete reports a refresh failure instead of calling it curren
     },
   });
   await deleteEditor(user);
-  await confirmIt(user);
 
   expect(
     await screen.findByText(
@@ -965,7 +1050,6 @@ test("offline after a lost delete response, the page doesn't call the list curre
     },
   });
   await deleteEditor(user);
-  await confirmIt(user);
 
   expect(
     await screen.findByText(
@@ -977,15 +1061,16 @@ test("offline after a lost delete response, the page doesn't call the list curre
   expect(reads(calls, accountsPath)).toHaveLength(2);
 });
 
-test("a pending delete keeps the cursor in its question", async () => {
+// An Admin's is confirmed first, and the cursor comes back from there.
+test.each(["Editor One", "Admin Two"])("a pending delete keeps the cursor in its question (%s)", async (name) => {
   const answer = held();
   const { user, calls } = await mount({
     handle: ({ method }) => (method === "DELETE" ? answer.answer : undefined),
   });
-  await deleteEditor(user);
-  await confirmIt(user);
+  await askToDelete(user, name);
+  if (name === "Admin Two") await confirmIt(user);
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
-  const dialog = screen.getByRole("dialog", { name: "Delete account for Editor One?" });
+  const dialog = screen.getByRole("dialog", { name: `Delete account for ${name}?` });
 
   await waitFor(() => expect(document.activeElement).toBe(dialog));
   await user.tab();
@@ -1061,14 +1146,14 @@ test.each([
   const writeText = vi.fn(() => copy);
   const { user } = await mount();
   vi.stubGlobal("navigator", { clipboard: { writeText } });
-  const reset = async (name: string) => {
+  const reset = async (name: string, asked = false) => {
     await waitFor(() => expect(isOff(pencil(name))).toBe(false));
     await choose(user, name, "Make reset link");
-    await confirmIt(user);
+    if (asked) await confirmIt(user);
     return screen.findByRole("dialog", { name: "Reset link ready" });
   };
 
-  const first = await reset("Editor One");
+  const first = await reset("Editor One", true); // once is enough for the next one too
   const link = within(first).getByLabelText<HTMLInputElement>("Reset link");
   await user.click(button("Copy link"));
   expect(button("Copying…").disabled).toBe(true);

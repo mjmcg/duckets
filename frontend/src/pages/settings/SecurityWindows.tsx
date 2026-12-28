@@ -1,11 +1,13 @@
-import { type RefObject, useEffect, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { api, ApiError } from "../../api/client";
 import { useAuth } from "../../auth/AuthGate";
-import { needed } from "../../auth/ConfirmDialog";
+import { needed, notConfirmed } from "../../auth/ConfirmDialog";
 import { authErrorMessage } from "../../auth/messages";
 import { createPasskey } from "../../auth/webauthn";
 import { Button, linkClasses } from "../../components/ui/button";
 import { isNewPasswordError, TextField } from "../../components/ui/field";
+import { Question } from "../../components/ui/question";
 import { formatDateTime } from "../../lib/format";
 import { FormWindow } from "./FormWindow";
 import type { SecurityChanges, SecurityFailure } from "./useSecurityChange";
@@ -47,6 +49,7 @@ export function PasswordWindow({ changes, returnFocusRef, onClose }: WindowProps
   const [current, setCurrent] = useState("");
   const [fresh, setFresh] = useState("");
   const [missing, setMissing] = useState<"current" | "fresh" | null>(null);
+  const [asking, setAsking] = useState(false); // before removing it
   const currentRef = useRef<HTMLInputElement>(null);
   const freshRef = useRef<HTMLInputElement>(null);
   const { busy, changing, failure, forget, run } = changes;
@@ -77,14 +80,10 @@ export function PasswordWindow({ changes, returnFocusRef, onClose }: WindowProps
     }
     void run({
       name: "save",
-      what: hasPassword ? needed`change your password` : needed`set a password`,
-      send: (what) =>
-        api.send(
-          "POST",
-          "/api/auth/password",
-          { ...(hasPassword ? { current } : {}), new: fresh },
-          what,
-        ),
+      send: () =>
+        hasPassword
+          ? api.send("POST", "/api/auth/password", { current, new: fresh })
+          : api.send("POST", "/api/auth/password", { new: fresh }, needed`set a password`),
       said: hasPassword ? "Password changed." : "Password set.",
       done: onClose,
       unsure: empty,
@@ -95,8 +94,8 @@ export function PasswordWindow({ changes, returnFocusRef, onClose }: WindowProps
   function remove() {
     void run({
       name: "remove",
-      what: needed`remove your password`,
-      send: (what) => api.send("DELETE", "/api/auth/password", undefined, what),
+      send: () =>
+        api.send("DELETE", "/api/auth/password", undefined, needed`remove your password`),
       said: "Password removed.",
       done: onClose,
       read: ["account", "sessions", "passkeys"],
@@ -104,83 +103,136 @@ export function PasswordWindow({ changes, returnFocusRef, onClose }: WindowProps
   }
 
   return (
-    <FormWindow
-      changed={changed}
-      extra={
-        hasPassword && !changed ? (
-          <Button
-            aria-disabled={changing}
-            className="ml-auto"
-            kind="remove"
-            working={busy === "remove"}
-            onClick={remove}
-          >
-            {busy === "remove" ? "Removing…" : "Remove password"}
-          </Button>
-        ) : null
-      }
-      failure={aboutFresh || aboutCurrent ? null : message}
-      off={changing}
-      returnFocusRef={returnFocusRef}
-      title={hasPassword ? "Change password" : "Set a password"}
-      unsaved="You haven't saved your password change."
-      waiting={busy !== null}
-      working={busy === "save" && "Saving…"}
-      onClose={onClose}
-      onDiscard={() => {
-        empty();
-        setMissing(null);
-        forget();
-      }}
-      onSave={save}
-    >
-      {hasPassword ? (
+    <>
+      <FormWindow
+        changed={changed}
+        extra={
+          hasPassword && !changed ? (
+            <Button
+              aria-disabled={changing}
+              className="ml-auto"
+              kind="remove"
+              working={busy === "remove"}
+              onClick={() => {
+                if (!changing) setAsking(true);
+              }}
+            >
+              {busy === "remove" ? "Removing…" : "Remove password"}
+            </Button>
+          ) : null
+        }
+        failure={aboutFresh || aboutCurrent ? null : message}
+        off={changing}
+        returnFocusRef={returnFocusRef}
+        title={hasPassword ? "Change password" : "Set a password"}
+        unsaved="You haven't saved your password change."
+        waiting={busy !== null}
+        working={busy === "save" && "Saving…"}
+        onClose={onClose}
+        onDiscard={() => {
+          empty();
+          setMissing(null);
+          forget();
+        }}
+        onSave={save}
+      >
+        {hasPassword ? (
+          <TextField
+            autoComplete="current-password"
+            clearError={() => {
+              setMissing(null);
+              forget();
+            }}
+            data-dialog-initial-focus
+            error={
+              missing === "current"
+                ? "Enter your current password."
+                : aboutCurrent
+                  ? "That isn't your current password."
+                  : null
+            }
+            id="security-current-password"
+            label="Current password"
+            readOnly={busy !== null}
+            ref={currentRef}
+            type="password"
+            value={current}
+            onChange={(event) => setCurrent(event.target.value)}
+          />
+        ) : null}
         <TextField
-          autoComplete="current-password"
+          autoComplete="new-password"
           clearError={() => {
             setMissing(null);
             forget();
           }}
           data-dialog-initial-focus
-          error={
-            missing === "current"
-              ? "Enter your current password."
-              : aboutCurrent
-                ? "That isn't your current password."
-                : null
-          }
-          id="security-current-password"
-          label="Current password"
+          error={missing === "fresh" ? "Enter a new password." : aboutFresh ? message : null}
+          help="At least 12 characters. A few unrelated words work well."
+          id="security-new-password"
+          label="New password"
           readOnly={busy !== null}
-          ref={currentRef}
+          ref={freshRef}
           type="password"
-          value={current}
-          onChange={(event) => setCurrent(event.target.value)}
+          value={fresh}
+          onChange={(event) => setFresh(event.target.value)}
         />
+        {user?.totp_on ? (
+          <p className="text-small text-ink-muted">
+            Removing your password also turns off authenticator codes.
+          </p>
+        ) : null}
+      </FormWindow>
+      {asking ? (
+        <RemoveQuestion
+          answer="Remove"
+          title="Remove your password?"
+          onAnswer={remove}
+          onClose={() => setAsking(false)}
+        >
+          You'd sign in with a passkey. Your other devices are signed out.
+          {user?.totp_on ? " Authenticator codes turn off." : null}
+        </RemoveQuestion>
       ) : null}
-      <TextField
-        autoComplete="new-password"
-        clearError={() => {
-          setMissing(null);
-          forget();
-        }}
-        data-dialog-initial-focus
-        error={missing === "fresh" ? "Enter a new password." : aboutFresh ? message : null}
-        help="At least 12 characters. A few unrelated words work well."
-        id="security-new-password"
-        label="New password"
-        readOnly={busy !== null}
-        ref={freshRef}
-        type="password"
-        value={fresh}
-        onChange={(event) => setFresh(event.target.value)}
-      />
-      {user?.totp_on ? (
-        <p className="text-small text-ink-muted">
-          Removing your password also turns off authenticator codes.
-        </p>
-      ) : null}
-    </FormWindow>
+    </>
+  );
+}
+
+// Asks before a way to sign in goes, with the cursor on Cancel: Enter pressed twice removes nothing.
+// It's beside a window, not in it, and closes before anything is sent: "Confirm it's you" may be next.
+export function RemoveQuestion({
+  title,
+  answer,
+  returnFocusRef,
+  onAnswer,
+  onClose,
+  children,
+}: {
+  title: string;
+  answer: string;
+  returnFocusRef?: RefObject<HTMLElement | null>;
+  onAnswer: () => void;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <Question returnFocusRef={returnFocusRef} title={title} onClose={onClose}>
+      <p className="mt-1.5 text-pretty">{children}</p>
+      <div className="mt-5 flex flex-wrap gap-2">
+        <Button
+          kind="danger"
+          onClick={() => {
+            flushSync(onClose);
+            onAnswer();
+          }}
+        >
+          {answer}
+        </Button>
+        <Button data-dialog-initial-focus onClick={onClose}>
+          Cancel
+        </Button>
+      </div>
+    </Question>
   );
 }
 
@@ -210,8 +262,13 @@ export function CodesWindow({
       onSave={() =>
         void run({
           name: "verify",
-          what: needed`turn on authenticator codes`,
-          send: (what) => api.send("POST", "/api/auth/totp/finish", { code }, what),
+          send: () =>
+            api.send(
+              "POST",
+              "/api/auth/totp/finish",
+              { code },
+              needed`turn on authenticator codes`,
+            ),
           said: "Authenticator codes are on.",
           done: onClose,
           unsure: onClose,
@@ -259,6 +316,7 @@ export function PasskeyWindow({
 }: WindowProps & { addedRef: RefObject<{ id: string } | null>; passkey: Passkey | null }) {
   const [name, setName] = useState(passkey?.name ?? "");
   const [unnamed, setUnnamed] = useState(false);
+  const [asking, setAsking] = useState(false); // before removing it
   const nameRef = useRef<HTMLInputElement>(null);
   const { busy, changing, failure, forget, here, run } = changes;
   const trimmed = name.trim(); // what's sent: the server refuses spaces at the ends
@@ -288,10 +346,10 @@ export function PasskeyWindow({
 
   function add() {
     const read: "passkeys"[] = []; // only once a passkey has been sent
+    const what = needed`add a passkey`;
     void run({
       name: "save",
-      what: needed`add a passkey`,
-      send: async (what) => {
+      send: async () => {
         const options = await api.send<PasskeyOptions>(
           "POST",
           "/api/auth/passkeys/options",
@@ -303,12 +361,19 @@ export function PasskeyWindow({
         const made = await createPasskey(options, promptRef.current.signal);
         if (!here.current) return;
         read.push("passkeys");
-        addedRef.current = await api.send<{ id: string }>(
-          "POST",
-          "/api/auth/passkeys",
-          { challenge_id: options.challenge_id, name: trimmed, passkey: made },
-          what,
-        );
+        try {
+          addedRef.current = await api.send<{ id: string }>(
+            "POST",
+            "/api/auth/passkeys",
+            { challenge_id: options.challenge_id, name: trimmed, passkey: made },
+            what,
+          );
+        } catch (error) {
+          if (!notConfirmed(error)) throw error;
+          // The browser may have kept one that Duckets didn't: say so, as when its prompt is cancelled.
+          read.pop();
+          throw new DOMException("Not confirmed", "NotAllowedError");
+        }
       },
       said: `Added ${trimmed}.`,
       done: onClose,
@@ -320,8 +385,13 @@ export function PasskeyWindow({
     void run({
       name: "remove",
       // Two can have the same name.
-      what: needed`remove the passkey "${passkey!.name}", added ${added}`,
-      send: (what) => api.send("DELETE", address, undefined, what),
+      send: () =>
+        api.send(
+          "DELETE",
+          address,
+          undefined,
+          needed`remove the passkey "${passkey!.name}", added ${added}`,
+        ),
       said: `Removed ${passkey!.name}.`,
       done: onClose,
       read: ["sessions", "passkeys"],
@@ -329,55 +399,69 @@ export function PasskeyWindow({
   }
 
   return (
-    <FormWindow
-      changed={changed}
-      extra={
-        passkey && !changed ? (
-          <Button
-            aria-disabled={changing}
-            className="ml-auto"
-            kind="remove"
-            working={busy === "remove"}
-            onClick={remove}
-          >
-            {busy === "remove" ? "Removing…" : "Remove"}
-          </Button>
-        ) : null
-      }
-      failure={failure ? securityErrorMessage(failure) : null}
-      off={changing}
-      returnFocusRef={returnFocusRef}
-      saveLabel={passkey ? "Save" : "Add passkey"}
-      title={passkey ? "Edit passkey" : "Add a passkey"}
-      // Adding one isn't a change to save, so closing that doesn't ask.
-      unsaved={passkey ? `You renamed “${passkey.name}” and haven't saved it.` : undefined}
-      waiting={busy !== null}
-      working={busy === "save" && (passkey ? "Saving…" : "Adding…")}
-      onClose={onClose}
-      onDiscard={() => {
-        setName(passkey?.name ?? "");
-        setUnnamed(false);
-        forget();
-      }}
-      onSave={save}
-    >
-      <TextField
-        autoComplete="off"
-        clearError={() => setUnnamed(false)}
-        data-dialog-initial-focus
-        error={unnamed ? "Give the passkey a name." : null}
-        help={
-          passkey
-            ? `Added ${added}.`
-            : "Something that tells you which device it's on. Your browser asks for the passkey next."
+    <>
+      <FormWindow
+        changed={changed}
+        extra={
+          passkey && !changed ? (
+            <Button
+              aria-disabled={changing}
+              className="ml-auto"
+              kind="remove"
+              working={busy === "remove"}
+              onClick={() => {
+                if (!changing) setAsking(true);
+              }}
+            >
+              {busy === "remove" ? "Removing…" : "Remove"}
+            </Button>
+          ) : null
         }
-        id="security-passkey-name"
-        label="Name"
-        readOnly={busy !== null}
-        ref={nameRef}
-        value={name}
-        onChange={(event) => setName(event.target.value)}
-      />
-    </FormWindow>
+        failure={failure ? securityErrorMessage(failure) : null}
+        off={changing}
+        returnFocusRef={returnFocusRef}
+        saveLabel={passkey ? "Save" : "Add passkey"}
+        title={passkey ? "Edit passkey" : "Add a passkey"}
+        // Adding one isn't a change to save, so closing that doesn't ask.
+        unsaved={passkey ? `You renamed “${passkey.name}” and haven't saved it.` : undefined}
+        waiting={busy !== null}
+        working={busy === "save" && (passkey ? "Saving…" : "Adding…")}
+        onClose={onClose}
+        onDiscard={() => {
+          setName(passkey?.name ?? "");
+          setUnnamed(false);
+          forget();
+        }}
+        onSave={save}
+      >
+        <TextField
+          autoComplete="off"
+          clearError={() => setUnnamed(false)}
+          data-dialog-initial-focus
+          error={unnamed ? "Give the passkey a name." : null}
+          help={
+            passkey
+              ? `Added ${added}.`
+              : "Something that tells you which device it's on. Your browser asks for the passkey next."
+          }
+          id="security-passkey-name"
+          label="Name"
+          readOnly={busy !== null}
+          ref={nameRef}
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+        />
+      </FormWindow>
+      {passkey && asking ? (
+        <RemoveQuestion
+          answer="Remove"
+          title={`Remove the passkey "${passkey.name}"?`}
+          onAnswer={remove}
+          onClose={() => setAsking(false)}
+        >
+          Added {added}. Your other devices are signed out.
+        </RemoveQuestion>
+      ) : null}
+    </>
   );
 }

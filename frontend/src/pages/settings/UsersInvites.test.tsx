@@ -102,10 +102,15 @@ async function askToInvite(user: BrowserUser, side: Side, role?: string, until?:
   await user.click(button("Create invite"));
 }
 
-async function invite(user: BrowserUser, side: Side) {
+// Only an Admin's invite is confirmed.
+const confirmFor = async (user: BrowserUser, side: Side) => {
+  if (side.at === "server") await confirmIt(user);
+};
+
+async function invite(user: BrowserUser, side: Side, asked = true) {
   await waitFor(() => expect(isOff(button(side.opens))).toBe(false));
   await askToInvite(user, side);
-  await confirmIt(user);
+  if (asked) await confirmFor(user, side);
   return screen.findByRole("dialog", { name: side.ready });
 }
 
@@ -212,7 +217,7 @@ test.each(sides)("the next invite's box says nothing about the last one (%s)", a
   );
   await user.click(button("Done"));
 
-  const next = await invite(user, side);
+  const next = await invite(user, side, false); // the last one's confirmation still counts
   expect(within(next).getByLabelText<HTMLInputElement>(side.label).value).toContain("token-2");
   expect(within(next).getByRole("status").textContent).toBe("");
 });
@@ -250,7 +255,7 @@ test.each(
     },
   });
   await askToInvite(user, side);
-  await confirmIt(user);
+  await confirmFor(user, side);
 
   expect((await screen.findByRole("alert")).textContent).toBe(
     "Duckets didn't answer, so the invite may have been made. If it's under Waiting invites, revoke it and make a new one.",
@@ -268,7 +273,7 @@ test.each(sides)("a refused invite says why in its window, which keeps what's ty
       method === "POST" && path === side.path ? refusal(409, "already_in_household") : undefined,
   });
   await askToInvite(user, side);
-  await confirmIt(user);
+  await confirmFor(user, side);
 
   const alert = await box(side.window).findByRole("alert");
   expect(alert.textContent).toBe(
@@ -293,7 +298,6 @@ test("an email that can't be one, and a last day that has passed, are caught bef
   await user.type(email(), "sam{Enter}");
   expect(box("Invite someone").getAllByRole("alert")[0].textContent).toBe("Check the email address.");
   expect(document.activeElement).toBe(email());
-  expect(screen.queryByRole("dialog", { name: "Confirm it's you" })).toBeNull();
   expect(writes(calls)).toEqual([]);
 });
 
@@ -304,7 +308,6 @@ test.each([
     role: "editor",
     until: undefined,
     body: { email: "sam@example.test", role: "editor" },
-    line: "invite sam@example.test to Known as an Editor",
   },
   {
     how: "a Viewer",
@@ -312,7 +315,6 @@ test.each([
     role: "viewer",
     until: undefined,
     body: { email: "sam@example.test", role: "viewer" },
-    line: "invite sam@example.test to Known as a Viewer",
   },
   {
     how: "a Viewer with a last day",
@@ -320,7 +322,6 @@ test.each([
     role: "viewer",
     until: "2031-05-06",
     body: { email: "sam@example.test", role: "viewer", viewer_until: "2031-05-06" },
-    line: "invite sam@example.test to Known as a Viewer until 2031-05-06",
   },
   {
     how: "an Admin",
@@ -330,18 +331,31 @@ test.each([
     body: { email: "sam@example.test", admin: true },
     line: "invite sam@example.test as an Admin, who can open every household on this server",
   },
-])("the confirmation, and a second one, say what it's for ($how)", async (each) => {
-  const { user, calls } = await mount(each.side, {
-    handle: (call) => (writes([call]).length ? refusal(403, "confirm_required") : undefined),
-  });
+  {
+    how: "an Admin, confirmed already",
+    side: server,
+    role: undefined,
+    until: undefined,
+    body: { email: "sam@example.test", admin: true },
+    confirmed: true,
+  },
+])("only an Admin's invite is confirmed, which says what it's for, and each is sent once ($how)", async (each) => {
+  const { line, confirmed } = each as { line?: string; confirmed?: boolean };
+  const sends = { method: "POST", path: each.side.path, body: each.body };
+  const { user, calls, refused } = await mount(each.side, { confirmed });
   await askToInvite(user, each.side, each.role, each.until);
-  expect(await neededTo()).toBe(`This is needed to ${each.line}.`);
-  await confirmIt(user);
-  await waitFor(() => expect(writes(calls)).toHaveLength(1)); // so this is the server's own
-  await settle();
+  if (line) {
+    expect(await neededTo()).toBe(`This is needed to ${line}.`);
+    expect(refused).toEqual([sends]);
+    expect(writes(calls)).toEqual([]);
+    await confirmIt(user);
+  }
 
-  expect(await neededTo()).toBe(`This is needed to ${each.line}.`);
-  expect(writes(calls)).toEqual([{ method: "POST", path: each.side.path, body: each.body }]);
+  expect(await screen.findByRole("dialog", { name: each.side.ready })).not.toBeNull();
+  await settle();
+  expect(writes(calls)).toEqual([sends]);
+  expect(refused).toHaveLength(line ? 1 : 0);
+  expect(calls.some(({ path }) => path === "/api/auth/confirm")).toBe(line !== undefined);
 });
 
 test.each(sides)("a list refresh keeps what's typed, and nothing is sent until it's done (%s)", async (_at, side) => {
@@ -375,7 +389,7 @@ test.each(sides)("an invite's email keeps the cursor and can't be changed while 
   });
   await user.click(button(side.opens));
   await user.type(email(), "sam@example.test{Enter}");
-  await confirmIt(user);
+  await confirmFor(user, side);
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
   expect(document.activeElement).toBe(email());
 
@@ -401,7 +415,6 @@ test("an invite's role and last day can't be changed while it's sent", async () 
   const until = screen.getByLabelText<HTMLInputElement>(/^Last day/);
   await user.type(until, "2031-05-06");
   await user.type(email(), "{Enter}");
-  await confirmIt(user);
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
 
   await user.selectOptions(role, "editor");
@@ -416,22 +429,23 @@ test("an invite's role and last day can't be changed while it's sent", async () 
   expect(screen.getAllByRole("dialog")).toHaveLength(1);
 });
 
-test.each(sides.flatMap(([at, side]) => [
-  [at, "a click", "Cancel", side],
-  [at, "a click", "Escape", side],
-  [at, "Enter", "Cancel", side],
-  [at, "Enter", "Escape", side],
-] as [string, string, string, Side][]))(
-  "cancelling the confirmation keeps the window and the cursor, and shows no error (%s, %s, %s)",
-  async (_at, asks, way, side) => {
-    const { user, calls } = await mount(side);
+test.each([
+  ["a click", "Cancel"],
+  ["a click", "Escape"],
+  ["Enter", "Cancel"],
+  ["Enter", "Escape"],
+])(
+  "cancelling an Admin invite's confirmation keeps the window and the cursor, and shows no error (%s, %s)",
+  async (asks, way) => {
+    const { user, calls } = await mount(server);
     if (asks === "a click") {
-      await askToInvite(user, side);
+      await askToInvite(user, server);
     } else {
-      await user.click(button(side.opens));
+      await user.click(button(server.opens));
       await user.type(email(), "sam@example.test{Enter}");
     }
     const confirmation = within(await screen.findByRole("dialog", { name: "Confirm it's you" }));
+    const sent = calls.length;
     if (way === "Escape") await user.keyboard("{Escape}");
     else await user.click(confirmation.getByRole("button", { name: "Cancel" }));
     await settle();
@@ -439,9 +453,24 @@ test.each(sides.flatMap(([at, side]) => [
     expect(document.activeElement).toBe(email());
     expect(email().value).toBe("sam@example.test");
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(writes(calls)).toEqual([]);
+    expect(calls).toHaveLength(sent); // nothing was made, so no list is read again
   },
 );
+
+test("leaving while an Admin invite is confirmed sends nothing", async () => {
+  const confirming = held();
+  const { user, calls, view } = await mount(server, {
+    handle: ({ path }) => (path === "/api/auth/confirm" ? confirming.answer : undefined),
+  });
+  await askToInvite(user, server);
+  await confirmIt(user);
+
+  view.unmount();
+  await act(async () => confirming.release(done()));
+  await settle();
+
+  expect(writes(calls)).toEqual([]);
+});
 
 test.each(["the window", "the link"])(
   "someone who's no longer an Admin in the household's list loses %s",
@@ -487,7 +516,7 @@ test.each(["household", "server"] as const)(
     expect(page().getByRole("tab", { selected: true }).textContent?.toLowerCase()).toBe(other.at);
 
     await user.click(button("Create invite"));
-    await confirmIt(user);
+    await confirmFor(user, side);
 
     expect(await screen.findByRole("dialog", { name: side.ready })).not.toBeNull();
     expect(writes(calls).map(({ path }) => path)).toEqual([side.path]);
@@ -514,7 +543,7 @@ async function leaveWhileInviting(side: Side, how: "is made" | "gets no answer" 
     "/h/known",
   );
   await askToInvite(mounted.user, side);
-  await confirmIt(mounted.user);
+  await confirmFor(mounted.user, side);
   await waitFor(() => expect(writes(mounted.calls)).toHaveLength(1));
   await goBack();
   expect(screen.queryByRole("button", { name: side.opens })).toBeNull();
@@ -579,7 +608,6 @@ test("an invite that ends while they're signing out reads nothing, and its link 
     },
   });
   await askToInvite(user, household);
-  await confirmIt(user);
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
   await user.click(button("Alex: your menu"));
   await user.click(button("Sign out"));
@@ -649,11 +677,10 @@ test.each(sides)("Revoke ends one of two for the same email, then the last and i
     await waitFor(() => expect(isOff(revokes()[0])).toBe(false));
     const question = await askToRevoke(user, left);
     await user.click(question.getByRole("button", { name: "Revoke" }));
-    if (side.at === "server") await confirmIt(user);
     await waitFor(() => expect(said()).toBe("Revoked the invite."));
     await settle();
-    // A household one doesn't ask who you are: the server doesn't either.
-    expect(calls.some(({ path }) => path === "/api/auth/confirm")).toBe(side.at === "server");
+    // Neither asks who you are: the server doesn't either.
+    expect(calls.some(({ path }) => path === "/api/auth/confirm")).toBe(false);
     expect(writes(calls).at(-1)).toEqual({
       method: "DELETE",
       path: `${side.path}/${id}`,
@@ -666,29 +693,23 @@ test.each(sides)("Revoke ends one of two for the same email, then the last and i
   expect(writes(calls)).toHaveLength(2);
 });
 
-test("revoking an Admin invite says which one, and so does a second confirmation", async () => {
+test("revoking an Admin invite says which one in its question, and ends that one", async () => {
   const expires_at = inADay();
   const { user, calls } = await mount(server, {
-    adminInvites: [row("one", { expires_at })],
-    // Not at once: the first box has closed by the time a real answer comes.
-    handle: async (call) => {
-      if (!writes([call]).length) return undefined;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      return refusal(403, "confirm_required");
-    },
+    adminInvites: [row("other", { email: "kim@example.test" }), row("one", { expires_at })],
   });
   await waitFor(() => expect(waiting()).not.toBeNull());
-  await user.click((await askToRevoke(user)).getByRole("button", { name: "Revoke" }));
-  const line = `This is needed to revoke the Admin invite for sam@example.test, which expires ${formatDateTime(expires_at)}.`;
-  expect(await neededTo()).toBe(line);
-  await confirmIt(user);
+  const question = await askToRevoke(user, 1);
+  expect(question.getByText("sam@example.test")).not.toBeNull();
+  expect(question.getByText(new RegExp(`^It expires ${formatDateTime(expires_at)}\\.`))).not.toBeNull();
+  await user.click(question.getByRole("button", { name: "Revoke" }));
+
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-
-  expect(await neededTo()).toBe(line);
-  await user.keyboard("{Escape}");
   await settle();
-  expect(document.activeElement).toBe(revokes()[0]);
+  expect(writes(calls)[0].path).toBe(`${adminInvitesPath}/one`);
+  expect(within(waiting()!).getByText("kim@example.test")).not.toBeNull();
+  expect(within(waiting()!).queryByText("sam@example.test")).toBeNull();
 });
 
 test.each(sides)("an invite that was just used says so, and who joined shows (%s)", async (_at, side) => {
@@ -700,7 +721,6 @@ test.each(sides)("an invite that was just used says so, and who joined shows (%s
   state.people = [...state.people, { ...sam, role: "editor", viewer_until: null }];
   state.accounts = [...state.accounts, { ...sam, is_admin: false, households: ["Known"] }];
   await user.click(question.getByRole("button", { name: "Revoke" }));
-  if (side.at === "server") await confirmIt(user);
 
   expect((await screen.findByRole("alert")).textContent).toBe(
     "That invite isn't waiting any more. It was used, revoked or has run out.",
@@ -724,7 +744,6 @@ test.each(sides.flatMap(([at, side]) => [
     });
     await waitFor(() => expect(waiting()).not.toBeNull());
     await user.click((await askToRevoke(user)).getByRole("button", { name: "Revoke" }));
-    if (side.at === "server") await confirmIt(user);
 
     expect((await screen.findByRole("alert")).textContent).toMatch(says);
     await settle();

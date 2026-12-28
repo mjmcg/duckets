@@ -375,7 +375,11 @@ describe("choosing a file", () => {
     ]);
     expect(sent[0].body).toContain("<b>x</b>,vti");
     expect(sent[1]).toEqual({ ...sent[0], path: sent[1].path });
-    expect(sent[0].headers).toEqual({ "X-Duckets-Request": "1", "Content-Type": "text/csv" });
+    expect(sent[0].headers).toEqual({
+      "X-Duckets-Request": "1",
+      "Content-Type": "text/csv",
+      "X-Duckets-Person": "user-1",
+    });
   });
 
   test.each([

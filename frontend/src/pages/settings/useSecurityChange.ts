@@ -1,8 +1,8 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { ApiError, type ConfirmationWords } from "../../api/client";
+import { ApiError } from "../../api/client";
 import { useAuth } from "../../auth/AuthGate";
-import { confirmAction } from "../../auth/ConfirmDialog";
+import { notConfirmed } from "../../auth/ConfirmDialog";
 import { refetchAfterWrite } from "../../households/HouseholdContext";
 
 export type SecurityTab = "login" | "sessions";
@@ -10,9 +10,7 @@ export type SecurityTab = "login" | "sessions";
 type Change<T> = {
   name: string; // what `busy` says while it's sent
   tab?: SecurityTab; // where it says how it went
-  what?: ConfirmationWords; // with it, "Confirm it's you" is asked first
-  // Given `what` for its requests: the server may ask again, and that says what it's for too.
-  send: (what?: ConfirmationWords) => Promise<T>;
+  send: () => Promise<T>;
   said?: string;
   done?: (answer: T) => void;
   unsure?: () => void; // it failed, but may have been made
@@ -49,7 +47,6 @@ export function useSecurityChange() {
   async function run<T>({
     name,
     tab = "login",
-    what,
     send,
     said: words,
     done,
@@ -61,20 +58,17 @@ export function useSecurityChange() {
     setChanging(true);
     setBusy(name);
     forget();
-    let sent = false;
-    const action = () => {
-      sent = true;
-      return send(what);
-    };
+    let cancelled = false;
     try {
-      const answer = await (what ? confirmAction(what, action) : action());
+      const answer = await send();
       if (here.current) {
         done?.(answer);
         if (words) setSaid({ tab, text: words });
       }
     } catch (error) {
       // A confirmation that's cancelled isn't a failure.
-      if (sent && here.current) {
+      cancelled = notConfirmed(error);
+      if (!cancelled && here.current) {
         const notSure = read.length > 0 && mayHaveBeenMade(error);
         if (notSure) unsure?.();
         setFailure({ tab, error, unsure: notSure }); // last: closing a window forgets what it said
@@ -82,7 +76,7 @@ export function useSecurityChange() {
     }
     setBusy(null);
     // What can't be read again says so itself: each list, and the gate's notice for the account.
-    for (const each of sent ? read : []) {
+    for (const each of cancelled ? [] : read) {
       if (!here.current) break;
       if (each === "account") await refresh().catch(() => undefined);
       else await refetchAfterWrite(queryClient, ["security", each]);

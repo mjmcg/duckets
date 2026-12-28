@@ -156,6 +156,63 @@ test("an account switch discards an open confirmation", async () => {
   expect(reload).toHaveBeenCalledOnce();
 });
 
+// Another person has signed in from another tab, and this one hasn't noticed yet.
+test("a press on a page loaded for someone else does nothing, and loads the page again", async () => {
+  let userId = "user-1";
+  let done = 0;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (input === "/api/auth/state") {
+      return Response.json({ setup_needed: false, signed_in: true });
+    }
+    if (input === "/api/auth/me") {
+      return Response.json({
+        id: userId,
+        email: `${userId}@example.test`,
+        display_name: userId,
+        is_admin: false,
+        has_password: true,
+        totp_on: false,
+      });
+    }
+    if (input === "/api/protected") {
+      if (new Headers(init?.headers).get("X-Duckets-Person") !== userId) {
+        return Response.json(
+          { error: { code: "person_changed", message: "ignored" } },
+          { status: 409 },
+        );
+      }
+      done += 1;
+      return new Response(null, { status: 204 });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }));
+  const reload = vi.spyOn(pageNavigation, "reload").mockImplementation(() => undefined);
+  render(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/h/known"]}>
+        <AuthGate>
+          <Account />
+        </AuthGate>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await screen.findByRole("heading", { name: "user-1" });
+  await api.send("POST", "/api/protected");
+  expect(done).toBe(1);
+
+  userId = "user-2";
+  await act(async () => {
+    await expect(api.send("POST", "/api/protected")).rejects.toMatchObject({
+      code: "person_changed",
+    });
+  });
+
+  expect(done).toBe(1);
+  expect(reload).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("heading")).toBeNull();
+  expect(localStorage.length).toBe(0); // the new person's own tabs aren't told to load again
+});
+
 test("a late signed_out answer cannot clear a newer identity", async () => {
   let resolveLate!: (response: Response) => void;
   const late = new Promise<Response>((resolve) => {

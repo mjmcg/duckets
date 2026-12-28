@@ -9,7 +9,6 @@ import { useLocation } from "react-router";
 import {
   api,
   ApiError,
-  requestConfirmation,
   type ConfirmationRequest,
   type ConfirmationWords,
 } from "../api/client";
@@ -45,13 +44,9 @@ export function needed(words: TemplateStringsArray, ...values: string[]): Confir
   return String.raw({ raw: words }, ...kept) as ConfirmationWords;
 }
 
-// `what` completes "This is needed to …". Read it once, from what `action` will send.
-export async function confirmAction<T>(
-  what: ConfirmationWords,
-  action: () => Promise<T>,
-): Promise<T> {
-  await requestConfirmation(what);
-  return action();
+// What `api.send` gives back when "Confirm it's you" was cancelled: nothing was done.
+export function notConfirmed(error: unknown): boolean {
+  return error instanceof ApiError && error.code === "confirm_required";
 }
 
 export function ConfirmationProvider({ user }: Props) {

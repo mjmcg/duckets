@@ -38,6 +38,43 @@ test("sends the required request header on a DELETE without a body", async () =>
   expect(request.body).toBeUndefined();
 });
 
+test("every change says who the page is for; a read and signing out don't", async () => {
+  const fetch = vi.fn(async (_path: string, _init?: RequestInit) => Response.json(null));
+  vi.stubGlobal("fetch", fetch);
+  client.setPagePerson("user-1");
+
+  await api.send("DELETE", "/api/x");
+  await api.household("a").send("POST", "/items", {});
+  await api.household("a").upload("/imports/snapshot", new ArrayBuffer(1));
+  await api.get("/api/x");
+  await api.send("POST", "/api/auth/sign-out");
+  client.setPagePerson(null);
+  await api.send("DELETE", "/api/x");
+
+  expect(
+    fetch.mock.calls.map(([, init]) => new Headers(init?.headers).get("X-Duckets-Person")),
+  ).toEqual(["user-1", "user-1", "user-1", null, null, null]);
+});
+
+test("a change refused as someone else's loads the page again, and tells no other tab", async () => {
+  const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
+  const signedOut = vi.fn();
+  window.addEventListener("duckets:signed-out", signedOut);
+  localStorage.clear();
+  const fetch = vi.fn(async () =>
+    Response.json({ error: { code: "person_changed", message: "server text" } }, { status: 409 }),
+  );
+  vi.stubGlobal("fetch", fetch);
+
+  await expect(api.send("DELETE", "/api/x")).rejects.toMatchObject({ code: "person_changed" });
+
+  window.removeEventListener("duckets:signed-out", signedOut);
+  expect(load).toHaveBeenCalledExactlyOnceWith();
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(signedOut).not.toHaveBeenCalled();
+  expect(localStorage.getItem(client.authChangeStorageKey)).toBeNull();
+});
+
 test("gets JSON without sending a request body", async () => {
   const fetch = vi.fn().mockResolvedValue(Response.json({ a: 1 }));
   vi.stubGlobal("fetch", fetch);
@@ -525,7 +562,7 @@ test.each([
       });
       expect(fetch).toHaveBeenCalledTimes(1);
 
-      // `confirmAction` runs its action only when this resolves.
+      // A request goes again only when this resolves.
       window.history.replaceState({}, "", "/households/new");
       await expect(requestConfirmation()).rejects.toThrow("Confirmation discarded");
     } finally {

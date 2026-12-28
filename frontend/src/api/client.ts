@@ -123,6 +123,21 @@ let pendingConfirmation:
   | undefined;
 let authChangeSequence = 0;
 
+// Who the page was loaded for. A tab can stay open while someone else signs in from another one.
+let pagePerson: string | null = null;
+
+export function setPagePerson(id: string | null): void {
+  pagePerson = id;
+}
+
+function changeHeaders(contentType: string): Record<string, string> {
+  return {
+    "X-Duckets-Request": "1",
+    "Content-Type": contentType,
+    ...(pagePerson === null ? {} : { "X-Duckets-Person": pagePerson }),
+  };
+}
+
 function retryAfter(response: Response): number | null {
   const raw = response.headers.get("Retry-After");
   if (raw === null) return null;
@@ -306,6 +321,11 @@ async function request<T>(
         redirectAfterSignedOut();
         throw error;
       }
+      // Nothing was done. Other tabs aren't told: they may be the new person's own.
+      if (error.status === 409 && error.code === "person_changed") {
+        pageNavigation.load();
+        throw error;
+      }
       if (
         allowConfirmation &&
         error.status === 403 &&
@@ -340,6 +360,7 @@ export function resetPageNavigationForTests(): void {
   leaving = false;
   visit = 0;
   visitPath = undefined;
+  pagePerson = null;
   pendingRequests.clear();
   discardPendingConfirmation();
   for (const listener of [...pageLeavingListeners]) listener();
@@ -376,11 +397,10 @@ export const api = {
     body?: unknown,
     what?: ConfirmationWords,
   ): Promise<T> {
-    const init = {
-      method,
-      headers: { "X-Duckets-Request": "1", "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    };
+    const headers = changeHeaders("application/json");
+    // Whoever is signed in is signed out.
+    if (path === "/api/auth/sign-out") delete headers["X-Duckets-Person"];
+    const init = { method, headers, body: body === undefined ? undefined : JSON.stringify(body) };
     return request<T>(path, init, true, what);
   },
 
@@ -401,7 +421,7 @@ export const api = {
       upload<T>(path: string, bytes: ArrayBuffer): Promise<T> {
         return request<T>(containedPath(prefix, path), {
           method: "POST",
-          headers: { "X-Duckets-Request": "1", "Content-Type": "text/csv" },
+          headers: changeHeaders("text/csv"),
           body: bytes,
         });
       },
