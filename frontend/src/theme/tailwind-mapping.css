@@ -1,0 +1,134 @@
+/*
+ * Duckets: Tailwind 4 mapping of the theme roles in duckets-theme.css.
+ * Utilities read the roles, so switching data-mode, data-theme or data-color restyles everything.
+ * Raw palette utilities (bg-green-600 and so on) are switched off: use roles only.
+ */
+@custom-variant dark (&:where([data-mode="dark"], [data-mode="dark"] *));
+
+@theme inline {
+  --color-*: initial;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+
+  --font-sans: var(--ui-font);
+
+  --color-ground: var(--ground);
+  --color-card: var(--card);
+  --color-sunk: var(--sunk);
+  --color-line: var(--line);
+  --color-field-line: var(--field-line);
+  --color-ink: var(--ink);
+  --color-ink-muted: var(--ink-muted);
+  --color-ink-faint: var(--ink-faint);
+  --color-ink-disabled: var(--ink-disabled);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+  --color-accent-subtle: var(--accent-subtle);
+  --color-focus-ring: var(--focus-ring);
+  --color-link: var(--link);
+  --color-nav-current: var(--nav-current);
+  --color-on-ink: var(--on-ink);
+  --color-mark: var(--mark);
+  --color-row-on: var(--row-on);
+  --color-row-ink: var(--row-ink);
+  --color-btn-edge: var(--btn-edge);
+  --color-warn: var(--warn);
+  --color-warn-subtle: var(--warn-subtle);
+  --color-warn-line: var(--warn-line);
+  --color-info: var(--info);
+  --color-info-subtle: var(--info-subtle);
+  --color-info-line: var(--info-line);
+  --color-danger: var(--danger);
+  --color-danger-subtle: var(--danger-subtle);
+  --color-danger-line: var(--danger-line);
+  --color-danger-ink: var(--danger-ink);
+  --color-change-up: var(--change-up);
+  --color-change-up-subtle: var(--change-up-subtle);
+  --color-change-down: var(--change-down);
+  --color-change-down-subtle: var(--change-down-subtle);
+  --color-gain: var(--gain);
+  --color-loss: var(--loss);
+  --color-flow-in: var(--flow-in);
+  --color-flow-out: var(--flow-out);
+  --color-bucket-taxable: var(--bucket-taxable);
+  --color-bucket-tax-deferred: var(--bucket-tax-deferred);
+  --color-bucket-tax-free: var(--bucket-tax-free);
+  --color-bucket-employer: var(--bucket-employer);
+  --color-bucket-real-estate: var(--bucket-real-estate);
+  --color-bucket-liabilities: var(--bucket-liabilities);
+  --color-chart-grid: var(--chart-grid);
+  --color-chart-axis: var(--chart-axis);
+  --color-chart-main: var(--chart-main);
+  --color-chart-compare: var(--chart-compare);
+  --color-chart-in: var(--chart-in);
+  --color-chart-out: var(--chart-out);
+  --color-chart-out-edge: var(--chart-out-edge);
+  --color-chart-income: var(--chart-income);
+  --color-chart-spending: var(--chart-spending);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-chart-6: var(--chart-6);
+
+  /* h-control, min-h-control-sm, min-h-field ... */
+  --spacing-control: var(--control-height);
+  --spacing-control-sm: var(--control-height-sm);
+  --spacing-field: var(--field-height);
+
+  /* tablet: and up, the menu shows. desktop: and up, it starts open. rem, like Tailwind's own */
+  --breakpoint-tablet: 45rem; /* 720px */
+  --breakpoint-desktop: 62.5rem; /* 1000px */
+
+  --radius-card: var(--card-radius);
+  --radius-control: var(--control-radius);
+  --radius-thumb: var(--thumb-radius);
+  --radius-tag: var(--tag-radius);
+  --radius-swatch: var(--swatch-radius);
+  --radius-pill: var(--pill-radius);
+
+  --shadow-card: var(--card-shadow);
+  --shadow-btn: var(--btn-lift);
+  --shadow-btn-main: var(--pri-lift);
+  --shadow-popover: var(--popover-shadow);
+
+  /* Type scale: rem, so the text-size setting scales it. 12px is the floor.
+     Title to micro went up one step (Matt, 2026-12-22). Heading 18 to 20px is the Designer's proposal, to stay clear of title. */
+  --text-*: initial;
+  --text-micro: 0.75rem;
+  --text-micro--line-height: 1.35;
+  --text-label: 0.8125rem;
+  --text-label--line-height: 1.4;
+  --text-small: 0.875rem;
+  --text-small--line-height: 1.45;
+  --text-body: 1rem;
+  --text-body--line-height: 1.45;
+  --text-title: 1.0625rem;
+  --text-title--line-height: 1.35;
+  --text-heading: 1.25rem;
+  --text-heading--line-height: 1.35;
+  --text-headline: 1.5rem;
+  --text-headline--line-height: 1.25;
+  --text-display: 3.25rem;
+  --text-display--line-height: 1.08;
+  --text-display--letter-spacing: -0.035em;
+}
+
+@layer base {
+  html {
+    font-family: var(--ui-font);
+    font-variant-numeric: tabular-nums;
+  }
+  body {
+    @apply bg-ground text-ink text-body antialiased;
+  }
+  :focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+  ::selection {
+    background: var(--row-on);
+    color: var(--row-ink);
+  }
+}

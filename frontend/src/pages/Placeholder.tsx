@@ -1,3 +1,5 @@
-export function Placeholder({ title }: { title: string }) {
-  return <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>;
+// Empty in the frame, whose top bar has the title.
+export function Placeholder({ title }: { title?: string }) {
+  if (!title) return null;
+  return <h1 className="text-headline font-semibold tracking-tight">{title}</h1>;
 }

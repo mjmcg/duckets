@@ -14,6 +14,13 @@ from pathlib import Path
 from duckets.settings import Settings
 
 HOUSEHOLD_ID = re.compile(r"[0-9a-f]{16}")
+# Line and paragraph separators, and characters that draw nothing or only a blank.
+HIDDEN = re.compile(
+    "[\u2028\u2029\u034f\u115f\u1160\u17b4\u17b5\u2065\u2800\u3164\uffa0\ufff0-\ufff8"
+    "\U000e0000-\U000e00ff\U000e01f0-\U000e0fff]"
+)
+# They pick how the character before them is drawn, as in an emoji, and draw nothing alone.
+VARIATION_MARKS = re.compile("[\u180b-\u180d\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef]")
 _LIST_MESSAGE = "The household list can't be read."
 logger = logging.getLogger("duckets")
 
@@ -28,6 +35,16 @@ def valid_id(value: object) -> bool:
 
 
 def valid_name(value: object) -> bool:
+    """Whether a new name can be read as it's written, with nothing hidden in it."""
+    return (
+        valid_listed_name(value)
+        and HIDDEN.search(value) is None
+        and VARIATION_MARKS.sub("", value).strip() != ""
+    )
+
+
+def valid_listed_name(value: object) -> bool:
+    """The looser rule for a name already in the list, so an older name still opens."""
     return (
         isinstance(value, str)
         and value == value.strip()
@@ -116,7 +133,7 @@ class HouseholdList:
             not isinstance(entry, HouseholdEntry)
             or not valid_id(entry.id)
             or entry.file != f"households/{entry.id}.sqlite3"
-            or not valid_name(entry.name)
+            or not valid_listed_name(entry.name)
         ):
             raise ValueError("invalid household entry")
 
@@ -140,7 +157,7 @@ class HouseholdList:
                 or set(value) != {"id", "file", "name"}
                 or not isinstance(value["id"], str)
                 or not isinstance(value["file"], str)
-                or not valid_name(value["name"])
+                or not valid_listed_name(value["name"])
                 or not valid_id(value["id"])
                 or value["file"] != f"households/{value['id']}.sqlite3"
                 or value["id"] in seen

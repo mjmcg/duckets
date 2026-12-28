@@ -62,7 +62,7 @@ def test_qdec_rejects_nonfinite_float(value: float) -> None:
 
     with pytest.raises(QuickenError) as error:
         qdec(value)
-    assert str(error.value) == "This isn't a Quicken file."
+    assert str(error.value) == "Could not read the Quicken file."
 
 
 def test_qdate_is_the_utc_date() -> None:
@@ -799,6 +799,71 @@ def test_snapshot_retries_checkpoint_during_copy(
                 assert [account.name for account in read_quicken(conn).accounts] == ["Beforex"]
 
 
+@pytest.mark.parametrize(
+    ("problem", "code"),
+    [
+        ("missing", "file_missing"),
+        ("stub", "locked"),
+        ("text", "locked"),
+        ("empty", "locked"),
+        ("keeps-changing", "changing"),
+        ("no-accounts-table", "not_quicken"),
+        ("no-entity", "not_quicken"),
+        ("endless-amount", "unreadable"),
+        ("denied", "unreadable"),
+        ("used-destination", "unreadable"),
+    ],
+)
+def test_each_error_has_its_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str, code: str
+) -> None:
+    import shutil
+
+    from duckets.importers.quicken.reader import (
+        QuickenError,
+        open_readonly,
+        read_quicken,
+        snapshot_copy,
+    )
+
+    def copy_fails(source: Path, _target: Path) -> str:
+        raise (FileNotFoundError if problem == "keeps-changing" else PermissionError)(source)
+
+    day = date(2024, 1, 2)
+    bundle = build_quicken(
+        tmp_path,
+        SynthQuicken(
+            accounts=(SAccount("a1", "Checking"),), transactions=(STxn("t", "a1", 1, day),)
+        ),
+    )
+    dest = tmp_path / "copy"
+    store = bundle / "data"
+    if problem in {"missing", "no-accounts-table"}:
+        store.unlink()
+    if problem == "stub":
+        write_encrypted_stub(bundle)
+    elif problem in {"text", "empty"}:
+        store.write_text("Example" if problem == "text" else "", encoding="utf-8")
+    elif problem in {"keeps-changing", "denied"}:
+        monkeypatch.setattr(shutil, "copyfile", copy_fails)
+    elif problem == "used-destination":
+        dest.mkdir()
+        (dest / "data").write_bytes(b"")
+    elif problem != "missing":
+        statement = {
+            "no-accounts-table": "VACUUM",
+            "no-entity": "DELETE FROM Z_PRIMARYKEY WHERE Z_NAME = 'Lot'",
+            "endless-amount": "UPDATE ZTRANSACTION SET ZAMOUNT = 9e999",
+        }[problem]
+        with closing(sqlite3.connect(store)) as conn, conn:
+            conn.execute(statement)
+
+    with pytest.raises(QuickenError) as error:
+        with closing(open_readonly(snapshot_copy(bundle, dest))) as conn:
+            read_quicken(conn)
+    assert error.value.code == code
+
+
 @pytest.mark.parametrize("inside_bundle", [True, False], ids=["inside-bundle", "stale-sidecar"])
 def test_snapshot_rejects_unsafe_destination(tmp_path: Path, inside_bundle: bool) -> None:
     from duckets.importers.quicken.reader import QuickenError, snapshot_copy
@@ -929,7 +994,7 @@ def test_no_tag_table(tmp_path, shape):
     assert data.tags == () and all(entry.tag_pks == () for entry in data.entries)
     assert data.transactions[0].payee == "Corner Market"
     assert [category.name for category in data.categories] == ["Food", "Groceries"]
-    assert "tags not found in this file (1)" in map_transactions(data)[1]
+    assert "Tags left out, not found in the file (1)" in map_transactions(data)[1]
 
 
 def test_deleted_payee_and_category_ignored(tmp_path):
@@ -945,7 +1010,7 @@ def test_deleted_payee_and_category_ignored(tmp_path):
     assert [category.name for category in data.categories] == ["Food"]
     assert [tag.name for tag in data.tags] == ["Reimbursable"]
     assert data.entries[0].category_pk is None
-    assert "lines with a deleted category left uncategorized (1)" in map_transactions(data)[1]
+    assert "Lines with a deleted category, left with none (1)" in map_transactions(data)[1]
 
 
 def test_split_metadata_does_not_read_scheduled_transactions(tmp_path):

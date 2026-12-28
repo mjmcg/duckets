@@ -10,6 +10,8 @@ export default defineConfig({
   build: {
     outDir: "../src/duckets/web/dist",
     emptyOutDir: true,
+    // The server's security policy blocks a font tucked into the CSS, and dev mode doesn't show it.
+    assetsInlineLimit: 0,
   },
   test: {
     environment: "jsdom",

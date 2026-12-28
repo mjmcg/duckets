@@ -317,6 +317,18 @@ def test_reconciliation_insight_per_account(session, demo):
     assert (alex.title, alex.detail) == ("2 holdings differ from Quicken", "Alex brokerage")
 
 
+def test_reconciliation_unavailable_has_one_exact_insight(session, demo):
+    run = latest_engine_run(session)
+    assert run is not None
+    run.summary = '{"reconcile": "unavailable"}'
+
+    item = _watch(session)["reconcile:unavailable"]
+
+    assert (item.kind, item.severity) == ("reconciliation", "warn")
+    assert item.title == "Reconciliation is unavailable until the next Quicken read."
+    assert (item.detail, item.link) == ("", None)
+
+
 def test_placeholder_insight(session, demo):
     rows = [
         Activity(

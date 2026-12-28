@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Protocol
 
 from sqlalchemy import case, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from duckets.db.types import utcnow
 from duckets.models.employer import Employer, EquityAward
@@ -14,6 +14,7 @@ from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, Price, Security
 from duckets.prices.calendar import is_trading_day, last_trading_day
 from duckets.prices.provider import Quote
+from duckets.text import mask_numbers
 
 PROVIDER_PRECEDENCE = ("yahoo", "finnhub", "quicken", "snapshot", "manual")
 
@@ -32,6 +33,7 @@ class PriceRefresh:
     fetched: int
     failed: list[str]
     skipped_disabled: bool
+    asked: int = 0  # Different symbols, as `failed` lists them.
 
 
 class _Registry(Protocol):
@@ -59,7 +61,7 @@ def current_price(session: Session, security_id: int, today: date) -> PricePoint
     )
 
 
-def _held_symbols(session: Session) -> dict[int, str]:
+def _held_symbols(session: Session, today: date) -> dict[int, str]:
     latest = (
         select(
             HoldingSnapshot.account_id,
@@ -88,18 +90,31 @@ def _held_symbols(session: Session) -> dict[int, str]:
         # Quantity is stored as text, so a scaled zero must be compared as a Decimal.
         if requested and holding.quantity:
             symbols[security_id] = requested
+    from duckets.services.equity import _sum_exact
+
     award_rows = session.execute(
-        select(Security.id, Security.quote_symbol, Security.symbol)
+        select(EquityAward, Security.id, Security.quote_symbol, Security.symbol)
         .join(Employer, Employer.security_id == Security.id)
         .join(EquityAward, EquityAward.employer_id == Employer.id)
-        .distinct()
+        .options(selectinload(EquityAward.tranches))
         .order_by(Security.id)
     )
-    for security_id, quote_symbol, symbol in award_rows:
+    for award, security_id, quote_symbol, symbol in award_rows:
+        if award.expires is not None and award.expires < today:
+            continue
+        unscheduled = _sum_exact(
+            [award.units, *(tranche.units.copy_negate() for tranche in award.tranches)]
+        )
+        has_unreleased = any(tranche.status in ("unvested", "vested") for tranche in award.tranches)
+        if not has_unreleased and unscheduled <= Decimal(0):
+            continue
         requested = quote_symbol or symbol
         if requested:
             symbols[security_id] = requested
-    return dict(sorted(symbols.items()))
+    # One with a long number in it may be an account's, and these go to outside price services.
+    return {
+        key: symbol for key, symbol in sorted(symbols.items()) if mask_numbers(symbol) == symbol
+    }
 
 
 def _history_gap(priced_days: set[date], start: date, end: date) -> tuple[date, date] | None:
@@ -148,9 +163,10 @@ def refresh_prices(
     if not enabled:
         return PriceRefresh(0, [], True)
 
-    symbols = _held_symbols(session)
+    symbols = _held_symbols(session, today)
+    asked = len(set(symbols.values()))
     if registry is None:
-        return PriceRefresh(0, sorted(set(symbols.values())), False)
+        return PriceRefresh(0, sorted(set(symbols.values())), False, asked)
 
     end = last_trading_day(today)
     fetched = 0
@@ -178,7 +194,7 @@ def refresh_prices(
         fetched += _upsert_quotes(session, security_id, prices, quotes)
 
     session.flush()
-    return PriceRefresh(fetched, sorted(failed), False)
+    return PriceRefresh(fetched, sorted(failed), False, asked)
 
 
 from datetime import datetime  # noqa: E402 - Keep the price status addition append-only.
@@ -196,7 +212,7 @@ class PriceStatus:
 def price_status(session: Session, today: date, *, enabled: bool) -> PriceStatus:
     """Summarize stored prices without refreshing or flushing pending changes."""
     with session.no_autoflush:
-        symbols = _held_symbols(session)
+        symbols = _held_symbols(session, today)
         last_refreshed = session.scalar(
             select(func.max(Price.fetched_at)).where(Price.provider.in_(("yahoo", "finnhub")))
         )

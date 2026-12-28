@@ -2,11 +2,17 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
 import { api, ApiError } from "../api/client";
+import { needed } from "../auth/ConfirmDialog";
+import { Button, linkClasses } from "../components/ui/button";
+import { ErrorMessage, TextField } from "../components/ui/field";
 import {
   householdPath,
   type Household,
   useHouseholds,
+  useOptionalHouseholdId,
 } from "../households/HouseholdContext";
+import { Card, PageHeading } from "./settings/parts";
+import { useRole } from "./settings/useRole";
 
 type HouseholdList = { households: Household[] };
 
@@ -14,15 +20,16 @@ function normalizedName(name: string): string {
   return name.normalize("NFC").toLowerCase();
 }
 
+function isHouseholdId(id: unknown): id is string {
+  return typeof id === "string" && /^[0-9a-f]{16}$/.test(id);
+}
+
 function createdHouseholdId(payload: unknown): string {
   if (
     typeof payload === "object" &&
     payload !== null &&
     "id" in payload &&
-    typeof payload.id === "string" &&
-    payload.id !== "" &&
-    payload.id !== "." &&
-    payload.id !== ".."
+    isHouseholdId(payload.id)
   ) {
     return payload.id;
   }
@@ -30,9 +37,24 @@ function createdHouseholdId(payload: unknown): string {
 }
 
 export function CreateHousehold() {
+  const isAdmin = useRole() === "admin";
+  return (
+    <>
+      <PageHeading title="Create a household">
+        Each household keeps its own accounts, members and settings.
+      </PageHeading>
+      <Card>{isAdmin ? <CreateForm /> : <p>Only an Admin can create a household.</p>}</Card>
+    </>
+  );
+}
+
+export function CreateForm() {
   const [name, setName] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null); // about anything but the name
+  const [nameError, setNameError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const nameRef = useRef<HTMLInputElement>(null);
+  const openId = useOptionalHouseholdId();
   const sendingRef = useRef(false);
   const activeRef = useRef(true);
   const navigate = useNavigate();
@@ -53,14 +75,22 @@ export function CreateHousehold() {
     setSending(false);
   }
 
-  function certainCreateError(caught: unknown): string {
-    if (caught instanceof ApiError && caught.code === "household_name_taken") {
-      return "A household with that name already exists.";
+  function refuseName(message: string): void {
+    if (!activeRef.current) return;
+    setNameError(message);
+    nameRef.current?.focus();
+    sendingRef.current = false;
+    setSending(false);
+  }
+
+  function finishWithRefusal(caught: ApiError): void {
+    if (caught.code === "household_name_taken") {
+      refuseName("Another household already has that name. Use a different one.");
+    } else if (caught.code === "invalid") {
+      refuseName("Enter a name of 1 to 100 characters, without hidden or control characters.");
+    } else {
+      finishWithError("The household couldn't be created. Try again.");
     }
-    if (caught instanceof ApiError && caught.code === "invalid") {
-      return "Enter a name of 1 to 100 characters, without hidden or control characters.";
-    }
-    return "The household couldn't be created. Try again.";
   }
 
   async function createHousehold(event: FormEvent<HTMLFormElement>) {
@@ -68,22 +98,27 @@ export function CreateHousehold() {
     if (sendingRef.current) return;
 
     const trimmedName = name.trim();
+    setError(null);
     if (/[\p{Cc}\p{Cf}\p{Cs}]/u.test(trimmedName)) {
-      setError("Names can't contain hidden or control characters.");
+      refuseName("Names can't contain hidden or control characters.");
       return;
     }
-    const length = [...trimmedName].length;
-    if (length < 1 || length > 100) {
-      setError("Enter a name of 1 to 100 characters.");
+    if (trimmedName === "") {
+      refuseName("Enter a name.");
+      return;
+    }
+    if ([...trimmedName].length > 100) {
+      refuseName("Enter a name of 1 to 100 characters.");
       return;
     }
 
-    const listedIds = households === undefined
+    const cachedHouseholds = queryClient.getQueryData<HouseholdList>(["households"])?.households;
+    const listedIds = cachedHouseholds === undefined
       ? null
-      : new Set(households.map(({ id }) => id));
+      : new Set(cachedHouseholds.map(({ id }) => id));
     sendingRef.current = true;
     setSending(true);
-    setError(null);
+    setNameError(null);
 
     let createdId: string;
     try {
@@ -91,12 +126,12 @@ export function CreateHousehold() {
         "POST",
         "/api/households",
         { name: trimmedName },
+        needed`create the household "${trimmedName}"`,
       );
       createdId = createdHouseholdId(result);
     } catch (caught) {
-      const uncertain = !(caught instanceof ApiError) || caught.status >= 500;
-      if (!uncertain) {
-        finishWithError(certainCreateError(caught));
+      if (caught instanceof ApiError && caught.status < 500) {
+        finishWithRefusal(caught);
         return;
       }
 
@@ -104,20 +139,29 @@ export function CreateHousehold() {
         await queryClient.cancelQueries({ queryKey: ["households"] });
         if (listedIds === null) {
           finishWithError("The household couldn't be created. Try again.");
+          void queryClient
+            .fetchQuery<HouseholdList>({
+              queryKey: ["households"],
+              queryFn: () => api.get<HouseholdList>("/api/households"),
+              staleTime: 0,
+              networkMode: "always",
+            })
+            .catch(() => undefined);
           return;
         }
         const list = await queryClient.fetchQuery<HouseholdList>({
           queryKey: ["households"],
           queryFn: () => api.get<HouseholdList>("/api/households"),
           staleTime: 0,
+          networkMode: "always",
         });
         const created = list.households.filter(
           (household) =>
             !listedIds.has(household.id) &&
             normalizedName(household.name) === normalizedName(trimmedName),
         );
-        if (activeRef.current && created.length === 1) {
-          navigate(householdPath(created[0].id));
+        if (activeRef.current && created.length === 1 && isHouseholdId(created[0].id)) {
+          navigate(householdPath(created[0].id, "/settings/household"));
         } else {
           finishWithError("The household couldn't be created. Try again.");
         }
@@ -128,39 +172,42 @@ export function CreateHousehold() {
     }
 
     await queryClient.cancelQueries({ queryKey: ["households"] });
-    await queryClient.invalidateQueries({
+    void queryClient.invalidateQueries({
       queryKey: ["households"],
       refetchType: "all",
     });
-    if (activeRef.current) navigate(householdPath(createdId));
+    if (activeRef.current) navigate(householdPath(createdId, "/settings/household"));
   }
 
   return (
-    <main className="mx-auto w-full max-w-lg p-6 lg:p-8">
-      <h1 className="text-2xl font-semibold tracking-tight">Create a household</h1>
-      <form className="mt-6 space-y-4" onSubmit={createHousehold}>
-        <div className="space-y-1">
-          <label htmlFor="household-name" className="block text-sm font-semibold">
-            Name
-          </label>
-          <input
-            id="household-name"
-            type="text"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            className="w-full rounded-md border border-border bg-surface px-3 py-2"
-          />
-        </div>
-        {error && <p role="alert">{error}</p>}
-        <button
-          type="submit"
-          disabled={sending}
-          className="rounded-md bg-ink px-4 py-2 font-semibold text-surface disabled:opacity-60"
-        >
-          Create
-        </button>
-        {households && households.length > 0 && <Link to="/">Cancel</Link>}
-      </form>
-    </main>
+    <form className="space-y-3.5" onSubmit={createHousehold}>
+      <TextField
+        autoComplete="off"
+        clearError={() => setNameError(null)}
+        error={nameError}
+        help="Everyone in the household sees it."
+        id="household-name"
+        label="Name"
+        type="text"
+        readOnly={sending}
+        ref={nameRef}
+        value={name}
+        onChange={(event) => setName(event.target.value)}
+      />
+      {error && <ErrorMessage>{error}</ErrorMessage>}
+      <div className="flex flex-wrap items-center gap-5">
+        <Button disabled={sending} kind="main" type="submit" working={sending}>
+          {sending ? "Creating…" : "Create household"}
+        </Button>
+        {households && households.length > 0 && (
+          <Link
+            className={linkClasses}
+            to={openId ? householdPath(openId, "/settings/household") : "/"}
+          >
+            Cancel
+          </Link>
+        )}
+      </div>
+    </form>
   );
 }

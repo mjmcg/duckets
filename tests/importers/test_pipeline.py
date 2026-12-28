@@ -1,24 +1,29 @@
 """The whole Quicken read, end to end, on synthetic bundles."""
 
 import json
+import shutil
+import sqlite3
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
+from sqlalchemy.exc import IntegrityError
 
 from duckets.engine.errors import EngineError
 from duckets.households import settings as household_settings
+from duckets.households.errors import HouseholdUnavailable
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import set_quicken_path
 from duckets.importers import pipeline
 from duckets.importers.pipeline import (
     FILE_LABEL,
-    MISSING_FILE,
     ReadResult,
     read_quicken_now,
     refresh_prices_now,
@@ -26,7 +31,7 @@ from duckets.importers.pipeline import (
 )
 from duckets.importers.quicken import importer
 from duckets.importers.quicken.importer import _Summary
-from duckets.importers.quicken.reader import QuickenEncrypted, snapshot_copy
+from duckets.importers.quicken.reader import QuickenEncrypted, QuickenError, snapshot_copy
 from duckets.models.household import Account
 from duckets.models.portfolio import Activity, HoldingSnapshot, ImportRun, Lot, Price, Security
 from duckets.models.results import EngineRun, ReconciliationRow
@@ -46,6 +51,19 @@ from tests.quicken.synth import (
     write_encrypted_stub,
 )
 
+# The approved words for each reason a read failed, written out here rather than imported.
+FAILURE_WORDS = {
+    "file_missing": "Duckets couldn't find the Quicken file. Nothing was changed.",
+    "locked": "Quicken's file is locked while Quicken is closed. Open Quicken, then read again.",
+    "changing": "Quicken's file changed while it was being copied. Read again.",
+    "not_quicken": "This isn't a Quicken file.",
+    "unreadable": "Duckets couldn't read the Quicken file. Nothing was changed.",
+    "currency": (
+        "An account already in Duckets isn't in US dollars in this file; "
+        "the read stopped and nothing changed."
+    ),
+    "not_saved": "Duckets couldn't save this read. Nothing was changed.",
+}
 TODAY = date(2025, 1, 10)
 _DAY1 = date(2025, 1, 2)
 _DAY2 = date(2025, 1, 3)
@@ -201,6 +219,7 @@ def test_read_quicken_busy_household(settings, bundle, household):
         0,
         "The household is busy. Try again.",
         False,
+        "busy",
     )
 
 
@@ -339,7 +358,7 @@ def test_encrypted_file_message(configured, bundle, tmp_path, household):
 
     assert result.message == str(raised.value)
     assert result.ok is False
-    assert result.import_run_id is None
+    assert result.import_run_id is not None
     assert result.engine_run_id is None
 
 
@@ -351,7 +370,7 @@ def test_missing_file_message_has_no_path(settings, tmp_path, household):
 
     result = read_quicken_now(household, settings, today=TODAY)
 
-    assert result.message == MISSING_FILE
+    assert result.message == FAILURE_WORDS["file_missing"]
     assert "Zanzibar" not in result.message
     assert str(missing) not in result.message
 
@@ -368,11 +387,405 @@ def test_failed_read_changes_nothing(configured, factory, bundle, tmp_path, hous
         session.commit()
     read_quicken_now(household, configured, today=TODAY)
 
-    assert _counts(factory) == before
+    # Two reads failed, so there are two new rows in the list of imports, and nothing else.
+    assert _counts(factory) == before | {"import_run": before["import_run"] + 2}
     assert configured.denylist.read_bytes() == denylist_bytes
 
 
-def test_failed_import_keeps_only_its_run(configured, factory, household, monkeypatch):
+def _break_bundle(bundle, code, monkeypatch) -> None:
+    """Make the next read of this bundle fail with this code, the way a real one would."""
+
+    def copy_fails(source, _target):
+        raise (FileNotFoundError if code == "changing" else PermissionError)(source)
+
+    store = bundle / "data"
+    if code == "locked":
+        write_encrypted_stub(bundle)
+    elif code in {"changing", "unreadable"}:
+        monkeypatch.setattr(shutil, "copyfile", copy_fails)
+    else:
+        store.unlink()
+        if code == "not_quicken":
+            with closing(sqlite3.connect(store)) as connection:
+                connection.execute("VACUUM")
+
+
+def _rows(factory) -> list[ImportRun]:
+    with factory() as session:
+        return list(session.scalars(select(ImportRun).order_by(ImportRun.id)))
+
+
+def _add_runs(factory, *runs: tuple[str, str]) -> list[int]:
+    """Store past imports in this order. Later ones have earlier times, so only IDs order them."""
+    with factory() as session:
+        rows = [
+            ImportRun(
+                source=source,
+                status=status,
+                started_at=datetime(2025, 1, 1, tzinfo=UTC) - timedelta(days=age),
+                summary='{"error": "ValueError"}' if status == "failed" else None,
+            )
+            for age, (source, status) in enumerate(runs)
+        ]
+        for row in rows:
+            session.add(row)
+            session.flush()
+        session.commit()
+        return [row.id for row in rows]
+
+
+@pytest.mark.parametrize(
+    ("code", "error_class"),
+    [
+        ("file_missing", "QuickenNotFound"),
+        ("locked", "QuickenEncrypted"),
+        ("changing", "QuickenChanging"),
+        ("not_quicken", "NotQuicken"),
+        ("unreadable", "QuickenError"),
+    ],
+)
+def test_failed_read_is_listed(
+    configured, factory, household, bundle, monkeypatch, caplog, code, error_class
+):
+    _break_bundle(bundle, code, monkeypatch)
+    entered = []
+    real_read_bundle = pipeline._read_bundle
+
+    def note_the_time(selected):
+        entered.append(datetime.now(UTC))
+        return real_read_bundle(selected)
+
+    monkeypatch.setattr(pipeline, "_read_bundle", note_the_time)
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    (row,) = _rows(factory)
+    assert result == ReadResult(row.id, None, 0, FAILURE_WORDS[code], False, code)
+    assert (row.source, row.file_label, row.status) == ("quicken", FILE_LABEL, "failed")
+    assert (row.added, row.changed, row.removed) == (0, 0, 0)
+    assert json.loads(row.summary) == {"error": code}
+    assert row.started_at <= entered[0] <= row.finished_at
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Quicken read failed: {code} ({error_class})"
+    ]
+    assert not household.write_lock.locked()
+    assert summary_lines(household, result) == [FAILURE_WORDS[code]]
+
+
+@pytest.mark.parametrize(
+    ("statement", "error_class"),
+    [
+        (None, "DatabaseError"),
+        ("UPDATE ZTRANSACTION SET ZAMOUNT = 'Zanzibar 1234'", "InvalidOperation"),
+        ("UPDATE ZTRANSACTION SET ZENTEREDDATE = 'Zanzibar'", "TypeError"),
+        ("UPDATE ZTRANSACTION SET ZENTEREDDATE = 9e999", "ValueError"),
+        ("UPDATE ZTRANSACTION SET ZENTEREDDATE = 1e300", "OverflowError"),
+    ],
+    ids=["damaged-store", "text-amount", "text-date", "endless-date", "huge-date"],
+)
+def test_unreadable_store_is_listed(
+    configured, factory, household, bundle, caplog, statement, error_class
+):
+    store = bundle / "data"
+    if statement is None:
+        store.write_bytes(b"SQLite format 3\x00" + b"Zanzibar" * 1024)
+    else:
+        with closing(sqlite3.connect(store)) as connection, connection:
+            connection.execute(statement)
+    before = _counts(factory)
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    (row,) = _rows(factory)
+    assert result == ReadResult(row.id, None, 0, FAILURE_WORDS["unreadable"], False, "unreadable")
+    assert json.loads(row.summary) == {"error": "unreadable"}
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Quicken read failed: unreadable ({error_class})"
+    ]
+    assert _counts(factory) == before | {"import_run": 1}
+    assert "Zanzibar" not in caplog.text + repr(result)
+
+
+def test_read_without_temporary_space_is_listed(configured, factory, household, monkeypatch):
+    def full(*_args, **_kwargs):
+        raise OSError("No space left: Zanzibar")
+
+    monkeypatch.setattr(pipeline.tempfile, "TemporaryDirectory", full)
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    (row,) = _rows(factory)
+    assert (result.import_run_id, result.reason) == (row.id, "unreadable")
+
+
+def _refuse(factory, statement) -> None:
+    """Make the database refuse to add or delete an import, as a disk fault would."""
+    with factory() as session:
+        session.execute(
+            text(
+                f"CREATE TRIGGER refuse BEFORE {statement} ON import_run "
+                "BEGIN SELECT RAISE(ABORT, 'Zanzibar'); END"
+            )
+        )
+        session.commit()
+
+
+def _refuse_after_clean_up(household, step, monkeypatch) -> None:
+    """Make the first commit or rollback fail once old failures have been, or can't be, dropped."""
+
+    def fail(_connection):
+        raise OSError("Zanzibar")
+
+    def drop(session):
+        event.listen(household.engine, step, fail, once=True)
+        real_drop(session)
+
+    real_drop = pipeline._drop_old_failures
+    monkeypatch.setattr(pipeline, "_drop_old_failures", drop)
+
+
+def _stop_import(code, tmp_path, monkeypatch) -> Path | None:
+    """Make the next import fail with this code; the bundle to read, if it isn't the usual one."""
+
+    def boom(_data):
+        raise ValueError("Zanzibar")
+
+    if code == "currency":
+        accounts = (replace(_BUNDLE.accounts[0], currency="GBP"), _BUNDLE.accounts[1])
+        return build_quicken(tmp_path / "foreign", replace(_BUNDLE, accounts=accounts))
+    monkeypatch.setattr(importer.mapping, "map_transactions", boom)
+    return None
+
+
+@pytest.mark.parametrize(
+    ("code", "error_class", "statement", "step", "save_error"),
+    [
+        ("locked", "QuickenEncrypted", "INSERT", None, "IntegrityError"),
+        ("locked", "QuickenEncrypted", "DELETE", None, "IntegrityError"),
+        ("locked", "QuickenEncrypted", "DELETE", "rollback", "OSError"),
+        ("currency", "ExistingAccountCurrencyChanged", "DELETE", None, "IntegrityError"),
+        ("currency", "ExistingAccountCurrencyChanged", None, "commit", "OSError"),
+        ("not_saved", "ValueError", "DELETE", None, "IntegrityError"),
+    ],
+)
+def test_failed_row_that_cannot_be_saved(
+    configured,
+    factory,
+    household,
+    bundle,
+    tmp_path,
+    monkeypatch,
+    caplog,
+    code,
+    error_class,
+    statement,
+    step,
+    save_error,
+):
+    good = read_quicken_now(household, configured, today=TODAY)
+    stored = [good.import_run_id, *_add_runs(factory, *[("quicken", "failed")] * 10)]
+    broken = None
+    if code == "locked":
+        _break_bundle(bundle, "locked", monkeypatch)
+    else:
+        broken = _stop_import(code, tmp_path, monkeypatch)
+    if statement is not None:
+        _refuse(factory, statement)
+    if step is not None:
+        _refuse_after_clean_up(household, step, monkeypatch)
+    before = _counts(factory)
+
+    result = read_quicken_now(household, configured, bundle=broken, today=TODAY)
+
+    assert result == ReadResult(None, None, 0, FAILURE_WORDS[code], False, code)
+    # The new row and the clean-up are one change: neither happens without the other.
+    assert [row.id for row in _rows(factory)] == stored
+    assert _counts(factory) == before
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Quicken read failed: {code} ({error_class})",
+        f"Failed Quicken read not saved: {save_error}",
+    ]
+    assert "Zanzibar" not in caplog.text
+    assert not household.write_lock.locked()
+
+
+@pytest.mark.parametrize("code", [None, "currency", "not_saved"])
+def test_import_that_cannot_add_its_row_raises(
+    configured, factory, household, tmp_path, monkeypatch, code
+):
+    good = read_quicken_now(household, configured, today=TODAY)
+    stored = [good.import_run_id, *_add_runs(factory, *[("quicken", "failed")] * 10)]
+    broken = None if code is None else _stop_import(code, tmp_path, monkeypatch)
+    _refuse(factory, "INSERT")
+    before = _counts(factory)
+
+    with pytest.raises(IntegrityError):
+        read_quicken_now(household, configured, bundle=broken, today=TODAY)
+
+    assert [row.id for row in _rows(factory)] == stored
+    assert _counts(factory) == before
+    assert not household.write_lock.locked()
+
+
+@pytest.mark.parametrize("way", ["reading", "importing"])
+@pytest.mark.parametrize("stored", [9, 10, 15])
+def test_only_ten_failures_are_kept(
+    configured, factory, household, bundle, monkeypatch, way, stored
+):
+    def boom(_data):
+        raise ValueError
+
+    good_ids, failed_ids, other_ids = [], [], []
+    for _ in range(stored):
+        good, failed, other = _add_runs(
+            factory, ("quicken", "ok"), ("quicken", "failed"), ("snapshot", "failed")
+        )
+        good_ids.append(good)
+        failed_ids.append(failed)
+        other_ids.append(other)
+    if way == "reading":
+        _break_bundle(bundle, "locked", monkeypatch)
+    else:
+        monkeypatch.setattr(importer.mapping, "map_transactions", boom)
+
+    result = read_quicken_now(household, configured, today=TODAY)
+
+    rows = _rows(factory)
+    assert result.ok is False
+    assert result.import_run_id == rows[-1].id
+    assert [row.id for row in rows if (row.source, row.status) == ("quicken", "failed")] == [
+        *failed_ids,
+        result.import_run_id,
+    ][-10:]
+    assert [row.id for row in rows if row.status == "ok"] == good_ids
+    assert [row.id for row in rows if row.source == "snapshot"] == other_ids
+
+
+def test_good_read_drops_no_failures(configured, factory, household):
+    stored = _add_runs(factory, *[("quicken", "failed")] * 12)
+
+    assert read_quicken_now(household, configured, today=TODAY).ok is True
+
+    assert [row.id for row in _rows(factory) if row.status == "failed"] == stored
+
+
+def test_reads_that_never_started_are_not_listed(settings, factory, household, bundle):
+    with pytest.raises(pipeline.QuickenPathNotSet):
+        read_quicken_now(household, settings, today=TODAY)
+
+    stop = threading.Event()
+    stop.set()
+    stopped = read_quicken_now(household, settings, bundle=bundle, today=TODAY, stop=stop)
+    assert (stopped.ok, stopped.import_run_id, stopped.reason) == (False, None, None)
+
+    with household.writing(), ThreadPoolExecutor() as executor:
+        busy = executor.submit(
+            read_quicken_now, household, settings, bundle=bundle, today=TODAY
+        ).result(timeout=5)
+    assert (busy.ok, busy.import_run_id, busy.reason) == (False, None, "busy")
+
+    assert _rows(factory) == []
+
+
+def test_a_read_is_recorded_by_itself_before_the_file_is_opened(
+    configured, factory, household, monkeypatch
+):
+    seen = []
+
+    def record(session):
+        assert household.write_lock.locked()
+        set_quicken_path(session, Path("/recorded"))  # Any row will do.
+
+    def open_bundle(_bundle):
+        with factory() as session:
+            seen.append(household_settings.read_settings(session).quicken_path)
+        raise RuntimeError
+
+    monkeypatch.setattr(pipeline, "_read_bundle", open_bundle)
+
+    with pytest.raises(RuntimeError):
+        read_quicken_now(household, configured, today=TODAY, record=record)
+
+    assert seen == [Path("/recorded")]
+
+
+def test_a_read_that_never_starts_records_nothing(settings, household, bundle):
+    recorded = []  # Not an exception: a read catches those, and says only that it failed.
+    record = recorded.append
+
+    with pytest.raises(pipeline.QuickenPathNotSet):
+        read_quicken_now(household, settings, today=TODAY, record=record)
+    stop = threading.Event()
+    stop.set()
+    stopped = read_quicken_now(household, settings, bundle=bundle, stop=stop, record=record)
+    assert (stopped.ok, stopped.reason) == (False, None)
+    with household.writing(), ThreadPoolExecutor() as executor:
+        busy = executor.submit(
+            read_quicken_now, household, settings, bundle=bundle, record=record
+        ).result(timeout=5)
+    assert busy.reason == "busy"
+    assert recorded == []
+
+
+def test_fault_in_duckets_during_a_read_is_not_listed(configured, factory, household, monkeypatch):
+    def boom(_connection):
+        raise RuntimeError
+
+    monkeypatch.setattr(pipeline, "read_quicken", boom)
+
+    with pytest.raises(RuntimeError):
+        read_quicken_now(household, configured, today=TODAY)
+
+    assert _rows(factory) == []
+
+
+@pytest.mark.parametrize("error_type", [None, QuickenError, OSError, ValueError])
+def test_failed_read_stores_no_path(
+    settings, factory, household, bundle, monkeypatch, caplog, error_type
+):
+    def fail_with_the_path(_connection):
+        raise error_type(f"Can't read {bundle}")
+
+    if error_type is None:
+        (bundle / "data").unlink()  # The reader's own error for this one holds the path.
+    else:
+        monkeypatch.setattr(pipeline, "read_quicken", fail_with_the_path)
+
+    result = read_quicken_now(household, settings, bundle=bundle, today=TODAY)
+
+    assert len(_rows(factory)) == 1
+    shown = "\n".join(
+        (_all_text(factory), repr(result), *summary_lines(household, result), caplog.text)
+    )
+    for private in ("Zanzibar", "Quokka", bundle.name, str(bundle)):
+        assert private not in shown
+
+
+def test_failed_read_is_never_taken_for_the_last_good_one(
+    configured, factory, household, bundle, monkeypatch
+):
+    from duckets.services.standing import where_you_stand
+
+    good = read_quicken_now(household, configured, today=TODAY)
+    with factory() as session:
+        read_at = where_you_stand(session, TODAY).freshness.quicken_read_at
+    assert read_at is not None
+    _break_bundle(bundle, "locked", monkeypatch)
+    failed = read_quicken_now(household, configured, today=TODAY)
+    assert failed.import_run_id > good.import_run_id
+
+    with factory() as session:
+        assert where_you_stand(session, TODAY).freshness.quicken_read_at == read_at
+        # A new time zone works the figures out again, from the last read that worked. At this
+        # instant it's the 10th in New York and the 11th in the new zone, so there's work to do.
+        instant = datetime(2025, 1, 10, 12, tzinfo=UTC)
+        assert pipeline.change_time_zone(session, "Etc/GMT-14", now=instant) is True
+        newest = session.scalars(select(EngineRun).order_by(EngineRun.id.desc())).first()
+        assert newest.id > good.engine_run_id
+        assert newest.import_run_id == good.import_run_id
+
+
+def test_failed_import_keeps_only_its_run(configured, factory, household, monkeypatch, caplog):
     def boom(data):
         raise ValueError("Synthetic private text")
 
@@ -381,10 +794,14 @@ def test_failed_import_keeps_only_its_run(configured, factory, household, monkey
     result = read_quicken_now(household, configured, today=TODAY)
 
     assert result.ok is False
-    assert result.message == "The import failed (ValueError); nothing was imported."
+    assert (result.reason, result.message) == ("not_saved", FAILURE_WORDS["not_saved"])
     assert "Synthetic private text" not in _all_text(factory)
+    assert [record.getMessage() for record in caplog.records] == [
+        "Quicken read failed: not_saved (ValueError)"
+    ]
     with factory() as session:
         assert session.scalars(select(ImportRun.status)).all() == ["failed"]
+        assert session.scalars(select(ImportRun.summary)).all() == ['{"error": "ValueError"}']
         assert session.scalar(select(func.count()).select_from(EngineRun)) == 0
         assert session.scalar(select(func.count()).select_from(Account)) == 0
 
@@ -413,11 +830,11 @@ def test_an_existing_account_that_turns_non_usd_stops_the_read(
     stopped = read_quicken_now(household, configured, bundle=foreign, today=TODAY)
 
     message = (
-        "An account already in Duckets is now in another currency; "
+        "An account already in Duckets isn't in US dollars in this file; "
         "the read stopped and nothing changed."
     )
     assert stopped.ok is False
-    assert stopped.message == message
+    assert (stopped.reason, stopped.message) == ("currency", message)
     assert stopped.engine_run_id is None
     with factory() as session:
         assert {
@@ -438,7 +855,9 @@ def test_failed_engine_run_keeps_the_import(configured, factory, household, monk
     result = read_quicken_now(household, configured, today=TODAY)
 
     assert result.ok is False
-    assert result.message.endswith("; the engine run failed.")
+    assert result.reason == "not_recalculated"
+    assert result.message.startswith("Read Quicken: ")
+    assert result.message.endswith("; the figures couldn't be worked out.")
     with factory() as session:
         assert session.scalars(select(ImportRun.status)).all() == ["ok"]
         assert session.scalar(select(func.count()).select_from(Activity)) > 0
@@ -534,9 +953,23 @@ def test_summary_lines_show_warnings_and_counts(configured, tmp_path, household)
 
     assert result.ok is True
     assert summary_lines(household, result)[-2:] == [
-        "warning: transactions without a date skipped (1)",
+        "warning: Transactions left out, with no date (1)",
         "lot assignments dropped: 1",
     ]
+
+
+def test_summary_lines_of_a_failed_read_need_no_household(settings, tmp_path):
+    registry = HouseholdRegistry(settings)
+    try:
+        household = registry.open(registry.create("Example"))
+        result = read_quicken_now(household, settings, bundle=tmp_path / "Absent.quicken")
+    finally:
+        registry.close()
+    assert result.import_run_id is not None
+    with pytest.raises(HouseholdUnavailable), household.factory() as session:
+        session.scalars(select(ImportRun)).all()
+
+    assert summary_lines(household, result) == [FAILURE_WORDS["file_missing"]]
 
 
 def test_summary_lines_show_stored_quicken_counts_without_engine(factory, household):
@@ -710,6 +1143,173 @@ def test_change_time_zone_reruns_when_the_same_instant_has_a_different_day(facto
         runs = session.scalars(select(EngineRun).order_by(EngineRun.id)).all()
         assert len(runs) == 2
         assert runs[-1].as_of == household_today_in_zone("Etc/GMT-14", instant)
+        assert json.loads(runs[-1].summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == runs[-1].id)
+            )
+            == 0
+        )
+
+
+def test_time_zone_rerun_reconciles_current_quicken_accounts(factory):
+    from duckets.dev.demo import seed_demo
+    from duckets.households.settings import household_today_in_zone, set_time_zone
+
+    instant = datetime(2026, 1, 2, 12, tzinfo=UTC)
+    old_zone = "Etc/GMT+12"
+    new_zone = "Etc/GMT-14"
+    new_today = household_today_in_zone(new_zone, instant)
+    with factory() as session:
+        ids = seed_demo(session)
+        set_time_zone(session, old_zone)
+        account = session.get(Account, ids.joint_brokerage)
+        account.tracking_mode = "transactions"
+        imported = ImportRun(
+            source="quicken",
+            started_at=instant,
+            finished_at=instant,
+            status="ok",
+        )
+        session.add(imported)
+        session.flush()
+        session.add(
+            HoldingSnapshot(
+                account_id=account.id,
+                date=new_today,
+                origin="quicken",
+                quantity=Decimal("1"),
+            )
+        )
+
+        assert pipeline.change_time_zone(session, new_zone, now=instant) is True
+        run = session.scalars(select(EngineRun).order_by(EngineRun.id.desc())).first()
+        assert run is not None
+        assert run.as_of == new_today
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == run.id)
+            )
+            > 0
+        )
+
+
+def test_time_zone_rerun_does_not_mark_future_quicken_snapshots_unavailable(factory):
+    from duckets.dev.demo import seed_demo
+    from duckets.households.settings import household_today_in_zone, set_time_zone
+
+    instant = datetime(2026, 1, 2, 12, tzinfo=UTC)
+    old_zone = "Etc/GMT-14"
+    new_zone = "Etc/GMT+12"
+    future_day = household_today_in_zone(old_zone, instant)
+    new_today = household_today_in_zone(new_zone, instant)
+    assert future_day > new_today
+    with factory() as session:
+        ids = seed_demo(session)
+        set_time_zone(session, old_zone)
+        account = session.get(Account, ids.joint_brokerage)
+        account.tracking_mode = "transactions"
+        imported = ImportRun(
+            source="quicken",
+            started_at=instant,
+            finished_at=instant,
+            status="ok",
+        )
+        session.add(imported)
+        session.flush()
+        session.add(
+            HoldingSnapshot(
+                account_id=account.id,
+                date=future_day,
+                origin="quicken",
+                quantity=Decimal("1"),
+            )
+        )
+
+        assert pipeline.change_time_zone(session, new_zone, now=instant) is True
+        run = session.scalars(select(EngineRun).order_by(EngineRun.id.desc())).first()
+        assert run is not None
+        assert run.as_of == new_today
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == run.id)
+            )
+            == 0
+        )
+
+
+@pytest.mark.parametrize("first_offset", (0, -1))
+def test_rerun_reconciles_current_account_beside_a_later_snapshot(
+    factory, monkeypatch, first_offset
+):
+    from duckets.dev.demo import seed_demo
+    from duckets.households.settings import household_today_in_zone, set_time_zone
+
+    instant = datetime(2026, 1, 2, 12, tzinfo=UTC)
+    old_zone = "Etc/GMT+12"
+    new_zone = "Etc/GMT-14"
+    new_today = household_today_in_zone(new_zone, instant)
+    calls = []
+    real_reconcile = pipeline.reconcile
+
+    def reconcile_spy(session, engine_run):
+        calls.append(engine_run.id)
+        return real_reconcile(session, engine_run)
+
+    monkeypatch.setattr(pipeline, "reconcile", reconcile_spy)
+    with factory() as session:
+        ids = seed_demo(session)
+        set_time_zone(session, old_zone)
+        current = session.get(Account, ids.joint_brokerage)
+        later = session.get(Account, ids.alex_401k)
+        current.tracking_mode = later.tracking_mode = "transactions"
+        imported = ImportRun(
+            source="quicken",
+            started_at=instant,
+            finished_at=instant,
+            status="ok",
+        )
+        session.add(imported)
+        session.flush()
+        session.add_all(
+            (
+                HoldingSnapshot(
+                    account_id=current.id,
+                    date=new_today + timedelta(days=first_offset),
+                    origin="quicken",
+                    quantity=Decimal("1"),
+                ),
+                HoldingSnapshot(
+                    account_id=later.id,
+                    date=new_today + timedelta(days=1),
+                    origin="quicken",
+                    quantity=Decimal("1"),
+                ),
+            )
+        )
+
+        assert pipeline.change_time_zone(session, new_zone, now=instant) is True
+        run = session.scalars(select(EngineRun).order_by(EngineRun.id.desc())).first()
+        assert run is not None
+        assert run.as_of == new_today
+        assert calls == [run.id]
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        reconciled_accounts = set(
+            session.scalars(
+                select(ReconciliationRow.account_id).where(
+                    ReconciliationRow.engine_run_id == run.id
+                )
+            )
+        )
+        assert reconciled_accounts == ({current.id} if first_offset == 0 else set())
 
 
 def test_change_time_zone_does_not_rerun_for_a_stale_run_on_the_same_day(factory):
@@ -800,13 +1400,122 @@ def test_committing_a_snapshot_runs_the_engine(factory, monkeypatch):
     )
 
 
-def test_snapshot_commit_reconciles_only_when_the_quicken_day_matches(
+def test_a_snapshot_only_household_does_not_mark_reconciliation_unavailable(factory, monkeypatch):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+
+    file, errors = parse_snapshot(f"{TEMPLATE_HEADER}\nSnapshot only,CASH,125,,,{TODAY},,,\n")
+    assert not errors
+    monkeypatch.setattr(pipeline, "household_today", lambda _session: TODAY)
+
+    with factory() as session:
+        result = pipeline.commit_snapshot_now(session, file, file_label="snapshot.csv")
+        run = session.get(EngineRun, result.engine_run_id)
+
+        assert run.status == "ok"
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == run.id)
+            )
+            == 0
+        )
+
+
+def test_holdings_mode_quicken_snapshots_are_not_reconciliation_eligible(factory):
+    with factory() as session:
+        account = Account(
+            name="Stale holdings",
+            account_type="BROKERAGE",
+            source="manual",
+            tracking_mode="holdings",
+        )
+        run = EngineRun(
+            started_at=datetime(2025, 1, 10, tzinfo=UTC),
+            as_of=TODAY,
+            status="ok",
+        )
+        session.add_all((account, run))
+        session.flush()
+        session.add(
+            HoldingSnapshot(
+                account_id=account.id,
+                date=TODAY - timedelta(days=1),
+                origin="quicken",
+                quantity=Decimal("1"),
+            )
+        )
+
+        pipeline._reconcile_after_rerun(session, run)
+
+        assert json.loads(run.summary or "{}").get("reconcile") != "unavailable"
+        assert (
+            session.scalars(
+                select(ReconciliationRow).where(ReconciliationRow.engine_run_id == run.id)
+            ).first()
+            is None
+        )
+
+
+def test_remove_snapshot_removes_that_days_rows_and_reruns_the_engine(factory, monkeypatch):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+
+    file, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\n"
+        f"Snapshot only,VTI,10,100,2,{TODAY.isoformat()},,,\n"
+        f"Snapshot only,VTI,,,,{TODAY.isoformat()},{_DAY1.isoformat()},10,100\n"
+    )
+    assert not errors
+    monkeypatch.setattr(pipeline, "household_today", lambda _session: TODAY)
+
+    with factory() as session:
+        committed = pipeline.commit_snapshot_now(session, file, file_label="snapshot.csv")
+        account = session.scalars(select(Account).where(Account.name == "Snapshot only")).one()
+        session.commit()
+
+    with factory() as session:
+        removed = pipeline.remove_snapshot_now(session, account.id, TODAY)
+        assert removed == pipeline.SnapshotResult(
+            None,
+            removed.engine_run_id,
+            0,
+            0,
+            1,
+            True,
+        )
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(HoldingSnapshot)
+                .where(
+                    HoldingSnapshot.account_id == account.id,
+                    HoldingSnapshot.date == TODAY,
+                    HoldingSnapshot.origin == "snapshot",
+                )
+            )
+            == 0
+        )
+        assert session.scalars(select(Lot).where(Lot.account_id == account.id)).first() is None
+        assert session.get(EngineRun, removed.engine_run_id).import_run_id is None
+        session.commit()
+
+    assert committed.engine_run_id != removed.engine_run_id
+
+
+def test_one_included_account_behind_marks_reconciliation_unavailable(
     configured, factory, household, monkeypatch
 ):
     from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+    from duckets.services.insights import insights
+    from duckets.services.standing import where_you_stand
 
     next_day = TODAY + timedelta(days=1)
     assert read_quicken_now(household, configured, today=TODAY).ok
+    with factory() as session:
+        cash = session.scalars(select(Account).where(Account.source_ref == "cash")).one()
+        cash.is_included = False
+        session.commit()
     file, errors = parse_snapshot(
         f"{TEMPLATE_HEADER}\nSnapshot only,CASH,125,,,{next_day.isoformat()},,,\n"
     )
@@ -821,6 +1530,15 @@ def test_snapshot_commit_reconciles_only_when_the_quicken_day_matches(
             .where(ReconciliationRow.engine_run_id == stale.engine_run_id)
         )
         assert stale_rows == 0
+        stale_run = session.get(EngineRun, stale.engine_run_id)
+        assert json.loads(stale_run.summary)["reconcile"] == "unavailable"
+        assert "accounts" in json.loads(stale_run.summary)
+        item = {
+            insight.key: insight
+            for insight in insights(session, next_day, where_you_stand(session, next_day))
+        }["reconcile:unavailable"]
+        assert (item.kind, item.severity) == ("reconciliation", "warn")
+        assert item.title == "Reconciliation is unavailable until the next Quicken read."
         session.commit()
 
     assert read_quicken_now(household, configured, today=next_day).ok
@@ -832,6 +1550,83 @@ def test_snapshot_commit_reconciles_only_when_the_quicken_day_matches(
                 select(func.count())
                 .select_from(ReconciliationRow)
                 .where(ReconciliationRow.engine_run_id == matching.engine_run_id)
+            )
+            > 0
+        )
+        assert (
+            json.loads(session.get(EngineRun, matching.engine_run_id).summary).get("reconcile")
+            != "unavailable"
+        )
+
+
+def test_a_newer_snapshot_for_an_excluded_account_does_not_block_reconciliation(
+    configured, factory, household, monkeypatch
+):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+
+    assert read_quicken_now(household, configured, today=TODAY).ok
+    with factory() as session:
+        excluded = session.scalars(select(Account).where(Account.source_ref == "cash")).one()
+        excluded.is_included = False
+        for snapshot in session.scalars(
+            select(HoldingSnapshot).where(
+                HoldingSnapshot.account_id == excluded.id,
+                HoldingSnapshot.origin == "quicken",
+            )
+        ):
+            snapshot.date = TODAY + timedelta(days=1)
+        session.commit()
+    file, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\nSnapshot only,CASH,125,,,{TODAY.isoformat()},,,\n"
+    )
+    assert not errors
+    monkeypatch.setattr(pipeline, "household_today", lambda _session: TODAY)
+
+    with factory() as session:
+        result = pipeline.commit_snapshot_now(session, file, file_label="snapshot.csv")
+        run = session.get(EngineRun, result.engine_run_id)
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == run.id)
+            )
+            > 0
+        )
+
+
+def test_an_account_deleted_in_quicken_does_not_block_reconciliation(
+    configured, factory, household, monkeypatch
+):
+    from duckets.importers.snapshot import TEMPLATE_HEADER, parse_snapshot
+
+    assert read_quicken_now(household, configured, today=TODAY).ok
+    with factory() as session:
+        deleted = session.scalars(select(Account).where(Account.source_ref == "cash")).one()
+        for snapshot in session.scalars(
+            select(HoldingSnapshot).where(
+                HoldingSnapshot.account_id == deleted.id,
+                HoldingSnapshot.origin == "quicken",
+            )
+        ):
+            snapshot.date = TODAY - timedelta(days=1)
+        session.commit()
+    file, errors = parse_snapshot(
+        f"{TEMPLATE_HEADER}\nSnapshot only,CASH,125,,,{TODAY.isoformat()},,,\n"
+    )
+    assert not errors
+    monkeypatch.setattr(pipeline, "household_today", lambda _session: TODAY)
+
+    with factory() as session:
+        result = pipeline.commit_snapshot_now(session, file, file_label="snapshot.csv")
+        run = session.get(EngineRun, result.engine_run_id)
+        assert json.loads(run.summary).get("reconcile") != "unavailable"
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(ReconciliationRow)
+                .where(ReconciliationRow.engine_run_id == run.id)
             )
             > 0
         )

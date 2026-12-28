@@ -96,6 +96,34 @@ def _facts(session):
     return build_facts(session, AS_OF, ZONE)
 
 
+def test_a_price_after_as_of_is_left_out_of_the_engines_inputs(session):
+    account = _account(session)
+    security = _security(session)
+    _snapshot(session, account, security, AS_OF, "snapshot", "10")
+    _store(
+        session,
+        Price(
+            security_id=security.id,
+            date=AS_OF,
+            close=D("10"),
+            provider="manual",
+        ),
+    )
+    _store(
+        session,
+        Price(
+            security_id=security.id,
+            date=AS_OF.fromordinal(AS_OF.toordinal() + 1),
+            close=D("999"),
+            provider="manual",
+        ),
+    )
+
+    assert _facts(session).quotes == (
+        RawQuote(f"sec{security.id}", AS_OF, D("10"), "USD", "MANUAL"),
+    )
+
+
 @pytest.mark.parametrize(
     ("kind", "stored_subtype", "engine_kind", "subtype", "external"),
     [
@@ -279,9 +307,7 @@ def test_quote_precedence(session):
 
     assert _facts(session).quotes == tuple(
         RawQuote(f"sec{security.id}", date(2025, 1, offset + 1), D(offset + 10), "USD", provider)
-        for offset, provider in enumerate(
-            ("YAHOO", "FINNHUB", "QUICKEN", "SNAPSHOT", "MANUAL", "ALPHA")
-        )
+        for offset, provider in enumerate(("YAHOO", "FINNHUB", "QUICKEN", "SNAPSHOT", "MANUAL"))
     )
 
 

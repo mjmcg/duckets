@@ -7,10 +7,12 @@ import re
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal, localcontext
+from heapq import heappush, heapreplace
 
 from sqlalchemy import func, inspect, select
 from sqlalchemy.orm import Session
 
+from duckets.account_kinds import propose
 from duckets.db.types import utcnow
 from duckets.households.settings import household_today
 from duckets.models.household import Account, AccountSource, Bucket
@@ -60,10 +62,49 @@ class SnapshotPreview:
     accounts: list[tuple[str, str]]
     added: int
     changed: int
+    removed: int
 
 
 class SnapshotRefused(Exception):
     """The snapshot cannot be applied to the accounts or securities it matches."""
+
+
+class _ErrorCollector:
+    def __init__(self, limit: int | None) -> None:
+        if limit is not None and limit < 0:
+            raise ValueError("error limit cannot be negative")
+        self._limit = limit
+        self._all: list[SnapshotError] = []
+        self._lowest: list[tuple[int, int, SnapshotError]] = []
+        self.total = 0
+
+    def append(self, error: SnapshotError) -> None:
+        order = self.total
+        self.total += 1
+        if self._limit is None:
+            self._all.append(error)
+            return
+        if self._limit == 0:
+            return
+
+        item = (-error.line, -order, error)
+        if len(self._lowest) < self._limit:
+            heappush(self._lowest, item)
+            return
+        largest_kept = (-self._lowest[0][0], -self._lowest[0][1])
+        if (error.line, order) < largest_kept:
+            heapreplace(self._lowest, item)
+
+    def sorted_errors(self) -> list[SnapshotError]:
+        if self._limit is None:
+            return sorted(self._all, key=lambda error: error.line)
+        return [
+            item[2]
+            for item in sorted(
+                self._lowest,
+                key=lambda item: (-item[0], -item[1]),
+            )
+        ]
 
 
 def template_csv() -> str:
@@ -75,28 +116,36 @@ def template_csv() -> str:
 
 
 def _number(
-    value: str, column: str, line: int, errors: list[SnapshotError], *, required: bool = True
+    value: str,
+    column: str,
+    line: int,
+    errors: _ErrorCollector,
+    *,
+    required: bool = True,
 ) -> Decimal | None:
     if not value:
         if required:
-            errors.append(SnapshotError(line, f"{column} is required"))
+            errors.append(SnapshotError(line, f"{column} is missing."))
     elif _DECIMAL.fullmatch(value):
         return Decimal(value)
     else:
-        errors.append(SnapshotError(line, f"{column} is not a plain decimal"))
+        errors.append(SnapshotError(line, f"{column} isn't a plain number."))
     return None
 
 
-def _date(value: str, column: str, line: int, errors: list[SnapshotError]) -> date | None:
+def _date(value: str, column: str, line: int, errors: _ErrorCollector) -> date | None:
+    # The pattern, not an example: numbers in these messages are masked before they're shown.
     if not value:
-        errors.append(SnapshotError(line, f"{column} is required"))
+        errors.append(SnapshotError(line, f"{column} is missing. Write it as YYYY-MM-DD."))
         return None
     if _DATE.fullmatch(value):
         try:
             return date.fromisoformat(value)
         except ValueError:
             pass
-    errors.append(SnapshotError(line, f"{column} is not an ISO date"))
+    errors.append(
+        SnapshotError(line, f"{column} isn't one Duckets can read. Write it as YYYY-MM-DD.")
+    )
     return None
 
 
@@ -110,72 +159,76 @@ def _lots_match(units: Decimal, lots: list[SnapshotLot]) -> bool:
         return abs(sum(quantities[1:], Decimal(0)) - units) <= _LOT_TOLERANCE
 
 
-def parse_snapshot(text: str) -> tuple[SnapshotFile, list[SnapshotError]]:
+def _parse(text: str, limit: int | None) -> tuple[SnapshotFile, list[SnapshotError], int]:
     lines = (
         (line, raw)
         for line, raw in enumerate(text.splitlines(), 1)
         if raw.strip() and not raw.lstrip().startswith("#")
     )
     header_line, header = next(lines, (1, ""))
+    errors = _ErrorCollector(limit)
     if header.strip() != TEMPLATE_HEADER:
-        return SnapshotFile(()), [SnapshotError(header_line, "header doesn't match the template")]
+        message = "The first line isn't the template's. Start from Duckets' template."
+        errors.append(SnapshotError(header_line, message))
+        return SnapshotFile(()), errors.sorted_errors(), errors.total
 
-    errors: list[SnapshotError] = []
     holdings: dict[tuple[str, str, date], tuple[SnapshotRow, list[SnapshotLot]]] = {}
     holdings_with_lot_errors: set[int] = set()
     for line, raw in lines:
         try:
             fields = next(csv.reader([raw], strict=True))
         except csv.Error:
-            errors.append(SnapshotError(line, "invalid CSV row"))
+            message = "Duckets can't read this line. Check its quotation marks."
+            errors.append(SnapshotError(line, message))
             continue
         if len(fields) != 9:
-            errors.append(SnapshotError(line, "row doesn't have nine columns"))
+            errors.append(SnapshotError(line, "This line doesn't have 9 columns."))
             continue
 
-        before = len(errors)
+        before = errors.total
         account, security, units, basis, price, as_of, acquired, lot_units, lot_basis = (
             field.strip() for field in fields
         )
         if not account:
-            errors.append(SnapshotError(line, "account is required"))
+            errors.append(SnapshotError(line, "The account is missing."))
         if not security:
-            errors.append(SnapshotError(line, "security is required"))
+            errors.append(SnapshotError(line, "The security is missing."))
         if security.upper() == "CASH":
             security = "CASH"
-        snapshot_date = _date(as_of, "as_of", line, errors)
+        snapshot_date = _date(as_of, "The date", line, errors)
         canonical_security = security.upper() if _TICKER.fullmatch(security) else security
         key = (account, canonical_security, snapshot_date) if snapshot_date is not None else None
 
         if acquired or lot_units or lot_basis:
-            for value, column in ((units, "units"), (basis, "cost_basis"), (price, "price")):
+            for value, column in ((units, "Units"), (basis, "Cost basis"), (price, "Price")):
                 if value:
-                    errors.append(SnapshotError(line, f"{column} must be blank on a lot row"))
-            lot_date = _date(acquired, "lot_acquired", line, errors)
-            lot_quantity = _number(lot_units, "lot_units", line, errors)
-            lot_cost = _number(lot_basis, "lot_cost_basis", line, errors)
+                    message = f"{column} must be empty on a tax lot's line."
+                    errors.append(SnapshotError(line, message))
+            lot_date = _date(acquired, "The lot date", line, errors)
+            lot_quantity = _number(lot_units, "Lot units", line, errors)
+            lot_cost = _number(lot_basis, "Lot cost basis", line, errors)
             if security == "CASH":
-                errors.append(SnapshotError(line, "cash cannot have lots"))
+                errors.append(SnapshotError(line, "Cash can't have tax lots."))
             holding = holdings.get(key) if key is not None else None
             if holding is None and key is not None and account and security:
-                errors.append(SnapshotError(line, "lot has no holding above it"))
+                errors.append(SnapshotError(line, "This tax lot has no holding above it."))
             if holding is not None:
                 row, lots = holding
-                if len(errors) != before:
+                if errors.total != before:
                     holdings_with_lot_errors.add(row.line)
                 else:
                     assert lot_date is not None and lot_quantity is not None
                     assert lot_cost is not None
                     lots.append(SnapshotLot(lot_date, lot_quantity, lot_cost))
         else:
-            quantity = _number(units, "units", line, errors)
-            cost = _number(basis, "cost_basis", line, errors, required=False)
-            close = _number(price, "price", line, errors, required=False)
+            quantity = _number(units, "Units", line, errors)
+            cost = _number(basis, "Cost basis", line, errors, required=False)
+            close = _number(price, "Price", line, errors, required=False)
             if security == "CASH" and close is not None:
-                errors.append(SnapshotError(line, "cash cannot have a price"))
+                errors.append(SnapshotError(line, "Cash can't have a price."))
             if key is not None and key in holdings:
-                errors.append(SnapshotError(line, "duplicate holding"))
-            if len(errors) == before:
+                errors.append(SnapshotError(line, "This holding is already in the file."))
+            if errors.total == before:
                 assert key is not None and snapshot_date is not None and quantity is not None
                 row = SnapshotRow(line, account, security, quantity, cost, close, snapshot_date, ())
                 holdings[key] = row, []
@@ -183,10 +236,21 @@ def parse_snapshot(text: str) -> tuple[SnapshotFile, list[SnapshotError]]:
     rows: list[SnapshotRow] = []
     for row, lots in holdings.values():
         if lots and row.line not in holdings_with_lot_errors and not _lots_match(row.units, lots):
-            errors.append(SnapshotError(row.line, "lot units don't add up to the holding's units"))
+            errors.append(
+                SnapshotError(row.line, "The tax lots don't add up to this line's units.")
+            )
         else:
             rows.append(replace(row, lots=tuple(lots)))
-    return SnapshotFile(tuple(rows)), sorted(errors, key=lambda error: error.line)
+    return SnapshotFile(tuple(rows)), errors.sorted_errors(), errors.total
+
+
+def parse_snapshot(text: str) -> tuple[SnapshotFile, list[SnapshotError]]:
+    file, errors, _total = _parse(text, None)
+    return file, errors
+
+
+def parse_snapshot_capped(text: str, limit: int) -> tuple[SnapshotFile, list[SnapshotError], int]:
+    return _parse(text, limit)
 
 
 @dataclass(frozen=True)
@@ -197,12 +261,16 @@ class _HoldingChange:
     existing: HoldingSnapshot | None
 
     @property
-    def changed(self) -> bool:
+    def rewritten(self) -> bool:
         return self.existing is not None and (
             self.existing.quantity != self.row.units
             or self.existing.cost_basis != self.row.cost_basis
             or self.existing.market_value is not None
         )
+
+
+# One tax lot in the file: its holding, what the file says, and the saved or new row for it.
+_LotChange = tuple[_HoldingChange, SnapshotLot, Lot]
 
 
 def _resolve_security(
@@ -260,7 +328,8 @@ def _resolve_accounts(session: Session, file: SnapshotFile) -> dict[str, Account
     for name, candidates in matches.items():
         if any(a.tracking_mode == "transactions" for a in candidates):
             raise SnapshotRefused(
-                f"{name} is fed by Quicken; snapshots are for accounts Quicken doesn't hold"
+                f"{name} comes from Quicken. "
+                "A file can only bring in accounts Quicken doesn't have."
             )
         accounts[name] = (
             candidates[0]
@@ -277,13 +346,11 @@ def _resolve_accounts(session: Session, file: SnapshotFile) -> dict[str, Account
     return accounts
 
 
-def _prepare(
-    session: Session, file: SnapshotFile
-) -> tuple[list[_HoldingChange], list[tuple[Account, Security, SnapshotLot, Lot]]]:
+def _prepare(session: Session, file: SnapshotFile) -> tuple[list[_HoldingChange], list[_LotChange]]:
     today = household_today(session)
     for row in file.rows:
         if row.as_of > today:
-            raise SnapshotRefused(f"line {row.line}: date is after today")
+            raise SnapshotRefused(f"Line {row.line}: The date is after today.")
     accounts = _resolve_accounts(session, file)
     changes: list[_HoldingChange] = []
     securities: dict[str, Security] = {}
@@ -297,11 +364,11 @@ def _prepare(
                 securities[row.security] = _resolve_security(session, row.security, new_securities)
             security = securities[row.security]
         elif row.price is not None or row.lots:
-            raise SnapshotRefused(f"line {row.line}: cash cannot have a price or lots")
+            raise SnapshotRefused(f"Line {row.line}: Cash can't have a price or tax lots.")
         key = (account, security, row.as_of)
         if key in seen:
             raise SnapshotRefused(
-                f"line {row.line}: duplicate holding after matching accounts and securities"
+                f"Line {row.line}: This holding is already in the file under another name."
             )
         seen.add(key)
         existing = None
@@ -321,11 +388,58 @@ def _prepare(
             new_ticker = new_securities.get(f"ticker:{row.security.upper()}")
             if new_ticker is not None and new_ticker is not change.security:
                 # Creating this symbol would override today's name match on the next import.
-                raise SnapshotRefused(f"line {row.line}: ambiguous ticker matches an existing name")
+                raise SnapshotRefused(
+                    f"Line {row.line}: This ticker is already the name of another security."
+                )
     return changes, _prepare_lots(session, changes)
 
 
-def _preview(changes: list[_HoldingChange]) -> SnapshotPreview:
+def _changed(session: Session, changes: list[_HoldingChange], lots: list[_LotChange]) -> int:
+    """How many saved holdings the file changes: their own figures, their tax lots or their price.
+
+    Ask before anything is written.
+    """
+    lots_change = {
+        id(change)
+        for change, values, lot in lots
+        if (lot.acquired, lot.quantity, lot.open_quantity, lot.cost_basis)
+        != (values.acquired, values.units, values.units, values.cost_basis)
+    }
+    # One price is saved for a security and day: the file's last.
+    prices = {
+        (change.security, change.row.as_of): change.row.price
+        for change in changes
+        if change.row.price is not None
+    }
+    saved_prices: dict[tuple[int, date], Decimal] = {}
+    if prices:
+        days = [day for _security, day in prices]
+        # Every price in the file's span, in one query: a file can hold thousands of securities.
+        saved_prices = {
+            (security_id, day): close
+            for security_id, day, close in session.execute(
+                select(Price.security_id, Price.date, Price.close).where(
+                    Price.provider == "snapshot", Price.date.between(min(days), max(days))
+                )
+            )
+        }
+
+    def price_changes(change: _HoldingChange) -> bool:
+        if change.security is None or change.row.price is None:
+            return False
+        day = change.row.as_of
+        return saved_prices.get((change.security.id, day)) != prices[change.security, day]
+
+    return sum(
+        change.existing is not None
+        and (change.rewritten or id(change) in lots_change or price_changes(change))
+        for change in changes
+    )
+
+
+def _preview(
+    session: Session, changes: list[_HoldingChange], lots: list[_LotChange], removed: int
+) -> SnapshotPreview:
     accounts = dict.fromkeys(change.account for change in changes)
     return SnapshotPreview(
         [
@@ -333,21 +447,20 @@ def _preview(changes: list[_HoldingChange]) -> SnapshotPreview:
             for account in accounts
         ],
         added=sum(change.existing is None for change in changes),
-        changed=sum(change.changed for change in changes),
+        changed=_changed(session, changes, lots),
+        removed=removed,
     )
 
 
 def preview_snapshot(session: Session, file: SnapshotFile) -> SnapshotPreview:
     """Compare snapshot holdings without flushing or staging any writes."""
     with session.no_autoflush:
-        changes, _ = _prepare(session, file)
-        return _preview(changes)
+        changes, lots = _prepare(session, file)
+        return _preview(session, changes, lots, len(_replaced_lots(session, changes, lots)))
 
 
-def _prepare_lots(
-    session: Session, changes: list[_HoldingChange]
-) -> list[tuple[Account, Security, SnapshotLot, Lot]]:
-    lots: list[tuple[Account, Security, SnapshotLot, Lot]] = []
+def _prepare_lots(session: Session, changes: list[_HoldingChange]) -> list[_LotChange]:
+    lots: list[_LotChange] = []
     seen: set[str] = set()
     for change in changes:
         row, account, security = change.row, change.account, change.security
@@ -355,10 +468,9 @@ def _prepare_lots(
             continue
         for index, values in enumerate(row.lots, 1):
             ref = f"{row.account}|{row.security}|{row.as_of}|{index}"
+            clash = f"Line {row.line}: These tax lots can't be told apart from another holding's."
             if ref in seen:
-                raise SnapshotRefused(
-                    f"line {row.line}: lot reference collides with another holding"
-                )
+                raise SnapshotRefused(clash)
             seen.add(ref)
             lot = session.scalars(
                 select(Lot).where(Lot.source == "snapshot", Lot.source_ref == ref)
@@ -366,24 +478,22 @@ def _prepare_lots(
             if lot is None:
                 lot = Lot(source="snapshot", source_ref=ref, origin="snapshot")
             elif (lot.account_id, lot.security_id) != (account.id, security.id):
-                raise SnapshotRefused(
-                    f"line {row.line}: lot reference collides with an existing lot"
-                )
-            lots.append((account, security, values, lot))
+                raise SnapshotRefused(clash)
+            lots.append((change, values, lot))
     return lots
 
 
-def _remove_replaced_lots(
+def _replaced_lots(
     session: Session,
     changes: list[_HoldingChange],
-    lots: list[tuple[Account, Security, SnapshotLot, Lot]],
-) -> int:
+    lots: list[_LotChange],
+) -> list[Lot]:
     written_lots = {lot for *_, lot in lots}
     candidates_by_holding: dict[tuple[int, int], list[Lot]] = {}
-    removed = 0
+    removed: list[Lot] = []
     for change in changes:
         row, account, security = change.row, change.account, change.security
-        if security is None:
+        if security is None or account.id is None or security.id is None:
             continue
         key = (account.id, security.id)
         if key not in candidates_by_holding:
@@ -397,8 +507,7 @@ def _remove_replaced_lots(
         for lot in candidates_by_holding[key]:
             parts = lot.source_ref.rsplit("|", 2) if lot.source_ref is not None else ()
             if len(parts) == 3 and parts[-2] == str(row.as_of) and lot not in written_lots:
-                session.delete(lot)
-                removed += 1
+                removed.append(lot)
     return removed
 
 
@@ -407,17 +516,22 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
     started_at = utcnow()
     with session.no_autoflush:
         changes, lots = _prepare(session, file)
-        preview = _preview(changes)
         new_accounts = dict.fromkeys(
             change.account for change in changes if inspect(change.account).transient
         )
         if new_accounts:
-            taxable = session.scalars(select(Bucket).where(Bucket.key == "taxable")).one()
+            buckets = {bucket.key: bucket.id for bucket in session.scalars(select(Bucket))}
+            with_securities = {change.account for change in changes if change.security is not None}
             for account in new_accounts:
+                guess = propose(
+                    account.account_type, account.name, cash_only=account not in with_securities
+                )
+                account.kind, account.plan_type = guess.kind, guess.plan_type
+                bucket_key, source_kind = guess.part
                 account.sources.append(
                     AccountSource(
-                        bucket_id=taxable.id,
-                        kind="whole",
+                        bucket_id=buckets[bucket_key],
+                        kind=source_kind,
                         source="snapshot",
                         source_ref=account.source_ref,
                     )
@@ -431,7 +545,11 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
             )
         )
     session.flush()
-    removed = _remove_replaced_lots(session, changes, lots)
+    replaced_lots = _replaced_lots(session, changes, lots)
+    preview = _preview(session, changes, lots, len(replaced_lots))
+    for lot in replaced_lots:
+        session.delete(lot)
+    removed = len(replaced_lots)
 
     prices: dict[tuple[int, date], Price] = {}
     with session.no_autoflush:
@@ -454,7 +572,7 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
                         origin="snapshot",
                     )
                 )
-            elif change.changed:
+            elif change.rewritten:
                 holding.quantity = row.units
                 holding.cost_basis = row.cost_basis
                 holding.market_value = None
@@ -476,9 +594,9 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
                     prices[key] = price
                 prices[key].close = row.price
 
-    for account, security, values, lot in lots:
-        lot.account_id = account.id
-        lot.security_id = security.id
+    for change, values, lot in lots:
+        lot.account_id = change.account.id
+        lot.security_id = change.security.id
         lot.acquired = values.acquired
         lot.quantity = lot.open_quantity = values.units
         lot.cost_basis = values.cost_basis
@@ -497,3 +615,55 @@ def commit_snapshot(session: Session, file: SnapshotFile, *, file_label: str) ->
     session.add(run)
     session.flush()
     return run
+
+
+def remove_snapshot(session: Session, account_id: int, day: date) -> int:
+    """Remove one snapshot day and return the number of snapshot lots removed."""
+    holdings = session.scalars(
+        select(HoldingSnapshot).where(
+            HoldingSnapshot.account_id == account_id,
+            HoldingSnapshot.date == day,
+            HoldingSnapshot.origin == "snapshot",
+        )
+    ).all()
+    if not holdings:
+        raise LookupError("snapshot not found")
+
+    lots = []
+    for lot in session.scalars(
+        select(Lot).where(Lot.account_id == account_id, Lot.source == "snapshot")
+    ):
+        parts = lot.source_ref.rsplit("|", 2) if lot.source_ref is not None else ()
+        if len(parts) == 3 and parts[-2] == day.isoformat():
+            lots.append(lot)
+
+    prices = []
+    removed_security_ids = {
+        holding.security_id for holding in holdings if holding.security_id is not None
+    }
+    for security_id in removed_security_ids:
+        shared = session.scalar(
+            select(HoldingSnapshot.id)
+            .where(
+                HoldingSnapshot.account_id != account_id,
+                HoldingSnapshot.security_id == security_id,
+                HoldingSnapshot.date == day,
+                HoldingSnapshot.origin == "snapshot",
+            )
+            .limit(1)
+        )
+        if shared is None:
+            price = session.scalar(
+                select(Price).where(
+                    Price.security_id == security_id,
+                    Price.date == day,
+                    Price.provider == "snapshot",
+                )
+            )
+            if price is not None:
+                prices.append(price)
+
+    for row in (*holdings, *lots, *prices):
+        session.delete(row)
+    session.flush()
+    return len(lots)

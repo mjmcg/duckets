@@ -1,20 +1,26 @@
 import asyncio
+import json
 import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 
 import pytest
 from fastapi import Depends
-from sqlalchemy import func, select
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from duckets import app as app_module
 from duckets.api import deps
+from duckets.api.access import needs
 from duckets.app import create_app
 from duckets.dev.demo import DEMO_TODAY
 from duckets.households.errors import HouseholdUnavailable
@@ -36,15 +42,18 @@ from duckets.models import (
     ImportRun,
     ReconciliationRow,
 )
+from duckets.models.access import Need
 from duckets.prices.provider import Quote
 from duckets.prices.registry import ProviderRegistry
 from duckets.prices.service import PriceRefresh
+from tests.api.conftest import _signed_client
+from tests.api.test_access import _demote, _during_each, _remove_person, _sign_out_everywhere
 from tests.api.test_imports_api import _snapshot
 
 DbSession = Annotated[Session, Depends(deps.get_session)]
 
 
-def test_list_and_create_households(api_app, api_client, monkeypatch):
+def test_list_and_create_households(api_client):
     first = api_client.post("/api/households", json={"name": "North 123456"})
     second = api_client.post("/api/households", json={"name": "South"})
 
@@ -52,19 +61,376 @@ def test_list_and_create_households(api_app, api_client, monkeypatch):
     first_id = first.json()["id"]
     second_id = second.json()["id"]
 
-    def refuse_open(_household_id):
-        raise AssertionError("listing households opened a database")
-
-    monkeypatch.setattr(api_app.state.households, "open", refuse_open)
     response = api_client.get("/api/households")
 
     assert response.status_code == 200
     assert response.json() == {
         "households": [
-            {"id": first_id, "name": "North …3456"},
-            {"id": second_id, "name": "South"},
+            {"id": first_id, "name": "North …3456", "role": "admin"},
+            {"id": second_id, "name": "South", "role": "admin"},
         ]
     }
+
+
+def _give_role(app, household_id, user_id, role):
+    with app.state.households.open(household_id).factory() as session:
+        session.execute(
+            text(
+                "INSERT INTO membership (user_id, role, viewer_until, created_at)"
+                " VALUES (:user_id, :role, NULL, '2026-12-20T00:00:00+00:00')"
+            ),
+            {"user_id": user_id, "role": role},
+        )
+        session.commit()
+
+
+@pytest.mark.parametrize("role", ["admin", "editor", "viewer"])
+def test_household_list_gives_the_persons_own_role(client_as, household_id, role):
+    # Someone else's role there, which the answer must not hold.
+    client_as("viewer" if role == "editor" else "editor")
+
+    listed = client_as(role).get("/api/households")
+
+    assert listed.json() == {
+        "households": [{"id": household_id, "name": "Example household", "role": role}]
+    }
+
+
+def test_household_list_calls_an_admin_who_is_also_a_viewer_an_admin(
+    api_app, api_client, admin_user_id, household_id
+):
+    _give_role(api_app, household_id, admin_user_id, "viewer")
+
+    listed = api_client.get("/api/households").json()["households"]
+
+    assert [household["role"] for household in listed] == ["admin"]
+
+
+def test_household_list_gives_a_role_for_each_household(api_app, client_as, household_id):
+    second_id = api_app.state.households.create("Second household")
+    person = client_as("editor")
+    api_app.state.directory.add_household(person.user_id, second_id)
+    _give_role(api_app, second_id, person.user_id, "viewer")
+
+    listed = person.get("/api/households").json()["households"]
+
+    assert {household["id"]: household["role"] for household in listed} == {
+        household_id: "editor",
+        second_id: "viewer",
+    }
+
+
+def test_household_list_omits_expired_viewer_access(
+    api_app,
+    client_as,
+    household_id,
+):
+    viewer = client_as("viewer")
+    household = api_app.state.households.open(household_id)
+    with household.factory() as session:
+        session.execute(
+            text("UPDATE membership SET viewer_until = '2020-01-01' WHERE user_id = :user_id"),
+            {"user_id": viewer.user_id},
+        )
+        session.commit()
+
+    listed = viewer.get("/api/households")
+    opened = viewer.get(f"/api/households/{household_id}/accounts")
+
+    assert listed.status_code == 200
+    assert listed.json() == {"households": []}
+    assert opened.status_code == 404
+
+
+def test_household_list_omits_unreadable(
+    api_app,
+    api_client,
+    monkeypatch,
+):
+    readable_id = api_client.post("/api/households", json={"name": "Readable"}).json()["id"]
+    unreadable_id = api_client.post(
+        "/api/households",
+        json={"name": "Unreadable"},
+    ).json()["id"]
+    original_open = api_app.state.households.open
+
+    def open_household(household_id):
+        if household_id == unreadable_id:
+            raise HouseholdUnavailable("synthetic list failure")
+        return original_open(household_id)
+
+    monkeypatch.setattr(api_app.state.households, "open", open_household)
+
+    listed = api_client.get("/api/households")
+    opened = api_client.get(f"/api/households/{unreadable_id}/accounts")
+
+    assert listed.status_code == 200
+    assert listed.json() == {
+        "households": [
+            {"id": readable_id, "name": "Readable", "role": "admin"},
+        ]
+    }
+    assert opened.status_code == 503
+    assert opened.json()["error"]["code"] == "household_unavailable"
+
+
+def _make_admin(app, _household_id, user_id):
+    app.state.directory.set_admin(user_id, True)
+
+
+def _nothing(_app, _household_id, _user_id):
+    pass
+
+
+@pytest.fixture
+def list_while(api_app, household_id, monkeypatch):
+    """List someone's households while each change in turn happens as one is being opened.
+
+    Return the answer, both households' IDs, and which were opened. The person is an Editor of
+    the first `member_of` of them. Each change is given the first household.
+    """
+    second_id = api_app.state.households.create("Second household")
+    ids = [household_id, second_id]
+
+    def ask(*changes, member_of, admin=False):
+        user_id = api_app.state.directory.create_user("person@example.test", "Person")
+        api_app.state.directory.set_admin(user_id, admin)
+        for current_id in ids[:member_of]:
+            api_app.state.directory.add_household(user_id, current_id)
+            _give_role(api_app, current_id, user_id, "editor")
+        opened = _during_each(
+            monkeypatch,
+            api_app.state.households,
+            "open",
+            *(partial(change, api_app, household_id, user_id) for change in changes),
+        )
+        with closing(_signed_client(api_app, user_id)) as person:
+            return person.get("/api/households"), ids, [current_id for (current_id,) in opened]
+
+    return ask
+
+
+def _listed(answer):
+    assert answer.status_code == 200
+    return {household["id"]: household["role"] for household in answer.json()["households"]}
+
+
+@pytest.mark.parametrize("admin", [True, False], ids=["admin", "editor"])
+def test_household_list_is_not_sent_to_someone_signed_out_meanwhile(list_while, admin):
+    answer, _ids, _opened = list_while(_nothing, _sign_out_everywhere, member_of=2, admin=admin)
+
+    assert (answer.status_code, set(answer.json())) == (401, {"error"})
+    assert answer.json()["error"]["code"] == "signed_out"
+
+
+@pytest.mark.parametrize("member_of", [1, 0], ids=["linked-to-one", "no-link"])
+def test_household_list_leaves_out_what_a_former_admin_lost_meanwhile(list_while, member_of):
+    answer, ids, _opened = list_while(_nothing, _demote, member_of=member_of, admin=True)
+
+    assert _listed(answer) == dict.fromkeys(ids[:member_of], "editor")
+
+
+def test_household_list_gives_a_new_admin_every_household(list_while):
+    answer, ids, _opened = list_while(_make_admin, member_of=1)
+
+    assert _listed(answer) == dict.fromkeys(ids, "admin")
+
+
+def test_household_list_leaves_out_one_they_were_removed_from_meanwhile(list_while):
+    # It had been gone through already: this happens as the second is opened.
+    answer, [_removed_id, kept_id], _opened = list_while(_nothing, _remove_person, member_of=2)
+
+    assert _listed(answer) == {kept_id: "editor"}
+
+
+def test_household_list_follows_a_second_change_during_the_repeat(list_while):
+    answer, [first_id, second_id], opened = list_while(_make_admin, _demote, member_of=1)
+
+    assert _listed(answer) == {first_id: "editor"}
+    # As an Editor, then as an Admin, then as an Editor again.
+    assert opened == [first_id, first_id, second_id, first_id]
+
+
+def test_household_list_is_not_sent_to_someone_signed_out_during_the_repeat(list_while):
+    answer, _ids, _opened = list_while(_make_admin, _sign_out_everywhere, member_of=1)
+
+    assert (answer.status_code, set(answer.json())) == (401, {"error"})
+    assert answer.json()["error"]["code"] == "signed_out"
+
+
+@pytest.fixture
+def list_as_links_are_read(api_app, household_id, monkeypatch):
+    """List an Admin's households while a change happens at the last read of their links."""
+    second_id = api_app.state.households.create("Second household")
+
+    def ask(change, *, role=None):
+        user_id = api_app.state.directory.create_user("person@example.test", "Person")
+        api_app.state.directory.set_admin(user_id, True)
+        if role is not None:
+            api_app.state.directory.add_household(user_id, household_id)
+            _give_role(api_app, household_id, user_id, role)
+        # Before the list is built, for each household, and after.
+        last = 1 + len([household_id, second_id]) + 1
+        _during_each(
+            monkeypatch,
+            api_app.state.directory,
+            "household_ids",
+            *[lambda: None] * (last - 1),
+            partial(change, api_app, household_id, user_id),
+        )
+        with closing(_signed_client(api_app, user_id)) as person:
+            return person.get("/api/households")
+
+    return ask
+
+
+def test_household_list_is_not_sent_to_someone_signed_out_as_links_are_read(list_as_links_are_read):
+    answer = list_as_links_are_read(_sign_out_everywhere)
+
+    assert (answer.status_code, set(answer.json())) == (401, {"error"})
+    assert answer.json()["error"]["code"] == "signed_out"
+
+
+@pytest.mark.parametrize("role", ["editor", None], ids=["now-an-editor", "no-way-in"])
+def test_household_list_leaves_out_what_a_former_admin_lost_as_links_are_read(
+    list_as_links_are_read, household_id, role
+):
+    answer = list_as_links_are_read(_demote, role=role)
+
+    assert _listed(answer) == ({} if role is None else {household_id: role})
+
+
+def test_household_list_leaves_out_one_they_were_added_to_and_removed_from_meanwhile(
+    api_app, client_as, household_id, monkeypatch
+):
+    second_id = api_app.state.households.create("Second household")
+    editor = client_as("editor")
+    first, second = api_app.state.households.households()
+    assert [first.id, second.id] == [household_id, second_id]
+    passes = []
+
+    def gone_through():
+        passes.append("pass")
+        yield first
+        api_app.state.directory.add_household(editor.user_id, second_id)
+        _give_role(api_app, second_id, editor.user_id, "editor")
+        yield second
+        _remove_person(api_app, second_id, editor.user_id)
+
+    monkeypatch.setattr(api_app.state.households, "households", gone_through)
+
+    assert _listed(editor.get("/api/households")) == {household_id: "editor"}
+    assert passes == ["pass"]  # Their links look the same at the end, so nothing is repeated.
+
+
+@pytest.mark.parametrize("admin", [True, False], ids=["admin", "editor"])
+def test_household_list_goes_through_each_once_when_nothing_changed(list_while, admin):
+    answer, ids, opened = list_while(member_of=2, admin=admin)
+
+    assert _listed(answer) == dict.fromkeys(ids, "admin" if admin else "editor")
+    assert opened == ids
+
+
+def test_household_list_omits_unreadable_in_a_repeat_too(api_app, list_while, monkeypatch):
+    unreadable_id = api_app.state.households.create("Unreadable")
+    last_id = api_app.state.households.create("Last")
+    real_open = api_app.state.households.open
+
+    def open_household(household_id):
+        if household_id == unreadable_id:
+            raise HouseholdUnavailable("synthetic list failure")
+        return real_open(household_id)
+
+    monkeypatch.setattr(api_app.state.households, "open", open_household)
+
+    answer, ids, opened = list_while(_make_admin, member_of=1)
+
+    assert _listed(answer) == dict.fromkeys([*ids, last_id], "admin")
+    assert unreadable_id in opened
+
+
+def test_household_list_answers_503_when_directory_fails(
+    api_app,
+    api_client,
+    household_id,
+    monkeypatch,
+):
+    reads = 0
+
+    def fail(_user_id):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            raise SQLAlchemyError("synthetic directory read failure")
+        return []
+
+    monkeypatch.setattr(api_app.state.directory, "household_ids", fail)
+    listed = api_client.get("/api/households")
+
+    assert listed.status_code == 503
+    assert listed.json() == {
+        "error": {
+            "code": "busy_try_again",
+            "message": "Duckets is busy. Try again.",
+        }
+    }
+    assert reads == 1
+
+
+def test_household_list_answers_503_when_session_directory_read_fails(
+    api_app,
+    api_client,
+    monkeypatch,
+):
+    def fail(_user_id):
+        raise SQLAlchemyError("synthetic session directory failure")
+
+    monkeypatch.setattr(api_app.state.directory, "get", fail)
+    token = api_client.cookies.get("duckets_session")
+    test_client = TestClient(
+        api_app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+        raise_server_exceptions=False,
+    )
+    test_client.cookies.set("duckets_session", token)
+    try:
+        listed = test_client.get("/api/households")
+    finally:
+        test_client.close()
+
+    assert listed.status_code == 503
+    assert listed.json() == {
+        "error": {
+            "code": "busy_try_again",
+            "message": "Duckets is busy. Try again.",
+        }
+    }
+
+
+def test_directory_failure_is_classified_at_access_read(
+    api_app,
+    admin_user_id,
+    household_id,
+    monkeypatch,
+):
+    from duckets.api.access import household_read_authority
+
+    user = api_app.state.directory.get(admin_user_id)
+    assert user is not None
+
+    def fail(_user_id):
+        raise SQLAlchemyError("synthetic authority directory failure")
+
+    monkeypatch.setattr(api_app.state.directory, "household_ids", fail)
+    with pytest.raises(Exception) as failure:
+        household_read_authority(
+            api_app.state.households,
+            api_app.state.directory,
+            household_id,
+            user,
+        )
+    assert type(failure.value).__name__ == "DirectoryUnavailable"
 
 
 @pytest.mark.parametrize(
@@ -73,6 +439,8 @@ def test_list_and_create_households(api_app, api_client, monkeypatch):
         {"name": ""},
         {"name": "   "},
         {"name": "x" * 101},
+        {"name": "Sam\u3164ple"},
+        {"name": "\ufe0f"},
         {"name": 123},
         {"name": "Valid", "extra": True},
     ],
@@ -96,9 +464,8 @@ def test_create_household_name_taken(api_client):
             "message": "A household with that name already exists.",
         }
     }
-    assert api_client.get("/api/households").json()["households"] == [
-        {"id": api_client.get("/api/households").json()["households"][0]["id"], "name": "Example"}
-    ]
+    listed = api_client.get("/api/households").json()["households"]
+    assert listed == [{"id": listed[0]["id"], "name": "Example", "role": "admin"}]
 
 
 def test_two_households_never_mix(
@@ -267,7 +634,12 @@ def test_write_holds_the_gate_from_its_first_read(
         return {"locked": locked}
 
     path = "/api/households/{household_id}/test/gate"
-    api_app.add_api_route(path, gate, methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+    api_app.add_api_route(
+        path,
+        gate,
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        dependencies=[needs(Need.WRITE)],
+    )
 
     response = api_client.request(method, f"{hh}/test/gate")
     assert response.status_code == 200
@@ -385,13 +757,14 @@ def test_time_zone_change_reruns_engine(api_app, api_client, api_db, demo_ids, h
     assert current.id != old_id
     assert current.as_of == new_today
     assert current.import_run_id == imported.id
+    assert json.loads(current.summary)["reconcile"] == "unavailable"
     assert (
         api_db.scalar(
             select(func.count())
             .select_from(ReconciliationRow)
             .where(ReconciliationRow.engine_run_id == current.id)
         )
-        > 0
+        == 0
     )
 
     run_count = api_db.scalar(select(func.count()).select_from(EngineRun))
@@ -489,6 +862,55 @@ def test_failed_time_zone_rerun_stores_sanitized_summary(
     assert latest_engine_run(api_db).id == old_id
 
 
+def test_time_zone_says_if_recalculated(
+    api_app, api_client, api_db, demo_ids, hh, household_id, monkeypatch
+):
+    from duckets.engine.errors import EngineError
+    from duckets.portfolio import runner
+
+    old_zone, new_zone = "Etc/GMT+12", "Etc/GMT-14"
+    with api_app.state.households.open(household_id).writing():
+        set_time_zone(api_db, old_zone)
+        api_db.scalars(select(EngineRun)).one().as_of = household_today_in_zone(old_zone)
+        api_db.commit()
+    real_run = runner.engine.run
+
+    def fail(_facts):
+        raise EngineError("Synthetic private failure")
+
+    def runs():
+        found = api_db.execute(select(EngineRun.id, EngineRun.status).order_by(EngineRun.id)).all()
+        api_db.rollback()  # An open read would keep the next request from saving.
+        return found
+
+    def put(**fields):
+        """What the answer says, and the status of any figures it worked out."""
+        before = runs()
+        response = api_client.put(f"{hh}/settings/household", json=fields)
+        assert response.status_code == 200
+        saved = api_client.get(f"{hh}/settings/household").json()
+        assert "recalculated" not in saved
+        answer = response.json()
+        recalculated = answer.pop("recalculated")
+        assert answer == saved
+        assert saved["time_zone"] == fields.get("time_zone", saved["time_zone"])
+        return recalculated, [status for _, status in runs()[len(before) :]]
+
+    # Nothing to do, then a change that works.
+    assert put(time_zone=old_zone) == (True, [])
+    assert put(time_zone=new_zone) == (True, ["ok"])
+    monkeypatch.setattr(runner.engine, "run", fail)
+    # The new zone is saved even though its figures didn't work out.
+    assert put(time_zone=old_zone) == (False, ["failed"])
+    # The concentration warning needs no figures, so there's nothing it could say went wrong.
+    assert put(concentration_threshold="0.2") == (True, [])
+    # Saving the same zone again is the way to try again, whether or not it works this time.
+    assert put(time_zone=old_zone) == (False, ["failed"])
+    monkeypatch.setattr(runner.engine, "run", real_run)
+    assert put(time_zone=old_zone, concentration_threshold="0.3") == (True, ["ok"])
+    assert put(time_zone=old_zone) == (True, [])
+
+
 def test_household_settings_schema_is_non_nullable(api_app):
     schemas = api_app.openapi()["components"]["schemas"]
     properties = schemas["_HouseholdSettings"]["properties"]
@@ -514,6 +936,7 @@ def test_quicken_read_busy_beats_missing_path(
         "message": "The household is busy. Try again.",
         "differences": 0,
         "import_run_id": None,
+        "reason": "busy",
     }
 
 
@@ -594,6 +1017,7 @@ def test_background_stop_prevents_new_household_refresh(api_app, household_id, m
 def test_shutdown_drains_the_worker(settings, tmp_path, monkeypatch):
     enabled = settings.model_copy(update={"prices_enabled": True})
     app = create_app(enabled, web_dist=tmp_path / "dist")
+    app.state.directory.create_user("admin@example.test", "Admin")
     household_id = app.state.households.create("Shutdown household")
     household = app.state.households.open(household_id)
     from duckets.dev.demo import seed_demo
@@ -668,6 +1092,7 @@ def test_shutdown_drains_the_worker(settings, tmp_path, monkeypatch):
 def test_shutdown_cancellation_still_drains_and_closes(settings, tmp_path, monkeypatch):
     enabled = settings.model_copy(update={"prices_enabled": True})
     app = create_app(enabled, web_dist=tmp_path / "dist")
+    app.state.directory.create_user("admin@example.test", "Admin")
     app.state.households.create("Cancelled shutdown household")
     entered = threading.Event()
     release = threading.Event()
@@ -738,3 +1163,48 @@ def test_snapshot_route_keeps_gate_until_body_is_read(
 
     assert response.status_code == 200
     assert seen == [True]
+
+
+def test_create_household_directory_reread_failure_answers_503_without_writing(
+    api_app,
+    api_client,
+    household_id,
+    monkeypatch,
+):
+    directory = api_app.state.directory
+    original_get = directory.get
+    original_create = api_app.state.households.create
+    reads = 0
+    create_calls = 0
+    households_before = set(api_app.state.households.ids())
+
+    def fail_post_wait_read(user_id):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            raise SQLAlchemyError("synthetic post-wait directory failure")
+        return original_get(user_id)
+
+    def observe_create(*args, **kwargs):
+        nonlocal create_calls
+        create_calls += 1
+        return original_create(*args, **kwargs)
+
+    monkeypatch.setattr(directory, "get", fail_post_wait_read)
+    monkeypatch.setattr(api_app.state.households, "create", observe_create)
+
+    response = api_client.post(
+        "/api/households",
+        json={"name": "Directory reread failure"},
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": {
+            "code": "busy_try_again",
+            "message": "Duckets is busy. Try again.",
+        }
+    }
+    assert reads == 2
+    assert create_calls == 0
+    assert set(api_app.state.households.ids()) == households_before

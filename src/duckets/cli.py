@@ -6,11 +6,15 @@ import argparse
 import getpass
 import ipaddress
 import re
+import ssl
 import sys
 import warnings
+from contextlib import ExitStack, closing
+from functools import partial
 from pathlib import Path
 
 from pydantic import ValidationError
+from pydantic_settings import SettingsError
 from sqlalchemy import select
 
 from duckets.households.errors import (
@@ -23,18 +27,33 @@ from duckets.households.owner import DataFolderBusy
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import read_settings, set_finnhub_api_key, set_quicken_path
 from duckets.households.store import HouseholdListError, valid_id
+from duckets.keys import ServerKeyError, load_server_key
 from duckets.models.household import OPENING_MODES
+from duckets.services.security_log import MAINTENANCE, record_household
 from duckets.settings import Settings
 from duckets.text import _LONG_NUMBER as _LONG_NUMBER
 from duckets.text import mask_numbers
 
-NETWORK_REFUSED = "Serving on the network needs a password, which isn't available yet."
+NETWORK_REFUSED = (
+    "Duckets only listens on this computer until someone can sign in and HTTPS is set up "
+    "(DUCKETS_TLS_CERT and DUCKETS_TLS_KEY, or DUCKETS_TRUSTED_PROXIES)."
+)
+NETWORK_TLS_REFUSED = (
+    "A non-loopback bind needs a Duckets TLS certificate (DUCKETS_TLS_CERT and DUCKETS_TLS_KEY)."
+)
+TLS_FILES_UNREADABLE = "The TLS certificate or key file can't be read."
+NETWORK_NAMES_WARNING = (
+    "No approved names are set (DUCKETS_HOSTS), so requests from other computers will be refused."
+)
 DATA_FOLDER_BUSY = "Duckets is already running on this data folder. Stop it, then try again."
 HOUSEHOLD_NEEDED = "Name a household with --household (see: duckets households)."
 NO_HOUSEHOLD = "No such household."
 HOUSEHOLD_UNAVAILABLE = "This household can't be opened."
 HOUSEHOLD_LIST_UNREADABLE = "The household list can't be read."
 HOUSEHOLD_CREATE_FAILED = "The household couldn't be created."
+DATA_FOLDER_UNUSABLE = "The data folder can't be used."
+NOT_SET_UP = "No one has set up sign-in in this data folder. Check DUCKETS_DATA_DIR."
+NO_SUCH_ADMIN = "No Admin has that email address."
 _MAX_ACCOUNT_ID = 2**63 - 1
 _ARGUMENT_HEAD = re.compile(r"argument (?:-{1,2})?[A-Za-z][\w-]*(?=: )")
 _KNOWN_USAGE_MESSAGE = re.compile(
@@ -78,7 +97,10 @@ def _import_snapshot(args, household: OpenHousehold) -> int:
                 preview = preview_snapshot(session, file)
                 for name, state in preview.accounts:
                     print(f"  {mask_numbers(name)} ({state})")
-                print(f"{preview.added} holdings added, {preview.changed} changed.")
+                print(
+                    f"{preview.added} holdings added, {preview.changed} changed, "
+                    f"{preview.removed} lots removed."
+                )
                 print("Nothing was saved. Run again with --commit to save.")
                 return 0
         with household.writing(), household.factory() as session:
@@ -90,7 +112,10 @@ def _import_snapshot(args, household: OpenHousehold) -> int:
     except SnapshotRefused as refused:
         print(mask_numbers(str(refused)), file=sys.stderr)
         return 1
-    print(f"Saved: {result.added} holdings added, {result.changed} changed.")
+    print(
+        f"Saved: {result.added} holdings added, {result.changed} changed, "
+        f"{result.removed} lots removed."
+    )
     if not result.recalculated:
         print(
             "The numbers couldn't be recalculated; "
@@ -139,13 +164,7 @@ def _accounts(args, factory) -> int:
                 f"{account.id}  {mask_numbers(account.name)} · {account.account_type} · "
                 f"{account.tracking_mode} · {account.opening_mode} · {state}"
             )
-        if args.confirm_all:
-            for account in pending:
-                account.mapping_confirmed = True
-            session.commit()
-            print(f"Confirmed {len(pending)} accounts.")
-        else:
-            print(f"{len(pending)} accounts to confirm.")
+        print(f"{len(pending)} accounts to confirm.")
     return 0
 
 
@@ -175,6 +194,9 @@ def _run_command(args, settings: Settings) -> int:
         household = _open_household(registry, args.household)
         if household is None:
             return 2
+        with household.factory() as session:  # First: each one reads it without a sign-in.
+            record_household(session, MAINTENANCE, "command_run", detail=args.command)
+            session.commit()
         if args.command == "read-quicken":
             return _read_quicken(args, settings, household)
         if args.command == "import-snapshot":
@@ -202,7 +224,10 @@ def _list_households(settings: Settings) -> int:
 
 def _create_household(args, registry: HouseholdRegistry) -> int:
     try:
-        household_id = registry.create(args.name)
+        household_id = registry.create(
+            args.name,
+            lambda session: record_household(session, MAINTENANCE, "household_created"),
+        )
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 2
@@ -216,7 +241,9 @@ def _create_household(args, registry: HouseholdRegistry) -> int:
     return 0
 
 
-def _remove_household(args, registry: HouseholdRegistry) -> int:
+def _remove_household(args, settings: Settings, registry: HouseholdRegistry) -> int:
+    from duckets.auth.directory import UserDirectory, record_install
+
     household_id = _listed_id(registry, args.household_id)
     if household_id is None:
         return 2
@@ -227,7 +254,12 @@ def _remove_household(args, registry: HouseholdRegistry) -> int:
             file=sys.stderr,
         )
         return 2
-    registry.remove(household_id)
+    if settings.install_db_path.exists():
+        with closing(UserDirectory(settings)) as directory, directory.transaction() as connection:
+            record_install(connection, "household_removed", maintenance=True, detail=household_id)
+            registry.remove(household_id)
+    else:
+        registry.remove(household_id)
     print("Removed from the list; the file is kept.")
     return 0
 
@@ -263,6 +295,7 @@ def _set_household(args, registry: HouseholdRegistry) -> int:
 
     household = registry.open(household_id)
     output = []
+    changed = partial(record_household, actor=MAINTENANCE, action="setting_changed")
     with household.writing(), household.factory() as session:
         try:
             if args.time_zone is not None:
@@ -281,15 +314,19 @@ def _set_household(args, registry: HouseholdRegistry) -> int:
                 except RuntimeError:
                     print("The Quicken file path can't be used.", file=sys.stderr)
                     return 2
+                changed(session, detail="quicken_file_set")
                 output.append("Quicken file set.")
             elif args.no_quicken_file:
                 set_quicken_path(session, None)
+                changed(session, detail="quicken_file_cleared")
                 output.append("Quicken file cleared.")
             if args.price_key_stdin:
                 set_finnhub_api_key(session, price_key)
+                changed(session, detail="price_key_set")
                 output.append("Price key set.")
             elif args.no_price_key:
                 set_finnhub_api_key(session, None)
+                changed(session, detail="price_key_cleared")
                 output.append("Price key cleared.")
             session.commit()
         except ValueError as error:
@@ -305,10 +342,44 @@ def _write_households(args, settings: Settings) -> int:
         if args.household_command == "create":
             return _create_household(args, registry)
         if args.household_command == "remove":
-            return _remove_household(args, registry)
+            return _remove_household(args, settings, registry)
         return _set_household(args, registry)
     finally:
         registry.close()
+
+
+def _reset_admin(args, settings: Settings) -> int:
+    from duckets.auth.directory import UserDirectory
+    from duckets.services.people_access import create_reset
+
+    load_server_key(settings)
+    if not settings.install_db_path.exists():
+        print(NOT_SET_UP, file=sys.stderr)
+        return 1
+    with ExitStack() as stack:
+        try:
+            # The registry holds the folder's lock, so this never runs beside a server.
+            stack.callback(HouseholdRegistry(settings).close)
+            directory = UserDirectory(settings)
+        except (HouseholdUnavailable, OSError):
+            print(DATA_FOLDER_UNUSABLE, file=sys.stderr)
+            return 2
+        stack.callback(directory.close)
+        user = directory.find(args.email)
+        if user is None or not user.is_admin:
+            print(NO_SUCH_ADMIN, file=sys.stderr)
+            return 1
+        token = create_reset(
+            directory, approver=user.id, approver_session=None, user_id=user.id
+        ).token
+    address = _page_address(settings) or _local_address(settings, "localhost")
+    print(
+        "Start Duckets, then open this link within 24 hours to choose a new password or passkey:\n"
+        f"{address}/reset/{token}\n"
+        "If you open Duckets at another address, use that address with the same ending.\n"
+        "Anyone with this link can take over the account. It works once."
+    )
+    return 0
 
 
 def _is_loopback(host: str) -> bool:
@@ -318,6 +389,91 @@ def _is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+class _TLSKeyPasswordRequired(Exception):
+    pass
+
+
+def _tls_password_unavailable() -> str:
+    # OpenSSL must fail noninteractively if a private key asks for a password.
+    raise _TLSKeyPasswordRequired()
+
+
+def _load_tls_files(cert: Path, key: Path) -> ssl.SSLContext:
+    try:
+        cert = cert.resolve(strict=True)
+        key = key.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise OSError("TLS paths cannot be resolved") from error
+    if not cert.is_file() or not key.is_file():
+        raise OSError("TLS paths must be regular files")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(
+        certfile=str(cert),
+        keyfile=str(key),
+        password=_tls_password_unavailable,
+    )
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    return context
+
+
+def _validated_tls_context_factory(context: ssl.SSLContext):
+    def factory(config, _default_factory):
+        protocols = getattr(getattr(config, "http_protocol_class", None), "alpn_protocols", None)
+        if protocols:
+            context.set_alpn_protocols(protocols)
+        return context
+
+    return factory
+
+
+def _serve_host(host: str) -> str:
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        return "localhost"
+    if ":" in host:
+        return f"[{host}]"
+    return host
+
+
+def _address_host(host: str) -> str:
+    if ":" in host:
+        return f"[{host}]"
+    return host
+
+
+def _local_address(settings: Settings, host: str) -> str:
+    scheme = "https" if settings.tls_cert is not None else "http"
+    return f"{scheme}://{host}:{settings.port}"
+
+
+def _page_address(settings: Settings) -> str | None:
+    """The address to open Duckets at, or None when the settings don't name one."""
+    approved_remote_name = settings.hosts and (
+        not _is_loopback(settings.host) or bool(settings.trusted_proxies)
+    )
+    if approved_remote_name:
+        address = f"https://{_address_host(settings.hosts[0])}"
+        if not settings.trusted_proxies:
+            address = f"{address}:{settings.port}"
+        return address
+    if not _is_loopback(settings.host) or settings.trusted_proxies:
+        return None
+    return _local_address(settings, _serve_host(settings.host))
+
+
+def _serve_banner(settings: Settings) -> str:
+    address = _page_address(settings)
+    if address is None:
+        return f"Duckets is listening on {_address_host(settings.host)}:{settings.port}"
+    return f"Duckets is running at {address}"
+
+
+def _close_unserved_app(app) -> None:
+    try:
+        app.state.households.close()
+    finally:
+        app.state.directory.close()
 
 
 def _usage_error(parser: argparse.ArgumentParser, message: str) -> None:
@@ -384,35 +540,90 @@ def _serve(args) -> int:
     overrides = {k: v for k, v in (("host", args.host), ("port", args.port)) if v is not None}
     try:
         settings = Settings(**overrides)
-    except ValidationError:
+    except (SettingsError, ValidationError):
         print("The settings are invalid; check the DUCKETS_ variables.", file=sys.stderr)
         return 2
-    if not _is_loopback(settings.host):
-        print(NETWORK_REFUSED, file=sys.stderr)
+    if not 1 <= settings.port <= 65535:
+        print("The settings are invalid; check the DUCKETS_ variables.", file=sys.stderr)
         return 2
     try:
         import uvicorn
 
         from duckets.app import create_app
+        from duckets.auth.passkeys import usable_network_rp_ids
 
         app = create_app(settings)
+    except ServerKeyError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     except DataFolderBusy:
         print(DATA_FOLDER_BUSY, file=sys.stderr)
         return 2
     except HouseholdUnavailable:
-        print("The data folder can't be used.", file=sys.stderr)
+        print(DATA_FOLDER_UNUSABLE, file=sys.stderr)
         return 2
     except OSError as error:
         print(f"The data folder can't be used ({error.strerror}).", file=sys.stderr)
         return 2
-    uvicorn.run(app, host=settings.host, port=settings.port)
+    network_exposed = not _is_loopback(settings.host) or bool(settings.trusted_proxies)
+    app.state.network_exposed = network_exposed
+    if network_exposed:
+        usable_rp_ids = usable_network_rp_ids(settings.hosts)
+        try:
+            sign_in_ready = app.state.directory.has_usable_sign_in(usable_rp_ids)
+        except Exception:
+            _close_unserved_app(app)
+            raise
+        if not sign_in_ready:
+            _close_unserved_app(app)
+            print(NETWORK_REFUSED, file=sys.stderr)
+            return 2
+    if not _is_loopback(settings.host) and settings.tls_cert is None:
+        _close_unserved_app(app)
+        print(NETWORK_TLS_REFUSED, file=sys.stderr)
+        return 2
+    tls_context = None
+    if settings.tls_cert is not None and settings.tls_key is not None:
+        try:
+            tls_context = _load_tls_files(settings.tls_cert, settings.tls_key)
+        except (OSError, ssl.SSLError, _TLSKeyPasswordRequired):
+            _close_unserved_app(app)
+            print(TLS_FILES_UNREADABLE, file=sys.stderr)
+            return 2
+    if network_exposed and not usable_network_rp_ids(settings.hosts):
+        print(NETWORK_NAMES_WARNING, file=sys.stderr)
+
+    print(_serve_banner(settings), flush=True)
+    options = {
+        "host": settings.host,
+        "port": settings.port,
+        "access_log": False,
+        "proxy_headers": bool(settings.trusted_proxies),
+    }
+    if settings.trusted_proxies:
+        options["forwarded_allow_ips"] = settings.trusted_proxies
+    if tls_context is not None:
+        options.update(
+            ssl_certfile=settings.tls_cert,
+            ssl_keyfile=settings.tls_key,
+            ssl_context_factory=_validated_tls_context_factory(tls_context),
+        )
+    uvicorn.run(app, **options)
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _Parser(prog="duckets", allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
-    serve = sub.add_parser("serve", help="run the Duckets web app", allow_abbrev=False)
+    serve = sub.add_parser(
+        "serve",
+        help="run the Duckets web app",
+        description=(
+            "A proxy named by DUCKETS_TRUSTED_PROXIES must set X-Forwarded-Proto and "
+            "X-Forwarded-For, and pass the public Host."
+        ),
+        allow_abbrev=False,
+    )
     serve.add_argument("--host")
     serve.add_argument("--port", type=int)
     read = sub.add_parser(
@@ -434,7 +645,6 @@ def main(argv: list[str] | None = None) -> int:
         "accounts", help="review accounts that need confirming", allow_abbrev=False
     )
     accounts.add_argument("--household")
-    accounts.add_argument("--confirm-all", action="store_true")
     accounts.add_argument("--opening-mode", nargs=2, metavar=("ID", "MODE"), action=_OpeningMode)
 
     households = sub.add_parser("households", help="list and manage households", allow_abbrev=False)
@@ -451,6 +661,12 @@ def main(argv: list[str] | None = None) -> int:
     household_set.add_argument("--no-quicken-file", action="store_true")
     household_set.add_argument("--price-key-stdin", action="store_true")
     household_set.add_argument("--no-price-key", action="store_true")
+    reset = sub.add_parser(
+        "reset-admin",
+        help="print a link that resets an Admin's sign-in",
+        allow_abbrev=False,
+    )
+    reset.add_argument("email")
     args = parser.parse_args(argv)
     _validate_set_options(args, household_set)
 
@@ -462,7 +678,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.household_command is None:
                 return _list_households(settings)
             return _write_households(args, settings)
+        if args.command == "reset-admin":
+            return _reset_admin(args, settings)
         return _run_command(args, settings)
+    except ServerKeyError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     except DataFolderBusy:
         print(DATA_FOLDER_BUSY, file=sys.stderr)
         return 2

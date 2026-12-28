@@ -1,21 +1,35 @@
 import io
+import logging
+import os
+import ssl
 import sys
 import warnings
-from contextlib import contextmanager
-from datetime import date
+from contextlib import closing, contextmanager
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import func, select
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select, text
 
+from duckets.auth.directory import UserDirectory
+from duckets.auth.passkeys import Passkey
+from duckets.auth.sessions import SessionStore
 from duckets.cli import main, mask_numbers
 from duckets.households.errors import HouseholdBusy
+from duckets.households.owner import OwnerLock
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import read_settings
 from duckets.importers import pipeline
 from duckets.importers.snapshot import parse_snapshot
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, ImportRun
+from tests.conftest import connect_accounts, write_key_file
 from tests.quicken.synth import (
     SAccount,
     SPosition,
@@ -24,8 +38,12 @@ from tests.quicken.synth import (
     SynthQuicken,
     build_quicken,
 )
+from tests.test_keys import NOT_SET, WRONG_KEY, snapshot
 
 FIXTURES = Path(__file__).parent / "fixtures" / "synthetic"
+ADMIN_EMAIL = "admin@example.test"
+OLD_PASSWORD = "Old-uncommon-secret-57391!"
+NEW_PASSWORD = "New-uncommon-secret-8472!"
 
 
 @pytest.fixture
@@ -41,6 +59,38 @@ def cli_env_empty(monkeypatch, settings):
 def cli_env(cli_env_empty):
     _create_household(cli_env_empty, "Existing household")
     return cli_env_empty
+
+
+def _write_tls_pair(tmp_path, *, stem="synthetic", encrypted=False):
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(days=1))
+        .sign(key, hashes.SHA256())
+    )
+    encryption = (
+        serialization.BestAvailableEncryption(b"synthetic-password")
+        if encrypted
+        else serialization.NoEncryption()
+    )
+    cert_path = tmp_path / f"{stem}-cert.pem"
+    key_path = tmp_path / f"{stem}-key.pem"
+    cert_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            encryption,
+        )
+    )
+    return cert_path, key_path
 
 
 def _create_household(settings, name):
@@ -215,13 +265,14 @@ def test_household_option_write_targets_second_of_two(cli_env_empty, capsys):
     finally:
         registry.close()
 
-    assert main(["accounts", "--household", second, "--confirm-all"]) == 0
-    assert capsys.readouterr().out.endswith("Confirmed 1 accounts.\n")
+    # Each household has an account 1.
+    assert main(["accounts", "--household", second, "--opening-mode", "1", "quicken_lots"]) == 0
+    assert capsys.readouterr().out == "Account 1: opening mode quicken_lots.\n"
 
     with _db_session(cli_env_empty, first) as session:
-        assert session.scalars(select(Account.mapping_confirmed)).one() is False
+        assert session.scalars(select(Account.opening_mode)).one() == "full_history"
     with _db_session(cli_env_empty, second) as session:
-        assert session.scalars(select(Account.mapping_confirmed)).one() is True
+        assert session.scalars(select(Account.opening_mode)).one() == "quicken_lots"
 
 
 @pytest.mark.parametrize(
@@ -532,6 +583,7 @@ def test_household_set_rejects_missing_and_conflicting_options(cli_env, capsys):
 def test_commands_refuse_while_served(cli_env, capsys):
     from duckets.dev.demo import _main as demo_main
 
+    _create_admin(cli_env)  # So reset-admin gets past its check for an accounts file.
     registry = HouseholdRegistry(cli_env)
     try:
         household_id = registry.ids()[0]
@@ -543,6 +595,7 @@ def test_commands_refuse_while_served(cli_env, capsys):
             ["households", "create", "Private household"],
             ["households", "remove", household_id, "--yes"],
             ["households", "set", household_id, "--no-price-key"],
+            ["reset-admin", ADMIN_EMAIL],
             ["serve"],
         ]
         for argv in commands:
@@ -584,6 +637,325 @@ def test_serve_invalid_settings_print_a_fixed_message(cli_env, monkeypatch, caps
     assert capsys.readouterr().err == ("The settings are invalid; check the DUCKETS_ variables.\n")
 
 
+@pytest.mark.parametrize("problem", ["no-key", "wrong-key"])
+@pytest.mark.parametrize(
+    "command",
+    ["serve", "households", "households create", f"reset-admin {ADMIN_EMAIL}", "demo"],
+)
+def test_commands_need_the_server_key(command, problem, cli_env, tmp_path, monkeypatch, capfd):
+    import uvicorn
+
+    from duckets.dev.demo import _main as demo_main
+
+    UserDirectory(cli_env).close()
+    before = snapshot(cli_env.data_dir)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
+    if problem == "no-key":
+        monkeypatch.delenv("DUCKETS_KEY_FILE")
+        message = NOT_SET
+    else:
+        monkeypatch.setenv("DUCKETS_KEY_FILE", str(write_key_file(tmp_path / "other.key")))
+        message = WRONG_KEY
+    capfd.readouterr()
+
+    if command == "demo":
+        code = demo_main()
+    else:
+        argv = command.split()
+        code = main([*argv, "New household"] if argv[-1] == "create" else argv)
+
+    assert (code, capfd.readouterr()) == (2, ("", f"{message}\n"))
+    assert calls == []
+    assert snapshot(cli_env.data_dir) == before
+
+
+def _create_admin(settings, *others):
+    """Make the first user, who is an Admin, then any others, who aren't."""
+    directory = UserDirectory(settings)
+    try:
+        return [
+            directory.create_user(email, "Test Person", OLD_PASSWORD)
+            for email in (ADMIN_EMAIL, *others)
+        ]
+    finally:
+        directory.close()
+
+
+def _stored_resets(settings):
+    with closing(connect_accounts(settings)) as connection:
+        return connection.execute("SELECT COUNT(*) FROM reset_token").fetchone()[0]
+
+
+def _reset_link(output):
+    """Check the whole of what reset-admin prints, and return its link."""
+    link = output.splitlines()[1]
+    assert output == (
+        "Start Duckets, then open this link within 24 hours to choose a new password or passkey:\n"
+        f"{link}\n"
+        "If you open Duckets at another address, use that address with the same ending.\n"
+        "Anyone with this link can take over the account. It works once.\n"
+    )
+    return link
+
+
+def _app_client(app):
+    return TestClient(
+        app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+        headers={"X-Duckets-Request": "1"},
+    )
+
+
+def test_reset_admin_prints_a_link_that_works(cli_env_empty, tmp_path, capsys, caplog):
+    from duckets.app import create_app
+
+    caplog.set_level(logging.DEBUG)
+    [user_id] = _create_admin(cli_env_empty)
+    directory = UserDirectory(cli_env_empty)
+    try:
+        directory.add_passkey(
+            user_id,
+            Passkey(
+                id=b"lost-passkey",
+                user_id=user_id,
+                rp_id="localhost",
+                user_handle=bytes.fromhex(user_id),
+                public_key=b"synthetic-public-key",
+                sign_count=0,
+                name="Lost passkey",
+                created_at=datetime.now(UTC),
+            ),
+        )
+        with directory.transaction() as connection:
+            connection.exec_driver_sql(
+                "INSERT INTO totp_credential (user_id, secret, last_step) VALUES (?, ?, ?)",
+                (user_id, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", 1),
+            )
+        _token, old_session = SessionStore(directory).start(
+            user_id,
+            kind="browser",
+            device="Lost browser",
+            how="password",
+            address="127.0.0.1",
+        )
+        assert directory.totp_on(user_id) is True
+    finally:
+        directory.close()
+    capsys.readouterr()
+
+    assert main(["reset-admin", f" {ADMIN_EMAIL.upper()} "]) == 0
+
+    out = capsys.readouterr()
+    token = _reset_link(out.out).removeprefix("http://localhost:8423/reset/")
+    assert len(token) == 43
+    assert out.err == ""
+    assert token not in caplog.text
+    assert ADMIN_EMAIL not in (out.out + caplog.text).casefold()
+
+    app = create_app(cli_env_empty, web_dist=tmp_path / "dist")
+    with _app_client(app) as client:
+        finished = client.post(f"/api/auth/reset/{token}", json={"password": NEW_PASSWORD})
+        assert finished.status_code == 200
+        assert client.get("/api/auth/me").json()["is_admin"] is True
+        directory = app.state.directory
+        assert directory.verify_password(user_id, OLD_PASSWORD) is False
+        assert directory.verify_password(user_id, NEW_PASSWORD) is True
+        assert directory.list_passkeys(user_id) == []
+        assert directory.totp_on(user_id) is False
+        assert old_session.id not in {session.id for session in app.state.sessions.list(user_id)}
+
+        again = client.post(f"/api/auth/reset/{token}", json={"password": OLD_PASSWORD})
+        assert again.status_code == 404
+        assert again.json()["error"]["code"] == "reset_invalid"
+        assert directory.verify_password(user_id, NEW_PASSWORD) is True
+
+
+def test_reset_admin_unlocks_a_lone_admin(cli_env_empty, tmp_path, capsys):
+    from duckets.app import create_app
+
+    [user_id] = _create_admin(cli_env_empty)
+
+    def started():
+        return _app_client(create_app(cli_env_empty, web_dist=tmp_path / "dist"))
+
+    def try_password(client, password):
+        body = {"email": ADMIN_EMAIL, "password": password}
+        return client.post("/api/auth/sign-in", json=body).status_code
+
+    for _start in range(2):  # A restart forgets the wait, not the wrong tries.
+        with started() as client:
+            for _try in range(5):
+                assert try_password(client, "Not-the-password-4821!") == 401
+    with started() as client:
+        assert try_password(client, OLD_PASSWORD) == 401
+    capsys.readouterr()
+
+    assert main(["reset-admin", ADMIN_EMAIL]) == 0
+    token = _reset_link(capsys.readouterr().out).removeprefix("http://localhost:8423/reset/")
+    with started() as client:
+        finished = client.post(f"/api/auth/reset/{token}", json={"password": NEW_PASSWORD})
+        assert finished.status_code == 200
+        assert client.post("/api/auth/sign-out").status_code == 204
+
+        assert try_password(client, NEW_PASSWORD) == 200
+        assert client.get("/api/auth/me").json()["id"] == user_id
+
+
+@pytest.mark.parametrize(
+    "email",
+    ["nobody@example.test", "member@example.test", "not-an-address"],
+    ids=["unknown", "not-an-admin", "invalid"],
+)
+def test_reset_admin_refuses_anyone_else(email, cli_env_empty, capsys, caplog):
+    caplog.set_level(logging.DEBUG)
+    _create_admin(cli_env_empty, "member@example.test")
+    capsys.readouterr()
+
+    assert main(["reset-admin", email]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "No Admin has that email address.\n")
+    assert email not in caplog.text
+    assert _stored_resets(cli_env_empty) == 0
+
+
+def test_reset_admin_needs_no_session(cli_env_empty, capsys):
+    _create_admin(cli_env_empty)
+    with closing(connect_accounts(cli_env_empty)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM session").fetchone() == (0,)
+    capsys.readouterr()
+
+    assert main(["reset-admin", ADMIN_EMAIL]) == 0
+
+    _reset_link(capsys.readouterr().out)
+    assert _stored_resets(cli_env_empty) == 1
+
+
+@pytest.mark.parametrize("folder", ["missing", "without-accounts"])
+def test_reset_admin_without_an_accounts_file_creates_nothing(folder, cli_env_empty, capsys):
+    if folder == "without-accounts":
+        _create_household(cli_env_empty, "Existing household")
+        before = snapshot(cli_env_empty.data_dir)
+
+    assert main(["reset-admin", ADMIN_EMAIL]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        "No one has set up sign-in in this data folder. Check DUCKETS_DATA_DIR.\n",
+    )
+    if folder == "missing":
+        assert not cli_env_empty.data_dir.exists()
+    else:
+        assert snapshot(cli_env_empty.data_dir) == before
+
+
+@pytest.mark.parametrize(
+    ("problem", "code", "message"),
+    [
+        ("linked-households", 2, "The data folder can't be used."),
+        ("accounts-refused", 2, "The data folder can't be used."),
+        ("newer-accounts", 1, "Unexpected error: CommandError"),
+    ],
+)
+def test_reset_admin_that_cannot_open_the_data_lets_go_of_the_folder(
+    problem, code, message, cli_env_empty, tmp_path, monkeypatch, capsys
+):
+    _create_admin(cli_env_empty)
+    if problem == "linked-households":
+        cli_env_empty.households_dir.symlink_to(tmp_path, target_is_directory=True)
+    elif problem == "accounts-refused":
+
+        def refuse(_settings):
+            raise PermissionError(13, "synthetic", "/private/synthetic")
+
+        monkeypatch.setattr("duckets.auth.directory.UserDirectory", refuse)
+    else:
+        with closing(connect_accounts(cli_env_empty)) as connection, connection:
+            connection.execute("UPDATE alembic_version SET version_num = 'i9999'")
+
+    assert main(["reset-admin", ADMIN_EMAIL]) == code
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{message}\n")
+    OwnerLock.acquire(cli_env_empty).release()
+
+
+@pytest.mark.parametrize(
+    ("variables", "address"),
+    [
+        ({}, "http://localhost:8423"),
+        (
+            {"HOST": "0.0.0.0", "HOSTS": '["home.example.test"]', "TLS": "yes"},
+            "https://home.example.test:8423",
+        ),
+        (
+            {"HOSTS": '["home.example.test"]', "TRUSTED_PROXIES": '["127.0.0.2"]'},
+            "https://home.example.test",
+        ),
+        ({"TLS": "yes", "PORT": "9123"}, "https://localhost:9123"),
+        ({"HOST": "0.0.0.0"}, "http://localhost:8423"),
+        ({"HOST": "0.0.0.0", "TLS": "yes"}, "https://localhost:8423"),
+    ],
+    ids=[
+        "default",
+        "name-with-certificate",
+        "name-behind-proxy",
+        "certificate-on-this-computer",
+        "network-without-a-name",
+        "network-without-a-name-with-certificate",
+    ],
+)
+def test_reset_admin_link_uses_the_served_address(
+    variables, address, cli_env_empty, tmp_path, monkeypatch, capsys
+):
+    _create_admin(cli_env_empty)
+    for name, value in variables.items():
+        if name == "TLS":
+            monkeypatch.setenv("DUCKETS_TLS_CERT", str(tmp_path / "cert.pem"))
+            monkeypatch.setenv("DUCKETS_TLS_KEY", str(tmp_path / "key.pem"))
+        else:
+            monkeypatch.setenv(f"DUCKETS_{name}", value)
+
+    assert main(["reset-admin", ADMIN_EMAIL]) == 0
+
+    link = _reset_link(capsys.readouterr().out)
+    assert link.rpartition("/")[0] == f"{address}/reset"
+
+
+def test_reset_link_stops_when_the_admin_is_demoted(cli_env_empty, tmp_path, capsys):
+    from duckets.app import create_app
+
+    user_id, other_id = _create_admin(cli_env_empty, "other@example.test")
+    assert main(["reset-admin", ADMIN_EMAIL]) == 0
+    token = _reset_link(capsys.readouterr().out).rpartition("/")[2]
+
+    app = create_app(cli_env_empty, web_dist=tmp_path / "dist")
+    with _app_client(app) as client:
+        assert client.get(f"/api/auth/reset/{token}").status_code == 200
+        app.state.directory.set_admin(other_id, True)
+        app.state.directory.set_admin(user_id, False)
+
+        assert client.get(f"/api/auth/reset/{token}").status_code == 404
+        refused = client.post(f"/api/auth/reset/{token}", json={"password": NEW_PASSWORD})
+        assert refused.status_code == 404
+        assert app.state.directory.verify_password(user_id, OLD_PASSWORD) is True
+
+
+def test_serve_help_documents_forwarded_proto(capsys):
+    with pytest.raises(SystemExit) as stop:
+        main(["serve", "--help"])
+
+    assert stop.value.code == 0
+    output = capsys.readouterr().out
+    assert "DUCKETS_TRUSTED_PROXIES" in output
+    assert "X-Forwarded-Proto" in output
+    assert "X-Forwarded-For" in output
+    assert "public Host" in output
+
+
 def test_cli_refuses_abbreviated_new_options(cli_env, capsys):
     household_id = _one_household_id(cli_env)
     assert main(["accounts", "--household", household_id]) == 0
@@ -596,9 +968,742 @@ def test_cli_refuses_abbreviated_new_options(cli_env, capsys):
     assert capsys.readouterr().err.endswith("error: unrecognized arguments\n")
 
 
-def test_serve_refuses_network_bind(capsys):
+@pytest.mark.parametrize(
+    ("host", "password_ready", "trusted_proxies", "tls", "message"),
+    [
+        (
+            "0.0.0.0",
+            False,
+            None,
+            False,
+            "Duckets only listens on this computer until someone can sign in and HTTPS is set up "
+            "(DUCKETS_TLS_CERT and DUCKETS_TLS_KEY, or DUCKETS_TRUSTED_PROXIES).",
+        ),
+        (
+            "0.0.0.0",
+            True,
+            None,
+            False,
+            "A non-loopback bind needs a Duckets TLS certificate (DUCKETS_TLS_CERT and "
+            "DUCKETS_TLS_KEY).",
+        ),
+        (
+            "127.0.0.1",
+            False,
+            '["127.0.0.2"]',
+            False,
+            "Duckets only listens on this computer until someone can sign in and HTTPS is set up "
+            "(DUCKETS_TLS_CERT and DUCKETS_TLS_KEY, or DUCKETS_TRUSTED_PROXIES).",
+        ),
+        (
+            "0.0.0.0",
+            False,
+            None,
+            True,
+            "Duckets only listens on this computer until someone can sign in and HTTPS is set up "
+            "(DUCKETS_TLS_CERT and DUCKETS_TLS_KEY, or DUCKETS_TRUSTED_PROXIES).",
+        ),
+        (
+            "0.0.0.0",
+            True,
+            '["127.0.0.2"]',
+            False,
+            "A non-loopback bind needs a Duckets TLS certificate (DUCKETS_TLS_CERT and "
+            "DUCKETS_TLS_KEY).",
+        ),
+    ],
+)
+def test_serve_refuses_network_without_users_or_tls(
+    host,
+    password_ready,
+    trusted_proxies,
+    tls,
+    message,
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    closed = []
+    directory = SimpleNamespace(
+        has_users=lambda: True,
+        has_usable_sign_in=lambda _rp_ids: password_ready,
+        close=lambda: closed.append("directory"),
+    )
+    households = SimpleNamespace(close=lambda: closed.append("households"))
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=households),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+    if trusted_proxies is not None:
+        monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", trusted_proxies)
+    if tls:
+        cert = tmp_path / "cert.pem"
+        key = tmp_path / "key.pem"
+        cert.write_text("synthetic", encoding="utf-8")
+        key.write_text("synthetic", encoding="utf-8")
+        monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+        monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+
+    assert main(["serve", "--host", host]) == 2
+    assert capsys.readouterr().err == f"{message}\n"
+    assert set(closed) == {"directory", "households"}
+    assert calls == []
+
+
+@pytest.mark.parametrize(("host_approved", "expected"), [(True, 0), (False, 2)])
+def test_serve_network_readiness_counts_only_passkeys_on_configured_hosts(
+    host_approved,
+    expected,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    seen = []
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+    if host_approved:
+        monkeypatch.setenv("DUCKETS_HOSTS", '["passkeys.example.test"]')
+
+    def has_usable_sign_in(rp_ids):
+        seen.append(rp_ids)
+        return "passkeys.example.test" in rp_ids
+
+    directory = SimpleNamespace(
+        has_usable_sign_in=has_usable_sign_in,
+        close=lambda: None,
+    )
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace(close=lambda: None)),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    assert main(["serve"]) == expected
+    assert seen == [
+        frozenset({"passkeys.example.test"}) if host_approved else frozenset(),
+    ]
+    assert application.state.network_exposed is True
+    assert bool(calls) is host_approved
+    capsys.readouterr()
+
+
+def test_serve_network_readiness_excludes_only_localhost_passkey(
+    cli_env_empty,
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+    from duckets.app import create_app
+
+    cli_env_empty.host = "0.0.0.0"
+    cli_env_empty.hosts = ["localhost"]
+    monkeypatch.setenv("DUCKETS_HOSTS", '["localhost"]')
+    application = create_app(cli_env_empty, web_dist=tmp_path / "dist")
+    user_id = application.state.directory.create_user(
+        "localhost-only@example.test",
+        "Localhost Only",
+    )
+    application.state.directory.add_passkey(
+        user_id,
+        Passkey(
+            id=b"localhost-passkey",
+            user_id=user_id,
+            rp_id="localhost",
+            user_handle=bytes.fromhex(user_id),
+            public_key=b"synthetic-public-key",
+            sign_count=0,
+            name="Localhost passkey",
+            created_at=datetime.now(UTC),
+        ),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
     assert main(["serve", "--host", "0.0.0.0"]) == 2
-    assert "needs a password" in capsys.readouterr().err
+    assert capsys.readouterr().err.startswith(
+        "Duckets only listens on this computer until someone can sign in and HTTPS is set up"
+    )
+    assert calls == []
+
+
+@pytest.mark.parametrize("port", ["0", "99999"])
+def test_serve_rejects_an_unusable_port(port, monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    monkeypatch.setattr(app_module, "create_app", lambda settings: object())
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+
+    assert main(["serve", "--port", port]) == 2
+    assert capsys.readouterr().err == ("The settings are invalid; check the DUCKETS_ variables.\n")
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
+def test_serve_prints_localhost(host, monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    application = SimpleNamespace(state=SimpleNamespace())
+    monkeypatch.setattr(app_module, "create_app", lambda settings: application)
+    calls = []
+    monkeypatch.setattr(
+        uvicorn,
+        "run",
+        lambda app, **kwargs: calls.append((app, kwargs)),
+    )
+
+    assert main(["serve", "--host", host, "--port", "9123"]) == 0
+    assert capsys.readouterr().out == ("Duckets is running at http://localhost:9123\n")
+    assert calls == [
+        (
+            application,
+            {
+                "host": host,
+                "port": 9123,
+                "access_log": False,
+                "proxy_headers": False,
+            },
+        )
+    ]
+    assert application.state.network_exposed is False
+
+
+def test_serve_prints_the_bound_loopback_address(monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    application = SimpleNamespace(state=SimpleNamespace())
+    monkeypatch.setattr(app_module, "create_app", lambda settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    assert main(["serve", "--host", "127.0.0.2", "--port", "9123"]) == 0
+    assert capsys.readouterr().out == "Duckets is running at http://127.0.0.2:9123\n"
+    assert calls[0][1]["host"] == "127.0.0.2"
+
+
+def test_serve_network_with_tls_uses_tls13(tmp_path, monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    cert, key = _write_tls_pair(tmp_path)
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+    directory = SimpleNamespace(has_users=lambda: True, has_usable_sign_in=lambda _rp_ids: True)
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    assert main(["serve", "--host", "0.0.0.0", "--port", "9123"]) == 0
+    options = calls[0][1]
+    assert options["ssl_certfile"] == cert
+    assert options["ssl_keyfile"] == key
+
+    def reload_files():
+        raise AssertionError("Uvicorn reloaded the TLS files after preflight")
+
+    context = options["ssl_context_factory"](SimpleNamespace(), reload_files)
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_3
+    captured = capsys.readouterr()
+    assert captured.out == "Duckets is listening on 0.0.0.0:9123\n"
+    assert captured.err == (
+        "No approved names are set (DUCKETS_HOSTS), so requests from other computers will be "
+        "refused.\n"
+    )
+
+
+def test_serve_trusted_proxy_passes_exact_forwarders(monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+    directory = SimpleNamespace(has_users=lambda: True, has_usable_sign_in=lambda _rp_ids: True)
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    assert main(["serve"]) == 0
+    assert calls == [
+        (
+            application,
+            {
+                "host": "127.0.0.1",
+                "port": 8423,
+                "access_log": False,
+                "proxy_headers": True,
+                "forwarded_allow_ips": ["127.0.0.2"],
+            },
+        )
+    ]
+    capsys.readouterr()
+
+
+def test_serve_trusted_proxy_with_approved_name_prints_proxy_address(monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+    monkeypatch.setenv("DUCKETS_HOSTS", '["home.example.test"]')
+    directory = SimpleNamespace(has_users=lambda: True, has_usable_sign_in=lambda _rp_ids: True)
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    assert main(["serve"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Duckets is running at https://home.example.test\n"
+    assert captured.err == ""
+
+
+def test_non_loopback_proxy_requires_and_uses_tls(tmp_path, monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    cert, key = _write_tls_pair(tmp_path)
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+    directory = SimpleNamespace(
+        has_users=lambda: True,
+        has_usable_sign_in=lambda _rp_ids: True,
+    )
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append((app, kwargs)))
+
+    assert main(["serve", "--host", "0.0.0.0"]) == 0
+    options = calls[0][1]
+    assert options["proxy_headers"] is True
+    assert options["forwarded_allow_ips"] == ["127.0.0.2"]
+    assert options["ssl_certfile"] == cert
+    assert options["ssl_keyfile"] == key
+    capsys.readouterr()
+
+
+def test_serve_direct_tls_with_approved_name_prints_usable_address(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    cert, key = _write_tls_pair(tmp_path)
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+    monkeypatch.setenv("DUCKETS_HOSTS", '["home.example.test"]')
+    directory = SimpleNamespace(
+        has_users=lambda: True,
+        has_usable_sign_in=lambda _rp_ids: True,
+    )
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    assert main(["serve", "--host", "0.0.0.0", "--port", "9123"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Duckets is running at https://home.example.test:9123\n"
+    assert captured.err == ""
+
+
+def test_serve_loopback_tls_without_approved_name_keeps_https_link(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    cert, key = _write_tls_pair(tmp_path)
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+    application = SimpleNamespace(
+        state=SimpleNamespace(
+            directory=SimpleNamespace(),
+            households=SimpleNamespace(),
+        )
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    assert main(["serve", "--host", "127.0.0.1", "--port", "9123"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Duckets is running at https://localhost:9123\n"
+    assert captured.err == ""
+
+
+def test_serve_loopback_tls_with_approved_name_keeps_local_link(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    cert, key = _write_tls_pair(tmp_path)
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+    monkeypatch.setenv("DUCKETS_HOSTS", '["home.example.test"]')
+    application = SimpleNamespace(
+        state=SimpleNamespace(
+            directory=SimpleNamespace(),
+            households=SimpleNamespace(),
+        )
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    assert main(["serve", "--host", "127.0.0.1", "--port", "9123"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Duckets is running at https://localhost:9123\n"
+    assert captured.err == ""
+
+
+def test_serve_proxy_with_own_tls_uses_proxy_address_without_port(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    cert, key = _write_tls_pair(tmp_path)
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+    monkeypatch.setenv("DUCKETS_HOSTS", '["home.example.test"]')
+    directory = SimpleNamespace(has_users=lambda: True, has_usable_sign_in=lambda _rp_ids: True)
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    assert main(["serve", "--host", "0.0.0.0", "--port", "9123"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Duckets is running at https://home.example.test\n"
+    assert captured.err == ""
+
+
+def test_serve_network_without_approved_names_warns(monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+    directory = SimpleNamespace(
+        has_users=lambda: True,
+        has_usable_sign_in=lambda _rp_ids: True,
+    )
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    assert main(["serve"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Duckets is listening on 127.0.0.1:8423\n"
+    assert captured.err == (
+        "No approved names are set (DUCKETS_HOSTS), so requests from other computers will be "
+        "refused.\n"
+    )
+
+
+def test_serve_loopback_only_approved_name_still_warns(monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+    monkeypatch.setenv("DUCKETS_HOSTS", '["localhost"]')
+    directory = SimpleNamespace(has_users=lambda: True, has_usable_sign_in=lambda _rp_ids: True)
+    application = SimpleNamespace(
+        state=SimpleNamespace(directory=directory, households=SimpleNamespace()),
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    assert main(["serve"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "Duckets is running at https://localhost\n"
+    assert captured.err == (
+        "No approved names are set (DUCKETS_HOSTS), so requests from other computers will be "
+        "refused.\n"
+    )
+
+
+def test_directory_reports_usable_sign_in_on_approved_names(settings):
+    directory = UserDirectory(settings)
+    try:
+        user_id = directory.create_user("passwordless@example.test", "Passwordless")
+        assert directory.has_users() is True
+        directory.add_passkey(
+            user_id,
+            Passkey(
+                id=b"synthetic-passkey",
+                user_id=user_id,
+                rp_id="passkeys.example.test",
+                user_handle=bytes.fromhex(user_id),
+                public_key=b"synthetic-public-key",
+                sign_count=0,
+                name="Synthetic passkey",
+                created_at=datetime.now(UTC),
+            ),
+        )
+        assert directory.has_usable_sign_in(frozenset()) is False
+        assert directory.has_usable_sign_in(frozenset({"passkeys.example.test"})) is True
+        directory.create_user(
+            "password@example.test",
+            "Password User",
+            "A-very-uncommon-secret-57391!",
+        )
+        assert directory.has_usable_sign_in(frozenset()) is True
+    finally:
+        directory.close()
+
+
+@pytest.mark.parametrize("variable", ["DUCKETS_HOSTS", "DUCKETS_TRUSTED_PROXIES"])
+def test_serve_invalid_network_setting_is_fixed(variable, cli_env, monkeypatch, capsys):
+    monkeypatch.setenv(variable, "not-json")
+    assert main(["serve"]) == 2
+    assert capsys.readouterr().err == ("The settings are invalid; check the DUCKETS_ variables.\n")
+
+
+def test_serve_missing_tls_file_closes_and_refuses(tmp_path, monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    closed = []
+    directory = SimpleNamespace(
+        has_users=lambda: True,
+        has_usable_sign_in=lambda _rp_ids: True,
+        close=lambda: closed.append("directory"),
+    )
+    application = SimpleNamespace(
+        state=SimpleNamespace(
+            directory=directory,
+            households=SimpleNamespace(close=lambda: closed.append("households")),
+        )
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+    cert = tmp_path / "missing-cert.pem"
+    key = tmp_path / "missing-key.pem"
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+
+    assert main(["serve", "--host", "0.0.0.0"]) == 2
+    assert capsys.readouterr().err == ("The TLS certificate or key file can't be read.\n")
+    assert set(closed) == {"directory", "households"}
+
+
+def test_serve_missing_tls_file_prints_no_banner(tmp_path, monkeypatch, capsys):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    application = SimpleNamespace(
+        state=SimpleNamespace(
+            directory=SimpleNamespace(
+                has_usable_sign_in=lambda _rp_ids: True,
+                close=lambda: None,
+            ),
+            households=SimpleNamespace(close=lambda: None),
+        )
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(tmp_path / "missing-cert.pem"))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(tmp_path / "missing-key.pem"))
+
+    assert main(["serve", "--host", "0.0.0.0"]) == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_tls_loader_supplies_raising_password_callback(tmp_path, monkeypatch):
+    from duckets.cli import _load_tls_files, _TLSKeyPasswordRequired
+
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    cert.write_text("synthetic cert", encoding="utf-8")
+    key.write_text("synthetic key", encoding="utf-8")
+    loaded = []
+
+    class Context:
+        def __init__(self, _protocol):
+            self.minimum_version = None
+
+        def load_cert_chain(self, *, certfile, keyfile, password):
+            loaded.append((certfile, keyfile, password))
+
+    monkeypatch.setattr("duckets.cli.ssl.SSLContext", Context)
+    context = _load_tls_files(cert, key)
+
+    assert context is not None
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_3
+    assert callable(loaded[0][2])
+    with pytest.raises(_TLSKeyPasswordRequired):
+        loaded[0][2]()
+
+
+def test_serve_named_pipe_tls_key_is_refused_without_loading(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    cert, _key = _write_tls_pair(tmp_path)
+    key_fifo = tmp_path / "key.fifo"
+    os.mkfifo(key_fifo)
+    loads = []
+
+    class Context:
+        def __init__(self, _protocol):
+            self.minimum_version = None
+
+        def load_cert_chain(self, *, certfile, keyfile, password):
+            loads.append((certfile, keyfile, password))
+
+    monkeypatch.setattr("duckets.cli.ssl.SSLContext", Context)
+    closed = []
+    application = SimpleNamespace(
+        state=SimpleNamespace(
+            directory=SimpleNamespace(
+                has_usable_sign_in=lambda _rp_ids: True,
+                close=lambda: closed.append("directory"),
+            ),
+            households=SimpleNamespace(close=lambda: closed.append("households")),
+        )
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key_fifo))
+
+    assert main(["serve", "--host", "0.0.0.0"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "The TLS certificate or key file can't be read.\n"
+    assert set(closed) == {"directory", "households"}
+    assert calls == []
+    assert loads == []
+
+
+@pytest.mark.parametrize("problem", ["mismatch", "encrypted"])
+def test_serve_unloadable_tls_pair_closes_and_refuses(
+    problem,
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    first_cert, first_key = _write_tls_pair(tmp_path, stem="first")
+    if problem == "mismatch":
+        _second_cert, key = _write_tls_pair(tmp_path, stem="second")
+        cert = first_cert
+    else:
+        cert, key = _write_tls_pair(tmp_path, stem="encrypted", encrypted=True)
+    closed = []
+    directory = SimpleNamespace(
+        has_users=lambda: True,
+        has_usable_sign_in=lambda _rp_ids: True,
+        close=lambda: closed.append("directory"),
+    )
+    application = SimpleNamespace(
+        state=SimpleNamespace(
+            directory=directory,
+            households=SimpleNamespace(close=lambda: closed.append("households")),
+        )
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setenv("DUCKETS_TLS_CERT", str(cert))
+    monkeypatch.setenv("DUCKETS_TLS_KEY", str(key))
+
+    assert main(["serve", "--host", "0.0.0.0"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ("The TLS certificate or key file can't be read.\n")
+    assert set(closed) == {"directory", "households"}
+    assert calls == []
+
+
+def test_serve_closes_before_readiness_error(monkeypatch):
+    import uvicorn
+
+    from duckets import app as app_module
+
+    closed = []
+
+    def fail(_rp_ids):
+        raise RuntimeError("synthetic readiness failure")
+
+    directory = SimpleNamespace(
+        has_users=lambda: True,
+        has_usable_sign_in=fail,
+        close=lambda: closed.append("directory"),
+    )
+    application = SimpleNamespace(
+        state=SimpleNamespace(
+            directory=directory,
+            households=SimpleNamespace(close=lambda: closed.append("households")),
+        )
+    )
+    monkeypatch.setattr(app_module, "create_app", lambda _settings: application)
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+    monkeypatch.setenv("DUCKETS_TRUSTED_PROXIES", '["127.0.0.2"]')
+
+    with pytest.raises(RuntimeError, match="synthetic readiness failure"):
+        main(["serve", "--host", "127.0.0.1"])
+
+    assert set(closed) == {"directory", "households"}
 
 
 def test_cli_read_quicken_prints_counts_only(cli_env, tmp_path, capsys):
@@ -613,6 +1718,19 @@ def test_cli_read_quicken_prints_counts_only(cli_env, tmp_path, capsys):
     for secret in ("zanzibar", "quokka", "marmoset", "987654", "1234.56", "1234", "qkx"):
         assert secret not in shown
     assert str(bundle).lower() not in shown
+
+
+def test_cli_read_quicken_that_fails_says_why_without_the_path(cli_env, tmp_path, capsys):
+    missing = tmp_path / "Zanzibar Quokka" / "Marmoset.quicken"
+
+    assert main(["read-quicken", "--file", str(missing)]) == 1
+
+    out = capsys.readouterr()
+    assert out.out == "Duckets couldn't find the Quicken file. Nothing was changed.\n"
+    for private in ("Zanzibar", "Quokka", "Marmoset", str(tmp_path)):
+        assert private not in out.out + out.err
+    with _db_session(cli_env) as session:
+        assert session.scalars(select(ImportRun.status)).all() == ["failed"]
 
 
 def test_cli_read_quicken_without_a_path(cli_env, capsys):
@@ -832,7 +1950,7 @@ def test_cli_snapshot_commit_reports_a_failed_recalculation_but_saves(cli_env, c
 
     assert main(["import-snapshot", csv, "--commit"]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "Saved: 3 holdings added, 0 changed.",
+        "Saved: 3 holdings added, 0 changed, 0 lots removed.",
         "The numbers couldn't be recalculated; they will be on the next Quicken read or snapshot.",
     ]
     with _db_session(cli_env) as session:
@@ -881,11 +1999,29 @@ def test_cli_accounts_lists_then_confirms(cli_env, tmp_path, capsys):
     assert lines[-1] == "2 accounts to confirm."
     assert len(lines) == 3
 
-    assert main(["accounts", "--confirm-all"]) == 0
-    assert capsys.readouterr().out.splitlines()[-1] == "Confirmed 2 accounts."
+    with _db_write_session(cli_env) as session:
+        for account in session.scalars(select(Account)):
+            account.mapping_confirmed = True
+        session.commit()
 
     assert main(["accounts"]) == 0
     assert capsys.readouterr().out == "0 accounts to confirm.\n"
+
+
+def test_cli_accounts_cannot_confirm_them_all(cli_env, tmp_path, capsys):
+    bundle = _two_account_bundle(tmp_path)
+    assert main(["read-quicken", "--file", str(bundle)]) == 0
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as stopped:
+        main(["accounts", "--confirm-all"])
+
+    assert stopped.value.code == 2
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err.endswith("error: unrecognized arguments\n")
+    with _db_session(cli_env) as session:
+        assert session.scalars(select(Account.mapping_confirmed)).all() == [False, False]
 
 
 def test_cli_masks_long_numbers(cli_env, tmp_path, capsys):
@@ -968,3 +2104,198 @@ def test_cli_import_snapshot_masks_account_names(cli_env, tmp_path, capsys):
     preview = capsys.readouterr().out
     assert "  Test Annuity …0020 (new)" in preview
     assert "000000800020" not in preview
+
+
+def test_snapshot_preview_and_commit_show_removed(cli_env, tmp_path, capsys):
+    initial = FIXTURES / "snapshot-basic.csv"
+    corrected = tmp_path / "corrected.csv"
+    corrected.write_text(
+        initial.read_text()
+        .replace(
+            "Example Workplace Plan,abc,,,,2026-06-30,2025-01-02,4,40\n",
+            "Example Workplace Plan,abc,,,,2026-06-30,2025-01-02,10,100\n",
+        )
+        .replace(
+            "Example Workplace Plan,abc,,,,2026-06-30,2025-04-03,6,60\n",
+            "",
+        )
+    )
+
+    assert main(["import-snapshot", str(initial), "--commit"]) == 0
+    capsys.readouterr()
+
+    assert main(["import-snapshot", str(corrected)]) == 0
+    assert capsys.readouterr().out.splitlines()[-2:] == [
+        "0 holdings added, 1 changed, 1 lots removed.",
+        "Nothing was saved. Run again with --commit to save.",
+    ]
+
+    assert main(["import-snapshot", str(corrected), "--commit"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Saved: 0 holdings added, 1 changed, 1 lots removed."
+    ]
+
+
+def _household_log(settings, household_id):
+    """Every column of the household's log but the id and time."""
+    with _db_session(settings, household_id) as session:
+        rows = session.execute(text("SELECT * FROM security_event ORDER BY id")).mappings()
+        return [{key: row[key] for key in row if key not in {"id", "at"}} for row in rows]
+
+
+def _accounts_log(settings):
+    with closing(connect_accounts(settings)) as connection:
+        cursor = connection.execute("SELECT * FROM security_event ORDER BY id")
+        names = [column[0] for column in cursor.description]
+        rows = [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+    return [{key: row[key] for key in row if key not in {"id", "at"}} for row in rows]
+
+
+def _on_the_server(action, detail=None):
+    """The household's row for something done by a command, where nobody signs in."""
+    return {
+        "actor_kind": "maintenance",
+        "actor_id": None,
+        "actor_name": None,
+        "session_id": None,
+        "device": None,
+        "action": action,
+        "subject_id": None,
+        "subject_name": None,
+        "detail": detail,
+    }
+
+
+@pytest.mark.parametrize(
+    ("argv", "code"),
+    [
+        (["read-quicken"], 2),
+        (["import-snapshot", str(FIXTURES / "snapshot-basic.csv")], 0),
+        (["import-snapshot", str(FIXTURES / "snapshot-basic.csv"), "--commit"], 0),
+        (["refresh-prices"], 0),
+        (["accounts"], 0),
+    ],
+    ids=["read-quicken", "preview", "commit", "refresh-prices", "accounts"],
+)
+def test_a_command_that_reads_a_household_leaves_one_row(cli_env, argv, code):
+    household_id = _one_household_id(cli_env)
+
+    assert main(argv) == code
+
+    assert _household_log(cli_env, household_id) == [_on_the_server("command_run", argv[0])]
+    assert not cli_env.install_db_path.exists()
+
+
+def test_a_quicken_read_by_command_leaves_one_row_not_two(cli_env, tmp_path):
+    bundle = _distinctive_bundle(tmp_path)
+
+    assert main(["read-quicken", "--file", str(bundle)]) == 0
+
+    household_id = _one_household_id(cli_env)
+    assert _household_log(cli_env, household_id) == [_on_the_server("command_run", "read-quicken")]
+
+
+def test_a_command_is_logged_before_it_starts(cli_env, monkeypatch):
+    logged_at_the_start = []
+
+    def crash(_args, factory):
+        with factory() as session:
+            logged = session.execute(text("SELECT action, detail FROM security_event"))
+            logged_at_the_start.extend(tuple(row) for row in logged)
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr("duckets.cli._accounts", crash)
+
+    assert main(["accounts"]) == 1
+    assert logged_at_the_start == [("command_run", "accounts")]
+
+
+def test_household_commands_are_logged(cli_env_empty, tmp_path, capsys, monkeypatch):
+    assert main(["households", "create", "Example household"]) == 0
+    household_id = capsys.readouterr().out.strip()
+    created = _on_the_server("household_created")
+    assert _household_log(cli_env_empty, household_id) == [created]
+
+    settings = ["households", "set", household_id]
+    file = str(tmp_path / "Example.quicken")
+    due = [created]
+    for _same_again in range(2):
+        monkeypatch.setattr(sys, "stdin", io.StringIO("synthetic-key\n"))
+        assert main([*settings, "--quicken-file", file, "--price-key-stdin"]) == 0
+        due.append(_on_the_server("setting_changed", "quicken_file_set"))
+        due.append(_on_the_server("setting_changed", "price_key_set"))
+    assert main([*settings, "--no-quicken-file"]) == 0
+    due.append(_on_the_server("setting_changed", "quicken_file_cleared"))
+    assert main([*settings, "--no-price-key"]) == 0
+    due.append(_on_the_server("setting_changed", "price_key_cleared"))
+    assert _household_log(cli_env_empty, household_id) == due
+
+    assert main(["households"]) == 0
+    assert main([*settings, "--time-zone", "UTC"]) == 0
+    monkeypatch.setattr(sys, "stdin", io.StringIO("synthetic-key\n"))
+    assert main([*settings, "--quicken-file", "~nosuchuser/a.quicken"]) == 2
+    assert main([*settings, "--quicken-file", file, "--time-zone", "Mars/Base"]) == 2
+    assert _household_log(cli_env_empty, household_id) == due
+
+
+def test_reset_admin_is_logged(cli_env_empty, capsys):
+    [user_id] = _create_admin(cli_env_empty)
+
+    assert main(["reset-admin", "nobody@example.test"]) == 1
+    assert _accounts_log(cli_env_empty) == []
+    assert main(["reset-admin", ADMIN_EMAIL]) == 0
+
+    token = _reset_link(capsys.readouterr().out).rpartition("/")[2]
+    [row] = _accounts_log(cli_env_empty)
+    assert row == {
+        **_on_the_accounts_file("reset_link_created"),
+        "subject_id": user_id,
+        "subject_email": ADMIN_EMAIL,
+    }
+    assert token not in str(row)
+
+
+def _on_the_accounts_file(action, detail=None):
+    return {
+        "actor_kind": "maintenance",
+        "actor_id": None,
+        "actor_email": None,
+        "session_id": None,
+        "device": None,
+        "address": None,
+        "action": action,
+        "outcome": "ok",
+        "subject_id": None,
+        "subject_email": None,
+        "detail": detail,
+    }
+
+
+def test_removing_a_household_is_logged(cli_env, monkeypatch):
+    _create_admin(cli_env)
+    household_id = _one_household_id(cli_env)
+    remove = ["households", "remove", household_id]
+
+    assert main(remove) == 2  # Without --yes.
+    with monkeypatch.context() as failing:
+
+        def fail(_self, _household_id):
+            raise OSError("synthetic")
+
+        failing.setattr(HouseholdRegistry, "remove", fail)
+        assert main([*remove, "--yes"]) == 1
+    assert _accounts_log(cli_env) == []
+    assert _household_ids(cli_env) == [household_id]
+
+    assert main([*remove, "--yes"]) == 0
+    assert _household_ids(cli_env) == []
+    assert _accounts_log(cli_env) == [_on_the_accounts_file("household_removed", household_id)]
+
+
+def test_removing_a_household_without_an_accounts_file_creates_none(cli_env):
+    household_id = _one_household_id(cli_env)
+
+    assert main(["households", "remove", household_id, "--yes"]) == 0
+
+    assert _household_ids(cli_env) == []
+    assert not cli_env.install_db_path.exists()

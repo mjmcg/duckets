@@ -3,6 +3,7 @@
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
+from duckets.models.access import Invite, Membership
 from duckets.models.employer import (
     AwardTranche,
     DeferredCompPayout,
@@ -45,8 +46,12 @@ from duckets.models.portfolio import (
     Tag,
 )
 from duckets.models.results import AccountValuation, EngineDiagnostic, EngineRun, ReconciliationRow
+from duckets.models.security_log import SecurityEvent
 
 __all__ = [
+    "Invite",
+    "Membership",
+    "SecurityEvent",
     "AwardTranche",
     "DeferredCompPayout",
     "DeferredCompPlan",

@@ -34,15 +34,33 @@ _Kind = Literal["cashflow", "investment"]
 
 
 class QuickenError(Exception):
-    """A Quicken file could not be read."""
+    """A Quicken file could not be read. Its text can hold the file's path; its code can't."""
+
+    code = "unreadable"
 
 
 class QuickenNotFound(QuickenError):
     """The bundle's data file is missing."""
 
+    code = "file_missing"
+
 
 class QuickenEncrypted(QuickenError):
     """The bundle's data file is not unlocked SQLite."""
+
+    code = "locked"
+
+
+class QuickenChanging(QuickenError):
+    """The bundle's data file changed during every copy."""
+
+    code = "changing"
+
+
+class NotQuicken(QuickenError):
+    """The file is a database, but not one of Quicken's."""
+
+    code = "not_quicken"
 
 
 @dataclass(frozen=True)
@@ -51,7 +69,7 @@ class QAccount:
     guid: str = field(repr=False)
     name: str = field(repr=False)
     type_name: str
-    currency: str
+    currency: object
     closed: bool
     account_number: str | None = field(repr=False)
     institution: str | None = field(repr=False)
@@ -191,7 +209,7 @@ def qdec(value: _Number) -> Decimal | None:
         return None
     number = Decimal(repr(value) if isinstance(value, float) else value)
     if not number.is_finite():
-        raise QuickenError("This isn't a Quicken file.")
+        raise QuickenError("Could not read the Quicken file.")
     return _rounded(number, Decimal("1e-9"))
 
 
@@ -291,7 +309,7 @@ def _copy_snapshot(bundle: Path, dest_dir: Path) -> Path:
                 path.replace(dest_dir / path.name)
             return dest_dir / "data"
 
-    raise QuickenError(_COPY_CHANGED) from None
+    raise QuickenChanging(_COPY_CHANGED) from None
 
 
 def open_readonly(path: Path) -> sqlite3.Connection:
@@ -501,7 +519,7 @@ def _cashflow_metadata(
 ) -> tuple[tuple[QEntry, ...], tuple[QCategory, ...], tuple[QTag, ...]]:
     join = _tag_join(cursor, entry_entity)
     if join is None:
-        warnings["tags not found in this file"] += 1
+        warnings["Tags left out, not found in the file"] += 1
         tag_columns, tag_joins = "NULL, NULL", ""
     else:
         table, entry_col, tag_col = join
@@ -538,7 +556,7 @@ def _cashflow_metadata(
                 if category is not None:
                     category_pks.add(category)
                 elif original_category is not None:
-                    warnings["lines with a deleted category left uncategorized"] += 1
+                    warnings["Lines with a deleted category, left with none"] += 1
             if tag is not None:
                 tags[tag] = QTag(tag, name)
                 entry_tags[pk].add(tag)
@@ -561,12 +579,12 @@ def read_quicken(conn: sqlite3.Connection) -> QuickenData:
             "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'ZACCOUNT' COLLATE NOCASE"
         ).fetchone()
         if account_table is None:
-            raise QuickenError("This isn't a Quicken file.")
+            raise NotQuicken("This isn't a Quicken file.")
         try:
             return _read_records(cursor, entity_numbers(conn))
         except KeyError:
             pass
-    raise QuickenError("This isn't a Quicken file.") from None
+    raise NotQuicken("This isn't a Quicken file.") from None
 
 
 def _read_records(cursor: sqlite3.Cursor, entities: dict[str, int]) -> QuickenData:

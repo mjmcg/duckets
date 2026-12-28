@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState, type ReactNode } from "react";
 import {
@@ -15,11 +15,19 @@ import {
   householdKey,
   useHouseholdId,
 } from "./HouseholdContext";
+import { HouseholdSwitcher } from "./HouseholdSwitcher";
 
 type Household = { id: string; name: string };
 
+const alpha = { id: "a", name: "Alpha" };
+const beta = { id: "b", name: "Beta" };
+
 function householdResponse(households: Household[]) {
   return Response.json({ households });
+}
+
+function stubHouseholds(...households: Household[]) {
+  vi.stubGlobal("fetch", vi.fn(async () => householdResponse(households)));
 }
 
 function deferred<T>() {
@@ -40,14 +48,29 @@ function renderHousehold(path: string, page: ReactNode = <h1>Household page</h1>
       <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route path="/h/:householdId" element={<HouseholdLayout />}>
-            <Route index element={page} />
-            <Route path="accounts" element={page} />
+            <Route
+              path="settings/*"
+              element={
+                <>
+                  <HouseholdSwitcher />
+                  {page}
+                </>
+              }
+            />
           </Route>
-          <Route path="/households/new" element={<h1>New household</h1>} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
   );
+}
+
+const householdButton = (name: string) =>
+  screen.findByRole("button", { name: `Household: ${name}. Switch household` });
+const list = () => screen.queryByRole("group", { name: "Households" });
+
+async function choose(from: string, to: string) {
+  await userEvent.click(await householdButton(from));
+  await userEvent.click(screen.getByRole("link", { name: to }));
 }
 
 function LocationPage() {
@@ -84,75 +107,66 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-test("lists households by name with the current one selected", async () => {
-  const fetch = vi.fn(async () =>
-    householdResponse([
-      { id: "a", name: "Alpha household" },
-      { id: "b", name: "Beta household" },
-    ]),
-  );
-  vi.stubGlobal("fetch", fetch);
+test("shows the open household, and lists them by name with that one checked", async () => {
+  stubHouseholds(alpha, beta);
+  renderHousehold("/h/a/settings");
 
-  renderHousehold("/h/a");
-
-  const select = await screen.findByLabelText("Household");
-  expect((select as HTMLSelectElement).value).toBe("a");
-  expect(
-    within(select).getAllByRole("option").map((option) => option.textContent),
-  ).toEqual(["Alpha household", "Beta household"]);
-  expect(
-    screen.getByRole("link", { name: "New household" }).getAttribute("href"),
-  ).toBe("/households/new");
+  const button = await householdButton("Alpha");
+  expect(button.textContent).toBe("Alpha");
+  await userEvent.click(button);
+  const links = within(list()!).getAllByRole("link");
+  expect(links.map((link) => link.textContent)).toEqual(["Alpha", "Beta"]);
+  expect(links.map((link) => link.getAttribute("aria-current"))).toEqual(["true", null]);
+  expect(links.map((link) => link.querySelector("svg") !== null)).toEqual([true, false]);
 });
 
-test("switching households keeps the page and changes the id", async () => {
-  const fetch = vi.fn(async () =>
-    householdResponse([
-      { id: "a/b", name: "Alpha" },
-      { id: "b", name: "Beta" },
-    ]),
-  );
-  vi.stubGlobal("fetch", fetch);
+test("isn't there for someone with one household", async () => {
+  stubHouseholds(alpha);
+  renderHousehold("/h/a/settings");
 
-  renderHousehold("/h/a%2Fb/accounts?x=1#fragment", <LocationPage />);
-
-  const select = await screen.findByLabelText("Household");
-  fireEvent.change(select, { target: { value: "b" } });
-
-  await waitFor(() =>
-    expect(screen.getByText("/h/b/accounts")).not.toBeNull(),
-  );
+  expect(await screen.findByRole("heading", { name: "Household page" })).not.toBeNull();
+  expect(screen.queryByRole("button")).toBeNull();
 });
 
-test("switching households moves focus to the new switcher", async () => {
-  const fetch = vi.fn(async () =>
-    householdResponse([
-      { id: "a", name: "Alpha" },
-      { id: "b", name: "Beta" },
-    ]),
-  );
-  vi.stubGlobal("fetch", fetch);
+test("choosing another household opens its Household page", async () => {
+  stubHouseholds({ id: "a/b", name: "Alpha" }, beta);
+  renderHousehold("/h/a%2Fb/settings/not-built-yet?x=1#fragment", <LocationPage />);
 
-  renderHousehold("/h/a/accounts", <h1>Household page</h1>);
+  await choose("Alpha", "Beta");
 
-  const previous = await screen.findByLabelText("Household");
-  fireEvent.change(previous, { target: { value: "b" } });
-  const next = await screen.findByLabelText("Household");
+  await waitFor(() => expect(screen.getByText("/h/b/settings/household")).not.toBeNull());
+});
 
+test("the cursor is on the household button of the page drawn afresh", async () => {
+  stubHouseholds(alpha, beta);
+  renderHousehold("/h/a/settings");
+  const previous = await householdButton("Alpha");
+  expect(document.activeElement).toBe(document.body);
+
+  await choose("Alpha", "Beta");
+
+  const next = await householdButton("Beta");
   expect(next).not.toBe(previous);
-  await waitFor(() => expect(document.activeElement).toBe(next));
+  expect(document.activeElement).toBe(next);
+  expect(list()).toBeNull();
+});
+
+test("choosing the open one only closes the list", async () => {
+  stubHouseholds(alpha, beta);
+  renderHousehold("/h/a/settings/not-built-yet?x=1", <LocationPage />);
+
+  await choose("Alpha", "Alpha");
+
+  expect(list()).toBeNull();
+  expect(document.activeElement).toBe(await householdButton("Alpha"));
+  expect(screen.getByText("/h/a/settings/not-built-yet?x=1")).not.toBeNull();
 });
 
 test("query keys carry the household id", async () => {
   const heldProbe = deferred<Response>();
   const fetch = vi.fn(async (input: RequestInfo | URL) => {
     const path = String(input);
-    if (path === "/api/households") {
-      return householdResponse([
-        { id: "a", name: "Alpha" },
-        { id: "b", name: "Beta" },
-      ]);
-    }
+    if (path === "/api/households") return householdResponse([alpha, beta]);
     if (path === "/api/households/a/probe") {
       return Response.json({ label: "First household data" });
     }
@@ -161,12 +175,10 @@ test("query keys carry the household id", async () => {
   });
   vi.stubGlobal("fetch", fetch);
 
-  renderHousehold("/h/a", <ProbePage />);
+  renderHousehold("/h/a/settings", <ProbePage />);
 
   expect(await screen.findByText("First household data")).not.toBeNull();
-  fireEvent.change(await screen.findByLabelText("Household"), {
-    target: { value: "b" },
-  });
+  await choose("Alpha", "Beta");
 
   await waitFor(() =>
     expect(fetch.mock.calls.some(([path]) => path === "/api/households/b/probe")).toBe(true),
@@ -177,19 +189,12 @@ test("query keys carry the household id", async () => {
 
 test("switching households resets a page's local state", async () => {
   const user = userEvent.setup();
-  const fetch = vi.fn(async () =>
-    householdResponse([
-      { id: "a", name: "Alpha" },
-      { id: "b", name: "Beta" },
-    ]),
-  );
-  vi.stubGlobal("fetch", fetch);
-
-  renderHousehold("/h/a", <StatefulPage />);
+  stubHouseholds(alpha, beta);
+  renderHousehold("/h/a/settings", <StatefulPage />);
 
   await user.click(await screen.findByRole("button", { name: "Change state" }));
   expect(screen.getByText("Changed state")).not.toBeNull();
-  fireEvent.change(screen.getByLabelText("Household"), { target: { value: "b" } });
+  await choose("Alpha", "Beta");
 
   await waitFor(() => expect(screen.getByText("Original state")).not.toBeNull());
 });

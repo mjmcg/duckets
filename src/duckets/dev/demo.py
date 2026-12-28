@@ -13,6 +13,7 @@ from duckets.households.errors import HouseholdNameTaken, HouseholdUnavailable
 from duckets.households.owner import DataFolderBusy
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.store import HouseholdListError
+from duckets.keys import ServerKeyError
 from duckets.models import (
     Account,
     AccountOwner,
@@ -31,7 +32,7 @@ from duckets.models import (
     Security,
 )
 from duckets.portfolio.runner import run_engine
-from duckets.settings import Settings
+from duckets.settings import Settings, _work_tree_root
 
 DEMO_TODAY = date(2026, 6, 15)
 DEMO_NAME = "Demo household"
@@ -103,14 +104,18 @@ def seed_demo(session: Session, today: date = DEMO_TODAY) -> DemoIds:
     def add_account(
         name: str,
         account_type: str,
+        kind: str,
         owners: tuple[tuple[Person, Decimal], ...],
         sources: list[AccountSource],
         cash: Decimal,
         holding: tuple[Security, Decimal, Decimal] | None = None,
+        plan_type: str | None = None,
     ) -> Account:
         account = Account(
             name=name,
             account_type=account_type,
+            kind=kind,
+            plan_type=plan_type,
             tracking_mode="holdings",
             mapping_confirmed=True,
             is_included=True,
@@ -144,17 +149,19 @@ def seed_demo(session: Session, today: date = DEMO_TODAY) -> DemoIds:
     joint_brokerage = add_account(
         "Joint brokerage",
         "BROKERAGENORMAL",
+        "brokerage",
         joint,
         [source("whole", "taxable")],
         Decimal("5000"),
         (vti, Decimal("100"), Decimal("20000")),
     )
     checking = add_account(
-        "Checking", "CHECKING", joint, [source("whole", "taxable")], Decimal("10000")
+        "Checking", "CHECKING", "bank", joint, [source("whole", "taxable")], Decimal("10000")
     )
     alex_401k = add_account(
         "Alex 401(k)",
         "DEFERREDCOMPRETIREMENT401K",
+        "retirement",
         alex_only,
         [
             source("pre_tax", "tax_deferred", Decimal("70000"), as_of=balance_date),
@@ -162,28 +169,37 @@ def seed_demo(session: Session, today: date = DEMO_TODAY) -> DemoIds:
         ],
         Decimal("0"),
         (fund, Decimal("1000"), Decimal("40000")),
+        plan_type="401k",
     )
     sam_roth = add_account(
         "Sam Roth IRA",
         "RETIREMENTROTHIRA",
+        "retirement",
         sam_only,
         [source("roth", "tax_free")],
         Decimal("0"),
         (abc, Decimal("200"), Decimal("10000")),
+        plan_type="roth_ira",
     )
     alex_brokerage = add_account(
         "Alex brokerage",
         "BROKERAGENORMAL",
+        "brokerage",
         alex_only,
         [source("whole", "taxable")],
         Decimal("0"),
         (acme_stock, Decimal("100"), Decimal("5000")),
     )
     credit_card = add_account(
-        "Credit card", "CREDITCARD", joint, [source("whole", "liabilities")], Decimal("-2000")
+        "Credit card",
+        "CREDITCARD",
+        "credit_card",
+        joint,
+        [source("whole", "liabilities")],
+        Decimal("-2000"),
     )
     mortgage = add_account(
-        "Mortgage", "MORTGAGE", (), [source("whole", "liabilities")], Decimal("-300000")
+        "Mortgage", "MORTGAGE", "mortgage", (), [source("whole", "liabilities")], Decimal("-300000")
     )
     home = RealEstate(
         name="Home",
@@ -276,11 +292,15 @@ def seed_demo(session: Session, today: date = DEMO_TODAY) -> DemoIds:
 
 
 def _run_demo() -> int:
+    if _work_tree_root() is None:
+        print("The demo only runs from a git clone of Duckets.", file=sys.stderr)
+        return 2
     registry = None
     try:
-        registry = HouseholdRegistry(Settings())
+        settings = Settings()
+        registry = HouseholdRegistry(settings)
         try:
-            household_id = registry.create(DEMO_NAME)
+            household_id = registry.create(DEMO_NAME, seed_demo)
         except HouseholdNameTaken:
             print(
                 'A household named "Demo household" already exists. Remove it first '
@@ -291,28 +311,11 @@ def _run_demo() -> int:
         except HouseholdUnavailable:
             print("The household couldn't be created.", file=sys.stderr)
             return 1
-        try:
-            household = registry.open(household_id)
-            with household.writing(), household.factory() as session:
-                seed_demo(session)
-                session.commit()
-        except KeyboardInterrupt:
-            try:
-                registry.remove(household_id)
-            except Exception as cleanup:
-                print(f"Unexpected error: {type(cleanup).__name__}", file=sys.stderr)
-                return 1
-            raise
-        except Exception as error:
-            try:
-                registry.remove(household_id)
-            except Exception as cleanup:
-                print(f"Unexpected error: {type(cleanup).__name__}", file=sys.stderr)
-                return 1
-            print(f"Unexpected error: {type(error).__name__}", file=sys.stderr)
-            return 1
         print(f"Demo household seeded: {household_id}")
         return 0
+    except ServerKeyError as error:
+        print(str(error), file=sys.stderr)
+        return 2
     except DataFolderBusy:
         print(DATA_FOLDER_BUSY, file=sys.stderr)
         return 2

@@ -1,14 +1,17 @@
 """Read and update the household's account mappings and security names without committing."""
 
+import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from typing import TypeGuard
 
-from sqlalchemy import select
+from sqlalchemy import select, union
 from sqlalchemy.orm import Session, selectinload
 
+from duckets.account_kinds import KINDS, WRONG_PART, owner_problem
 from duckets.models.employer import Employer
 from duckets.models.household import (
     OPENING_MODES,
@@ -21,10 +24,12 @@ from duckets.models.household import (
     Person,
     validate_owner_shares,
 )
-from duckets.models.portfolio import HoldingSnapshot, Security
+from duckets.models.portfolio import Activity, HoldingSnapshot, Lot, Security
 from duckets.models.results import EngineRun
 from duckets.services.valuation import latest_engine_run, value_account
 from duckets.text import mask_numbers
+
+PICK_KIND = "Pick the kind of account first."
 
 
 @dataclass(frozen=True)
@@ -60,6 +65,13 @@ class AccountRow:
     name_set_by_user: bool
     value: Decimal | None
     source_label: str
+    kind: str | None
+    plan_type: str | None
+    beneficiary_id: int | None
+    one_owner: bool
+    to_check: bool
+    holds_investments: bool
+    version: str
 
 
 @dataclass(frozen=True)
@@ -83,6 +95,17 @@ def _holding_origins(session: Session, account_id: int | None = None) -> set[tup
     return {(id_, origin) for id_, origin in session.execute(query)}
 
 
+def _with_securities(session: Session, account_id: int | None = None) -> set[int]:
+    """The accounts that have a lot, or a holding or activity with a security."""
+    queries = []
+    for model in (Lot, HoldingSnapshot, Activity):
+        query = select(model.account_id).where(model.security_id.is_not(None))
+        if account_id is not None:
+            query = query.where(model.account_id == account_id)
+        queries.append(query)
+    return set(session.scalars(union(*queries)))
+
+
 def _source_label(account: Account, origins: set[tuple[int, str]]) -> str:
     if (account.id, "quicken") in origins:
         return "Quicken"
@@ -93,6 +116,72 @@ def _source_label(account: Account, origins: set[tuple[int, str]]) -> str:
     return "Hand-entered"
 
 
+def _owner_problem(session: Session, account: Account) -> str | None:
+    # By id: an owner added in this request has no .person until it's flushed.
+    return owner_problem(
+        account.kind,
+        [session.get_one(Person, owner.person_id).is_dependent for owner in account.owners],
+    )
+
+
+def _parts_fit(account: Account) -> bool:
+    """Whether the account's kind and plan type allow every part it has."""
+    if account.kind is None:
+        return True
+    allowed = KINDS[account.kind].parts.get(account.plan_type, ())
+    return all((source.bucket.key, source.kind) in allowed for source in account.sources)
+
+
+def _to_check(session: Session, account: Account, with_securities: set[int]) -> bool:
+    """Whether a person must still look at this account; worked out, never stored."""
+    return not account.is_closed and (
+        not account.mapping_confirmed
+        or not account.owners
+        or not account.sources
+        or account.kind is None
+        or not _parts_fit(account)
+        or (account.id in with_securities and not KINDS[account.kind].securities)
+        or _owner_problem(session, account) is not None
+    )
+
+
+def _version(account: Account) -> str:
+    """What the account stores, as one opaque text: an edit sends back the one it started from.
+
+    A hash can be guessed at, so it has only what a reader can see: names as they're shown, and
+    not `notes`. What's worked out from prices or the day isn't in it either.
+    """
+    stored = [
+        mask_numbers(account.name),
+        mask_numbers(account.imported_name),
+        account.name_set_by_user,
+        sorted((owner.person_id, str(owner.share)) for owner in account.owners),
+        account.kind,
+        account.plan_type,
+        account.account_type,
+        account.tracking_mode,
+        [
+            (
+                part.kind,
+                part.bucket.key,
+                part.balance,
+                part.source_note,
+                part.as_of,
+                part.last_checked,
+            )
+            for part in sorted(account.sources, key=lambda part: part.id)
+        ],
+        account.opening_mode,
+        account.beneficiary_id,
+        account.employer_id,
+        account.is_included,
+        account.is_closed,
+        account.access_rule,
+        account.mapping_confirmed,
+    ]
+    return hashlib.sha256(json.dumps(stored, default=str).encode()).hexdigest()
+
+
 def _account_row(
     session: Session,
     account: Account,
@@ -100,6 +189,7 @@ def _account_row(
     run: EngineRun | None,
     today: date,
     origins: set[tuple[int, str]],
+    with_securities: set[int],
 ) -> AccountRow:
     return AccountRow(
         id=account.id,
@@ -125,6 +215,13 @@ def _account_row(
         name_set_by_user=account.name_set_by_user,
         value=value_account(session, account.id, run, today).total if run is not None else None,
         source_label=_source_label(account, origins),
+        kind=account.kind,
+        plan_type=account.plan_type,
+        beneficiary_id=account.beneficiary_id,
+        one_owner=account.kind is not None and KINDS[account.kind].one_owner,
+        to_check=_to_check(session, account, with_securities),
+        holds_investments=account.id in with_securities,
+        version=_version(account),
     )
 
 
@@ -133,15 +230,16 @@ def list_accounts(session: Session, today: date) -> list[AccountRow]:
         select(Account, Institution.name)
         .outerjoin(Institution, Account.institution_id == Institution.id)
         .options(
-            selectinload(Account.owners),
+            selectinload(Account.owners).joinedload(AccountOwner.person),
             selectinload(Account.sources).joinedload(AccountSource.bucket),
         )
         .order_by(Account.id)
     )
     run = latest_engine_run(session)
     origins = _holding_origins(session)
+    with_securities = _with_securities(session)
     return [
-        _account_row(session, account, institution, run, today, origins)
+        _account_row(session, account, institution, run, today, origins, with_securities)
         for account, institution in session.execute(query)
     ]
 
@@ -219,12 +317,93 @@ def _replace_owners(session: Session, account: Account, value: object) -> None:
     validate_owner_shares(account)
 
 
-def update_account(
-    session: Session, account_id: int, changes: Mapping[str, object], today: date
-) -> AccountRow:
+def _apply_kind(session: Session, account: Account, changes: Mapping[str, object]) -> None:
+    """Apply the kind, tax part, beneficiary and confirmation, once every other field is set."""
+    kind = changes.get("kind", account.kind)
+    if "kind" in changes and (not isinstance(kind, str) or kind not in KINDS):
+        raise ValueError("Unknown kind of account.")
+    new_kind = kind != account.kind
+    plan_type = changes.get("plan_type", None if new_kind else account.plan_type)
+    allowed = KINDS[kind].parts.get(plan_type) if kind is not None else None
+    if allowed is None and (kind is not None or plan_type is not None):
+        raise ValueError("That plan type doesn't fit this kind of account.")
+    if (
+        (new_kind or "confirmed" in changes)
+        and kind is not None
+        and not KINDS[kind].securities
+        and _with_securities(session, account.id)
+    ):
+        raise ValueError("This account holds investments, so it can't be that kind.")
+    new_type = new_kind or plan_type != account.plan_type
+    account.kind, account.plan_type = kind, plan_type
+
+    parts = [(source.bucket.key, source.kind) for source in account.sources]
+    part = None
+    if "tax_part" in changes:
+        if allowed is None:
+            raise ValueError(PICK_KIND)
+        part = next((part for part in allowed if part[1] == changes["tax_part"]), None)
+        if part is None:
+            raise ValueError(WRONG_PART)
+    elif new_type and not _parts_fit(account):
+        part = allowed[0]
+    elif not parts and kind is not None and (new_type or "confirmed" in changes):
+        part = allowed[0]  # An account with no part isn't counted in net worth.
+    if part is not None and parts != [part]:
+        bucket = session.scalars(select(Bucket).where(Bucket.key == part[0])).one()
+        if len(account.sources) == 1:
+            # The same money under another tax type: its balance, note and dates still hold.
+            account.sources[0].bucket, account.sources[0].kind = bucket, part[1]
+        else:
+            account.sources = [AccountSource(kind=part[1], bucket=bucket, source="manual")]
+
+    beneficiary_id = changes.get("beneficiary_id", account.beneficiary_id)
+    if kind != "education_529":
+        if changes.get("beneficiary_id") is not None:
+            raise ValueError("Only a 529 has a beneficiary.")
+        beneficiary_id = None
+    elif beneficiary_id is not None and beneficiary_id != account.beneficiary_id:
+        person = session.get(Person, beneficiary_id) if _sqlite_id(beneficiary_id) else None
+        if person is None or not person.is_dependent:
+            raise ValueError("A 529's beneficiary must be a dependent.")
+    account.beneficiary_id = beneficiary_id
+
+    problem = _owner_problem(session, account)
+    if problem is not None and "owners" in changes:
+        raise ValueError(problem)
+    if problem is not None and new_type:
+        _replace_owners(session, account, [])
+        account.mapping_confirmed = False
+        problem = None
+    if "confirmed" in changes:
+        if changes["confirmed"] is not True:
+            raise ValueError("An account can only be confirmed.")
+        if not account.owners:
+            raise ValueError("Pick an owner first.")
+        if kind is None:
+            raise ValueError(PICK_KIND)
+        if problem is not None:
+            raise ValueError(problem)
+        if not _parts_fit(account):
+            raise ValueError(WRONG_PART)
+        account.mapping_confirmed = True
+
+
+def _get_account(session: Session, account_id: int) -> Account:
     account = session.get(Account, account_id) if _sqlite_id(account_id) else None
     if account is None:
         raise LookupError("Account not found.")
+    return account
+
+
+def account_version(session: Session, account_id: int) -> str:
+    return _version(_get_account(session, account_id))
+
+
+def update_account(
+    session: Session, account_id: int, changes: Mapping[str, object], today: date
+) -> AccountRow:
+    account = _get_account(session, account_id)
 
     with session.begin_nested(), session.no_autoflush:
         for field, value in changes.items():
@@ -261,20 +440,11 @@ def update_account(
                     if value is not None and not isinstance(value, str):
                         raise ValueError("Notes must be text or null.")
                     account.notes = value
-                case "bucket_key":
-                    if len(account.sources) != 1:
-                        raise ValueError(
-                            "Only an account with one source can change bucket. "
-                            "Edit its sources instead."
-                        )
-                    if not isinstance(value, str):
-                        raise ValueError("Unknown bucket.")
-                    bucket = session.scalar(select(Bucket).where(Bucket.key == value))
-                    if bucket is None:
-                        raise ValueError("Unknown bucket.")
-                    account.sources[0].bucket = bucket
+                case "kind" | "plan_type" | "tax_part" | "beneficiary_id" | "confirmed":
+                    pass  # They depend on each other and on the owners: _apply_kind, below.
                 case _:
                     raise ValueError("Unknown account field.")
+        _apply_kind(session, account, changes)
         session.flush()
 
     institution = (
@@ -289,20 +459,8 @@ def update_account(
         latest_engine_run(session),
         today,
         _holding_origins(session, account.id),
+        _with_securities(session, account.id),
     )
-
-
-def confirm_accounts(session: Session, account_ids: list[int]) -> int:
-    accounts: list[Account] = []
-    for account_id in dict.fromkeys(account_ids):
-        account = session.get(Account, account_id) if _sqlite_id(account_id) else None
-        if account is None:
-            raise ValueError("An account to confirm was not found.")
-        accounts.append(account)
-    for account in accounts:
-        account.mapping_confirmed = True
-    session.flush()
-    return len(accounts)
 
 
 def bucket_order(session: Session) -> list[str]:

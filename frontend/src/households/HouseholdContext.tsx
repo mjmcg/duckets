@@ -1,14 +1,24 @@
-import { useQuery } from "@tanstack/react-query";
+import { type QueryClient, useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router";
-import { api, containedPath } from "../api/client";
-import { AppShell } from "../components/shell/AppShell";
+import { Link, Outlet, useParams } from "react-router";
+import { useAuth } from "../auth/AuthGate";
+import { api, ApiError, containedPath, pageNavigation } from "../api/client";
+import { Button, linkClasses } from "../components/ui/button";
 
-export type Household = { id: string; name: string };
+export type Household = { id: string; name: string; role?: string };
+export type AdminDirectoryUser = {
+  id: string;
+  email: string;
+  display_name: string;
+  is_admin: boolean;
+  households: string[];
+};
 
 type HouseholdList = { households: Household[] };
+type AdminDirectory = { users: AdminDirectoryUser[] };
 
 const lastHouseholdKey = "duckets.lastHousehold";
+export const adminDirectoryQueryKey = ["admin", "users"] as const;
 
 function checkHouseholdId(id: string): void {
   if (!id || id === "." || id === "..") {
@@ -34,10 +44,57 @@ export function householdKey(id: string, ...parts: unknown[]): unknown[] {
   return ["household", id, ...parts];
 }
 
+export async function refetchAfterWrite(
+  queryClient: QueryClient,
+  queryKey: readonly unknown[],
+): Promise<boolean> {
+  await queryClient.cancelQueries({ queryKey, exact: true });
+  await queryClient.refetchQueries({
+    queryKey,
+    exact: true,
+    type: "active",
+  });
+  const state = queryClient.getQueryState(queryKey);
+  // Offline, the read is paused while the status still says the old data succeeded.
+  return state?.status === "success" && state.fetchStatus === "idle";
+}
+
+export function useAdminDirectory() {
+  const { user } = useAuth();
+  const householdId = useOptionalHouseholdId();
+  const directory = useQuery({
+    queryKey: adminDirectoryQueryKey,
+    queryFn: () => api.get<AdminDirectory>("/api/admin/users"),
+    enabled: user?.is_admin === true,
+    retry: (failureCount, error) =>
+      !(
+        error instanceof ApiError &&
+        error.status === 403 &&
+        error.code === "not_allowed"
+      ) && failureCount < 1,
+  });
+
+  useEffect(() => {
+    if (
+      directory.error instanceof ApiError &&
+      directory.error.status === 403 &&
+      directory.error.code === "not_allowed"
+    ) {
+      pageNavigation.load(householdId === undefined ? "/me/security" : householdPath(householdId));
+    }
+  }, [directory.error, householdId]);
+
+  return directory;
+}
+
 export function useHouseholdId(): string {
   const id = useParams().householdId;
   if (id === undefined) throw new Error("useHouseholdId requires a household route");
   return id;
+}
+
+export function useOptionalHouseholdId(): string | undefined {
+  return useParams().householdId;
 }
 
 export function useHouseholds() {
@@ -45,6 +102,22 @@ export function useHouseholds() {
     queryKey: ["households"],
     queryFn: () => api.get<HouseholdList>("/api/households"),
   });
+}
+
+// The household the frame's links lead to. Not one the list doesn't have: they'd lead back to
+// "No such household".
+export function useLinkedHouseholdId(): string | undefined {
+  const householdId = useOptionalHouseholdId();
+  const households = useHouseholds().data?.households;
+  if (households && !households.some(({ id }) => id === householdId)) return undefined;
+  return householdId;
+}
+
+// For what to show: the server checks every request. A missing or unknown role is a Viewer's.
+export function useCanImport(): boolean {
+  const householdId = useOptionalHouseholdId();
+  const role = useHouseholds().data?.households.find(({ id }) => id === householdId)?.role;
+  return role === "admin" || role === "editor";
 }
 
 export function HouseholdLayout() {
@@ -63,33 +136,41 @@ export function HouseholdLayout() {
   }, [query.isError, query.isSuccess]);
 
   if (
-    (query.isError || (listFailed && query.fetchStatus !== "idle")) &&
+    (query.isError ||
+      query.fetchStatus === "paused" ||
+      (listFailed && query.fetchStatus !== "idle")) &&
     (!query.data || !listed)
   ) {
     return (
       <div>
         <p>Duckets can't read the household list.</p>
-        <button
-          type="button"
+        <Button
+          className="mt-2"
           disabled={query.fetchStatus !== "idle"}
+          working={query.fetchStatus === "fetching"}
           onClick={() => void query.refetch({ cancelRefetch: false })}
         >
-          Try again
-        </button>
+          {query.fetchStatus === "fetching" ? "Trying again…" : "Try again"}
+        </Button>
       </div>
     );
   }
 
-  if (query.isPending) return <p>Loading…</p>;
+  if (query.isPending || (!listed && query.fetchStatus === "fetching")) {
+    return <p>Loading…</p>;
+  }
 
   if (!listed) {
     return (
       <div>
         <h1>No such household</h1>
-        <Link to="/">Choose a household</Link>
+        <Link className={linkClasses} to="/">
+          Choose a household
+        </Link>
       </div>
     );
   }
 
-  return <AppShell key={householdId} />;
+  // Drawn afresh for each household: nothing typed or read in one shows in another.
+  return <Outlet key={householdId} />;
 }

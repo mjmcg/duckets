@@ -1,12 +1,11 @@
-"""The one place Duckets opens its database.
+"""The one place Duckets opens its databases, all encrypted with SQLCipher.
 
-Encryption at rest (SQLCipher) would be switched on here; nothing else creates connections.
+`connect_encrypted` makes every connection; nothing else does.
 """
 
 from __future__ import annotations
 
 import os
-import sqlite3
 import stat
 from pathlib import Path
 
@@ -15,12 +14,31 @@ from alembic.config import Config
 from sqlalchemy import URL, Engine, create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool
+from sqlcipher3 import dbapi2 as sqlcipher
 
 MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
-_SQLITE_HEADER = b"SQLite format 3\x00"
 
 
-def make_engine(path: Path) -> Engine:
+def connect_encrypted(database: str, key: bytes, **kwargs) -> sqlcipher.Connection:
+    """Connect and set the key before any other statement can reach the database."""
+    connection = sqlcipher.connect(database, **kwargs)
+    ready = False
+    try:
+        # SQLCipher otherwise prints its own errors to standard error on Linux.
+        connection.execute("PRAGMA cipher_log = off")
+        connection.execute(f"PRAGMA key = \"x'{key.hex()}'\"")
+        connection.execute("PRAGMA cipher_compatibility = 4")
+        connection.execute("PRAGMA temp_store = MEMORY")
+        ready = True
+    except Exception:  # Raised again below: this error can quote the key.
+        pass
+    if not ready:
+        connection.close()
+        raise sqlcipher.OperationalError("The database's encryption couldn't be set up.")
+    return connection
+
+
+def make_engine(path: Path, key: bytes) -> Engine:
     """Create or open a database with Duckets' SQLite transaction behavior."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -35,26 +53,29 @@ def make_engine(path: Path) -> Engine:
     return _configured_engine(
         create_engine(
             URL.create("sqlite+pysqlite", database=str(path)),
+            module=sqlcipher,
+            creator=lambda: connect_encrypted(str(path), key, check_same_thread=False),
             hide_parameters=True,
         )
     )
 
 
-def open_existing_engine(path: Path) -> Engine:
+def open_existing_engine(path: Path, key: bytes) -> Engine:
     """Open an existing database read/write without letting SQLite create it."""
     path = Path(path).resolve()
     uri = f"{path.as_uri()}?mode=rw"
     return _configured_engine(
         create_engine(
             URL.create("sqlite+pysqlite", database=str(path)),
-            creator=lambda: _connect_existing(uri),
+            module=sqlcipher,
+            creator=lambda: _connect_existing(uri, key),
             poolclass=NullPool,
             hide_parameters=True,
         )
     )
 
 
-def open_readonly_engine(path: Path) -> Engine:
+def open_readonly_engine(path: Path, key: bytes) -> Engine:
     """Open an existing rollback-journal database without creating files."""
     path = Path(path).resolve()
     _check_readonly_file(path)
@@ -62,14 +83,17 @@ def open_readonly_engine(path: Path) -> Engine:
     return _configured_engine(
         create_engine(
             URL.create("sqlite+pysqlite", database=str(path)),
-            creator=lambda: _connect_existing(uri, timeout=5),
+            module=sqlcipher,
+            creator=lambda: _connect_existing(uri, key, timeout=5),
             poolclass=NullPool,
             hide_parameters=True,
         )
     )
 
 
-def _connect_existing(uri: str, *, timeout: float | None = None) -> sqlite3.Connection:
+def _connect_existing(
+    uri: str, key: bytes, *, timeout: float | None = None
+) -> sqlcipher.Connection:
     kwargs = {
         "uri": True,
         "check_same_thread": False,
@@ -77,8 +101,8 @@ def _connect_existing(uri: str, *, timeout: float | None = None) -> sqlite3.Conn
     if timeout is not None:
         kwargs["timeout"] = timeout
     try:
-        return sqlite3.connect(uri, **kwargs)
-    except sqlite3.OperationalError:
+        return connect_encrypted(uri, key, **kwargs)
+    except sqlcipher.OperationalError:
         pass
 
     from duckets.households.errors import HouseholdUnavailable  # noqa: PLC0415
@@ -88,11 +112,7 @@ def _connect_existing(uri: str, *, timeout: float | None = None) -> sqlite3.Conn
 
 def _check_readonly_file(path: Path) -> None:
     if not stat.S_ISREG(path.stat().st_mode):
-        raise sqlite3.OperationalError("Database is unavailable read-only.")
-    with path.open("rb") as database:
-        header = database.read(20)
-    if len(header) == 20 and header[:16] == _SQLITE_HEADER and (header[18] == 2 or header[19] == 2):
-        raise sqlite3.OperationalError("WAL databases are unavailable read-only.")
+        raise sqlcipher.OperationalError("Database is unavailable read-only.")
 
 
 def _configured_engine(engine: Engine) -> Engine:

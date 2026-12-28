@@ -1,59 +1,81 @@
+import { House, X } from "lucide-react";
+import { Link } from "react-router";
 import {
-  ChartNoAxesCombined,
-  ClipboardList,
-  Compass,
-  FileChartColumn,
-  Settings,
-  Wallet,
-} from "lucide-react";
-import { NavLink } from "react-router";
-import { householdPath, useHouseholdId } from "../../households/HouseholdContext";
-import { Separator } from "../ui/separator";
+  householdPath,
+  useHouseholds,
+  useLinkedHouseholdId,
+} from "../../households/HouseholdContext";
+import { PersonMenu } from "./PersonMenu";
+import { usePageTitle } from "./TopBar";
 
-const later = [
-  { label: "Portfolio", icon: ChartNoAxesCombined },
-  { label: "Plan", icon: ClipboardList },
-  { label: "Reports", icon: FileChartColumn },
-];
+export const menuRow = (current: boolean) =>
+  `flex min-h-8.5 w-full items-center gap-3 rounded-thumb px-3 py-1 text-left pointer-coarse:tablet:min-h-control max-tablet:min-h-[max(var(--control-height),3rem)] ${
+    current
+      ? "bg-nav-current font-bold text-on-ink"
+      : "font-medium text-ink-muted hover:bg-sunk hover:text-ink"
+  }`;
 
-const item = "flex items-center gap-3 rounded-md px-3 py-2 text-left text-sm";
+// Two lines before a long name is shortened. As icons it's only for a screen reader.
+export const menuName = (icons: boolean) =>
+  icons ? "sr-only" : "line-clamp-2 min-w-0 flex-1 wrap-anywhere";
 
-export function Nav() {
-  const householdId = useHouseholdId();
-  const links = [
-    { label: "Where You Stand", to: householdPath(householdId), icon: Compass },
-    {
-      label: "Accounts & Imports",
-      to: householdPath(householdId, "/accounts"),
-      icon: Wallet,
-    },
-    { label: "Settings", to: householdPath(householdId, "/settings"), icon: Settings },
-  ];
+export function Nav({
+  icons,
+  onClose,
+}: {
+  icons: boolean;
+  onClose?: (tapped: boolean) => void; // on a phone; or from the keyboard
+}) {
+  const householdId = useLinkedHouseholdId();
+  const { data, isSuccess } = useHouseholds();
+  const noHousehold = isSuccess && data.households.length === 0;
+  const home = householdId ? householdPath(householdId) : "/";
+  const onHome = usePageTitle() === "Home";
 
   return (
-    <nav aria-label="Main">
-      <p className="px-5 py-5 text-lg font-semibold">Duckets</p>
-      <Separator />
-      <div className="flex flex-wrap gap-1 p-3 lg:flex-col">
-        {links.map(({ label, to, icon: Icon }) => (
-          <NavLink
-            key={to}
-            to={to}
-            end={to === householdPath(householdId)}
-            className={({ isActive }) =>
-              `${item} ${isActive ? "bg-subtle font-semibold text-ink" : "text-muted hover:bg-subtle"}`
-            }
+    <nav aria-label="Main" className="flex h-full flex-col">
+      <div className="mx-3 flex items-center">
+        <Link
+          aria-label="Duckets, go to Home"
+          className={`flex min-h-[max(var(--control-height),3rem)] min-w-0 flex-1 items-center rounded-thumb px-3 text-heading font-bold ${icons ? "justify-center" : ""}`}
+          title="Home"
+          to={home}
+        >
+          {/* No logo yet, and the word doesn't fit beside icons. */}
+          {icons ? "D" : "Duckets"}
+        </Link>
+        {onClose ? (
+          <button
+            aria-label="Close menu"
+            className="grid min-h-control min-w-control shrink-0 place-items-center rounded-control text-ink-muted hover:bg-sunk hover:text-ink"
+            title="Close menu"
+            type="button"
+            onClick={(event) => onClose(event.detail > 0)}
           >
-            <Icon aria-hidden="true" size={18} />
-            {label}
-          </NavLink>
-        ))}
-        {later.map(({ label, icon: Icon }) => (
-          <button key={label} type="button" disabled title="Coming later" className={`${item} text-muted opacity-60`}>
-            <Icon aria-hidden="true" size={18} />
-            {label}
+            <X aria-hidden="true" size={20} strokeWidth={1.9} />
           </button>
-        ))}
+        ) : null}
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-1">
+        {noHousehold ? null : (
+          <Link
+            aria-current={onHome ? "page" : undefined}
+            className={menuRow(onHome)}
+            title={icons ? "Home" : undefined}
+            to={home}
+          >
+            <House
+              aria-hidden="true"
+              className={`shrink-0 ${onHome ? "text-mark" : ""}`}
+              size={20}
+              strokeWidth={1.9}
+            />
+            <span className={menuName(icons)}>Home</span>
+          </Link>
+        )}
+      </div>
+      <div className="border-t border-line px-3 py-px max-tablet:py-1.5">
+        <PersonMenu icons={icons} />
       </div>
     </nav>
   );

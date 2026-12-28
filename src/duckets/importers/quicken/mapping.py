@@ -1,10 +1,11 @@
 """Translate Quicken records into activities and account proposals without storing them."""
 
-import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal, localcontext
+
+from duckets.account_kinds import propose
 
 from .reader import QAccount, QEntry, QLotAssignment, QTransaction, QuickenData, qdec
 
@@ -25,17 +26,6 @@ _REINVEST = {13, 14, 15, 16}
 _BASIS_REQUIRED = {2, *_REINVEST}
 _UNITS_REQUIRED = {17, *_BASIS_REQUIRED, *_BUYS, *_SALES}
 _AMOUNT_REQUIRED = {1, 6, 7, *_INCOME, *_BUYS, *_SALES}
-
-_TAX_DEFERRED = {
-    "RETIREMENTIRA",
-    "RETIREMENTSEP",
-    "RETIREMENTKEOGH",
-    "DEFERREDCOMPRETIREMENT401K",
-    "DEFERREDCOMPRETIREMENT403B",
-}
-_ROTH = {"RETIREMENTROTHIRA", "DEFERREDCOMPRETIREMENTROTH401K"}
-_LIABILITIES = {"CREDITCARD", "LIABILITY", "LOAN", "MORTGAGE", "HOMEEQUITY"}
-_HSA = re.compile(r"\bhsa\b", re.IGNORECASE)
 
 
 def _warning_code(code: object) -> str:
@@ -76,6 +66,8 @@ class AccountProposal:
     guid: str = field(repr=False)
     name: str = field(repr=False)
     account_type: str
+    kind: str | None
+    plan_type: str | None
     bucket_key: str
     source_kind: str
     tracking_mode: str
@@ -105,20 +97,21 @@ def _map_activity(
     warnings: Counter[str],
 ) -> ActivityDraft:
     code = txn.ztype
-    warning_code = _warning_code(code)
+    kept = "Transactions kept as Other"
+    kind = f"Quicken type {_warning_code(code)}"
     units, amount, basis = txn.units, txn.amount, txn.cost_basis
     invalid = False
     if code in _UNITS_REQUIRED and not units:
-        warnings[f"ztype {warning_code}: missing units mapped to other"] += 1
+        warnings[f"{kept}, with no number of units: {kind}"] += 1
         invalid = True
     if code in _BASIS_REQUIRED and basis is None:
-        warnings[f"ztype {warning_code}: missing cost basis mapped to other"] += 1
+        warnings[f"{kept}, with no cost basis: {kind}"] += 1
         invalid = True
     if code in _AMOUNT_REQUIRED and amount is None:
-        warnings[f"ztype {warning_code}: missing amount mapped to other"] += 1
+        warnings[f"{kept}, with no amount: {kind}"] += 1
         invalid = True
     if code in _INCOME and amount is not None and amount < 0:
-        warnings[f"ztype {warning_code}: negative income mapped to other"] += 1
+        warnings[f"{kept}, with income below zero: {kind}"] += 1
         invalid = True
     if invalid:
         return draft
@@ -129,7 +122,7 @@ def _map_activity(
         if txn.transfer_partner_pk is not None:
             partner = txn_guids.get(txn.transfer_partner_pk)
             if partner is None:
-                warnings["transfers without a partner kept as deposits or withdrawals"] += 1
+                warnings["Transfers with no other side, kept as deposits or withdrawals"] += 1
         if partner is not None:
             activity_type = "transfer_in" if amount >= 0 else "transfer_out"
         else:
@@ -142,11 +135,11 @@ def _map_activity(
         return replace(draft, activity_type=_INCOME.get(code, "fee"), amount=amount.copy_abs())
     if code == 23:
         if ratio is None:
-            warnings["split without a ratio mapped to other"] += 1
+            warnings["Stock splits kept as Other, with no ratio"] += 1
             return draft
         return replace(draft, activity_type="split", amount=ratio)
     if code not in _UNITS_REQUIRED:
-        warnings[f"ztype {warning_code}: mapped to other"] += 1
+        warnings[f"{kept}: {kind}"] += 1
         return draft
 
     assert units is not None
@@ -192,7 +185,7 @@ def _map_activity(
     if activity_type == "sell" and assignments:
         for assignment in assignments:
             if assignment.units is None:
-                warnings["lot assignments without units dropped"] += 1
+                warnings["Tax lot choices left out, with no number of units"] += 1
             else:
                 lots.append((txn_guids[assignment.source_txn_pk], assignment.units))
     return replace(
@@ -230,7 +223,7 @@ def map_transactions(data: QuickenData) -> tuple[list[ActivityDraft], list[str]]
     warnings: Counter[str] = Counter(dict(data.metadata_warnings))
     for txn in data.transactions:
         if txn.day is None:
-            warnings["transactions without a date skipped"] += 1
+            warnings["Transactions left out, with no date"] += 1
             continue
         security_pk = positions.get(txn.position_pk) if txn.position_pk is not None else None
         lines = []
@@ -271,28 +264,15 @@ def map_transactions(data: QuickenData) -> tuple[list[ActivityDraft], list[str]]
 
     for security in data.securities:
         if security.type_code not in SECURITY_TYPES:
-            warnings[f"security type {_warning_code(security.type_code)} mapped to other"] += 1
+            kind = f"Quicken type {_warning_code(security.type_code)}"
+            warnings[f"Securities kept as Other: {kind}"] += 1
     return drafts, [f"{message} ({count})" for message, count in warnings.items()]
 
 
-def _account_classification(account: QAccount) -> tuple[str, str]:
-    kind = account.type_name
-    if _HSA.search(account.name):
-        return "tax_free", "whole"
-    if kind in {"CHECKING", "SAVINGS", "CASH"} or kind.startswith("BROKERAGE"):
-        return "taxable", "whole"
-    if kind in _TAX_DEFERRED:
-        return "tax_deferred", "pre_tax"
-    if kind in _ROTH:
-        return "tax_free", "roth"
-    if kind in _LIABILITIES:
-        return "liabilities", "whole"
-    return "real_estate", "whole"
-
-
 def propose_account(account: QAccount, data: QuickenData) -> AccountProposal:
-    """Propose the account's classification and majority cost-basis method."""
-    bucket, source = _account_classification(account)
+    """Propose the account's kind, tax part and majority cost-basis method."""
+    guess = propose(account.type_name, account.name)
+    bucket, source = guess.part
     securities = {security.pk: security for security in data.securities}
     methods = []
     for position in data.positions:
@@ -311,6 +291,8 @@ def propose_account(account: QAccount, data: QuickenData) -> AccountProposal:
         guid=account.guid,
         name=account.name,
         account_type=account.type_name,
+        kind=guess.kind,
+        plan_type=guess.plan_type,
         bucket_key=bucket,
         source_kind=source,
         tracking_mode="transactions",

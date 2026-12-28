@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from duckets import app as app_module
 from duckets.app import create_app
@@ -62,7 +62,20 @@ def _install(monkeypatch, recorder, *, open_market=False, interval=0.01):
     monkeypatch.setattr(app_module, "PRICE_INTERVAL_SECONDS", interval)
 
 
+def _admin(app):
+    user = app.state.directory.find("admin@example.test")
+    return (
+        user.id
+        if user is not None
+        else app.state.directory.create_user(
+            "admin@example.test",
+            "Admin",
+        )
+    )
+
+
 def _household(app, name="Example household"):
+    _admin(app)
     household_id = app.state.households.create(name)
     return app.state.households.open(household_id)
 
@@ -76,7 +89,11 @@ def test_lifespan_reads_when_configured(settings, tmp_path, monkeypatch):
         set_quicken_path(session, tmp_path / "Absent.quicken")
         session.commit()
 
-    with TestClient(app):
+    with TestClient(
+        app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+    ):
         assert recorder.prices.wait(5)
 
     assert recorder.calls[:2] == ["read", "prices"]
@@ -106,6 +123,7 @@ def test_lifespan_refreshes_household_created_during_startup_reads(settings, tmp
     monkeypatch.setattr(app_module, "read_quicken_now", read)
     monkeypatch.setattr(app_module, "refresh_prices_now", refresh)
     app = create_app(settings)
+    _admin(app)
     first_id = app.state.households.create("First startup household")
     first = app.state.households.open(first_id)
     with first.writing(), first.factory() as session:
@@ -116,7 +134,8 @@ def test_lifespan_refreshes_household_created_during_startup_reads(settings, tmp
         async with app.router.lifespan_context(app):
             assert await asyncio.to_thread(read_started.wait, 5)
             second_id = await asyncio.to_thread(
-                app.state.households.create, "Second startup household"
+                app.state.households.create,
+                "Second startup household",
             )
             release_read.set()
             assert await asyncio.to_thread(refreshed_both.wait, 5)
@@ -128,6 +147,37 @@ def test_lifespan_refreshes_household_created_during_startup_reads(settings, tmp
         release_read.set()
 
     assert set(refreshes) == {first_id, second_id}
+
+
+def test_startup_read_is_logged_as_duckets_itself(settings, tmp_path):
+    app = create_app(settings)
+    household = _household(app)
+    with household.writing(), household.factory() as session:
+        set_quicken_path(session, tmp_path / "Zanzibar" / "Absent.quicken")
+        session.commit()
+    try:
+        asyncio.run(
+            app_module._read_households(
+                app_module._BackgroundState(threading.Event()),
+                settings,
+                app.state.households,
+                [household.id],
+            )
+        )
+        with household.factory() as session:
+            rows = session.execute(
+                text("SELECT * FROM security_event WHERE action LIKE 'quicken%'")
+            ).mappings()
+            [row] = [dict(row) for row in rows]
+    finally:
+        app.state.households.close()
+
+    del row["id"], row["at"]
+    assert {key: value for key, value in row.items() if value is not None} == {
+        "actor_kind": "maintenance",
+        "action": "quicken_sync_started",
+        "detail": "automatic",
+    }
 
 
 def test_startup_read_waits_for_a_busy_household(settings, tmp_path, monkeypatch, caplog):
@@ -297,6 +347,7 @@ def test_background_refresh_skips_a_busy_household(settings, monkeypatch, caplog
 
     monkeypatch.setattr(app_module, "refresh_prices_now", observe_refresh)
     app = create_app(enabled)
+    _admin(app)
     busy_id = app.state.households.create("Busy refresh household")
     next_id = app.state.households.create("Next refresh household")
     busy = app.state.households.open(busy_id)
@@ -334,7 +385,11 @@ def test_lifespan_skips_read_when_not_configured(settings, monkeypatch):
 
     app = create_app(settings)
     _household(app)
-    with TestClient(app):
+    with TestClient(
+        app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+    ):
         assert recorder.prices.wait(5)
 
     assert "read" not in recorder.calls
@@ -346,7 +401,11 @@ def test_lifespan_refreshes_prices_only_while_open(settings, monkeypatch):
     _install(monkeypatch, closed, open_market=False)
     first_app = create_app(settings)
     _household(first_app, "Closed market household")
-    with TestClient(first_app):
+    with TestClient(
+        first_app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+    ):
         assert closed.prices.wait(5)
         threading.Event().wait(0.2)
     assert closed.calls.count("prices") == 1
@@ -355,7 +414,11 @@ def test_lifespan_refreshes_prices_only_while_open(settings, monkeypatch):
     _install(monkeypatch, opened, open_market=True)
     second_app = create_app(settings)
     _household(second_app, "Open market household")
-    with TestClient(second_app):
+    with TestClient(
+        second_app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+    ):
         assert opened.prices.wait(5)
     assert opened.calls.count("prices") >= 3
 
@@ -370,7 +433,11 @@ def test_lifespan_logs_error_class_only(settings, tmp_path, monkeypatch, caplog)
         session.commit()
 
     with caplog.at_level(logging.INFO, logger="duckets"):
-        with TestClient(app):
+        with TestClient(
+            app,
+            base_url="https://localhost",
+            client=("127.0.0.1", 50000),
+        ):
             assert recorder.prices.wait(5)
 
     assert "Unexpected error: RuntimeError" in caplog.text
@@ -378,9 +445,44 @@ def test_lifespan_logs_error_class_only(settings, tmp_path, monkeypatch, caplog)
     assert recorder.calls[:2] == ["read", "prices"]
 
 
+def test_setup_code_never_in_a_response_or_log(settings, tmp_path, caplog, capsys):
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    with TestClient(
+        app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+    ) as client:
+        code = app.state.setup_code.code
+        formatted = app.state.setup_code.formatted
+        responses = [
+            client.get("/api/auth/state"),
+            client.post(
+                "/api/auth/setup",
+                json={
+                    "code": f"wrong-{code}",
+                    "email": "test@example.test",
+                    "display_name": "Test User",
+                    "password": "A-very-uncommon-secret-57391!",
+                },
+                headers={"X-Duckets-Request": "1"},
+            ),
+        ]
+
+        exposed = [
+            response.text.casefold() + str(response.headers).casefold() for response in responses
+        ]
+        exposed.append(caplog.text.casefold())
+        for secret in (code.casefold(), formatted.casefold()):
+            assert all(secret not in value for value in exposed)
+
+    printed = capsys.readouterr().err
+    assert printed.count(formatted) == 1
+
+
 def test_settings_ignore_the_shell():
     assert Settings().denylist == Path.home() / ".config/duckets/denylist.txt"
-    assert not [name for name in os.environ if name.upper().startswith("DUCKETS_")]
+    duckets_names = [name for name in os.environ if name.upper().startswith("DUCKETS_")]
+    assert duckets_names == ["DUCKETS_KEY_FILE"]
 
 
 def test_scrub_removes_duckets_variables_of_any_case(monkeypatch):
@@ -397,7 +499,11 @@ def test_scrub_removes_duckets_variables_of_any_case(monkeypatch):
 
 def test_health(settings):
     app = create_app(settings)
-    client = TestClient(app, base_url="http://127.0.0.1:8423")
+    client = TestClient(
+        app,
+        base_url="http://127.0.0.1:8423",
+        client=("127.0.0.1", 50000),
+    )
     try:
         response = client.get("/api/health")
         assert response.status_code == 200

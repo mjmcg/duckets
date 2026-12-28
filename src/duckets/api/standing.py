@@ -6,16 +6,18 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from duckets.api.access import needs
 from duckets.api.deps import get_session, today
 from duckets.api.encode import respond
 from duckets.api.inputs import DateText
+from duckets.models.access import Need
 from duckets.services.standing import where_you_stand
 
 router = APIRouter()
 DbSession = Annotated[Session, Depends(get_session)]
 
 
-@router.get("/standing")
+@router.get("/standing", dependencies=[needs(Need.READ)])
 def get_standing(
     request: Request,
     session: DbSession,

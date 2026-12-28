@@ -190,7 +190,7 @@ def build_facts(session: Session, as_of: date, timezone: str) -> RawFacts:
     quotes = _quotes(
         session.scalars(
             select(Price)
-            .where(Price.security_id.in_(securities))
+            .where(Price.security_id.in_(securities), Price.date <= as_of)
             .order_by(Price.security_id, Price.date)
         )
     )

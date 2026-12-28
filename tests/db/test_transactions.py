@@ -1,3 +1,5 @@
+import os
+
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -54,7 +56,8 @@ def test_driver_leaves_transactions_to_sqlalchemy(engine):
 def test_sql_errors_hide_parameters(tmp_path, constructor):
     secret = "vti-secret-value"
     path = tmp_path / "diagnostic.db"
-    setup_engine = make_engine(path)
+    key = os.urandom(32)
+    setup_engine = make_engine(path, key)
     try:
         with setup_engine.begin() as connection:
             connection.exec_driver_sql("CREATE TABLE diagnostic_test (value TEXT UNIQUE)")
@@ -62,7 +65,7 @@ def test_sql_errors_hide_parameters(tmp_path, constructor):
     finally:
         setup_engine.dispose()
 
-    engine = constructor(path)
+    engine = constructor(path, key)
     try:
         with engine.begin() as connection:
             with pytest.raises(DBAPIError) as raised:
@@ -104,7 +107,7 @@ def test_migrate_runs_with_foreign_keys_off(settings, monkeypatch):
         upgrade(cfg, revision)
 
     monkeypatch.setattr(command, "upgrade", record_foreign_keys)
-    engine = make_engine(settings.data_dir / "test.sqlite3")
+    engine = make_engine(settings.data_dir / "test.sqlite3", os.urandom(32))
     try:
         migrate(engine)
         assert foreign_keys == [0]
@@ -124,7 +127,7 @@ def test_migrate_restores_foreign_keys_after_failed_upgrade(settings, monkeypatc
         raise RuntimeError("synthetic migration failure")
 
     monkeypatch.setattr(command, "upgrade", fail_after_upgrade)
-    engine = make_engine(settings.data_dir / "test.sqlite3")
+    engine = make_engine(settings.data_dir / "test.sqlite3", os.urandom(32))
     try:
         with pytest.raises(RuntimeError, match="^synthetic migration failure$"):
             migrate(engine)

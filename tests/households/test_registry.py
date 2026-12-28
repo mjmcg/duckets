@@ -4,12 +4,11 @@ import hashlib
 import logging
 import os
 import shutil
-import sqlite3
 import stat
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from pathlib import Path
+from contextlib import closing, contextmanager
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +19,7 @@ from sqlalchemy.pool import NullPool
 
 from duckets.db import engine as engine_module
 from duckets.db import make_engine
-from duckets.db.engine import alembic_config
+from duckets.db.engine import alembic_config, connect_encrypted
 from duckets.households import errors as household_errors
 from duckets.households import registry as registry_module
 from duckets.households.owner import DataFolderBusy, OwnerLock
@@ -31,8 +30,10 @@ from duckets.households.registry import (
     ReadOnlyRegistry,
     UnknownHousehold,
 )
-from duckets.households.store import HouseholdEntry, HouseholdList
-from duckets.models import Household
+from duckets.households.store import HouseholdEntry, HouseholdList, valid_id
+from duckets.keys import load_server_key
+from duckets.models import Household, Person
+from tests.households.test_store import HIDDEN, MARKED_NAMES, ONLY_MARKS
 
 
 def _row(opened):
@@ -42,6 +43,26 @@ def _row(opened):
 
 def _digest(path):
     return hashlib.sha256(path.read_bytes()).digest()
+
+
+def _household_key(settings, household_id):
+    return load_server_key(settings).for_household(household_id)
+
+
+def _connect_household(settings, household_id, path):
+    return connect_encrypted(str(path), _household_key(settings, household_id))
+
+
+def _copy_for(settings, source_id, listed_id, destination):
+    """Copy a household's file, encrypted for the listed household, so only its ID is wrong."""
+    working = settings.data_dir / "copy.sqlite3"
+    shutil.copyfile(settings.households_dir / f"{source_id}.sqlite3", working)
+    with closing(_connect_household(settings, source_id, working)) as connection:
+        connection.execute(f"PRAGMA rekey = \"x'{_household_key(settings, listed_id).hex()}'\"")
+    with closing(_connect_household(settings, listed_id, working)) as connection:
+        assert connection.execute("SELECT uid FROM household").fetchall() == [(source_id,)]
+    shutil.copyfile(working, destination)
+    working.unlink()
 
 
 def test_create_makes_a_migrated_file_named_by_id(settings):
@@ -56,7 +77,7 @@ def test_create_makes_a_migrated_file_named_by_id(settings):
         assert (path.exists(), row.name, row.uid) == (True, name, household_id)
         with opened.engine.connect() as conn:
             assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == (
-                "0009"
+                "0014"
             )
         assert household_id in registry.ids()
         assert all(name not in file.name for file in settings.data_dir.rglob("*"))
@@ -84,7 +105,14 @@ def test_create_validates_generated_id_before_reading_list(settings, monkeypatch
         registry.close()
 
 
-@pytest.mark.parametrize("name", ["", "   ", "x" * 101, "bad\nname", "\u200b", "\ud800"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        *("", "   ", "x" * 101, "bad\nname", "\u200b", "\ud800"),
+        *(f"Sam{char}ple" for char in HIDDEN),
+        *ONLY_MARKS,
+    ],
+)
 def test_create_refuses_bad_names(settings, name):
     registry = HouseholdRegistry(settings)
     try:
@@ -94,6 +122,38 @@ def test_create_refuses_bad_names(settings, name):
         assert settings.data_dir.exists()
         assert not settings.list_path.exists()
         assert not settings.households_dir.exists()
+    finally:
+        registry.close()
+
+
+def test_create_keeps_names_with_variation_marks(settings):
+    registry = HouseholdRegistry(settings)
+    try:
+        for name in MARKED_NAMES:
+            registry.create(f" {name} ")
+        assert [entry.name for entry in registry.households()] == list(MARKED_NAMES)
+    finally:
+        registry.close()
+
+
+def test_a_household_with_an_old_name_still_opens(settings):
+    registry = HouseholdRegistry(settings)
+    try:
+        old_id = registry.create("Sample")
+    finally:
+        registry.close()
+    old_name = "Sam\u3164ple"
+    saved = settings.list_path.read_text(encoding="utf-8")
+    settings.list_path.write_text(saved.replace("Sample", old_name), encoding="utf-8")
+
+    registry = HouseholdRegistry(settings)
+    try:
+        assert _row(registry.open(old_id)).uid == old_id
+        other_id = registry.create("Another household")
+        assert [entry.name for entry in registry.households()] == [old_name, "Another household"]
+        registry.remove(other_id)
+        assert [entry.name for entry in registry.households()] == [old_name]
+        assert _row(registry.open(old_id)).uid == old_id
     finally:
         registry.close()
 
@@ -168,8 +228,8 @@ def test_create_file_setup_failure_removes_file(settings, monkeypatch):
 def test_create_disposal_failure_still_removes_file(settings, monkeypatch):
     real_make_engine = registry_module.make_engine
 
-    def make_engine_with_failing_disposal(path):
-        engine = real_make_engine(path)
+    def make_engine_with_failing_disposal(path, key):
+        engine = real_make_engine(path, key)
 
         def fail_dispose(*_args, **_kwargs):
             raise OSError("synthetic disposal failure")
@@ -185,6 +245,135 @@ def test_create_disposal_failure_still_removes_file(settings, monkeypatch):
 
         assert registry.ids() == []
         assert list(settings.households_dir.glob("*.sqlite3")) == []
+    finally:
+        registry.close()
+
+
+def _filled_person():
+    return Person(household_id=1, name="Filled Person", birth_date=date(1970, 1, 1))
+
+
+def test_create_fills_before_listing(settings):
+    registry = HouseholdRegistry(settings)
+    seen = []
+
+    def fill(session):
+        # Asking the registry here would wait forever: create holds its lock.
+        seen.append(HouseholdList(settings).entries())
+        household = session.get(Household, 1)
+        seen.append((household.name, valid_id(household.uid)))
+        session.add(_filled_person())
+
+    try:
+        household_id = registry.create("Example household", fill)
+
+        assert seen == [[], ("Example household", True)]
+        assert registry.ids() == [household_id]
+        with registry.open(household_id).factory() as session:
+            assert session.scalars(select(Person.name)).all() == ["Filled Person"]
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize(
+    ("failure", "raised"),
+    [(RuntimeError, HouseholdUnavailable), (KeyboardInterrupt, KeyboardInterrupt)],
+)
+def test_create_fill_failure_leaves_nothing(settings, failure, raised):
+    registry = HouseholdRegistry(settings)
+    filled = []
+
+    def fill(session):
+        session.add(_filled_person())
+        session.flush()
+        filled.append(session.scalars(select(Person.name)).one())
+        raise failure("synthetic fill failure")
+
+    try:
+        with pytest.raises(raised):
+            registry.create("Example household", fill)
+
+        assert filled == ["Filled Person"]
+        assert registry.ids() == []
+        assert list(settings.households_dir.iterdir()) == []
+        assert registry.create("Example household") in registry.ids()
+    finally:
+        registry.close()
+
+
+def _after_the_list_is_written(monkeypatch, failure):
+    """Let the list's real write finish, then raise."""
+    real_write = HouseholdList._write
+
+    def write_then_fail(household_list, entries):
+        real_write(household_list, entries)
+        raise failure
+
+    monkeypatch.setattr(HouseholdList, "_write", write_then_fail)
+
+
+def test_create_interrupted_after_listing_keeps_the_file(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    try:
+        with monkeypatch.context() as patch:
+            _after_the_list_is_written(patch, KeyboardInterrupt())
+            with pytest.raises(KeyboardInterrupt):
+                registry.create("Example household")
+
+        [household_id] = registry.ids()
+        assert (settings.households_dir / f"{household_id}.sqlite3").is_file()
+        assert _row(registry.open(household_id)).name == "Example household"
+    finally:
+        registry.close()
+
+
+def test_create_returns_the_id_when_an_error_follows_the_listing(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    try:
+        with monkeypatch.context() as patch:
+            _after_the_list_is_written(patch, OSError("synthetic failure after listing"))
+            household_id = registry.create("Example household")
+
+        assert registry.ids() == [household_id]
+        assert _row(registry.open(household_id)).name == "Example household"
+    finally:
+        registry.close()
+
+
+def test_create_keeps_the_file_when_the_list_goes_missing_after_the_save(settings, monkeypatch):
+    registry = HouseholdRegistry(settings)
+    real_write = HouseholdList._write
+
+    def write_then_lose_the_list(household_list, entries):
+        real_write(household_list, entries)
+        settings.list_path.unlink()
+
+    monkeypatch.setattr(HouseholdList, "_write", write_then_lose_the_list)
+    try:
+        household_id = registry.create("Example household")
+
+        assert (settings.households_dir / f"{household_id}.sqlite3").is_file()
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize(
+    ("failure", "raised"),
+    [(OSError, HouseholdUnavailable), (KeyboardInterrupt, KeyboardInterrupt)],
+)
+def test_create_keeps_the_file_when_the_list_cannot_be_read(settings, monkeypatch, failure, raised):
+    registry = HouseholdRegistry(settings)
+
+    def damage_the_list(_household_list, _entries):
+        settings.list_path.write_text("{", encoding="utf-8")
+        raise failure("synthetic list failure")
+
+    monkeypatch.setattr(HouseholdList, "_write", damage_the_list)
+    try:
+        with pytest.raises(raised):
+            registry.create("Example household")
+
+        assert len(list(settings.households_dir.glob("*.sqlite3"))) == 1
     finally:
         registry.close()
 
@@ -299,7 +488,7 @@ def test_reader_refuses_an_old_database(settings):
     try:
         household_id = writer.create("Older database")
         path = settings.households_dir / f"{household_id}.sqlite3"
-        with sqlite3.connect(path) as connection:
+        with _connect_household(settings, household_id, path) as connection:
             connection.execute("UPDATE alembic_version SET version_num = '0008'")
         before = _digest(path)
         reader = HouseholdRegistry(settings, read_only=True)
@@ -308,31 +497,6 @@ def test_reader_refuses_an_old_database(settings):
             reader.open(household_id)
 
         assert _digest(path) == before
-    finally:
-        if reader is not None:
-            reader.close()
-        writer.close()
-
-
-def test_reader_refuses_wal_database_without_writing_sidecars(settings):
-    writer = HouseholdRegistry(settings)
-    reader = None
-    try:
-        household_id = writer.create("Rollback household")
-        path = settings.households_dir / f"{household_id}.sqlite3"
-        with sqlite3.connect(path) as connection:
-            assert connection.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
-        for sidecar in (Path(f"{path}-wal"), Path(f"{path}-shm")):
-            sidecar.unlink(missing_ok=True)
-        before_files = set(settings.data_dir.rglob("*"))
-        before = _digest(path)
-        reader = HouseholdRegistry(settings, read_only=True)
-
-        with pytest.raises(HouseholdUnavailable):
-            reader.open(household_id)
-
-        assert _digest(path) == before
-        assert set(settings.data_dir.rglob("*")) == before_files
     finally:
         if reader is not None:
             reader.close()
@@ -378,7 +542,7 @@ def test_reader_guard_refuses_revision_change_on_returned_handle(settings):
         path = settings.households_dir / f"{household_id}.sqlite3"
         reader = HouseholdRegistry(settings, read_only=True)
         reader_handle = reader.open(household_id)
-        with sqlite3.connect(path) as connection:
+        with _connect_household(settings, household_id, path) as connection:
             connection.execute("UPDATE alembic_version SET version_num = '0008'")
 
         with pytest.raises(HouseholdUnavailable):
@@ -401,12 +565,12 @@ def test_reader_guard_refuses_multiple_revision_rows_on_returned_handle(settings
         path = settings.households_dir / f"{household_id}.sqlite3"
         reader = HouseholdRegistry(settings, read_only=True)
         reader_handle = reader.open(household_id)
-        with sqlite3.connect(path) as connection:
+        with _connect_household(settings, household_id, path) as connection:
             connection.execute("DROP TABLE alembic_version")
             connection.execute("CREATE TABLE alembic_version (version_num VARCHAR(32))")
             connection.executemany(
                 "INSERT INTO alembic_version (version_num) VALUES (?)",
-                [("0009",), ("0009",)],
+                [("0014",), ("0014",)],
             )
 
         with pytest.raises(HouseholdUnavailable):
@@ -537,7 +701,7 @@ def test_household_errors_are_imported_from_a_neutral_module(tmp_path):
     )
     database = tmp_path / "missing.sqlite3"
     with pytest.raises(ErrorsHouseholdUnavailable):
-        engine_module._connect_existing(f"{database.as_uri()}?mode=rw")
+        engine_module._connect_existing(f"{database.as_uri()}?mode=rw", os.urandom(32))
     assert not database.exists()
 
 
@@ -546,15 +710,16 @@ def test_readonly_connections_keep_the_five_second_timeout(settings, monkeypatch
     reader = None
     reader_handle = None
     timeouts = []
-    real_connect = engine_module.sqlite3.connect
+    real_connect = engine_module.sqlcipher.connect
 
-    def observe_connect(*args, **kwargs):
-        timeouts.append(kwargs.get("timeout"))
-        return real_connect(*args, **kwargs)
+    def observe_connect(database, *args, **kwargs):
+        if database.endswith(f"{household_id}.sqlite3?mode=ro"):
+            timeouts.append(kwargs.get("timeout"))
+        return real_connect(database, *args, **kwargs)
 
     try:
         household_id = writer.create("Current household")
-        monkeypatch.setattr(engine_module.sqlite3, "connect", observe_connect)
+        monkeypatch.setattr(engine_module.sqlcipher, "connect", observe_connect)
         reader = HouseholdRegistry(settings, read_only=True)
         reader_handle = reader.open(household_id)
 
@@ -572,8 +737,8 @@ def test_registry_opens_each_once(settings, monkeypatch):
     real_open_existing = registry_module.open_existing_engine
     engines = []
 
-    def record_engine(path):
-        engine = real_open_existing(path)
+    def record_engine(path, key):
+        engine = real_open_existing(path, key)
         engines.append(engine)
         return engine
 
@@ -947,8 +1112,7 @@ def test_cached_open_rechecks_file_identity(settings):
     second_id = registry.create("Second household")
     first = registry.open(first_id)
     first_path = settings.households_dir / f"{first_id}.sqlite3"
-    second_path = settings.households_dir / f"{second_id}.sqlite3"
-    shutil.copyfile(second_path, first_path)
+    _copy_for(settings, second_id, first_id, first_path)
 
     def read_from_first():
         with first.factory() as session:
@@ -996,11 +1160,10 @@ def test_in_place_overwrite_is_refused(settings):
     first_id = registry.create("First household")
     second_id = registry.create("Second household")
     first_path = settings.households_dir / f"{first_id}.sqlite3"
-    second_path = settings.households_dir / f"{second_id}.sqlite3"
     opened = registry.open(first_id)
     assert _row(opened).uid == first_id
     inode = first_path.stat().st_ino
-    shutil.copyfile(second_path, first_path)
+    _copy_for(settings, second_id, first_id, first_path)
     assert first_path.stat().st_ino == inode
 
     try:
@@ -1021,10 +1184,10 @@ def test_refused_open_leaves_file_unchanged(settings, file_state):
         path.write_bytes(b"")
     elif file_state == "another-household":
         other_id = registry.create("Other household")
-        shutil.copyfile(settings.households_dir / f"{other_id}.sqlite3", path)
+        _copy_for(settings, other_id, household_id, path)
     else:
         legacy_path = settings.data_dir / "legacy-0008.sqlite3"
-        engine = make_engine(legacy_path)
+        engine = make_engine(legacy_path, _household_key(settings, household_id))
         try:
             with engine.begin() as conn:
                 cfg = alembic_config()
@@ -1071,7 +1234,7 @@ def test_preflight_refuses_wrong_uid_before_migration(settings, monkeypatch):
     household_id = registry.create("Listed household")
     other_id = registry.create("Other household")
     path = settings.households_dir / f"{household_id}.sqlite3"
-    shutil.copyfile(settings.households_dir / f"{other_id}.sqlite3", path)
+    _copy_for(settings, other_id, household_id, path)
     before = hashlib.sha256(path.read_bytes()).digest()
     real_migrate = registry_module.migrate
     migration_calls = []
@@ -1099,7 +1262,7 @@ def test_guard_checks_the_migration_connection(settings, monkeypatch):
     other_id = registry.create("Other household")
     path = settings.households_dir / f"{household_id}.sqlite3"
     replacement = settings.data_dir / "replacement.sqlite3"
-    shutil.copyfile(settings.households_dir / f"{other_id}.sqlite3", replacement)
+    _copy_for(settings, other_id, household_id, replacement)
     replacement_digest = _digest(replacement)
     real_migrate = registry_module.migrate
     upgrade_calls = []
@@ -1432,8 +1595,7 @@ def test_open_refuses_another_households_file(settings):
     first_id = registry.create("First household")
     second_id = registry.create("Second household")
     first_path = settings.households_dir / f"{first_id}.sqlite3"
-    second_path = settings.households_dir / f"{second_id}.sqlite3"
-    shutil.copyfile(second_path, first_path)
+    _copy_for(settings, second_id, first_id, first_path)
     try:
         with pytest.raises(HouseholdUnavailable):
             registry.open(first_id)
@@ -2028,21 +2190,11 @@ def test_file_modes(settings):
         registry.close()
 
 
-def test_is_unlocked_always_true(settings):
-    registry = HouseholdRegistry(settings)
-    try:
-        household_id = registry.create("Example household")
-        assert registry.is_unlocked(household_id) is True
-        assert registry.is_unlocked("0000000000000000") is True
-    finally:
-        registry.close()
-
-
 def test_open_logs_only_exception_class(settings, monkeypatch, caplog):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Example household")
 
-    def fail(_path):
+    def fail(_path, _key):
         raise RuntimeError("private-name /private/path")
 
     monkeypatch.setattr(registry_module, "open_existing_engine", fail)
@@ -2076,8 +2228,6 @@ def test_closed_registry_refuses_every_call(settings):
         registry.remove(household_id)
     with pytest.raises(HouseholdUnavailable):
         registry.ids()
-    with pytest.raises(HouseholdUnavailable):
-        registry.is_unlocked(household_id)
 
     fresh = HouseholdRegistry(settings)
     try:

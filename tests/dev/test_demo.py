@@ -115,6 +115,28 @@ def test_seed_demo_401k_source_balances_and_dates(session):
     assert session.scalars(select(EngineRun)).one().as_of == today
 
 
+def test_demo_accounts_have_kinds(session, demo_ids):
+    from duckets.account_kinds import KINDS
+    from duckets.services.accounts import list_accounts
+
+    rows = {row.id: row for row in list_accounts(session, date(2026, 6, 15))}
+    assert {id_: (row.kind, row.plan_type) for id_, row in rows.items()} == {
+        demo_ids.joint_brokerage: ("brokerage", None),
+        demo_ids.checking: ("bank", None),
+        demo_ids.alex_401k: ("retirement", "401k"),
+        demo_ids.sam_roth: ("retirement", "roth_ira"),
+        demo_ids.alex_brokerage: ("brokerage", None),
+        demo_ids.credit_card: ("credit_card", None),
+        demo_ids.mortgage: ("mortgage", None),
+    }
+    for row in rows.values():
+        parts = {(source.bucket_key, source.kind) for source in row.sources}
+        assert parts <= set(KINDS[row.kind].parts[row.plan_type])
+    # Nobody owns the mortgage.
+    assert [id_ for id_, row in rows.items() if row.to_check] == [demo_ids.mortgage]
+    assert set(session.scalars(select(Person.is_dependent))) == {False}
+
+
 def test_seed_demo_award_tranches(session, demo_ids):
     rsu = session.get(EquityAward, demo_ids.rsu)
     sar = session.get(EquityAward, demo_ids.sar)
@@ -241,7 +263,7 @@ def test_demo_twice_refuses(settings, monkeypatch):
         registry.close()
 
 
-def test_demo_failure_removes_list_entry_and_keeps_file(settings, monkeypatch, capsys):
+def test_demo_failure_leaves_no_list_entry_and_no_file(settings, monkeypatch, capsys):
     from duckets.dev import demo
 
     monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
@@ -255,13 +277,13 @@ def test_demo_failure_removes_list_entry_and_keeps_file(settings, monkeypatch, c
     assert demo._main() == 1
     out = capsys.readouterr()
     assert out.out == ""
-    assert out.err == "Unexpected error: RuntimeError\n"
+    assert out.err == "The household couldn't be created.\n"
     registry = HouseholdRegistry(settings, read_only=True)
     try:
         assert registry.households() == []
     finally:
         registry.close()
-    assert list((settings.data_dir / "households").glob("*.sqlite3"))
+    assert list((settings.data_dir / "households").iterdir()) == []
 
 
 def test_demo_interruption_before_create_prints_stopped(settings, monkeypatch, capsys):
@@ -271,7 +293,7 @@ def test_demo_interruption_before_create_prints_stopped(settings, monkeypatch, c
     monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
     monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
 
-    def interrupt(_self, _name):
+    def interrupt(_self, _name, _fill=None):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(HouseholdRegistry, "create", interrupt)
@@ -282,7 +304,7 @@ def test_demo_interruption_before_create_prints_stopped(settings, monkeypatch, c
     assert output.err == "Stopped.\n"
 
 
-def test_demo_interruption_removes_list_entry_and_keeps_file(settings, monkeypatch, capsys):
+def test_demo_interruption_leaves_no_list_entry_and_no_file(settings, monkeypatch, capsys):
     from duckets.dev import demo
 
     monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
@@ -302,4 +324,55 @@ def test_demo_interruption_removes_list_entry_and_keeps_file(settings, monkeypat
         assert registry.households() == []
     finally:
         registry.close()
-    assert list((settings.data_dir / "households").glob("*.sqlite3"))
+    assert list((settings.data_dir / "households").iterdir()) == []
+
+
+@pytest.mark.parametrize("moment", ["during-the-fill", "after-listing"])
+def test_demo_interrupt_leaves_nothing_half_listed(settings, monkeypatch, capsys, moment):
+    from duckets.dev import demo
+    from duckets.households.store import HouseholdList
+
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
+    target, name = (demo, "seed_demo") if moment == "during-the-fill" else (HouseholdList, "_write")
+    real = getattr(target, name)
+
+    def interrupt(*args):
+        real(*args)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(target, name, interrupt)
+        assert demo._main() == 130
+
+    output = capsys.readouterr()
+    assert (output.out, output.err) == ("", "Stopped.\n")
+    files = list((settings.data_dir / "households").iterdir())
+    registry = HouseholdRegistry(settings, read_only=True)
+    try:
+        listed = registry.ids()
+        assert [file.name for file in files] == [f"{entry}.sqlite3" for entry in listed]
+        assert len(listed) == (0 if moment == "during-the-fill" else 1)
+        for household_id in listed:
+            household = registry.open(household_id)
+            try:
+                with household.factory() as session:
+                    assert session.scalar(select(func.count()).select_from(Account)) == 7
+            finally:
+                household.engine.dispose()
+    finally:
+        registry.close()
+
+
+def test_demo_needs_a_work_tree(settings, tmp_path, monkeypatch, capsys):
+    from duckets.dev.demo import _main
+
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
+    monkeypatch.setattr("duckets.settings.SOURCE_ROOT", tmp_path / "installed")
+
+    assert _main() == 2
+
+    output = capsys.readouterr()
+    assert (output.out, output.err) == ("", "The demo only runs from a git clone of Duckets.\n")
+    assert not settings.data_dir.exists()

@@ -1,14 +1,15 @@
 """Read and replace hand-entered records without committing."""
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import Select, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.sql import ColumnElement
 
+from duckets.account_kinds import ADULT_529, KINDS, WRONG_PART
 from duckets.db.base import Base, Provenance
 from duckets.models import (
     Account,
@@ -36,7 +37,11 @@ from duckets.services.rules import _rmd_milestone, age_date
 
 
 class InUse(Exception):
-    """A record can't be deleted because another record refers to it."""
+    """A record can't be deleted because other records refer to it: how many, by kind."""
+
+    def __init__(self, message: str, uses: dict[str, int]) -> None:
+        super().__init__(message)
+        self.uses = uses
 
 
 @dataclass(frozen=True)
@@ -62,6 +67,7 @@ class PersonRow:
     name: str
     birth_date: date
     planned_retirement: date | None
+    is_dependent: bool
 
 
 @dataclass(frozen=True)
@@ -272,8 +278,27 @@ def _exists(query: Select) -> Select[tuple[bool]]:
     return select(query.exists())
 
 
+def _require_unused(
+    session: Session, message: str, references: Mapping[str, ColumnElement[bool]]
+) -> None:
+    counts = {
+        kind: session.scalar(select(func.count()).where(refers))
+        for kind, refers in references.items()
+    }
+    # The counts decide, so a refusal always says what stops it.
+    if uses := {kind: count for kind, count in counts.items() if count}:
+        raise InUse(message, uses)
+
+
 def _person_row(row: Person) -> PersonRow:
-    return PersonRow(row.id, row.household_id, row.name, row.birth_date, row.planned_retirement)
+    return PersonRow(
+        row.id,
+        row.household_id,
+        row.name,
+        row.birth_date,
+        row.planned_retirement,
+        row.is_dependent,
+    )
 
 
 def list_people(session: Session) -> list[PersonRow]:
@@ -284,12 +309,44 @@ def get_person(session: Session, person_id: int) -> PersonRow:
     return _person_row(_get(session, Person, person_id, "Person"))
 
 
+def _can_be_dependent(session: Session, person_id: int) -> None:
+    if _used(
+        session,
+        (
+            _exists(select(IncomeStream.id).where(IncomeStream.person_id == person_id)),
+            _exists(select(EquityAward.id).where(EquityAward.person_id == person_id)),
+            _exists(select(DeferredCompPlan.id).where(DeferredCompPlan.person_id == person_id)),
+        ),
+    ):
+        raise ValueError(
+            "This person has income streams, grants or deferred comp, so they can't be a dependent."
+        )
+    owned = select(AccountOwner.person_id).join(AccountOwner.account)
+    if _used(
+        session,
+        [
+            _exists(
+                owned.where(AccountOwner.person_id == person_id, Account.kind == "education_529")
+            )
+        ],
+    ):
+        raise ValueError(ADULT_529)
+
+
+def _require_adult(session: Session, person_id: int) -> Person:
+    person = _require(session, Person, person_id, "Person")
+    if person.is_dependent:
+        raise ValueError("A dependent can't have income streams, grants or deferred comp.")
+    return person
+
+
 def _write_person(
     session: Session,
     row: Person,
     name: str,
     birth_date: date,
     planned_retirement: date | None,
+    is_dependent: bool,
     *,
     creating: bool,
 ) -> PersonRow:
@@ -299,6 +356,19 @@ def _write_person(
             raise ValueError("Names are 1 to 25 characters.")
         if planned_retirement is not None and planned_retirement <= birth_date:
             raise ValueError("Planned retirement must be after the birth date.")
+        if is_dependent:
+            if planned_retirement is not None:
+                raise ValueError("A dependent can't have a retirement date.")
+            if not creating:
+                _can_be_dependent(session, person.id)
+        # Two people who already match can still be saved with their names unchanged.
+        if name != person.name:
+            wanted = name.strip().casefold()
+            if any(
+                row.id != person.id and row.name.strip().casefold() == wanted
+                for row in session.execute(select(Person.id, Person.name))
+            ):
+                raise ValueError("Someone in this household already has that name.")
         try:
             _rmd_milestone(birth_date)  # The latest of the required age milestones.
         except ValueError as error:
@@ -313,37 +383,52 @@ def _write_person(
         person.name = name
         person.birth_date = birth_date
         person.planned_retirement = planned_retirement
+        person.is_dependent = is_dependent
 
     _save(session, row, apply, creating=creating)
     return _person_row(row)
 
 
 def create_person(
-    session: Session, name: str, birth_date: date, planned_retirement: date | None
+    session: Session,
+    name: str,
+    birth_date: date,
+    planned_retirement: date | None,
+    is_dependent: bool,
 ) -> PersonRow:
-    return _write_person(session, Person(), name, birth_date, planned_retirement, creating=True)
+    return _write_person(
+        session, Person(), name, birth_date, planned_retirement, is_dependent, creating=True
+    )
 
 
 def update_person(
-    session: Session, person_id: int, name: str, birth_date: date, planned_retirement: date | None
+    session: Session,
+    person_id: int,
+    name: str,
+    birth_date: date,
+    planned_retirement: date | None,
+    is_dependent: bool,
 ) -> PersonRow:
     row = _get(session, Person, person_id, "Person")
-    return _write_person(session, row, name, birth_date, planned_retirement, creating=False)
+    return _write_person(
+        session, row, name, birth_date, planned_retirement, is_dependent, creating=False
+    )
 
 
 def delete_person(session: Session, person_id: int) -> int:
     row = _get(session, Person, person_id, "Person")
-    if _used(
+    _require_unused(
         session,
-        (
-            _exists(select(AccountOwner.person_id).where(AccountOwner.person_id == person_id)),
-            _exists(select(EquityAward.id).where(EquityAward.person_id == person_id)),
-            _exists(select(DeferredCompPlan.id).where(DeferredCompPlan.person_id == person_id)),
-            _exists(select(IncomeStream.id).where(IncomeStream.person_id == person_id)),
-            _exists(select(KeyDate.id).where(KeyDate.person_id == person_id)),
-        ),
-    ):
-        raise InUse("This person is used by other records.")
+        "This person is used by other records.",
+        {
+            "accounts": AccountOwner.person_id == person_id,
+            "beneficiary_accounts": Account.beneficiary_id == person_id,
+            "grants": EquityAward.person_id == person_id,
+            "deferred_comp": DeferredCompPlan.person_id == person_id,
+            "income_streams": IncomeStream.person_id == person_id,
+            "key_dates": KeyDate.person_id == person_id,
+        },
+    )
     return _delete(session, row)
 
 
@@ -416,15 +501,15 @@ def update_employer(
 
 def delete_employer(session: Session, employer_id: int) -> int:
     row = _get(session, Employer, employer_id, "Employer")
-    if _used(
+    _require_unused(
         session,
-        (
-            _exists(select(Account.id).where(Account.employer_id == employer_id)),
-            _exists(select(EquityAward.id).where(EquityAward.employer_id == employer_id)),
-            _exists(select(DeferredCompPlan.id).where(DeferredCompPlan.employer_id == employer_id)),
-        ),
-    ):
-        raise InUse("This employer is used by other records.")
+        "This employer is used by other records.",
+        {
+            "accounts": Account.employer_id == employer_id,
+            "grants": EquityAward.employer_id == employer_id,
+            "deferred_comp": DeferredCompPlan.employer_id == employer_id,
+        },
+    )
     return _delete(session, row)
 
 
@@ -471,7 +556,7 @@ def _write_award(
     creating: bool,
 ) -> AwardRow:
     def apply(award: EquityAward) -> None:
-        _require(session, Person, data.person_id, "Person")
+        _require_adult(session, data.person_id)
         _require(session, Employer, data.employer_id, "Employer")
         if data.award_type not in AWARD_TYPES:
             raise ValueError("Unknown award type.")
@@ -574,7 +659,7 @@ def _write_deferred_comp(
     creating: bool,
 ) -> DeferredCompRow:
     def apply(plan: DeferredCompPlan) -> None:
-        _require(session, Person, data.person_id, "Person")
+        _require_adult(session, data.person_id)
         _require(session, Employer, data.employer_id, "Employer")
         if data.account_id is not None:
             _require(session, Account, data.account_id, "Account")
@@ -673,7 +758,7 @@ def _write_income_stream(
     creating: bool,
 ) -> IncomeStreamRow:
     def apply(stream: IncomeStream) -> None:
-        person = _require(session, Person, data.person_id, "Person")
+        person = _require_adult(session, data.person_id)
         if data.kind not in INCOME_KINDS:
             raise ValueError("Unknown income kind.")
         if data.dollars not in DOLLAR_BASES:
@@ -900,6 +985,12 @@ def replace_sources(
             bucket = session.scalar(select(Bucket).where(Bucket.key == source.bucket_key))
             if bucket is None:
                 raise ValueError("Unknown bucket.")
+            if (
+                account.kind is not None
+                and (source.bucket_key, source.kind)
+                not in KINDS[account.kind].parts[account.plan_type]
+            ):
+                raise ValueError(WRONG_PART)
             row = AccountSource(kind=source.kind, bucket=bucket, balance=source.balance)
             _set_provenance(row, provenance, today, creating=True)
             replacement.append(row)
