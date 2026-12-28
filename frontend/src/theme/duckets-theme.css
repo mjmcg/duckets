@@ -24,7 +24,7 @@
 /* ---------- Light (default) ---------- */
 :root,
 [data-theme="duckets"] {
-  color-scheme: light;
+  color-scheme: light only;
 
   /* Surfaces */
   --ground: #ffffff; /* the page: background, top bar, status bar, sidebars */
