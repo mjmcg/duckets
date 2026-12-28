@@ -4,12 +4,14 @@ import importlib.util
 import json
 import sqlite3
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from tests.quicken.synth import (
     SAccount,
+    SLine,
     SLotAssignment,
     SPosition,
     SSecurity,
@@ -68,17 +70,32 @@ def _spec_distinctive() -> SynthQuicken:
 
 def test_survey_prints_no_identifiers(tmp_path: Path) -> None:
     bundle = build_quicken(tmp_path, _spec_distinctive())
-    con = sqlite3.connect(bundle / "data")
-    try:
-        result = quicken_survey.survey(con)
-    finally:
-        con.close()
+    _edit(
+        bundle,
+        """UPDATE ZACCOUNT SET ZACTIVE = 'ZZ-SECRET-FLAG', ZUSEDINREPORTS = 7171717,
+               ZONLINEBANKINGLEDGERBALANCEAMOUNT = 4321.09,
+               ZONLINEBANKINGLEDGERBALANCEDATE = 731111111;
+           INSERT INTO ZFITRANSACTION (Z_PK, ZPOSTEDDATE, ZFITRANSACTIONID)
+               VALUES (1, 732222222, 'ZZ-SECRET-BANK-ID');
+           UPDATE ZTRANSACTION SET ZRECONCILESTATUS = 'ZZ-SECRET-MARK', ZFITRANSACTION = 1,
+               ZPOSTEDDATE = 733333333 WHERE Z_PK = 1;
+           UPDATE ZTRANSACTION SET ZRECONCILESTATUS = 8181818 WHERE Z_PK = 2;
+           INSERT INTO ZFISTATEMENT (Z_PK, ZACCOUNT, ZDATEASOF, ZAVAILCASH)
+               VALUES (1, 1, 734444444, 876.54);
+           INSERT INTO ZFIPOSITION
+               (Z_PK, ZFISTATEMENT, ZUNITS, ZMARKETVALUE, ZSECURITYNAME, ZSECURITYTICKER)
+               VALUES (1, 1, 333.75, 876.54, 'ZZ-SECRET-HOLDING', 'ZZTICK');""",
+    )
+    result = _survey_of(bundle)
     text = json.dumps(result)
     for secret in (
         "ZZ-SECRET", "GUID-", "ZZTICK", "123456AB7", "9988776655", "12345.67", "7654.32",
-        "111.25", "5555.55",
+        "111.25", "5555.55", "7171717", "8181818", "4321", "876.54", "333.75", "731111111",
+        "732222222", "733333333", "734444444",
     ):  # fmt: skip
         assert secret not in text
+    assert result["cleared_mark"] == {"other": 2, "null": 1}
+    assert result["account_marks"] == {"active=other closed=0 reports=other updates=null": 1}
     assert result["ztype"] == {"1": 1, "19": 1, "20": 1}
     assert result["account_type"] == {"BROKERAGENORMAL": 1}
     assert result["security_id_type"] == {"CUSIP": 1, "QCSSYMBOL": 1}
@@ -156,11 +173,32 @@ def test_main_prints_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     bundle = build_quicken(tmp_path, _spec_distinctive())
     assert quicken_survey.main([str(bundle)]) == 0
     printed = json.loads(capsys.readouterr().out)
+    assert printed.pop("file_mb") == {"data": 1, "data-wal": 0}
     con = sqlite3.connect(bundle / "data")
     try:
         assert printed == quicken_survey.survey(con)
     finally:
         con.close()
+
+
+def test_main_prints_file_sizes_and_leaves_the_original_alone(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bundle = build_quicken(tmp_path, _spec_distinctive())
+    con = sqlite3.connect(bundle / "data")  # held open, as Quicken holds it
+    try:
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("PRAGMA wal_autocheckpoint = 0")
+        con.execute("CREATE TABLE filler (x BLOB)")
+        con.execute("INSERT INTO filler VALUES (zeroblob(1200000))")
+        con.commit()
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in bundle.iterdir()}
+        assert quicken_survey.main([str(bundle)]) == 0
+        after = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in bundle.iterdir()}
+    finally:
+        con.close()
+    assert json.loads(capsys.readouterr().out)["file_mb"] == {"data": 1, "data-wal": 2}
+    assert after == before
 
 
 def test_survey_degrades_per_section(tmp_path: Path) -> None:
@@ -195,6 +233,264 @@ def _survey_of(bundle: Path) -> dict[str, dict[str, int]]:
         return quicken_survey.survey(con)
     finally:
         con.close()
+
+
+def _edit(bundle: Path, script: str) -> None:
+    """Change the made-up file with SQL: ``synth.py`` can't write statements or marks."""
+    con = sqlite3.connect(bundle / "data")
+    try:
+        con.executescript(script)
+        con.commit()
+    finally:
+        con.close()
+
+
+def _made_up(tmp_path: Path, *txns: STxn, types: tuple[str, ...] = ("CHECKING",)) -> Path:
+    """A file with an account per type, ``a1`` on, and the given transactions, ids from 1."""
+    accounts = tuple(SAccount(f"a{i}", f"acct {i}", type_name=t) for i, t in enumerate(types, 1))
+    return build_quicken(tmp_path, SynthQuicken(accounts=accounts, transactions=txns))
+
+
+def _plain(count: int) -> tuple[STxn, ...]:
+    """``count`` live transactions, then a deleted one and a scheduled one."""
+    live = tuple(STxn(f"t{i}", "a1", 1, D) for i in range(1, count + 1))
+    return (*live, STxn("gone", "a1", 1, D, deleted=True), STxn("due", "a1", 1, D, scheduled=True))
+
+
+def test_txn_id(tmp_path: Path) -> None:
+    bundle = _made_up(tmp_path, *_plain(6))
+    # t1 shares its id only with rows the import doesn't read, so it isn't repeated.
+    _edit(
+        bundle,
+        """UPDATE ZTRANSACTION SET ZGUID = 't1' WHERE ZGUID IN ('gone', 'due');
+           UPDATE ZTRANSACTION SET ZGUID = 't2' WHERE ZGUID = 't3';
+           UPDATE ZTRANSACTION SET ZGUID = NULL WHERE ZGUID = 't4';
+           UPDATE ZTRANSACTION SET ZGUID = ' ' WHERE ZGUID IN ('t5', 't6');""",
+    )
+    assert _survey_of(bundle)["txn_id"] == {"present": 3, "missing": 3, "repeated": 2}
+
+
+def test_txn_date(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Today(date):
+        @classmethod
+        def today(cls) -> date:
+            return D
+
+    monkeypatch.setattr(quicken_survey, "date", Today)
+    midnight = (D - date(2001, 1, 1)).days * 86400
+    bundle = _made_up(tmp_path, *_plain(6))
+    _edit(
+        bundle,
+        f"""UPDATE ZTRANSACTION SET ZENTEREDDATE = {midnight + 86400};
+            UPDATE ZTRANSACTION SET ZENTEREDDATE = NULL WHERE Z_PK = 1;
+            UPDATE ZTRANSACTION SET ZENTEREDDATE = {midnight + 86399.5} WHERE Z_PK = 2;
+            UPDATE ZTRANSACTION SET ZENTEREDDATE = -86400.5 WHERE Z_PK = 3;
+            UPDATE ZTRANSACTION SET ZENTEREDDATE = 'soon' WHERE Z_PK = 4;""",
+    )
+    assert _survey_of(bundle)["txn_date"] == {
+        "none": 1, "up_to_today": 2, "after_today": 2, "other": 1,
+    }  # fmt: skip
+
+
+def test_txn_posted(tmp_path: Path) -> None:
+    bundle = _made_up(tmp_path, *_plain(7))
+    # Records 1 (shared by two transactions) and 2 count. 3 is deleted; 4 and 5 belong to
+    # no live transaction.
+    _edit(
+        bundle,
+        """INSERT INTO ZFITRANSACTION (Z_PK, ZPOSTEDDATE, ZDELETIONCOUNT)
+               VALUES (1, 5, 0), (2, NULL, NULL), (3, 5, 1), (4, 5, 0), (5, 5, 0);
+           UPDATE ZTRANSACTION SET ZFITRANSACTION = 1, ZPOSTEDDATE = 5 WHERE Z_PK IN (1, 2);
+           UPDATE ZTRANSACTION SET ZFITRANSACTION = 2 WHERE Z_PK = 3;
+           UPDATE ZTRANSACTION SET ZFITRANSACTION = 3 WHERE Z_PK = 4;
+           UPDATE ZTRANSACTION SET ZPOSTEDDATE = 5 WHERE Z_PK = 5;
+           UPDATE ZTRANSACTION SET ZPOSTEDDATE = 'soon' WHERE Z_PK = 6;
+           UPDATE ZTRANSACTION SET ZFITRANSACTION = 4, ZPOSTEDDATE = 5
+               WHERE ZGUID IN ('gone', 'due');""",
+    )
+    assert _survey_of(bundle)["txn_posted"] == {
+        "bank:dated": 2, "bank:undated": 2, "own:dated": 1, "own:undated": 1, "own:other": 1,
+        "record:dated": 1, "record:undated": 1,
+    }  # fmt: skip
+
+
+def test_cleared_mark_prints_only_small_whole_numbers(tmp_path: Path) -> None:
+    bundle = _made_up(tmp_path, *_plain(9))
+    values = ("0", "2", "2", "999", "NULL", "1000", "-1", "2.5", "'present'", "7", "7")
+    for pk, value in enumerate(values, 1):
+        _edit(bundle, f"UPDATE ZTRANSACTION SET ZRECONCILESTATUS = {value} WHERE Z_PK = {pk}")
+    assert _survey_of(bundle)["cleared_mark"] == {
+        "0": 1, "2": 2, "999": 1, "null": 1, "other": 4,
+    }  # fmt: skip
+
+
+def test_bank_balance(tmp_path: Path) -> None:
+    types = ("CHECKING", "CHECKING", "CREDITCARD", "SAVINGS", "LOAN", "GONE")
+    bundle = _made_up(tmp_path, types=types)
+    balances = ("-5.25, 5", "0, NULL", "10, 5", "NULL, NULL", "'much', 'soon'", "10, 5")
+    for pk, pair in enumerate(balances, 1):
+        _edit(
+            bundle,
+            f"""UPDATE ZACCOUNT SET (ZONLINEBANKINGLEDGERBALANCEAMOUNT,
+                    ZONLINEBANKINGLEDGERBALANCEDATE) = ({pair}) WHERE Z_PK = {pk};
+                UPDATE ZACCOUNT SET ZDELETIONCOUNT = 1 WHERE ZTYPENAME = 'GONE';""",
+        )
+    assert _survey_of(bundle)["bank_balance"] == {
+        "CHECKING:negative:dated": 1,
+        "CHECKING:zero:undated": 1,
+        "CREDITCARD:positive:dated": 1,
+        "SAVINGS:none:undated": 1,
+        "LOAN:other:other": 1,
+    }
+
+
+def test_broker_statement(tmp_path: Path) -> None:
+    types = ("NEVER", "ONCE", "OFTEN", "BLANK", "DROPPED", "GONE")
+    bundle = _made_up(tmp_path, types=types)
+    # OFTEN's undated statement comes last though it has the higher number. DROPPED's only
+    # statement is deleted. GONE is a deleted account.
+    _edit(
+        bundle,
+        """INSERT INTO ZFISTATEMENT (Z_PK, ZACCOUNT, ZDATEASOF, ZDELETIONCOUNT)
+               VALUES (1, 2, 5, 0), (2, 3, 5, NULL), (3, 3, NULL, 0), (4, 4, NULL, 0),
+                      (5, 4, NULL, 0), (6, 5, 5, 1), (7, 6, 5, 0);
+           UPDATE ZACCOUNT SET ZDELETIONCOUNT = 1 WHERE ZTYPENAME = 'GONE';""",
+    )
+    assert _survey_of(bundle)["broker_statement"] == {
+        "NEVER:none:undated": 1,
+        "ONCE:one:dated": 1,
+        "OFTEN:several:dated": 1,
+        "BLANK:several:undated": 1,
+        "DROPPED:none:undated": 1,
+    }
+
+
+def test_broker_shares_reads_only_the_newest_statement(tmp_path: Path) -> None:
+    bundle = _made_up(tmp_path, types=("BROKERAGENORMAL",) * 3)
+    # a1: statement 2 is newest by date, over a higher number and a date that is text.
+    # a2: a tie, so the higher number, 6. a3 is deleted.
+    _edit(
+        bundle,
+        """INSERT INTO ZFISTATEMENT (Z_PK, ZACCOUNT, ZDATEASOF)
+               VALUES (2, 1, 9), (3, 1, 5), (4, 1, 'soon'), (5, 2, 5), (6, 2, 5), (7, 3, 5);
+           INSERT INTO ZFIPOSITION (Z_PK, ZFISTATEMENT, ZUNITS, ZDELETIONCOUNT)
+               VALUES (1, 2, 7.5, 0), (2, 2, 3, NULL), (3, 2, NULL, 0), (4, 2, 0, 0),
+                      (5, 2, 'many', 0), (6, 2, 9, 1), (7, 3, 1, 0), (8, 4, 1, 0),
+                      (9, 5, 1, 0), (10, 6, NULL, 0), (11, 7, 1, 0);
+           UPDATE ZACCOUNT SET ZDELETIONCOUNT = 1 WHERE Z_PK = 3;""",
+    )
+    assert _survey_of(bundle)["broker_shares"] == {
+        "with_units": 2, "without_units": 3, "accounts": 1, "other": 1,
+    }  # fmt: skip
+
+
+def test_broker_cash(tmp_path: Path) -> None:
+    bundle = _made_up(tmp_path, types=("BROKERAGENORMAL",) * 7)
+    # a1's cash is one of its positions. a2's is a cent off one, and equals only a1's other
+    # position. a3 has none, a4 zero, a5 text, a6 some in an older statement only. a7 has
+    # no statement.
+    _edit(
+        bundle,
+        """INSERT INTO ZFISTATEMENT (Z_PK, ZACCOUNT, ZDATEASOF, ZAVAILCASH)
+               VALUES (1, 1, 5, 100), (2, 2, 5, 50), (3, 3, 5, NULL), (4, 4, 5, 0),
+                      (5, 5, 5, 'lots'), (6, 6, 5, 70), (7, 6, 9, NULL);
+           INSERT INTO ZFIPOSITION (Z_PK, ZFISTATEMENT, ZMARKETVALUE, ZDELETIONCOUNT)
+               VALUES (1, 1, 100.004, 0), (2, 1, 50, 0), (3, 2, 50.01, 0), (4, 2, NULL, 0),
+                      (5, 2, '50x', 0), (6, 2, 50, 1), (7, 2, NULL, 1), (8, 3, NULL, 0),
+                      (9, 4, 0, 0), (10, 4, NULL, 0), (11, 6, 70, 0);""",
+    )
+    assert _survey_of(bundle)["broker_cash"] == {
+        "none": 2, "zero": 1, "some": 2, "other": 1,
+        "same_as_a_position": 1, "no_value_to_compare": 2,
+    }  # fmt: skip
+
+
+def test_placeholder_accounts(tmp_path: Path) -> None:
+    bundle = _made_up(
+        tmp_path,
+        STxn("p1", "a1", 18, D, units=3.0, note="Placeholder"),
+        STxn("p2", "a1", 18, D, units=4.0, note="placeholder"),
+        STxn("p3", "a2", 18, D, units=5.0, note="a placeholder"),
+        STxn("p-zero", "a3", 18, D, units=0.0, note="placeholder"),
+        STxn("p-gone", "a3", 18, D, units=5.0, note="placeholder", deleted=True),
+        STxn("p-lost", "a4", 18, D, units=5.0, note="placeholder"),
+        types=("BROKERAGENORMAL",) * 4,
+    )
+    _edit(bundle, "UPDATE ZACCOUNT SET ZDELETIONCOUNT = 1 WHERE Z_PK = 4")
+    result = _survey_of(bundle)
+    assert result["placeholder_accounts"] == {"count": 2}
+    assert result["placeholders"] == {"count": 4}
+
+
+def test_split_transfers(tmp_path: Path) -> None:
+    move, spend = SLine(Decimal("-5"), transfer=True), SLine(Decimal("-5"))
+    bundle = _made_up(
+        tmp_path,
+        STxn("whole", "a1", 1, D, lines=(move,)),
+        STxn("pay", "a1", 1, D, lines=(spend, move, spend)),
+        STxn("pay-2", "a1", 1, D, lines=(move, spend)),
+        STxn("both", "a1", 1, D, lines=(move, move)),
+        STxn("spent", "a1", 1, D, lines=(spend, spend)),
+        STxn("trimmed", "a1", 1, D, lines=(move, spend)),
+        STxn("shares", "a1", 2, D, lines=(move, spend)),
+        STxn("gone", "a1", 1, D, lines=(move, spend), deleted=True),
+        STxn("due", "a1", 1, D, lines=(move, spend), scheduled=True),
+    )
+    _edit(
+        bundle,
+        "UPDATE ZCASHFLOWTRANSACTIONENTRY SET ZDELETIONCOUNT = 1 WHERE ZGUID = 'trimmed-entry-1'",
+    )
+    assert _survey_of(bundle)["split_transfers"] == {
+        "one_line": 2, "several_lines_one_transfer": 2, "several_lines_several_transfers": 1,
+    }  # fmt: skip
+
+
+def test_account_marks(tmp_path: Path) -> None:
+    bundle = _made_up(tmp_path, types=("CHECKING",) * 5)
+    marks = ("1, 0, 1, 1", "0, 0, 1, 1", "0, 0, 1, 1", "'no', 0, NULL, 1234", "0, 1, 0, 0")
+    for pk, values in enumerate(marks, 1):
+        _edit(
+            bundle,
+            f"""UPDATE ZACCOUNT SET (ZACTIVE, ZCLOSED, ZUSEDINREPORTS, ZUSEDINAUTOUPDATES)
+                    = ({values}) WHERE Z_PK = {pk};
+                UPDATE ZACCOUNT SET ZDELETIONCOUNT = 1 WHERE Z_PK = 5;""",
+        )
+    assert _survey_of(bundle)["account_marks"] == {
+        "active=1 closed=0 reports=1 updates=1": 1,
+        "active=0 closed=0 reports=1 updates=1": 2,
+        "active=other closed=0 reports=null updates=other": 1,
+    }
+
+
+def test_account_yes_no(tmp_path: Path) -> None:
+    bundle = _made_up(tmp_path, types=("CHECKING",) * 4)
+    # Account 1 is open, 2 closed, 3 open but not active, 4 deleted. Only ZACTIVE, ZCLOSED and
+    # ZUSEDINREPORTS are yes-or-no columns that differ between live accounts.
+    _edit(
+        bundle,
+        """ALTER TABLE ZACCOUNT ADD COLUMN "ZZ-SECRET COLUMN" INTEGER;
+           UPDATE ZACCOUNT SET ZACTIVE = Z_PK = 1, ZCLOSED = Z_PK = 2, ZTAXABLE = Z_PK <> 4,
+               ZLIQUIDITY = Z_PK - 1, ZSYNCWITHCLOUD = CASE Z_PK WHEN 1 THEN 1 WHEN 2 THEN 'no' END,
+               ZUSEDINREPORTS = CASE Z_PK WHEN 1 THEN 1 END, "ZZ-SECRET COLUMN" = Z_PK = 1,
+               Z_OPT = Z_PK = 1, ZDELETIONCOUNT = CASE Z_PK WHEN 1 THEN 0 WHEN 4 THEN 1 END,
+               ZCOSTBASISALGORITHMDEBT = Z_PK = 1, ZFINANCIALINSTITUTION = Z_PK = 1,
+               ZPRIMARYUSEBUSINESS = Z_PK = 1, ZCURRENCY = Z_PK = 1, ZCREDITLIMIT = Z_PK = 1;""",
+    )
+    assert _survey_of(bundle)["account_yes_no"] == {
+        "ZACTIVE=1 closed=0": 1, "ZACTIVE=0 closed=1": 1, "ZACTIVE=0 closed=0": 1,
+        "ZCLOSED=0 closed=0": 2, "ZCLOSED=1 closed=1": 1,
+        "ZUSEDINREPORTS=1 closed=0": 1, "ZUSEDINREPORTS=null closed=1": 1,
+        "ZUSEDINREPORTS=null closed=0": 1,
+    }  # fmt: skip
+
+
+def test_missing_statements_table_affects_only_its_sections(tmp_path: Path) -> None:
+    bundle = build_quicken(tmp_path, _spec_distinctive())
+    full = _survey_of(bundle)
+    _edit(bundle, "DROP TABLE ZFISTATEMENT")
+    gone = {"broker_statement", "broker_shares", "broker_cash"}
+    assert _survey_of(bundle) == full | {name: {"unavailable": 1} for name in gone}
+    assert all(full[name] != {"unavailable": 1} for name in gone)
 
 
 def test_main_not_a_quicken_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
