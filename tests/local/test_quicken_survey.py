@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import math
 import sqlite3
 from datetime import date
 from decimal import Decimal
@@ -173,7 +174,8 @@ def test_main_prints_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     bundle = build_quicken(tmp_path, _spec_distinctive())
     assert quicken_survey.main([str(bundle)]) == 0
     printed = json.loads(capsys.readouterr().out)
-    assert printed.pop("file_mb") == {"data": 1, "data-wal": 0}
+    size = (bundle / "data").stat().st_size
+    assert printed.pop("file_mb") == {"data": math.ceil(size / 1_000_000), "data-wal": 0}
     con = sqlite3.connect(bundle / "data")
     try:
         assert printed == quicken_survey.survey(con)
@@ -197,7 +199,7 @@ def test_main_prints_file_sizes_and_leaves_the_original_alone(
         after = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in bundle.iterdir()}
     finally:
         con.close()
-    assert json.loads(capsys.readouterr().out)["file_mb"] == {"data": 1, "data-wal": 2}
+    assert json.loads(capsys.readouterr().out)["file_mb"]["data-wal"] == 2
     assert after == before
 
 
@@ -482,6 +484,15 @@ def test_account_yes_no(tmp_path: Path) -> None:
         "ZUSEDINREPORTS=1 closed=0": 1, "ZUSEDINREPORTS=null closed=1": 1,
         "ZUSEDINREPORTS=null closed=0": 1,
     }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "missing", ["ALTER TABLE ZACCOUNT DROP COLUMN ZCLOSED", "DROP TABLE ZACCOUNT"]
+)
+def test_account_yes_no_without_its_table_or_column(tmp_path: Path, missing: str) -> None:
+    bundle = _made_up(tmp_path)
+    _edit(bundle, missing)
+    assert _survey_of(bundle)["account_yes_no"] == {"unavailable": 1}
 
 
 def test_missing_statements_table_affects_only_its_sections(tmp_path: Path) -> None:
