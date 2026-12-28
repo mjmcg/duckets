@@ -264,7 +264,7 @@ def test_read_refusal_drops_staging_before_reply(monkeypatch, failure, expected_
                 next_receive,
                 next_send,
             )
-            # A worker thread can hold its last request until it takes new work, so give it some.
+            # A worker lets go of a request just after answering it; one more job waits for that.
             await run_in_threadpool(int)
             gc.collect()
             assert next_sent[0]["status"] == 204
