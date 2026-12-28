@@ -16,7 +16,13 @@ from pydantic import BaseModel, ConfigDict
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from duckets.api.access import needs, requires_confirm, signed_in
+from duckets.api.access import (
+    ConfirmRequired,
+    confirmed,
+    needs,
+    requires_confirm,
+    signed_in,
+)
 from duckets.api.deps import acquire_write_admission
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
@@ -495,10 +501,7 @@ def me(request: Request) -> JSONResponse:
     )
 
 
-@router.post(
-    "/password",
-    dependencies=[needs(Need.SIGNED_IN), requires_confirm()],
-)
+@router.post("/password", dependencies=[needs(Need.SIGNED_IN)])
 async def password(request: Request, body: _Password) -> Response:
     current = await run_in_threadpool(_signed_in, request)
     if current is None:
@@ -543,6 +546,9 @@ async def password(request: Request, body: _Password) -> Response:
             return refused(_sign_in_failed())
         limiter.succeeded(key)
     else:
+        # A first password is a new way in, and there's no current one to ask for.
+        if not confirmed(request, record):
+            raise ConfirmRequired()
         expected_hash = None
 
     try:

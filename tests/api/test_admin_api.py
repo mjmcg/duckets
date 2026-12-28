@@ -275,6 +275,7 @@ def test_deleting_the_last_admin_changes_no_household(api_app, admin_user_id, ho
             approver=admin_user_id,
             approver_session=_session_id(api_app, admin_user_id),
             user_id=admin_user_id,
+            confirmed=True,
         )
 
     assert api_app.state.directory.get(admin_user_id).is_admin is True
@@ -679,7 +680,7 @@ def test_admin_invite_revoke_refuses_non_admin(
     assert anon_client.get(f"/api/auth/invite/{token}").status_code == 200
 
 
-def test_admin_invite_revoke_requires_recent_confirmation(
+def test_admin_invite_revoke_needs_no_confirmation(
     api_app,
     api_client,
     anon_client,
@@ -700,9 +701,8 @@ def test_admin_invite_revoke_requires_recent_confirmation(
 
     revoked = api_client.delete(f"/api/admin/invites/{invite_id}")
 
-    assert revoked.status_code == 403
-    assert revoked.json()["error"]["code"] == "confirm_required"
-    assert anon_client.get(f"/api/auth/invite/{token}").status_code == 200
+    assert revoked.status_code == 204
+    assert anon_client.get(f"/api/auth/invite/{token}").status_code == 404
 
 
 def test_admin_account_delete_removes_every_link_and_session(
@@ -1969,6 +1969,7 @@ def test_delete_holds_all_writers_through_successful_deletes(
             approver=admin_user_id,
             approver_session=_session_id(api_app, admin_user_id),
             user_id=target_id,
+            confirmed=True,
         )
 
         assert target_deletes == scope_ids

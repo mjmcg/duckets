@@ -136,6 +136,27 @@ def test_tokens_stored_hashed(settings):
         directory.close()
 
 
+def test_using_a_session_never_confirms_it_again(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        store = SessionStore(directory)
+        token, started = store.start(
+            user_id, kind="browser", how="password", address="127.0.0.1", device="Test browser"
+        )
+        assert started.confirmed_at == started.started_at
+        assert store.lookup(token, started.started_at) == started
+
+        later = started.started_at + timedelta(minutes=31)
+        used = store.lookup(token, later)
+        assert (used.last_used_at, used.confirmed_at) == (later, started.started_at)
+        assert not store.confirmed(used, later)
+    finally:
+        directory.close()
+
+
 def test_session_list_confirm_and_revocation(settings):
     from duckets.auth.sessions import SessionStore
 
@@ -150,8 +171,10 @@ def test_session_list_confirm_and_revocation(settings):
             user_id, kind="browser", how="password", address="127.0.0.1", device="Second"
         )
 
-        store.confirm(first.id, first.started_at)
-        assert store.confirmed(store.lookup(first_token, first.started_at), first.started_at)
+        later = first.started_at + timedelta(minutes=30)
+        assert not store.confirmed(store.lookup(first_token, later), later)
+        store.confirm(first.id, later)
+        assert store.confirmed(store.lookup(first_token, later), later)
         assert [record.id for record in store.list(user_id)] == [second.id, first.id]
 
         store.end_all(user_id, by=second.id, except_session=second.id)

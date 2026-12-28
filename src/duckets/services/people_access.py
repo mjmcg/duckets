@@ -480,8 +480,11 @@ def delete_account(
     approver: str,
     approver_session: str,
     user_id: str,
+    confirmed: bool,
     admit: Callable[[OpenHousehold], WriteAdmission] = _no_write_admission,
 ) -> None:
+    from duckets.api.access import ConfirmRequired  # That module imports this one.
+
     with registry.changing_admins(ADMIN_CHANGE_WAIT_SECONDS):
         with directory.read() as connection:
             scope = set(_target_household_ids(registry, connection, user_id))
@@ -504,6 +507,9 @@ def delete_account(
                     household.id for household in households
                 }:
                     raise NotAllowed()
+                # Read here, not in the route: they may have become an Admin during the wait.
+                if not confirmed and _is_admin(connection, user_id):
+                    raise ConfirmRequired()
                 with ExitStack() as stack:
                     sessions = [
                         stack.enter_context(household.factory()) for household in households
