@@ -276,6 +276,36 @@ test("adding an employer sends its ticker, or none", async () => {
   expect(rows("Employers")).toEqual(["Northwind LabsTicker ABC", "City SchoolsNo ticker"]);
 });
 
+test.each([
+  ["Northwind Labs", NAME, "Northwind", { name: "Northwind" }, "NorthwindTicker ABC"],
+  ["Northwind Labs", TICKER, " abc ", { name: "Northwind Labs" }, "Northwind LabsTicker ABC"],
+  ["City Schools", NAME, "Schools", { name: "Schools" }, "SchoolsNo ticker"],
+])("editing %s, %s to %o, doesn't send the ticker, which stays", async (name, label, value, body, shown) => {
+  const { sent } = serve(everyone);
+  await open(HOUSEHOLD);
+  await edit(name);
+  fill(label, value);
+  await userEvent.click(button("Save")!);
+  await closed();
+  expect(sent.map((each) => each.body)).toEqual([body]);
+  expect(rows("Employers")).toContain(shown);
+});
+
+test.each([
+  ["Northwind Labs", " xyz ", "xyz", "Northwind LabsTicker XYZ"],
+  ["Northwind Labs", " ", null, "Northwind LabsNo ticker"],
+  ["City Schools", "abc", "abc", "City SchoolsTicker ABC"],
+])("editing %s, its ticker to %o, sends it", async (name, typed, symbol, shown) => {
+  const { sent } = serve(everyone);
+  await open(HOUSEHOLD);
+  await edit(name);
+  fill(TICKER, typed);
+  await userEvent.click(button("Save")!);
+  await closed();
+  expect(sent.map((each) => each.body)).toEqual([{ name, symbol }]);
+  expect(rows("Employers")).toContain(shown);
+});
+
 test("Save is off until something changes; then Discard is beside it and puts everything back", async () => {
   const user = userEvent.setup();
   const { sent } = serve(everyone);
@@ -824,6 +854,18 @@ const lostAnswers: Lost[] = [
     },
     ({ people }) => people.shift(),
     "Add a member",
+  ],
+  [
+    "Edit an employer's name",
+    async () => {
+      await edit("Northwind Labs");
+      fill(NAME, "Northwind");
+      await user.click(button("Save")!);
+    },
+    ({ employers }, body) => {
+      employers[0] = { ...employers[0], ...body };
+    },
+    "Edit Northwind",
   ],
 ];
 

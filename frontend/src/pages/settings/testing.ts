@@ -104,7 +104,7 @@ export function serve({
       rows.splice(at, 1);
       return Response.json({ deleted: Number(id) });
     }
-    rows[at] = { id: rows[at].id, ...body };
+    rows[at] = { ...rows[at], ...body };
     return Response.json(rows[at]);
   }
 
