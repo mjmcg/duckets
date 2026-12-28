@@ -608,6 +608,50 @@ def test_employer_new_symbol_creates_security(api_client, api_db, monkeypatch, h
     )
 
 
+@pytest.mark.parametrize("ticker", [None, "NEW"])
+def test_employer_edit_without_symbol_keeps_its_stock(api_client, api_db, demo_ids, hh, ticker):
+    security_id = api_db.get(Employer, demo_ids.acme).security_id
+    api_db.get(Security, security_id).symbol = ticker  # changed since the employer was linked
+    api_db.commit()
+    stocks = api_db.scalars(select(Security.id).order_by(Security.id)).all()
+    api_db.rollback()
+    url = f"{hh}/employers/{demo_ids.acme}"
+
+    expected = {
+        "id": demo_ids.acme,
+        "name": "Other Studio",
+        "security_id": security_id,
+        "symbol": ticker,
+    }
+    assert _json(api_client.put(url, json={"name": "Other Studio"}), 200) == expected
+    assert _json(api_client.get(url), 200) == expected
+    assert api_db.scalars(select(Security.id).order_by(Security.id)).all() == stocks
+
+
+@pytest.mark.parametrize("symbol", [None, " "])
+def test_employer_edit_with_an_empty_symbol_removes_its_stock(api_client, demo_ids, hh, symbol):
+    url = f"{hh}/employers/{demo_ids.acme}"
+    edit = {"name": "Acme Corp", "symbol": symbol}
+    unlinked = {"id": demo_ids.acme, "name": "Acme Corp", "security_id": None, "symbol": None}
+    assert _json(api_client.put(url, json=edit), 200) == unlinked
+    assert _json(api_client.get(url), 200) == unlinked
+
+
+def test_employer_edit_without_symbol_is_still_checked(api_client, demo_ids, hh):
+    url = f"{hh}/employers/{demo_ids.acme}"
+    before = _json(api_client.get(url), 200)
+    error = _json(api_client.put(url, json={"name": " "}), 422)["error"]
+    assert error["message"] == "Name cannot be blank."
+    _json(api_client.put(f"{hh}/employers/999999", json={"name": "Other Studio"}), 404)
+    assert _json(api_client.get(url), 200) == before
+
+
+def test_new_employer_needs_a_symbol(api_client, hh):
+    before = _json(api_client.get(f"{hh}/employers"), 200)
+    _json(api_client.post(f"{hh}/employers", json={"name": "Example Studio"}), 422)
+    assert _json(api_client.get(f"{hh}/employers"), 200) == before
+
+
 def test_sources_replaced(api_client, api_db, demo_ids, hh):
     account_id = demo_ids.alex_401k
     old_ids = {row.id for row in api_db.get(Account, account_id).sources}
