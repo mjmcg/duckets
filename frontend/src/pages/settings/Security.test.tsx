@@ -1642,6 +1642,36 @@ test("a wrong current password is said at its field", async () => {
   expect(current.getAttribute("aria-invalid")).toBeNull();
 });
 
+test("a first password refused as a wrong sign-in says so under the form", async () => {
+  const browserUser = userEvent.setup();
+  const create = stubPasskeyCreation();
+  vi.stubGlobal("navigator", { credentials: { create, get: () => create() } });
+  installFetch((request) => {
+    switch (request.path) {
+      case "/api/auth/me":
+        return Response.json({ ...user, has_password: false });
+      case "/api/auth/confirm/options":
+        return Response.json({ challenge_id: "confirm-challenge", challenge: "AQID" });
+      case "/api/auth/password":
+        return refusal(401, "sign_in_failed");
+    }
+    return undefined;
+  });
+  renderSecurity();
+  await ready();
+  await browserUser.click(button("Set a password"));
+  const fresh = field("Set a password", "New password");
+  await browserUser.type(fresh, "a-made-up-new-password{Enter}");
+  await browserUser.click(await screen.findByRole("button", { name: "Use a passkey" }));
+  await waitFor(() => expect(box("Confirm it's you")).toBeNull());
+  await waitFor(() => expect(tabButtons().off).toEqual([]));
+
+  const alerts = inBox("Set a password").queryAllByRole("alert");
+  expect(alerts.map((each) => each.textContent)).toEqual(["That email and password don't match."]);
+  expect(fresh.getAttribute("aria-invalid")).toBeNull();
+  expect(fresh.value).toBe("a-made-up-new-password");
+});
+
 test("removing a password explains that authenticator codes turn off", async () => {
   const browserUser = userEvent.setup();
   let passwordRemoved = false;
