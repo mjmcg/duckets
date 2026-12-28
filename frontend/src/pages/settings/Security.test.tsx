@@ -1602,6 +1602,46 @@ test.each([
   },
 );
 
+test("a wrong current password is said at its field", async () => {
+  const browserUser = userEvent.setup();
+  const answers = [
+    refusal(401, "sign_in_failed"),
+    refusal(429, "too_many_attempts"),
+    refusal(401, "sign_in_failed"),
+  ];
+  installFetch((request) =>
+    request.path === "/api/auth/password" ? answers.shift() : undefined,
+  );
+  renderSecurity();
+  await ready();
+  const fresh = await typePasswords(browserUser);
+  const current = field("Change password", "Current password");
+  const alerts = () => inBox("Change password").queryAllByRole("alert");
+  const save = async (says: string) => {
+    await waitFor(() => expect(tabButtons().off).toEqual([]));
+    await browserUser.type(fresh, "{Enter}");
+    await confirmCurrent(browserUser);
+    await waitFor(() => expect(alerts().map((each) => each.textContent)).toEqual([says]));
+  };
+
+  await save("That isn't your current password.");
+  expect(current.getAttribute("aria-invalid")).toBe("true");
+  expect(current.getAttribute("aria-describedby")).toBe(alerts()[0].id);
+  expect(fresh.getAttribute("aria-invalid")).toBeNull();
+  expect(fresh.getAttribute("aria-describedby")).toBe("security-new-password-help");
+  expect(current.value).toBe("a-made-up-current-password");
+  expect(fresh.value).toBe("a-made-up-new-password");
+
+  // Another failure says its own words, and isn't about the field.
+  await save("Too many attempts. Try again later.");
+  expect(current.getAttribute("aria-invalid")).toBeNull();
+
+  await save("That isn't your current password.");
+  await browserUser.type(current, "2");
+  expect(alerts()).toEqual([]);
+  expect(current.getAttribute("aria-invalid")).toBeNull();
+});
+
 test("removing a password explains that authenticator codes turn off", async () => {
   const browserUser = userEvent.setup();
   let passwordRemoved = false;
