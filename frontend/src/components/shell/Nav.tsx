@@ -37,12 +37,14 @@ export function Nav({
       <div className="mx-3 flex items-center">
         <Link
           aria-label="Duckets, go to Home"
-          className={`flex min-h-[max(var(--control-height),3rem)] min-w-0 flex-1 items-center rounded-thumb px-3 text-heading font-bold ${icons ? "justify-center" : ""}`}
+          className="flex min-h-[max(var(--control-height),3rem)] min-w-0 flex-1 items-center gap-[10px] rounded-thumb px-[5px] text-heading font-bold"
           title="Home"
           to={home}
         >
-          {/* No logo yet, and the word doesn't fit beside icons. */}
-          {icons ? "D" : "Duckets"}
+          <span className="grid size-[34px] shrink-0 place-items-center rounded-control bg-nav-current">
+            <img alt="" className="size-[26px]" src="/brand/small-on-dark.svg" />
+          </span>
+          {icons ? null : "Duckets"}
         </Link>
         {onClose ? (
           <button

@@ -292,6 +292,21 @@ describe("the menu", () => {
     expect(person().title).toBe("Alex");
   });
 
+  test("the logo stands beside the name, and alone when the menu is icons", async () => {
+    stubServer();
+    await open("/h/maple", 1280);
+
+    for (const text of ["Duckets", ""]) {
+      const link = menu().getByRole("link", { name: "Duckets, go to Home" });
+      const pictures = [...link.querySelectorAll("img")];
+      expect(pictures.map((img) => [img.getAttribute("alt"), img.getAttribute("src")])).toEqual([
+        ["", "/brand/small-on-dark.svg"],
+      ]);
+      expect(link.textContent).toBe(text);
+      await userEvent.click(menuButton());
+    }
+  });
+
   test("works by the width when storage is blocked", async () => {
     for (const method of ["getItem", "setItem"] as const) {
       vi.spyOn(Storage.prototype, method).mockImplementation(() => {
