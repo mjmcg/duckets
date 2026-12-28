@@ -50,3 +50,7 @@ If Duckets then says it only listens on this computer, start it without `DUCKETS
 ## License
 
 AGPL-3.0. Duckets builds on other open-source projects; see [CREDITS.md](CREDITS.md).
+
+### Name and logo
+
+The Duckets name and logo aren't covered by the AGPL-3.0 license. Please ask before using them for a fork or another project. You may pass along the unchanged logo with unmodified copies of Duckets.
