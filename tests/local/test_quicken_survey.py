@@ -3,7 +3,9 @@
 import importlib.util
 import json
 import math
+import re
 import sqlite3
+import tempfile
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -203,6 +205,68 @@ def test_main_prints_file_sizes_and_leaves_the_original_alone(
     assert after == before
 
 
+def test_main_opens_only_the_copy_and_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = build_quicken(tmp_path, _spec_distinctive())
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    monkeypatch.setattr(quicken_survey.tempfile, "tempdir", str(staging))
+    opened = []
+    connect = sqlite3.connect
+
+    def spy(*args: object, **options: object) -> sqlite3.Connection:
+        opened.append((args, options))
+        return connect(*args, **options)
+
+    monkeypatch.setattr(quicken_survey.sqlite3, "connect", spy)
+    assert quicken_survey.main([str(bundle)]) == 0
+    (((target,), options),) = opened
+    assert re.fullmatch(rf"file:{re.escape(str(staging))}/[^/]+/data\?mode=ro", target)
+    assert options == {"uri": True}
+    assert list(staging.iterdir()) == []
+
+
+def test_main_prints_nothing_of_an_unexpected_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bundle = build_quicken(tmp_path, _spec_distinctive(), name="ZZ-Secret-Name")
+    _edit(
+        bundle,
+        """CREATE TABLE loose AS SELECT * FROM Z_PRIMARYKEY;
+           DROP TABLE Z_PRIMARYKEY; ALTER TABLE loose RENAME TO Z_PRIMARYKEY;
+           UPDATE Z_PRIMARYKEY SET Z_ENT = 'ZZ-SECRET-ENT' WHERE Z_NAME = 'CashFlowTransaction';""",
+    )
+    assert quicken_survey.main([str(bundle)]) == 1
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "Could not read the Quicken file.\n")
+
+
+def test_main_prints_nothing_when_the_copy_cannot_be_removed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = build_quicken(tmp_path, _spec_distinctive(), name="ZZ-Secret-Name")
+
+    class Stuck(tempfile.TemporaryDirectory):
+        def __exit__(self, *exc: object) -> None:
+            super().__exit__(*exc)
+            raise PermissionError(13, "Permission denied", str(bundle))
+
+    monkeypatch.setattr(quicken_survey.tempfile, "TemporaryDirectory", Stuck)
+    assert quicken_survey.main([str(bundle)]) == 1
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "Could not read the Quicken file.\n")
+
+
+def test_main_can_be_interrupted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def stop(_conn: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(quicken_survey, "survey", stop)
+    with pytest.raises(KeyboardInterrupt):
+        quicken_survey.main([str(build_quicken(tmp_path, SynthQuicken()))])
+
+
 def test_survey_degrades_per_section(tmp_path: Path) -> None:
     bundle = build_quicken(tmp_path, _spec_distinctive())
     full = _survey_of(bundle)
@@ -270,6 +334,47 @@ def test_txn_id(tmp_path: Path) -> None:
            UPDATE ZTRANSACTION SET ZGUID = ' ' WHERE ZGUID IN ('t5', 't6');""",
     )
     assert _survey_of(bundle)["txn_id"] == {"present": 3, "missing": 3, "repeated": 2}
+
+
+def test_txn_id_of_only_tabs_or_line_breaks_is_missing(tmp_path: Path) -> None:
+    bundle = _made_up(tmp_path, *_plain(5))
+    _edit(
+        bundle,
+        """UPDATE ZTRANSACTION SET ZGUID = char(9) WHERE Z_PK IN (1, 2);
+           UPDATE ZTRANSACTION SET ZGUID = char(13, 10) WHERE Z_PK IN (3, 4);""",
+    )
+    assert _survey_of(bundle)["txn_id"] == {"present": 1, "missing": 4, "repeated": 0}
+
+
+def test_transactions_in_a_deleted_or_missing_account_are_left_out(tmp_path: Path) -> None:
+    move, spend = SLine(Decimal("-5"), transfer=True), SLine(Decimal("-5"))
+    bundle = _made_up(
+        tmp_path,
+        STxn("kept", "a1", 1, D, lines=(move,)),
+        STxn("lost", "a2", 1, D, lines=(move, spend)),
+        STxn("stray", "a1", 1, D, lines=(move, move)),
+        types=("CHECKING", "CHECKING"),
+    )
+    # All three have the same id, so only the import's view of them says it isn't repeated.
+    _edit(
+        bundle,
+        """UPDATE ZACCOUNT SET ZDELETIONCOUNT = 1 WHERE Z_PK = 2;
+           INSERT INTO ZFITRANSACTION (Z_PK, ZPOSTEDDATE) VALUES (1, 5);
+           UPDATE ZTRANSACTION SET ZRECONCILESTATUS = 3, ZFITRANSACTION = 1 WHERE Z_PK > 1;
+           UPDATE ZTRANSACTION SET ZACCOUNT = 99 WHERE ZGUID = 'stray';
+           UPDATE ZTRANSACTION SET ZGUID = 'kept';""",
+    )
+    result = _survey_of(bundle)
+    names = ("txn_id", "txn_date", "txn_posted", "cleared_mark", "split_transfers")
+    found = {name: {k: n for k, n in result[name].items() if n} for name in names}
+    assert found == {
+        "txn_id": {"present": 1},
+        "txn_date": {"up_to_today": 1},
+        "txn_posted": {"own:undated": 1},
+        "cleared_mark": {"null": 1},
+        "split_transfers": {"one_line": 1},
+    }
+    assert result["ztype"] == {"1": 3}  # printed before these sections, so unchanged
 
 
 def test_txn_date(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -437,13 +542,16 @@ def test_split_transfers(tmp_path: Path) -> None:
         STxn("shares", "a1", 2, D, lines=(move, spend)),
         STxn("gone", "a1", 1, D, lines=(move, spend), deleted=True),
         STxn("due", "a1", 1, D, lines=(move, spend), scheduled=True),
+        STxn("odd", "a1", 1, D, lines=(move, spend)),
     )
+    # "odd" has a row that isn't one of the lines the import reads.
     _edit(
         bundle,
-        "UPDATE ZCASHFLOWTRANSACTIONENTRY SET ZDELETIONCOUNT = 1 WHERE ZGUID = 'trimmed-entry-1'",
+        """UPDATE ZCASHFLOWTRANSACTIONENTRY SET ZDELETIONCOUNT = 1 WHERE ZGUID = 'trimmed-entry-1';
+           UPDATE ZCASHFLOWTRANSACTIONENTRY SET Z_ENT = NULL WHERE ZGUID = 'odd-entry-1';""",
     )
     assert _survey_of(bundle)["split_transfers"] == {
-        "one_line": 2, "several_lines_one_transfer": 2, "several_lines_several_transfers": 1,
+        "one_line": 3, "several_lines_one_transfer": 2, "several_lines_several_transfers": 1,
     }  # fmt: skip
 
 
@@ -483,6 +591,21 @@ def test_account_yes_no(tmp_path: Path) -> None:
         "ZCLOSED=0 closed=0": 2, "ZCLOSED=1 closed=1": 1,
         "ZUSEDINREPORTS=1 closed=0": 1, "ZUSEDINREPORTS=null closed=1": 1,
         "ZUSEDINREPORTS=null closed=0": 1,
+    }  # fmt: skip
+
+
+def test_account_yes_no_skips_the_same_columns_in_small_letters(tmp_path: Path) -> None:
+    bundle = _made_up(tmp_path, types=("CHECKING", "CHECKING"))
+    skipped = ("Z_OPT", "ZDELETIONCOUNT", "ZCOSTBASISALGORITHMDEBT", "ZPRIMARYUSEBUSINESS")
+    _edit(
+        bundle,
+        """UPDATE ZACCOUNT SET ZACTIVE = Z_PK = 1, Z_OPT = Z_PK = 1,
+               ZDELETIONCOUNT = CASE Z_PK WHEN 1 THEN 0 END,
+               ZCOSTBASISALGORITHMDEBT = Z_PK = 1, ZPRIMARYUSEBUSINESS = Z_PK = 1;"""
+        + "".join(f"ALTER TABLE ZACCOUNT RENAME COLUMN {c} TO {c.lower()};" for c in skipped),
+    )
+    assert _survey_of(bundle)["account_yes_no"] == {
+        "ZACTIVE=1 closed=0": 1, "ZACTIVE=0 closed=0": 1,
     }  # fmt: skip
 
 
