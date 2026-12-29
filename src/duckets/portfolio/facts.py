@@ -167,7 +167,6 @@ def build_facts(session: Session, as_of: date, timezone: str) -> RawFacts:
             currency="USD",
             account_type=_account_type(account),
             tracking_mode=account.tracking_mode.upper(),
-            is_archived=account.is_closed,
             cost_basis_method="MIXED" if account.id in mixed else methods[account.id],
         )
         for account in accounts
@@ -218,7 +217,10 @@ def build_facts(session: Session, as_of: date, timezone: str) -> RawFacts:
         assignments[row.activity_id].append(RawLotAssignment(lot_id, Decimal(row.quantity)))
 
     holding_accounts = {row.id for row in accounts if row.tracking_mode == "holdings"}
-    opening_accounts = {row.id for row in accounts if row.opening_mode == "quicken_lots"}
+    # A closed account's past always comes from its transactions, never today's tax lots.
+    opening_accounts = {
+        row.id for row in accounts if row.opening_mode == "quicken_lots" and not row.is_closed
+    }
     observed = []
     opening_dates: dict[int, tuple[date, dict[str, Decimal]]] = {}
     snapshots = session.scalars(

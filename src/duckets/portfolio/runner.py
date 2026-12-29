@@ -5,14 +5,17 @@ import logging
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import delete
+from sqlalchemy import and_, delete, func, select
 from sqlalchemy.orm import Session
 
 from duckets import engine
 from duckets.db.types import utcnow
 from duckets.engine.errors import EngineError
+from duckets.engine.results import DailyValuation
 from duckets.models import (
+    Account,
     AccountValuation,
+    Activity,
     EngineDiagnostic,
     EngineRun,
     HoldingSnapshot,
@@ -22,6 +25,27 @@ from duckets.models import (
 from duckets.portfolio.facts import build_facts
 
 log = logging.getLogger(__name__)
+_ZERO = Decimal(0)
+
+
+def _closed_accounts(session: Session, as_of: date) -> dict[int, date | None]:
+    """Each closed account's last transaction day up to `as_of`; None when it has none."""
+    rows = session.execute(
+        select(Account.id, func.max(Activity.date))
+        .outerjoin(Activity, and_(Activity.account_id == Account.id, Activity.date <= as_of))
+        .where(Account.is_closed.is_(True))
+        .group_by(Account.id)
+    )
+    return {account_id: last for account_id, last in rows}
+
+
+def _closed_valuations(rows: list[DailyValuation], last: date | None) -> list[DailyValuation]:
+    """A closed account counts up to its last transaction, and for nothing from that day on."""
+    if last is None:
+        return []
+    past = [row for row in rows if row.date < last]
+    # With no past to end, a zero would start the chart at $0 and show a gain nobody made.
+    return [*past, DailyValuation(last, _ZERO, _ZERO, _ZERO, _ZERO, "complete")] if past else []
 
 
 def run_engine(
@@ -65,8 +89,12 @@ def run_engine(
     valuations = []
     lots = []
     holdings = []
+    closed = _closed_accounts(session, as_of)
     for engine_id, account in result.accounts.items():
         account_id = int(engine_id.removeprefix("acct"))
+        rows = account.valuations
+        if account_id in closed:
+            rows = _closed_valuations(rows, closed[account_id])
         valuations.extend(
             AccountValuation(
                 engine_run_id=current.id,
@@ -77,7 +105,7 @@ def run_engine(
                 cost_basis=row.cost_basis,
                 status=row.value_status,
             )
-            for row in account.valuations
+            for row in rows
         )
         lots.extend(
             Lot(

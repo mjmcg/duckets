@@ -1209,7 +1209,7 @@ def test_accounts_list_values(api_client, api_db, demo_ids, monkeypatch, hh):
     assert all(isinstance(row["value"], str) for row in rows)
     assert {row["id"]: Decimal(row["value"]) for row in rows} == {
         demo_ids.joint_brokerage: Decimal("30000"),
-        demo_ids.checking: Decimal("10000"),
+        demo_ids.checking: Decimal("0"),  # Closed: its $10,000 doesn't count today.
         demo_ids.alex_401k: Decimal("50000"),
         demo_ids.sam_roth: Decimal("20000"),
         demo_ids.alex_brokerage: Decimal("8000"),

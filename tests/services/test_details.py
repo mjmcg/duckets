@@ -488,6 +488,33 @@ def test_security_detail_across_accounts(session, demo):
     assert security_detail(session, vti.id, DEMO_TODAY).units == 100
 
 
+def test_closed_account_adds_nothing_to_a_security_or_a_house(session, demo):
+    vti = _security(session, "VTI")
+    lot = Lot(
+        account_id=demo.joint_brokerage,
+        security_id=vti.id,
+        origin="quicken",
+        acquired=EARLY,
+        quantity=D("100"),
+        open_quantity=D("100"),
+        cost_basis=D("20000"),
+        source="quicken",
+    )
+    session.add(lot)
+    for account_id in (demo.joint_brokerage, demo.mortgage):
+        session.get_one(Account, account_id).is_closed = True
+
+    detail = security_detail(session, vti.id, DEMO_TODAY)
+    assert (detail.holdings, detail.units, detail.market_value) == ((), 0, 0)
+    home = details.real_estate_detail(session, demo.home, DEMO_TODAY)
+    assert home.mortgage_balance == 0
+    assert home.item is not None and home.item.value == 500000
+    # Its own page says $0 and still lists its lots.
+    account = account_detail(session, demo.joint_brokerage, DEMO_TODAY)
+    assert (account.total, account.cash, account.holdings, account.notes) == (0, 0, (), ())
+    assert [row.open_quantity for row in account.lots["quicken"]] == [100]
+
+
 def test_security_closes_five_years(session, demo):
     vti = _security(session, "VTI")
     session.add_all(

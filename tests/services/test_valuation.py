@@ -217,6 +217,21 @@ def test_stale_price_noted(
     assert holding.market_value == Decimal("25000")
 
 
+def test_closed_account_is_worth_nothing_today(
+    session: Session, demo: DemoIds, demo_run: EngineRun
+):
+    # $5,000 and 100 shares are still in it, at a price old enough for a note.
+    price = session.scalars(select(Price).where(Price.security_id == _security_id(session, "VTI")))
+    price.one().date = date(2026, 6, 5)
+    assert value_account(session, demo.joint_brokerage, demo_run, DEMO_TODAY).notes
+    session.get_one(Account, demo.joint_brokerage).is_closed = True
+
+    value = value_account(session, demo.joint_brokerage, demo_run, DEMO_TODAY)
+
+    nothing = Decimal("0")
+    assert value == AccountValue(demo.joint_brokerage, nothing, (), nothing, "none", ())
+
+
 def test_market_value_and_total_keep_every_decimal_digit(
     session: Session, demo: DemoIds, demo_run: EngineRun
 ):

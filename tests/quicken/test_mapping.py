@@ -555,11 +555,9 @@ def _propose(data: QuickenData) -> "AccountProposal":
 
 @pytest.fixture
 def proposal_for(tmp_path: Path) -> Callable[..., "AccountProposal"]:
-    def propose(type_name: str, name: str = "Synthetic Account", *, closed: bool = False):
+    def propose(type_name: str, name: str = "Synthetic Account"):
         proposal = _propose(
-            _read(
-                tmp_path, SynthQuicken(accounts=(SAccount("acct", name, type_name, closed=closed),))
-            )
+            _read(tmp_path, SynthQuicken(accounts=(SAccount("acct", name, type_name),)))
         )
         assert proposal.guid == "acct"
         assert proposal.name == name
@@ -575,7 +573,7 @@ def proposal_for(tmp_path: Path) -> Callable[..., "AccountProposal"]:
 @pytest.mark.parametrize("type_name", ["CHECKING", "SAVINGS", "CASH", "BROKERAGEEXAMPLE"])
 def test_propose_taxable(proposal_for: Callable[..., "AccountProposal"], type_name: str) -> None:
     result = proposal_for(type_name, "Synthetic xHSAnot")
-    assert (result.bucket_key, result.source_kind, result.is_included) == ("taxable", "whole", True)
+    assert (result.bucket_key, result.source_kind) == ("taxable", "whole")
 
 
 @pytest.mark.parametrize(
@@ -637,8 +635,17 @@ def test_propose_kind(
     assert (result.kind, result.plan_type, result.bucket_key, result.source_kind) == expected
 
 
-def test_propose_closed_account_excluded(proposal_for: Callable[..., "AccountProposal"]) -> None:
-    assert not proposal_for("CHECKING", closed=True).is_included
+def test_propose_closed_account_like_an_open_one(tmp_path: Path) -> None:
+    opened, closed = (
+        _propose(
+            _read(
+                tmp_path / str(closed),
+                SynthQuicken(accounts=(SAccount("acct", "Example", "CHECKING", closed=closed),)),
+            )
+        )
+        for closed in (False, True)
+    )
+    assert closed == opened
 
 
 def test_position_method_override(tmp_path: Path) -> None:
