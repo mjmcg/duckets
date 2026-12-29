@@ -2248,6 +2248,7 @@ test.each([
       expect(asking.getAllByText(/./, { selector: "p" }).map((each) => each.textContent)).toEqual([
         says,
       ]);
+      expect(screen.getByRole("dialog", { name: question[0], description: says })).not.toBeNull();
       // Enter pressed twice removes nothing.
       expect(document.activeElement).toBe(asking.getByRole("button", { name: "Cancel" }));
       if (way === "Cancel") await browserUser.click(asking.getByRole("button", { name: way }));

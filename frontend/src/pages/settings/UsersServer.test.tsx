@@ -898,6 +898,35 @@ test.each(confirmed)(
   },
 );
 
+test("the confirmation names the account when someone becomes an Admin as they're deleted", async () => {
+  let times = 0;
+  const { user, state, calls } = await mount({
+    handle: ({ path }) => {
+      if (path !== accountsPath || ++times !== 2) return undefined;
+      state.accounts = accountsWith("editor-1", { is_admin: true }); // just after the page's check
+      return Response.json({ users: accounts });
+    },
+  });
+  await deleteEditor(user);
+  expect(await neededTo()).toBe(
+    "This is needed to delete the account for editor@example.test (Editor One).",
+  );
+  expect(writes(calls)).toEqual([]);
+
+  await confirmIt(user);
+  await waitFor(() => expect(said()).toBe("Deleted Editor One's account."));
+  expect(writes(calls)).toEqual([{ method: "DELETE", path: editorPath, body: undefined }]);
+});
+
+test("deleting someone who isn't an Admin opens no box", async () => {
+  const { user, calls, refused } = await mount();
+  await deleteEditor(user);
+
+  await waitFor(() => expect(said()).toBe("Deleted Editor One's account."));
+  expect(refused).toEqual([]);
+  expect(calls.some(({ path }) => path === "/api/auth/confirm")).toBe(false);
+});
+
 test.each(confirmed)("with nothing to confirm it's sent once, and no box opens ($action)", async ({ ask, sends }) => {
   const { user, calls } = await mount({ confirmed: true });
   await ask(user);
@@ -944,6 +973,7 @@ test.each([
     const asking = box(title);
     expect(screen.getAllByRole("dialog")).toHaveLength(1); // in place of the window
     expect(asking.getAllByText(/./, { selector: "p" }).map((each) => each.textContent)).toEqual(says);
+    expect(screen.getByRole("dialog", { name: title, description: says.join(" ") })).not.toBeNull();
     expect(document.activeElement).toBe(asking.getByRole("button", { name: "Cancel" }));
     await user.keyboard(`{${way}}`);
     await settle();

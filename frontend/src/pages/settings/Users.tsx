@@ -295,10 +295,8 @@ function UsersPage({ household }: { household?: Household }) {
 
   function deleteAccount(account: AdminDirectoryUser) {
     const { email, display_name: name } = account;
-    // The server confirms an Admin's only.
-    const what = account.is_admin
-      ? needed`delete the account for ${email} (${name})`
-      : undefined;
+    // The server confirms an Admin's only, but they can become one meanwhile.
+    const what = needed`delete the account for ${email} (${name})`;
     void run({
       name: account.id,
       tab: "server",

@@ -1,4 +1,4 @@
-import { type ReactNode, type RefObject, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useId, useRef, useState } from "react";
 import { Link } from "react-router";
 import { Button, linkClasses } from "../../components/ui/button";
 import { ErrorMessage, ListField, TextField } from "../../components/ui/field";
@@ -549,12 +549,15 @@ export function AskFirst({
   onClose: () => void;
   children: ReactNode;
 }) {
+  const about = useId();
   return (
-    <Question returnFocusRef={returnFocusRef} title={title} onClose={onClose}>
-      <p className="mt-1 text-small text-ink-muted">
-        <Email>{email}</Email>
-      </p>
-      <p className="mt-1.5 text-pretty">{children}</p>
+    <Question describedBy={about} returnFocusRef={returnFocusRef} title={title} onClose={onClose}>
+      <div id={about}>
+        <p className="mt-1 text-small text-ink-muted">
+          <Email>{email}</Email>
+        </p>
+        <p className="mt-1.5 text-pretty">{children}</p>
+      </div>
       <div className="mt-5 flex flex-wrap gap-2">
         <Button kind="danger" onClick={onAnswer}>
           {answer}

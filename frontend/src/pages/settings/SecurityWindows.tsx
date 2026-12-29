@@ -1,4 +1,4 @@
-import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { api, ApiError } from "../../api/client";
 import { useAuth } from "../../auth/AuthGate";
@@ -215,9 +215,12 @@ export function RemoveQuestion({
   onClose: () => void;
   children: ReactNode;
 }) {
+  const about = useId();
   return (
-    <Question returnFocusRef={returnFocusRef} title={title} onClose={onClose}>
-      <p className="mt-1.5 text-pretty">{children}</p>
+    <Question describedBy={about} returnFocusRef={returnFocusRef} title={title} onClose={onClose}>
+      <p className="mt-1.5 text-pretty" id={about}>
+        {children}
+      </p>
       <div className="mt-5 flex flex-wrap gap-2">
         <Button
           kind="danger"

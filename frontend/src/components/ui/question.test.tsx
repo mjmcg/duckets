@@ -31,7 +31,18 @@ test("a question is a dialog named by its title", () => {
 
   const dialog = screen.getByRole("dialog", { name: "Delete the plan?" });
   expect(dialog.getAttribute("aria-modal")).toBe("true");
+  expect(dialog.getAttribute("aria-describedby")).toBeNull();
   expect(screen.getByRole("heading", { name: "Delete the plan?" })).not.toBeNull();
+});
+
+test("a question given a description is read out with it", () => {
+  render(
+    <Question describedBy="about" title="Delete the plan?" onClose={() => undefined}>
+      <p id="about">It can't be undone.</p>
+    </Question>,
+  );
+
+  expect(screen.getByRole("dialog", { description: "It can't be undone." })).not.toBeNull();
 });
 
 test("the cursor starts on the first control, or on the one that asks for it", async () => {
