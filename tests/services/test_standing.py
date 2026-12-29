@@ -598,8 +598,22 @@ def test_excluded_and_closed_accounts(session, demo):
     _refresh(session)
     result = where_you_stand(session, DEMO_TODAY)
 
-    assert _item(result, "Checking").value == 10000
-    assert all(item.account_id != zero.id for item in _items(result))
+    # Checking's $10,000 no longer counts, though it's still in the account.
+    assert result.net_worth == 429000
+    assert all(item.account_id not in (checking.id, zero.id) for item in _items(result))
+
+
+def test_closed_accounts_add_nothing_to_a_house_or_a_plan(session, demo):
+    account = _link_plan(session, demo)
+    assert where_you_stand(session, DEMO_TODAY).net_worth == 399000
+    account.is_closed = True
+    session.get_one(Account, demo.mortgage).is_closed = True
+
+    result = where_you_stand(session, DEMO_TODAY)
+
+    assert _item(result, "Acme deferred comp").value == 0  # It was $60,000.
+    assert _item(result, "Home").value == 500000  # Its $300,000 mortgage is gone.
+    assert result.net_worth == 639000
 
 
 def test_change_since_uses_engine_valuations(session, demo):

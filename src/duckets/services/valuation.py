@@ -95,7 +95,9 @@ def _holding_value(row: ShownHolding, security_id: int, point: PricePoint | None
 def value_account(
     session: Session, account_id: int, engine_run: EngineRun, today: date
 ) -> AccountValue:
-    rows = shown_holdings(session, account_id, engine_run)
+    # A closed account is worth nothing today, even with money or shares left in it.
+    closed = session.get_one(Account, account_id).is_closed
+    rows = [] if closed else shown_holdings(session, account_id, engine_run)
     cash = _ZERO
     holdings: list[HoldingValue] = []
     notes: dict[str, Note] = {}
