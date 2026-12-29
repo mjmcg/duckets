@@ -281,7 +281,7 @@ test.each([
   ["Northwind Labs", TICKER, " abc ", { name: "Northwind Labs" }, "Northwind LabsTicker ABC"],
   ["City Schools", NAME, "Schools", { name: "Schools" }, "SchoolsNo ticker"],
 ])("editing %s, %s to %o, doesn't send the ticker, which stays", async (name, label, value, body, shown) => {
-  const { sent } = serve(everyone);
+  const { sent, store } = serve(everyone);
   await open(HOUSEHOLD);
   await edit(name);
   fill(label, value);
@@ -289,6 +289,43 @@ test.each([
   await closed();
   expect(sent.map((each) => each.body)).toEqual([body]);
   expect(rows("Employers")).toContain(shown);
+  expect(store.lists.employers.map((row) => row.security_id)).toEqual([5, null]);
+});
+
+test("renaming an employer shows the ticker its stock has now, not the one the window opened with", async () => {
+  let written = false;
+  const { sent } = serve({
+    ...everyone,
+    answer: (method, path, body) => {
+      if (method === "PUT") {
+        written = true;
+        return Response.json({ ...northwind, ...body, symbol: "NEW" });
+      }
+      // The list isn't read again, so only the save's answer can show it.
+      return written && path === EMPLOYERS ? held().answer : undefined;
+    },
+  });
+  await open(HOUSEHOLD);
+  await edit("Northwind Labs");
+  fill(NAME, "Northwind");
+  await userEvent.click(button("Save")!);
+  await closed();
+  expect(sent.map((each) => each.body)).toEqual([{ name: "Northwind" }]);
+  expect(rows("Employers")).toEqual(["NorthwindTicker NEW", "City SchoolsNo ticker"]);
+});
+
+// Duckets looks a ticker up in capitals. Two rare letters are the same in only one of the cases.
+test.each([
+  ["a long s, an S in capitals, isn't sent", "ASC", "a\u017Fc", {}],
+  ["a Kelvin sign, not a K in capitals, is sent", "K", "\u212A", { symbol: "\u212A" }],
+])("a ticker retyped with %s", async (_, symbol, typed, ticker) => {
+  const { sent } = serve({ employers: [{ ...northwind, symbol }] });
+  await open(HOUSEHOLD);
+  await edit("Northwind Labs");
+  fill(TICKER, typed);
+  await userEvent.click(button("Save")!);
+  await closed();
+  expect(sent.map((each) => each.body)).toEqual([{ name: "Northwind Labs", ...ticker }]);
 });
 
 test.each([
@@ -296,7 +333,7 @@ test.each([
   ["Northwind Labs", " ", null, "Northwind LabsNo ticker"],
   ["City Schools", "abc", "abc", "City SchoolsTicker ABC"],
 ])("editing %s, its ticker to %o, sends it", async (name, typed, symbol, shown) => {
-  const { sent } = serve(everyone);
+  const { sent, store } = serve(everyone);
   await open(HOUSEHOLD);
   await edit(name);
   fill(TICKER, typed);
@@ -304,6 +341,10 @@ test.each([
   await closed();
   expect(sent.map((each) => each.body)).toEqual([{ name, symbol }]);
   expect(rows("Employers")).toContain(shown);
+  // The made-up server links another stock, or none, as Duckets does.
+  const stock = store.lists.employers.find((row) => row.name === name)!.security_id;
+  expect(stock).toEqual(symbol === null ? null : expect.any(Number));
+  expect(stock).not.toBe(northwind.security_id);
 });
 
 test("Save is off until something changes; then Discard is beside it and puts everything back", async () => {

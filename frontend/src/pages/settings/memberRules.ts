@@ -46,7 +46,8 @@ export function isChanged(typed: Typed, half: Half, row: Row | null): boolean {
 export function toSend(kind: Kind, typed: Typed, row: Row | null): Sent {
   const name = typed.name === row?.name ? typed.name : typed.name.trim();
   if (kind === "employers") {
-    const same = row && plain(typed.symbol) === plain(typedFrom(row).symbol);
+    const capitals = (ticker: string) => ticker.trim().toUpperCase(); // as the server looks it up
+    const same = row && capitals(typed.symbol) === capitals(typedFrom(row).symbol);
     return same ? { name } : { name, symbol: typed.symbol.trim() || null };
   }
   return {
