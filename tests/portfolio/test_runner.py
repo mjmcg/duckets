@@ -468,6 +468,64 @@ def test_closed_accounts_bad_data_does_not_stop_the_run(session):
     assert _values(session, unsupported) == []
 
 
+def _on_quicken_lots(session, units, cost):
+    """A closed account set to "Quicken's tax lots today", with transactions and one tax lot."""
+    account = _account(session, "Example brokerage", is_closed=True, opening_mode="quicken_lots")
+    security = _security(session, "abc")
+    _price(session, security, START, 12)
+    _cash(session, account, "deposit", START, 40)
+    _trade(session, account, security, "buy", START, 4)
+    _trade(session, account, security, "sell", THIRD, 1)
+    _snapshot(session, account, None, AS_OF, "quicken", 10)
+    _store(
+        session,
+        Lot(
+            account_id=account.id,
+            security_id=security.id,
+            origin="quicken",
+            source="quicken",
+            acquired=START,
+            quantity=D(units),
+            open_quantity=D(units),
+            cost_basis=D(cost),
+        ),
+    )
+    return account
+
+
+_PAST_FROM_TRANSACTIONS = [
+    (START, 0, 48, 40, "complete"),
+    (SECOND, 0, 48, 40, "complete"),
+    (THIRD, 0, 0, 0, "complete"),
+]
+
+
+@pytest.mark.parametrize(
+    ("units", "cost"), [("3", "-1"), ("1E-9", "1E+15")], ids=["negative-cost", "cost-too-big"]
+)
+def test_closed_accounts_bad_tax_lot_does_not_stop_the_run(session, units, cost):
+    opened = _account(session, "Example open")
+    _cash(session, opened, "deposit", START, 100)
+    closed = _on_quicken_lots(session, units, cost)
+
+    assert _values(session, opened) == [
+        (day, 100, 0, 0, "complete") for day in (START, SECOND, THIRD, AS_OF)
+    ]
+    assert _values(session, closed) == _PAST_FROM_TRANSACTIONS
+
+
+def test_quicken_lots_apply_only_while_the_account_is_open(session):
+    account = _on_quicken_lots(session, "3", "30")
+    from_lots = [(AS_OF, 10, 36, 30, "complete")]
+    for is_closed, expected in (
+        (False, from_lots),
+        (True, _PAST_FROM_TRANSACTIONS),
+        (False, from_lots),
+    ):
+        account.is_closed = is_closed
+        assert _values(session, account) == expected
+
+
 _PRIVATE_ERROR_TEXT = "Zanzibar 000000987654 /Users/marmoset/Family.quicken"
 
 
