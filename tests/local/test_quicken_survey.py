@@ -6,7 +6,6 @@ import math
 import re
 import sqlite3
 import tempfile
-from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -581,7 +580,8 @@ def test_account_yes_no(tmp_path: Path) -> None:
         bundle,
         """ALTER TABLE ZACCOUNT ADD COLUMN "ZZ-SECRET COLUMN" INTEGER;
            UPDATE ZACCOUNT SET ZACTIVE = Z_PK = 1, ZCLOSED = Z_PK = 2, ZTAXABLE = Z_PK <> 4,
-               ZLIQUIDITY = Z_PK - 1, ZSYNCWITHCLOUD = CASE Z_PK WHEN 1 THEN 1 WHEN 2 THEN 'no' END,
+               ZAUTORECONCILE = Z_PK - 1,
+               ZSYNCWITHCLOUD = CASE Z_PK WHEN 1 THEN 1 WHEN 2 THEN 'no' END,
                ZUSEDINREPORTS = CASE Z_PK WHEN 1 THEN 1 END, "ZZ-SECRET COLUMN" = Z_PK = 1,
                Z_OPT = Z_PK = 1, ZDELETIONCOUNT = CASE Z_PK WHEN 1 THEN 0 WHEN 4 THEN 1 END,
                ZCOSTBASISALGORITHMDEBT = Z_PK = 1, ZFINANCIALINSTITUTION = Z_PK = 1,
@@ -610,21 +610,38 @@ def test_account_yes_no_skips_the_same_columns_in_small_letters(tmp_path: Path) 
     }  # fmt: skip
 
 
-@pytest.mark.parametrize("spelled", [str.upper, str.lower])
-def test_account_yes_no_skips_numbers_that_fit_by_chance(
-    tmp_path: Path, spelled: Callable[[str], str]
-) -> None:
+def test_account_yes_no_prints_only_the_yes_or_no_columns_of_the_schema(tmp_path: Path) -> None:
     bundle = _made_up(tmp_path, types=("CHECKING", "CHECKING"))
-    numbers = ("ZQUICKENID", "ZLASTCHECKNUM", "ZSTATUSTRANSACTIONCOUNT")
+    con = sqlite3.connect(bundle / "data")
+    try:
+        columns = con.execute("PRAGMA table_info(ZACCOUNT)").fetchall()
+    finally:
+        con.close()
+    # Every whole-number column holds 1 in one account and nothing in the other. Z_PK has to
+    # differ, and an account is live only with a ZDELETIONCOUNT of 0 or nothing.
+    numbers = [name for _, name, declared, *_ in columns if declared == "INTEGER"]
+    ones = ", ".join(f"{name} = 1" for name in numbers if name not in ("Z_PK", "ZDELETIONCOUNT"))
+    nothing = ", ".join(f"{name} = NULL" for name in numbers if name != "Z_PK")
     _edit(
         bundle,
-        """UPDATE ZACCOUNT SET ZACTIVE = Z_PK = 1, ZQUICKENID = CASE Z_PK WHEN 1 THEN 1 END,
-               ZLASTCHECKNUM = CASE Z_PK WHEN 1 THEN 1 END, ZSTATUSTRANSACTIONCOUNT = Z_PK = 1;"""
-        + "".join(f"ALTER TABLE ZACCOUNT RENAME COLUMN {c} TO {spelled(c)};" for c in numbers),
+        f"""UPDATE ZACCOUNT SET {ones}, ZDELETIONCOUNT = 0 WHERE Z_PK = 1;
+            UPDATE ZACCOUNT SET {nothing} WHERE Z_PK = 2;""",
     )
+    yes_or_no = (
+        "ZACTIVE", "ZAUTORECONCILE", "ZCANDIDATENOCASHTRANSACTIONS", "ZCANDIDATESINGLEMUTUALFUND",
+        "ZCLOSED", "ZCONFIRMATIONNEEDED", "ZDISPLAYVALUELINESHAVECOMPLETEDINITIALSETUP",
+        "ZLOANHASBEENSETUP", "ZLOANHASOFFEREDTOCONVERTLIABILITY", "ZLOANUSEMATURITYDATE",
+        "ZNOCASHTRANSACTIONS", "ZOFXPAYMENTSENABLED", "ZOFXTRANSFERDESTENABLED",
+        "ZOFXTRANSFERSOURCEENABLED", "ZONLINEBANKINGACCOUNTINFOSESSIONNEEDED",
+        "ZONLINEBANKINGACCOUNTISENABLED", "ZONLINEBANKINGACCOUNTISINBIDCHANGE",
+        "ZONLINEBANKINGAWAITINGINITIALDOWNLOAD", "ZONLINEBANKINGCHANGEPINFIRSTCOMPLETED",
+        "ZSHOWCREDITLIMITLINEINCHART", "ZSIMPLEINVESTING", "ZSINGLEMUTUALFUND",
+        "ZSYNCRESETREQUIRED", "ZSYNCWITHCLOUD", "ZTAXABLE", "ZUSEDINAUTOUPDATES",
+        "ZUSEDINREPORTS",
+    )  # fmt: skip
     assert _survey_of(bundle)["account_yes_no"] == {
-        "ZACTIVE=1 closed=0": 1, "ZACTIVE=0 closed=0": 1,
-    }  # fmt: skip
+        f"{name}={value} closed={value}": 1 for name in yes_or_no for value in ("1", "null")
+    }
 
 
 @pytest.mark.parametrize(
