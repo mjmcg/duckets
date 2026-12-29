@@ -210,7 +210,6 @@ def _accounts(
                 institution_id=institution_id,
                 kind=proposal.kind,
                 plan_type=proposal.plan_type,
-                is_included=proposal.is_included,
                 tracking_mode=proposal.tracking_mode,
                 opening_mode="full_history",
                 mapping_confirmed=False,

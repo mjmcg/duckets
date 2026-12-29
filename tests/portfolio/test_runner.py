@@ -17,6 +17,7 @@ from duckets.models import (
     HoldingSnapshot,
     ImportRun,
     Lot,
+    Price,
     ReconciliationRow,
     Security,
 )
@@ -37,11 +38,9 @@ def _store(session, record):
     return record
 
 
-def _account(session, name, tracking_mode="transactions"):
-    return _store(
-        session,
-        Account(name=name, tracking_mode=tracking_mode, account_type="BROKERAGE", source="manual"),
-    )
+def _account(session, name, tracking_mode="transactions", **fields):
+    fields = {"account_type": "BROKERAGE", "source": "manual"} | fields
+    return _store(session, Account(name=name, tracking_mode=tracking_mode, **fields))
 
 
 def _security(session, name):
@@ -302,6 +301,171 @@ def test_short_rejections_are_stored_on_successful_run(session):
         (stored.id, "ACTIVITY_REJECTED", account.id, f"act{cover.id}"),
     ]
     assert json.loads(stored.summary)["diagnostics"] == 2
+
+
+def _cash(session, account, kind, day, amount):
+    return _store(
+        session,
+        Activity(
+            account_id=account.id, activity_type=kind, date=day, source="manual", amount=D(amount)
+        ),
+    )
+
+
+def _price(session, security, day, close):
+    _store(session, Price(security_id=security.id, date=day, close=D(close), provider="manual"))
+
+
+def _values(session, account):
+    """The account's stored days, after a run: cash, market value, cost and status."""
+    stored = _run(session)
+    assert stored.status == "ok", stored.summary
+    rows = session.scalars(
+        select(AccountValuation).filter_by(account_id=account.id).order_by(AccountValuation.date)
+    )
+    return [(row.date, row.cash, row.market_value, row.cost_basis, row.status) for row in rows]
+
+
+@pytest.mark.parametrize("moved", [1000, 600], ids=["emptied", "money-left"])
+def test_closed_bank_account_counts_until_its_last_transaction(session, moved):
+    account = _account(
+        session, "Example bank", account_type="CHECKING", source="quicken", is_closed=True
+    )
+    _cash(session, account, "deposit", START, 1000)
+    _cash(session, account, "withdrawal", THIRD, moved)
+
+    assert _values(session, account) == [
+        (START, 1000, 0, 0, "complete"),
+        (SECOND, 1000, 0, 0, "complete"),
+        (THIRD, 0, 0, 0, "complete"),
+    ]
+
+
+@pytest.mark.parametrize("sold", [4, 1], ids=["emptied", "shares-left"])
+def test_closed_investment_account_counts_until_its_last_transaction(session, sold):
+    account = _account(session, "Example brokerage", is_closed=True)
+    security = _security(session, "abc")
+    _price(session, security, START, 12)
+    _cash(session, account, "deposit", START, 40)
+    _trade(session, account, security, "buy", START, 4)
+    _trade(session, account, security, "sell", THIRD, sold)
+    _cash(session, account, "withdrawal", THIRD, sold * 10)
+
+    assert _values(session, account) == [
+        (START, 0, 48, 40, "complete"),
+        (SECOND, 0, 48, 40, "complete"),
+        (THIRD, 0, 0, 0, "complete"),
+    ]
+
+
+def test_closed_account_with_no_transactions_has_no_values(session):
+    account = _account(session, "Example empty", is_closed=True)
+    assert _values(session, account) == []
+    # One dated after the run hasn't happened yet.
+    _cash(session, account, "deposit", date(2025, 1, 5), 10)
+    assert _values(session, account) == []
+
+
+def test_closed_account_ignores_a_transaction_after_the_run(session):
+    account = _account(session, "Example bank", is_closed=True)
+    _cash(session, account, "deposit", START, 100)
+    _cash(session, account, "withdrawal", SECOND, 100)
+    _cash(session, account, "deposit", date(2025, 1, 5), 10)
+
+    assert _values(session, account) == [
+        (START, 100, 0, 0, "complete"),
+        (SECOND, 0, 0, 0, "complete"),
+    ]
+
+
+def test_closed_account_with_a_transaction_on_the_run_day(session):
+    account = _account(session, "Example bank", is_closed=True)
+    _cash(session, account, "deposit", THIRD, 100)
+    _cash(session, account, "withdrawal", AS_OF, 40)
+
+    assert _values(session, account) == [
+        (THIRD, 100, 0, 0, "complete"),
+        (AS_OF, 0, 0, 0, "complete"),
+    ]
+
+
+def test_account_opened_again_gets_all_its_values_back(session):
+    account = _account(session, "Example bank", is_closed=True)
+    _cash(session, account, "deposit", START, 100)
+    assert _values(session, account) == [(START, 0, 0, 0, "complete")]
+
+    account.is_closed = False
+
+    assert _values(session, account) == [
+        (day, 100, 0, 0, "complete") for day in (START, SECOND, THIRD, AS_OF)
+    ]
+
+
+def test_closed_account_leaves_an_open_ones_values_alone(session):
+    opened = _account(session, "Example open")
+    closed = _account(session, "Example closed")
+    security = _security(session, "abc")
+    # A 2-for-1 split on the third day, which both accounts record. $5 is the price after it.
+    _price(session, security, START, 5)
+    _price(session, security, THIRD, 5)
+    for account, units in ((opened, 10), (closed, 1)):
+        _trade(session, account, security, "buy", START, units)
+        _store(
+            session,
+            Activity(
+                account_id=account.id,
+                security_id=security.id,
+                activity_type="split",
+                date=THIRD,
+                source="manual",
+                amount=D(2),
+            ),
+        )
+    expected = [(day, -100, 100, 100, "complete") for day in (START, SECOND, THIRD, AS_OF)]
+    for included, is_closed in ((True, False), (False, True), (True, True)):
+        closed.is_included, closed.is_closed = included, is_closed
+        assert _values(session, opened) == expected
+
+
+def test_closed_account_keeps_its_lots_and_its_comparison(session):
+    account = _account(session, "Example brokerage", is_closed=True)
+    security = _security(session, "abc")
+    _trade(session, account, security, "buy", START, 4)
+    _snapshot(session, account, security, AS_OF, "quicken", 3, 30)
+
+    stored = _run(session)
+
+    (lot,) = session.scalars(select(Lot).filter_by(origin="engine"))
+    assert (lot.account_id, lot.open_quantity) == (account.id, 4)
+    assert [
+        (row.security_id, row.quicken_units, row.engine_units, row.status)
+        for row in reconcile(session, stored)
+    ] == [(None, None, -40, "only_in_engine"), (security.id, 3, 4, "units_differ")]
+
+
+def test_closed_accounts_bad_data_does_not_stop_the_run(session):
+    opened = _account(session, "Example open")
+    _cash(session, opened, "deposit", START, 100)
+    security = _security(session, "abc")
+    oversold = _account(session, "Example oversold", is_closed=True)
+    _trade(session, oversold, security, "buy", START, 1)
+    _trade(session, oversold, security, "sell", SECOND, 5)
+    unknown = _account(session, "Example unknown", is_closed=True)
+    _store(
+        session,
+        Activity(account_id=unknown.id, activity_type="other", date=SECOND, source="quicken"),
+    )
+    unsupported = _account(
+        session, "Example method", is_closed=True, cost_basis_method="unsupported:8"
+    )
+    _trade(session, unsupported, security, "buy", START, 1)
+
+    assert _values(session, opened) == [
+        (day, 100, 0, 0, "complete") for day in (START, SECOND, THIRD, AS_OF)
+    ]
+    assert [row[0] for row in _values(session, oversold)] == [START, SECOND]
+    assert _values(session, unknown) == [(SECOND, 0, 0, 0, "complete")]
+    assert _values(session, unsupported) == []
 
 
 _PRIVATE_ERROR_TEXT = "Zanzibar 000000987654 /Users/marmoset/Family.quicken"

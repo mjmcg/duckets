@@ -270,7 +270,7 @@ def test_account_type_mapping(session):
         RawAccount(
             f"acct{account.id}",
             account_type=kind,
-            is_archived=i == 0,
+            is_archived=False,  # The first is closed: the engine calculates it all the same.
             cost_basis_method="WAC" if i == 0 else None,
         )
         for i, (account, (_, _, kind)) in enumerate(zip(accounts, cases, strict=True))

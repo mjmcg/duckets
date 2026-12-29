@@ -31,6 +31,8 @@ from duckets.models.results import AccountValuation
 from duckets.portfolio.facts import build_facts
 from duckets.portfolio.runner import run_engine
 from duckets.services.accounts import list_accounts, update_account
+from duckets.services.details import net_worth_history
+from duckets.services.standing import where_you_stand
 from tests.quicken.synth import (
     SAccount,
     SLot,
@@ -154,7 +156,7 @@ def test_first_import_creates_records(session, tmp_path):
     assert (run.source, run.file_label) == ("quicken", "Test.quicken")
     assert run.started_at <= run.finished_at
     accounts = _by_ref(session, Account)
-    assert accounts["closed"].is_closed and not accounts["closed"].is_included
+    assert accounts["closed"].is_closed and accounts["closed"].is_included
     account = accounts["acct"]
     assert (account.is_included, account.mapping_confirmed, account.opening_mode) == (
         True,
@@ -426,6 +428,88 @@ def test_engine_facts_ignore_kind(session, tmp_path):
     ):
         update_account(session, account_id, changes, _IMPORT_TODAY)
         assert results() == before
+
+
+_MOVED = _DAY + timedelta(days=3)
+
+
+def _move_to_open(amount, *, closed):
+    """$500 in an account that stays open, and $1,000 in one that moves `amount` to it."""
+    return SynthQuicken(
+        accounts=(
+            SAccount("open", "Example open", "CHECKING"),
+            SAccount("old", "Example old", "CHECKING", closed=closed),
+        ),
+        transactions=(
+            STxn("open-start", "open", 1, _DAY, 500),
+            STxn("old-start", "old", 1, _DAY, 1000),
+            STxn("old-out", "old", 1, _MOVED, -amount, transfer="open-in"),
+            STxn("open-in", "open", 1, _MOVED, amount, transfer="old-out"),
+        ),
+    )
+
+
+def _net_worth_by_day(session):
+    run = run_engine(session, _IMPORT_TODAY, "UTC")
+    assert run.status == "ok", run.summary
+    points = net_worth_history(session, _IMPORT_TODAY)
+    # The chart's last day and where you stand today are the same figure.
+    assert points[-1].total == where_you_stand(session, _IMPORT_TODAY).net_worth
+    return {point.day: point.total for point in points}
+
+
+def _flat(before, after):
+    """`before` on each day up to the move, and `after` from that day to today."""
+    days = (_IMPORT_TODAY - _DAY).days + 1
+    return {
+        day: before if day < _MOVED else after
+        for day in (_DAY + timedelta(days=offset) for offset in range(days))
+    }
+
+
+def test_first_read_of_a_closed_account_keeps_its_past(session, tmp_path):
+    _summary(_import(session, tmp_path, _move_to_open(1000, closed=True)))
+    assert _net_worth_by_day(session) == _flat(1500, 1500)
+
+
+def test_account_closed_since_the_last_read_keeps_its_past(session, tmp_path):
+    _summary(_import(session, tmp_path / "first", _move_to_open(1000, closed=False)))
+    assert _net_worth_by_day(session) == _flat(1500, 1500)
+    _summary(_import(session, tmp_path / "second", _move_to_open(1000, closed=True)))
+    assert _by_ref(session, Account)["old"].is_closed
+    assert _net_worth_by_day(session) == _flat(1500, 1500)
+
+
+def test_account_closed_with_money_left_counts_until_its_last_transaction(session, tmp_path):
+    _summary(_import(session, tmp_path / "first", _move_to_open(600, closed=False)))
+    assert _net_worth_by_day(session) == _flat(1500, 1500)
+    _summary(_import(session, tmp_path / "second", _move_to_open(600, closed=True)))
+    assert _net_worth_by_day(session) == _flat(1500, 1100)
+
+
+def test_split_only_a_closed_account_records_corrects_an_open_ones_past(session, tmp_path):
+    split_day = _DAY + timedelta(days=5)
+    spec = SynthQuicken(
+        accounts=(_ACCOUNT, _CLOSED),
+        securities=(_STOCK,),
+        positions=(_POS, SPosition("closed-pos", "closed", "stock")),
+        transactions=(
+            # 10 shares at $10, sold before the 2-for-1 split. Quicken's $5 is after it.
+            STxn("buy", "acct", 3, _DAY, -100, 10, "pos"),
+            STxn("sell", "acct", 19, _MOVED, 100, -10, "pos"),
+            STxn("split", "closed", 23, split_day, position="closed-pos", numerator=2,
+                 denominator=1),
+        ),
+        quotes=(SQuote("stock", _DAY, 5), SQuote("stock", split_day, 5)),
+    )  # fmt: skip
+    _summary(_import(session, tmp_path, spec))
+    assert run_engine(session, _IMPORT_TODAY, "UTC").status == "ok"
+    values = session.scalars(
+        select(AccountValuation.market_value)
+        .filter_by(account_id=_by_ref(session, Account)["acct"].id)
+        .order_by(AccountValuation.date)
+    ).all()
+    assert values[:4] == [100, 100, 100, 0]
 
 
 def test_refresh_fills_missing_institution_and_updates_only_quicken_fields(session, tmp_path):

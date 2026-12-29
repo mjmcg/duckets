@@ -167,7 +167,6 @@ def build_facts(session: Session, as_of: date, timezone: str) -> RawFacts:
             currency="USD",
             account_type=_account_type(account),
             tracking_mode=account.tracking_mode.upper(),
-            is_archived=account.is_closed,
             cost_basis_method="MIXED" if account.id in mixed else methods[account.id],
         )
         for account in accounts

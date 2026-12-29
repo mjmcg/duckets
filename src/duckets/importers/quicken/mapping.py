@@ -73,7 +73,6 @@ class AccountProposal:
     tracking_mode: str
     cost_basis_method: str
     position_methods: dict[str, str] = field(repr=False)
-    is_included: bool
 
 
 def _unit_price(amount: Decimal, quantity: Decimal, adjustment: Decimal = Decimal(0)) -> Decimal:
@@ -298,5 +297,4 @@ def propose_account(account: QAccount, data: QuickenData) -> AccountProposal:
         tracking_mode="transactions",
         cost_basis_method=majority,
         position_methods={guid: method for guid, method in methods if method != majority},
-        is_included=not account.closed,
     )
