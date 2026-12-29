@@ -124,12 +124,13 @@ def _account_yes_no(conn: sqlite3.Connection, live_acct: str) -> dict[str, int]:
     conn.execute(f"SELECT ZCLOSED FROM {live_acct} LIMIT 1")
     counts: dict[str, int] = {}
     for _, name, declared, *_ in conn.execute("PRAGMA table_info(ZACCOUNT)").fetchall():
+        capitals = name.upper()  # SQLite takes either
         if (
             declared.upper() not in ("INT", "INTEGER")
             or not _IDENT.fullmatch(name)
-            or name.startswith(("Z_", "ZCOSTBASISALGORITHM"))
-            or name == "ZDELETIONCOUNT"
-            or name in _ACCOUNT_LINKS
+            or capitals.startswith(("Z_", "ZCOSTBASISALGORITHM"))
+            or capitals == "ZDELETIONCOUNT"
+            or capitals in _ACCOUNT_LINKS
         ):
             continue
         values = {v for (v,) in conn.execute(f'SELECT DISTINCT "{name}" FROM {live_acct}')}
@@ -235,11 +236,15 @@ def survey(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
                             WHERE l.ZPOSITION = p.Z_PK AND COALESCE(l.ZDELETIONCOUNT, 0) = 0)""",
     )
 
+    acct_pks = "(SELECT a.Z_PK FROM ZACCOUNT a WHERE COALESCE(a.ZDELETIONCOUNT, 0) = 0)"
+    # The import also skips a deleted account's transactions. The sections above count them.
+    read_txn = f"{txn} AND ZACCOUNT IN {acct_pks}"
+    blanks = "char(9, 10, 11, 12, 13, 32)"
     # A repeated id is also present, so present and missing add up to every transaction.
     sections["txn_id"] = lambda: _tally(
         conn,
-        f"""WITH ids AS (SELECT TRIM(COALESCE(ZGUID, '')) = '' AS blank, COUNT(*) AS n
-                         FROM {txn} GROUP BY ZGUID)
+        f"""WITH ids AS (SELECT TRIM(COALESCE(ZGUID, ''), {blanks}) = '' AS blank, COUNT(*) AS n
+                         FROM {read_txn} GROUP BY ZGUID)
             SELECT CASE WHEN blank THEN 'missing' ELSE 'present' END, SUM(n) FROM ids GROUP BY 1
             UNION ALL
             SELECT 'repeated', COALESCE(SUM(n), 0) FROM ids WHERE NOT blank AND n > 1""",
@@ -253,23 +258,23 @@ def survey(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
                         WHEN {_number("ZENTEREDDATE")} IS NULL THEN 'other'
                         WHEN ZENTEREDDATE < {tomorrow} THEN 'up_to_today'
                         ELSE 'after_today' END, COUNT(*)
-            FROM {txn} GROUP BY 1""",
+            FROM {read_txn} GROUP BY 1""",
         "none", "up_to_today", "after_today",
     )  # fmt: skip
     sections["txn_posted"] = lambda: _tally(
         conn,
         f"""SELECT CASE WHEN ZFITRANSACTION IS NULL THEN 'own' ELSE 'bank' END,
                    {_dated("ZPOSTEDDATE")}, COUNT(*)
-            FROM {txn} GROUP BY 1, 2
+            FROM {read_txn} GROUP BY 1, 2
             UNION ALL
             SELECT 'record', {_dated("r.ZPOSTEDDATE")}, COUNT(*) FROM ZFITRANSACTION r
             WHERE COALESCE(r.ZDELETIONCOUNT, 0) = 0
-              AND r.Z_PK IN (SELECT t.ZFITRANSACTION FROM ZTRANSACTION t WHERE {live_txn})
+              AND r.Z_PK IN (SELECT ZFITRANSACTION FROM {read_txn})
             GROUP BY 1, 2""",
         "bank:dated", "bank:undated", "own:dated", "own:undated", "record:dated", "record:undated",
     )  # fmt: skip
     sections["cleared_mark"] = lambda: _tally(
-        conn, f"SELECT ZRECONCILESTATUS, COUNT(*) FROM {txn} GROUP BY 1"
+        conn, f"SELECT ZRECONCILESTATUS, COUNT(*) FROM {read_txn} GROUP BY 1"
     )
     balance = "ZONLINEBANKINGLEDGERBALANCE"
     sections["bank_balance"] = lambda: _tally(
@@ -285,7 +290,6 @@ def survey(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
         by_type=True,
     )  # fmt: skip
 
-    acct_pks = "(SELECT a.Z_PK FROM ZACCOUNT a WHERE COALESCE(a.ZDELETIONCOUNT, 0) = 0)"
     # Each live account's newest statement, and how many it has. NULL sorts last.
     newest = f"""newest AS (SELECT * FROM (
             SELECT s.*, COUNT(*) OVER (PARTITION BY s.ZACCOUNT) AS n,
@@ -352,7 +356,9 @@ def survey(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
             FROM (SELECT COUNT(*) AS lines, COUNT(e.ZTRANSFER) AS transfers
                   FROM ZCASHFLOWTRANSACTIONENTRY e
                   WHERE COALESCE(e.ZDELETIONCOUNT, 0) = 0
-                    AND e.ZPARENT IN (SELECT Z_PK FROM {txn} AND ZTYPE = 1)
+                    AND e.Z_ENT = (SELECT k.Z_ENT FROM Z_PRIMARYKEY k
+                                   WHERE k.Z_NAME = 'CashFlowTransactionEntry')
+                    AND e.ZPARENT IN (SELECT Z_PK FROM {read_txn} AND ZTYPE = 1)
                   GROUP BY e.ZPARENT)
             WHERE transfers > 0 GROUP BY 1""",
         "one_line", "several_lines_one_transfer", "several_lines_several_transfers",
@@ -379,14 +385,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if len(args) != 1:
         print("Usage: quicken_survey.py <bundle>", file=sys.stderr)
         return 2
-    source = Path(args[0]) / "data"
-    if not source.is_file():
-        # Never echo the path: it can contain a name.
-        print(_MISSING, file=sys.stderr)
-        return 2
-    with tempfile.TemporaryDirectory() as tmp:
-        copy = Path(tmp) / "data"
-        try:
+    try:
+        source = Path(args[0]) / "data"
+        if not source.is_file():
+            # Never echo the path: it can contain a name.
+            print(_MISSING, file=sys.stderr)
+            return 2
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "data"
             for suffix in ("", "-wal", "-shm"):
                 part = Path(f"{source}{suffix}")
                 if part.is_file():
@@ -394,27 +400,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             sizes = {p.name: p.stat().st_size for p in Path(tmp).iterdir()}
             with copy.open("rb") as fh:
                 magic = fh.read(16)
-        except OSError:
-            print(_UNREADABLE, file=sys.stderr)
-            return 1
-        if magic != _MAGIC:
-            print(_LOCKED, file=sys.stderr)
-            return 1
-        try:
+            if magic != _MAGIC:
+                print(_LOCKED, file=sys.stderr)
+                return 1
             conn = sqlite3.connect(f"file:{copy}?mode=ro", uri=True)
             try:
                 result = survey(conn)
             finally:
                 conn.close()
-        except NotQuickenFileError:
-            print(_NOT_QUICKEN, file=sys.stderr)
-            return 1
-        except sqlite3.DatabaseError:
-            print(_UNREADABLE, file=sys.stderr)
-            return 1
-    # Whole megabytes, rounded up.
-    result["file_mb"] = {n: -(-sizes.get(n, 0) // 1_000_000) for n in ("data", "data-wal")}
-    print(json.dumps(result, indent=2, sort_keys=True))
+        # Whole megabytes, rounded up.
+        result["file_mb"] = {n: -(-sizes.get(n, 0) // 1_000_000) for n in ("data", "data-wal")}
+        text = json.dumps(result, indent=2, sort_keys=True)
+    except NotQuickenFileError:
+        print(_NOT_QUICKEN, file=sys.stderr)
+        return 1
+    except Exception:  # its message can quote a path or a stored value, so print none of it
+        print(_UNREADABLE, file=sys.stderr)
+        return 1
+    print(text)
     return 0
 
 
