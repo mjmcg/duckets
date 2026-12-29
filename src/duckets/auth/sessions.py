@@ -522,7 +522,8 @@ class SessionStore:
     def confirmed(record: SessionRecord | None, now: datetime) -> bool:
         if record is None or record.confirmed_at is None:
             return False
-        return _utc(now) < record.confirmed_at + timedelta(minutes=30)
+        # One later than now, after the clock was set back, would count for longer than 30 minutes.
+        return record.confirmed_at <= _utc(now) < record.confirmed_at + timedelta(minutes=30)
 
 
 def _token_hash(token: str) -> str:

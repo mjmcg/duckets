@@ -157,6 +157,28 @@ def test_using_a_session_never_confirms_it_again(settings):
         directory.close()
 
 
+def test_a_confirmation_later_than_now_does_not_count(settings):
+    from duckets.auth.sessions import SessionStore
+
+    directory = _directory(settings)
+    try:
+        user_id = directory.create_user("person@example.test", "A person")
+        store = SessionStore(directory)
+        token, started = store.start(
+            user_id, kind="browser", how="password", address="127.0.0.1", device="Test browser"
+        )
+        assert store.confirmed(started, started.confirmed_at)
+        assert not store.confirmed(started, started.confirmed_at - timedelta(microseconds=1))
+
+        # The clock was set back a day. Confirming again stores the time it says now.
+        set_back = started.confirmed_at - timedelta(days=1)
+        assert not store.confirmed(store.lookup(token, set_back), set_back)
+        store.confirm(started.id, set_back)
+        assert store.confirmed(store.lookup(token, set_back), set_back)
+    finally:
+        directory.close()
+
+
 def test_session_list_confirm_and_revocation(settings):
     from duckets.auth.sessions import SessionStore
 

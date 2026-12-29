@@ -266,21 +266,24 @@ def test_every_people_and_settings_route_is_admin_only(api_app):
     assert declared == {route: ["admin"] for route in _ADMIN_ROUTES}
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
 @pytest.mark.parametrize("route", _ADMIN_ROUTES, ids=_route_id)
 def test_only_admins_reach_people_and_settings(
-    api_app, client_as, household_id, admin_user_id, route
+    api_app, client_as, household_id, admin_user_id, route, confirmed
 ):
     person = client_as("viewer")
     outsider_id = api_app.state.directory.create_user("outsider@example.test", "Outsider")
     _body, allowed = _ADMIN_ROUTES[route]
     households = (household_id, _NOBODY, "not-an-id")
+    unconfirmed_outsider = _client_for(api_app, outsider_id)
+    unconfirmed_admin = _client_for(api_app, admin_user_id)
+    _set_confirmed(api_app)
 
     with (
-        closing(_client_for(api_app, outsider_id)) as unconfirmed_outsider,
-        closing(_client_for(api_app, admin_user_id)) as unconfirmed_admin,
+        closing(unconfirmed_outsider),
+        closing(unconfirmed_admin),
+        closing(_signed_client(api_app, outsider_id)) as outsider,
     ):
-        _set_confirmed(api_app)
-        outsider = _signed_client(api_app, outsider_id)
         refused = (client_as("editor"), client_as("viewer"), outsider, unconfirmed_outsider)
         admin = client_as("admin")
         before = _stored(api_app, household_id)
@@ -295,7 +298,8 @@ def test_only_admins_reach_people_and_settings(
         assert _stored(api_app, household_id) == before
 
         assert _role(api_app, admin_user_id, household_id) is None
-        answer = _ask(api_app, unconfirmed_admin, route, household_id, person.user_id)
+        asker = admin if confirmed else unconfirmed_admin
+        answer = _ask(api_app, asker, route, household_id, person.user_id)
         assert answer.status_code == allowed
 
 
@@ -863,6 +867,17 @@ def test_sensitive_action_confirm_expires_at_the_boundary(api_app, admin_user_id
     client.close()
 
 
+def test_confirming_again_works_after_the_clock_was_set_back(api_app):
+    admin = _person(api_app, password=PASSWORD)
+    other = _person(api_app, "other@example.test")
+    path = f"/api/admin/users/{other.user_id}/reset"
+    _set_confirmed(api_app, datetime.now(UTC) + timedelta(days=1))
+    assert _answer(admin.post(path)) == (403, "confirm_required")
+
+    assert admin.post("/api/auth/confirm", json={"password": PASSWORD}).status_code == 204
+    assert admin.post(path).status_code == 201
+
+
 @pytest.mark.parametrize(
     "way_in",
     [
@@ -994,6 +1009,7 @@ _ASKS_NOTHING = {
     "invite": 201,
     "role": 200,
     "last-day": 200,
+    "only-the-last-day": 200,
     "remove-from-household": 204,
     "revoke-admin-invite": 204,
     "delete-account": 204,
@@ -1002,19 +1018,23 @@ _ASKS_NOTHING = {
 
 @pytest.mark.parametrize("action", _ASKS_NOTHING)
 def test_other_actions_go_through_unconfirmed_and_confirm_nothing(api_app, action):
-    _household_id, access, admin, _other_admin, editor = _household(api_app)
+    household_id, access, admin, _other_admin, editor = _household(api_app)
     api_app.state.directory.set_password(admin.user_id, PASSWORD)
     member = f"{access}/users/{editor.user_id}"
+    viewer = _join(api_app, household_id, _person(api_app, "viewer@example.test"), "viewer")
+    viewer_path = f"{access}/users/{viewer.user_id}"
     waiting = _admin_invite(admin, "waiting@example.test")["id"]
     change = {"current": PASSWORD, "new": NEW_PASSWORD}
     invite = {"email": "new@example.test", "role": "editor"}
     last_day = {"role": "viewer", "viewer_until": "2999-01-01", **was("editor")}
+    only_last_day = {**last_day, **was("viewer")}
     send = {
         "change-password": lambda: admin.post("/api/auth/password", json=change),
         "create-household": lambda: admin.post("/api/households", json={"name": "New"}),
         "invite": lambda: admin.post(f"{access}/invites", json=invite),
         "role": lambda: admin.patch(member, json={"role": "viewer", **was("editor")}),
         "last-day": lambda: admin.patch(member, json=last_day),
+        "only-the-last-day": lambda: admin.patch(viewer_path, json=only_last_day),
         "remove-from-household": lambda: admin.delete(member),
         "revoke-admin-invite": lambda: admin.delete(f"/api/admin/invites/{waiting}"),
         "delete-account": lambda: admin.delete(f"/api/admin/users/{editor.user_id}"),
