@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { api, ApiError, type ConfirmationWords } from "../../api/client";
-import { confirmAction } from "../../auth/ConfirmDialog";
+import { api, ApiError } from "../../api/client";
+import { notConfirmed } from "../../auth/ConfirmDialog";
 import { authErrorMessage } from "../../auth/messages";
 import { refetchAfterWrite } from "../../households/HouseholdContext";
 import { isTurnedAway } from "./AdminsOnly";
@@ -29,9 +29,7 @@ export async function readFirst<T>(path: string): Promise<T[]> {
 type Change<T> = {
   name: string; // what `busy` says while it's under way
   tab: UsersTab; // where it says how it went
-  what?: ConfirmationWords; // with it, "Confirm it's you" is asked first
-  // Given `what` for its requests: the server may ask again, and that says what it's for too.
-  send: (what?: ConfirmationWords) => Promise<T>;
+  send: () => Promise<T>;
   said?: string;
   done?: (answer: T) => void;
   failed?: (error: unknown) => void;
@@ -49,7 +47,6 @@ export function useUserChange(keys: Record<List, readonly unknown[]>) {
   const inFlight = useRef(false);
   const [said, setSaid] = useState<{ tab: UsersTab; text: string } | null>(null);
   const [failure, setFailure] = useState<{ tab: UsersTab; text: string } | null>(null);
-  const [, redraw] = useState({});
   const here = useRef(true);
 
   useEffect(() => {
@@ -67,7 +64,6 @@ export function useUserChange(keys: Record<List, readonly unknown[]>) {
   async function run<T>({
     name,
     tab,
-    what,
     send,
     said: text,
     done,
@@ -80,23 +76,18 @@ export function useUserChange(keys: Record<List, readonly unknown[]>) {
     setChanging(true);
     setBusy(name);
     forget();
-    let confirmed = false;
+    let cancelled = false;
     let error: unknown = null;
-    const action = () => {
-      confirmed = true;
-      redraw({}); // "Confirm it's you" has closed: a question that's still open takes the cursor back
-      return send(what);
-    };
     try {
-      const answer = await (what ? confirmAction(what, action) : action());
+      const answer = await send();
       if (here.current) {
         done?.(answer);
         if (text) setSaid({ tab, text });
       }
     } catch (caught) {
       error = caught;
-      // A confirmation that's cancelled isn't a failure.
-      if (confirmed && here.current) {
+      cancelled = notConfirmed(caught); // that isn't a failure: nothing was done
+      if (!cancelled && here.current) {
         failed?.(caught);
         const why = words(caught);
         if (why) setFailure({ tab, text: why });
@@ -107,7 +98,7 @@ export function useUserChange(keys: Record<List, readonly unknown[]>) {
     // A check that failed has nothing new to show, unless it says they're no longer let in: the lists
     // are what sends them away.
     const unread = error instanceof NotSent && error.cause && !isTurnedAway(error.cause);
-    if (confirmed && !unread) {
+    if (!cancelled && !unread) {
       // All of them, at once: each says itself if it can't be read again. This page may have gone, and
       // another may show them by now. Signing out leaves none to read.
       const lists = Object.keys(keys) as List[];

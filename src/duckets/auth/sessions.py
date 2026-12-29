@@ -344,11 +344,12 @@ class SessionStore:
         address: str,
     ) -> SessionRecord:
         """Start a session and log it: the one place that does, so no way in goes unrecorded."""
+        # A later way in that doesn't prove who they are (a remembered computer) mustn't confirm it.
         connection.exec_driver_sql(
             """
             INSERT INTO session
-                (id, token_hash, user_id, kind, device, started_at, last_used_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (id, token_hash, user_id, kind, device, started_at, last_used_at, confirmed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 session_id,
@@ -356,6 +357,7 @@ class SessionStore:
                 user_id,
                 kind,
                 device,
+                _stamp(now),
                 _stamp(now),
                 _stamp(now),
             ),
@@ -370,7 +372,7 @@ class SessionStore:
             device,
             now,
             now,
-            None,
+            now,
         )
 
     def lookup(self, token: str, now: datetime, *, touch: bool = True) -> SessionRecord | None:
@@ -520,7 +522,8 @@ class SessionStore:
     def confirmed(record: SessionRecord | None, now: datetime) -> bool:
         if record is None or record.confirmed_at is None:
             return False
-        return _utc(now) < record.confirmed_at + timedelta(minutes=30)
+        # One later than now, after the clock was set back, would count for longer than 30 minutes.
+        return record.confirmed_at <= _utc(now) < record.confirmed_at + timedelta(minutes=30)
 
 
 def _token_hash(token: str) -> str:

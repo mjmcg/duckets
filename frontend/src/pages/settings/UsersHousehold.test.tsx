@@ -1,6 +1,6 @@
 // The Household tab's windows. What was in PeopleAccess.test.tsx, where it is now.
 import { onlineManager } from "@tanstack/react-query";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { pageNavigation } from "../../api/client";
@@ -9,16 +9,13 @@ import {
   type BrowserUser,
   button,
   card,
-  confirmIt,
   done,
-  goesOfflineOnceConfirmed,
   heading,
   held,
   isOff,
   listPaths,
   lost,
   mountUsers,
-  neededTo,
   page,
   pencil,
   people,
@@ -30,6 +27,7 @@ import {
   rowOf,
   serveUsers,
   settle,
+  whileOnline,
   writes,
 } from "./usersTesting";
 
@@ -66,11 +64,14 @@ async function change(user: BrowserUser, name: string, to: { role?: string; unti
   await user.click(button("Save"));
 }
 
-async function remove(user: BrowserUser, name: string) {
+// Asks to remove them, and gives back what answers it.
+async function askToRemove(user: BrowserUser, name: string) {
   await user.click(pencil(name));
   await user.click(button("Remove"));
-  await user.click(box(`Remove ${name}?`).getByRole("button", { name: "Remove" }));
+  return box(`Remove ${name}?`).getByRole("button", { name: "Remove" });
 }
+const remove = async (user: BrowserUser, name: string) =>
+  user.click(await askToRemove(user, name));
 
 async function signOut(user: BrowserUser, name: string) {
   await user.click(pencil(name));
@@ -124,7 +125,7 @@ test("an Admin's window says where that's changed, and has only Sign out everywh
 
 test("two people with one name are told apart by their emails", async () => {
   const [alex, , editor, viewer] = people;
-  serveUsers({
+  const { calls } = serveUsers({
     people: [alex, { ...editor, display_name: "Pat" }, { ...viewer, display_name: "Pat" }],
   });
   mountUsers("household");
@@ -137,7 +138,10 @@ test("two people with one name are told apart by their emails", async () => {
   const question = box("Remove Pat?");
   expect(question.getByText("viewer@example.test")).not.toBeNull();
   await user.click(question.getByRole("button", { name: "Remove" }));
-  expect(await neededTo()).toBe("This is needed to remove viewer@example.test (Pat) from Known.");
+  await waitFor(() =>
+    expect(writes(calls).map(({ path }) => path)).toEqual([`${peoplePath}/viewer-1`]),
+  );
+  await settle();
 });
 
 test("someone missing from the list sees no actions", async () => {
@@ -250,7 +254,6 @@ test.each([
       method === "PATCH" ? refusal(answer.status, answer.code) : undefined,
   });
   await change(user, "Editor One", { role: "viewer" });
-  await confirmIt(user);
 
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toBe(answer.says);
@@ -274,14 +277,12 @@ test("a Save with no answer says it may have been done, and saving again can't d
     },
   });
   await change(user, "Editor One", { role: "viewer" });
-  await confirmIt(user);
 
   expect((await screen.findByRole("alert")).textContent).toBe(
     "Duckets didn't get an answer, so this may have been done. Check what's shown here before you try again.",
   );
   await waitFor(() => expect(isOff(button("Save"))).toBe(false));
   await user.click(button("Save"));
-  await confirmIt(user);
   await waitFor(() => expect(editing("Editor One")).toBeNull());
   expect(said()).toBe("Editor One is now a Viewer.");
   expect(screen.queryByRole("alert")).toBeNull();
@@ -291,7 +292,6 @@ test("a Save with no answer says it may have been done, and saving again can't d
 test("a Save sends one request with no read just before it, and says what it did", async () => {
   const { user, calls } = await mount();
   await change(user, "Editor One", { role: "viewer", until: "2031-05-06" });
-  await confirmIt(user);
 
   await waitFor(() =>
     expect(said()).toBe("Editor One is now a Viewer until May 6, 2031."),
@@ -310,49 +310,26 @@ test("a Save sends one request with no read just before it, and says what it did
   expect(document.activeElement).toBe(pencil("Editor One"));
 });
 
-test("a second confirmation can't save over a newer change", async () => {
-  const answers = [refusal(403, "confirm_required"), refusal(409, "access_changed")];
+test("a Save can't go over a newer change, and isn't sent again", async () => {
   const { user, calls } = await mount({
-    handle: ({ method }) => (method === "PATCH" ? answers.shift() : undefined),
+    handle: ({ method }) => (method === "PATCH" ? refusal(409, "access_changed") : undefined),
   });
   await change(user, "Viewer One", { until: "2031-05-06" });
-  const line = await neededTo();
-  await confirmIt(user);
-  await waitFor(() => expect(writes(calls)).toHaveLength(1));
-  await settle();
-  expect(await neededTo()).toBe(line);
-  await confirmIt(user);
 
   expect((await screen.findByRole("alert")).textContent).toMatch(/Nothing was saved\.$/);
-  const asked = {
-    method: "PATCH",
-    path: `${peoplePath}/viewer-1`,
-    body: {
-      was: { role: "viewer", viewer_until: "2030-01-01" },
-      role: "viewer",
-      viewer_until: "2031-05-06",
-    },
-  };
-  expect(writes(calls)).toEqual([asked, asked]);
-  expect(editing("Viewer One")).toBeNull();
-});
-
-test.each([
-  ["Save", (user: BrowserUser) => change(user, "Editor One", { role: "viewer" })],
-  ["Remove", (user: BrowserUser) => remove(user, "Editor One")],
-])("leaving while confirming sends nothing (%s)", async (_what, ask) => {
-  const confirming = held();
-  const { user, calls, view } = await mount({
-    handle: ({ path }) => (path === "/api/auth/confirm" ? confirming.answer : undefined),
-  });
-  await ask(user);
-  await confirmIt(user);
-
-  view.unmount();
-  await act(async () => confirming.release(done()));
   await settle();
-
-  expect(writes(calls)).toEqual([]);
+  expect(writes(calls)).toEqual([
+    {
+      method: "PATCH",
+      path: `${peoplePath}/viewer-1`,
+      body: {
+        was: { role: "viewer", viewer_until: "2030-01-01" },
+        role: "viewer",
+        viewer_until: "2031-05-06",
+      },
+    },
+  ]);
+  expect(editing("Viewer One")).toBeNull();
 });
 
 // What the window opened with is what's sent as `was`, whatever the list says by then.
@@ -363,10 +340,17 @@ test.each([
   { how: "a last day moved", before: {}, after: { viewer_until: "2029-06-01" } },
 ].flatMap((each) => [
   { ...each, when: "before Save" },
-  { ...each, when: "while confirming" },
+  { ...each, when: "while it's on its way" },
 ]))("$how changed by someone else $when isn't saved over", async ({ before, after, when }) => {
   const start = with_("viewer-1", before as Partial<Person>);
-  const { user, state, calls, readAgain } = await mount({ people: start });
+  const arriving = held();
+  const { user, state, calls, readAgain } = await mount({
+    people: start,
+    handle: async ({ method }) => {
+      if (method === "PATCH") await arriving.answer;
+      return undefined;
+    },
+  });
   const opened = start.find(({ id }) => id === "viewer-1")!;
   await user.click(pencil("Viewer One"));
   await user.selectOptions(role(), "viewer");
@@ -378,9 +362,9 @@ test.each([
     expect(until().value).toBe("2031-05-06");
   }
   await user.click(button("Save"));
-  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
   state.people = with_("viewer-1", after as Partial<Person>, start);
-  await confirmIt(user);
+  await act(async () => arriving.release(done()));
 
   expect((await screen.findByRole("alert")).textContent).toBe(
     "This person's role or last day has changed. Nothing was saved.",
@@ -397,19 +381,17 @@ test.each([
   await user.clear(until());
   await user.type(until(), "2031-05-06");
   await user.click(button("Save"));
-  await confirmIt(user);
   await waitFor(() => expect(editing("Viewer One")).toBeNull());
   const now = { role: "viewer", viewer_until: (after as Partial<Person>).viewer_until };
   expect(writes(calls).at(-1)!.body).toEqual({ was: now, ...to });
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-test("a remove confirmed for a person who became an Admin sends nothing", async () => {
+test("a remove answered for a person who became an Admin sends nothing", async () => {
   const { user, state, calls } = await mount();
-  await remove(user, "Editor One");
-  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  const answer = await askToRemove(user, "Editor One");
   state.people = with_("editor-1", { role: "admin" });
-  await confirmIt(user);
+  await user.click(answer);
 
   expect((await screen.findByRole("alert")).textContent).toBe(
     "This person's access changed. Nothing was sent.",
@@ -433,7 +415,6 @@ test.each(["is cancelled", "ends with old rows"])(
       },
     });
     await remove(user, "Editor One");
-    await confirmIt(user);
     await waitFor(() => expect(times).toBe(2));
     state.people = with_("editor-1", { role: "admin" });
 
@@ -459,13 +440,12 @@ test("someone who's no longer an Admin when a removal is checked sends nothing, 
   const load = vi.spyOn(pageNavigation, "load").mockImplementation(() => undefined);
   let denied = false;
   const { user, calls } = await mount({
-    handle: ({ path }) => {
-      if (path === "/api/auth/confirm") denied = true;
-      return denied && path === peoplePath ? refusal(403, "not_allowed") : undefined;
-    },
+    handle: ({ path }) =>
+      denied && path === peoplePath ? refusal(403, "not_allowed") : undefined,
   });
-  await remove(user, "Editor One");
-  await confirmIt(user);
+  const answer = await askToRemove(user, "Editor One");
+  denied = true;
+  await user.click(answer);
 
   await waitFor(() => expect(load).toHaveBeenCalledWith("/h/known"));
   expect(screen.queryByText("Admin Two")).toBeNull();
@@ -479,7 +459,6 @@ test("leaving during the check before a removal sends nothing", async () => {
     handle: ({ path }) => (path === peoplePath && ++times === 2 ? check.answer : undefined),
   });
   await remove(user, "Editor One");
-  await confirmIt(user);
   await waitFor(() => expect(reads(calls, peoplePath)).toHaveLength(2));
 
   view.unmount();
@@ -492,13 +471,12 @@ test("leaving during the check before a removal sends nothing", async () => {
 test("a list that can't be read before a removal says so, and nothing is sent", async () => {
   let failing = false;
   const { user, calls } = await mount({
-    handle: ({ path }) => {
-      if (path === "/api/auth/confirm") failing = true;
-      return failing && path === peoplePath ? refusal(503, "household_busy") : undefined;
-    },
+    handle: ({ path }) =>
+      failing && path === peoplePath ? refusal(503, "household_busy") : undefined,
   });
-  await remove(user, "Editor One");
-  await confirmIt(user);
+  const answer = await askToRemove(user, "Editor One");
+  failing = true;
+  await user.click(answer);
 
   expect((await screen.findByRole("alert")).textContent).toBe(
     "Duckets is busy. Try again later. Nothing was sent.",
@@ -507,9 +485,10 @@ test("a list that can't be read before a removal says so, and nothing is sent", 
 });
 
 test("a removal with no connection fails at once, and isn't sent when it's back", async () => {
-  const { user, calls } = await mount({ handle: goesOfflineOnceConfirmed });
-  await remove(user, "Editor One");
-  await confirmIt(user);
+  const { user, calls } = await mount({ handle: whileOnline });
+  const answer = await askToRemove(user, "Editor One");
+  act(() => onlineManager.setOnline(false));
+  await user.click(answer);
 
   expect(
     await screen.findByText("Duckets couldn't check this person first, so nothing was sent. Try again."),
@@ -524,12 +503,12 @@ test("a removal with no connection fails at once, and isn't sent when it's back"
   expect(writes(calls)).toEqual([]);
 });
 
-test("someone is removed only once it's confirmed, and the cursor goes to the heading", async () => {
+test("someone is removed only once it's answered, and the cursor goes to the heading", async () => {
   const { user, calls } = await mount();
-  await remove(user, "Editor One");
-  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  const answer = await askToRemove(user, "Editor One");
+  await settle();
   expect(writes(calls)).toEqual([]);
-  await confirmIt(user);
+  await user.click(answer);
 
   await waitFor(() => expect(screen.queryByText("Editor One")).toBeNull());
   expect(said()).toBe("Removed Editor One.");
@@ -557,7 +536,6 @@ test.each([
     },
   });
   await remove(user, "Editor One");
-  await confirmIt(user);
 
   await screen.findByText(/^Duckets couldn't refresh this list\./, {}, { timeout: 3_000 });
   await settle();
@@ -574,7 +552,6 @@ test("a removal with no answer that was done all the same leaves the cursor on t
     },
   });
   await remove(user, "Editor One");
-  await confirmIt(user);
 
   await waitFor(() => expect(screen.queryByText("Editor One")).toBeNull());
   await settle();
@@ -593,7 +570,6 @@ test("a removed person leaves the list when the list had not loaded yet", async 
     },
   });
   await remove(user, "Editor One");
-  await confirmIt(user);
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
   let reset!: Promise<void>;
   act(() => {
@@ -659,59 +635,64 @@ test("opening the next window clears what was said", async () => {
   expect(said()).toBe("");
 });
 
-const confirmations = [
+const wasEditor = { role: "editor", viewer_until: null };
+const wasViewer = { role: "viewer", viewer_until: "2030-01-01" };
+
+// Nothing on this tab is confirmed: each has a window with a Save, or a question.
+test.each([
   {
     action: "changing a role",
     ask: (user: BrowserUser) => change(user, "Editor One", { role: "viewer" }),
-    line: "change editor@example.test (Editor One) from Editor to Viewer",
+    sends: ["PATCH", "editor-1", { was: wasEditor, role: "viewer", viewer_until: null }],
+    says: "Editor One is now a Viewer.",
   },
   {
     action: "changing a role, with a last day",
     ask: (user: BrowserUser) => change(user, "Editor One", { role: "viewer", until: "2031-05-06" }),
-    line: "change editor@example.test (Editor One) from Editor to Viewer until 2031-05-06",
+    sends: ["PATCH", "editor-1", { was: wasEditor, role: "viewer", viewer_until: "2031-05-06" }],
+    says: "Editor One is now a Viewer until May 6, 2031.",
   },
   {
     action: "changing a role that had a last day",
     ask: (user: BrowserUser) => change(user, "Viewer One", { role: "editor" }),
-    line: "change viewer@example.test (Viewer One) from Viewer to Editor",
+    sends: ["PATCH", "viewer-1", { was: wasViewer, role: "editor", viewer_until: null }],
+    says: "Viewer One is now an Editor.",
   },
   {
     action: "changing only the last day",
     ask: (user: BrowserUser) => change(user, "Viewer One", { until: "2031-05-06" }),
-    line: "change the last day for viewer@example.test (Viewer One) to 2031-05-06",
+    sends: ["PATCH", "viewer-1", { was: wasViewer, role: "viewer", viewer_until: "2031-05-06" }],
+    says: "Viewer One is now a Viewer until May 6, 2031.",
   },
   {
     action: "removing the last day",
     ask: (user: BrowserUser) => change(user, "Viewer One", { until: "" }),
-    line: "remove the last day for viewer@example.test (Viewer One)",
+    sends: ["PATCH", "viewer-1", { was: wasViewer, role: "viewer", viewer_until: null }],
+    says: "Viewer One is now a Viewer.",
   },
   {
     action: "removing someone",
     ask: (user: BrowserUser) => remove(user, "Editor One"),
-    line: "remove editor@example.test (Editor One) from Known",
+    sends: ["DELETE", "editor-1", undefined],
+    says: "Removed Editor One.",
   },
-];
+] as const)("$action is sent once, with nothing to confirm, and says what it did", async (each) => {
+  const { user, calls } = await mount();
+  await each.ask(user);
 
-test.each(confirmations)(
-  "the confirmation, and a second one, say what it's for ($action)",
-  async ({ ask, line }) => {
-    const { user, calls } = await mount({
-      handle: (call) => (writes([call]).length ? refusal(403, "confirm_required") : undefined),
-    });
-    await ask(user);
-    expect(await neededTo()).toBe(`This is needed to ${line}.`);
-    await confirmIt(user);
-    await waitFor(() => expect(writes(calls)).toHaveLength(1)); // so this is the server's own
-    await settle();
-
-    expect(await neededTo()).toBe(`This is needed to ${line}.`);
-  },
-);
+  await waitFor(() => expect(said()).toBe(each.says));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await settle();
+  const [method, id, body] = each.sends;
+  expect(calls.filter((call) => call.method !== "GET")).toEqual([
+    { method, path: `${peoplePath}/${id}`, body },
+  ]);
+});
 
 test("a list refresh keeps a half-filled window, its text and the cursor", async () => {
   const reading = held();
   let holding = false;
-  const { user, queryClient } = await mount({
+  const { user, calls, queryClient } = await mount({
     handle: ({ path }) => (holding && path === peoplePath ? reading.answer : undefined),
   });
   await user.click(pencil("Editor One"));
@@ -723,7 +704,8 @@ test("a list refresh keeps a half-filled window, its text and the cursor", async
   act(() => void queryClient.refetchQueries({ queryKey: peopleKey }));
   await waitFor(() => expect(isOff(button("Save"))).toBe(true));
   await user.click(button("Save"));
-  expect(screen.queryByRole("dialog", { name: "Confirm it's you" })).toBeNull();
+  await settle();
+  expect(writes(calls)).toEqual([]);
   act(() => day.focus());
   await act(async () => reading.release(Response.json({ users: people })));
   await settle();
@@ -773,19 +755,13 @@ test("a failed list refresh keeps the window, which then sends nothing", async (
   await settle();
 
   expect(role().value).toBe("viewer");
-  expect(screen.queryByRole("dialog", { name: "Confirm it's you" })).toBeNull();
   expect(writes(calls)).toEqual([]);
 });
 
-test.each([
-  ["Save", "Cancel"],
-  ["Save", "Escape"],
-  ["Save, by Enter", "Cancel"],
-  ["Save, by Enter", "Escape"],
-  ["Remove", "Cancel"],
-  ["Remove", "Escape"],
-])("cancelling the confirmation keeps the cursor and shows no error (%s, %s)", async (asked, way) => {
-  const { user, calls } = await mount();
+test.each(["Save", "Save, by Enter", "Remove"])("while it's sent, the cursor stays and nothing shows an error (%s)", async (asked) => {
+  const { user, calls } = await mount({
+    handle: (call) => (writes([call]).length ? new Promise<Response>(() => undefined) : undefined),
+  });
   if (asked === "Remove") {
     await remove(user, "Editor One");
   } else {
@@ -794,15 +770,12 @@ test.each([
     if (asked === "Save") await user.click(button("Save"));
     else await user.type(until(), "{Enter}");
   }
-  const confirmation = within(await screen.findByRole("dialog", { name: "Confirm it's you" }));
-  if (way === "Escape") await user.keyboard("{Escape}");
-  else await user.click(confirmation.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(writes(calls)).toHaveLength(1));
   await settle();
 
   // A press on Save leaves the cursor in its field too.
   expect(document.activeElement).toBe(asked === "Remove" ? pencil("Editor One") : until());
   expect(screen.queryByRole("alert")).toBeNull();
-  expect(writes(calls)).toEqual([]);
 });
 
 test.each([
@@ -813,7 +786,6 @@ test.each([
     handle: (call) => (writes([call]).length ? new Promise<Response>(() => undefined) : undefined),
   });
   await start(user, "Editor One");
-  if (start === remove) await confirmIt(user);
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
   expect(document.activeElement).toBe(pencil("Editor One"));
 
@@ -835,7 +807,6 @@ test("while a role is saved, its window can't be changed, closed or saved again"
   await user.click(pencil("Viewer One"));
   await user.clear(until());
   await user.type(until(), "2031-05-06{Enter}");
-  await confirmIt(user);
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
   expect(document.activeElement).toBe(until());
 
@@ -882,7 +853,6 @@ test.each([
 
   expect(box("Edit Viewer One").getByRole("alert").textContent).toBe(says);
   expect(document.activeElement).toBe(until());
-  expect(screen.queryByRole("dialog", { name: "Confirm it's you" })).toBeNull();
   expect(writes(calls)).toEqual([]);
 });
 

@@ -2,7 +2,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
 import { api, ApiError } from "../api/client";
-import { needed } from "../auth/ConfirmDialog";
 import { Button, linkClasses } from "../components/ui/button";
 import { ErrorMessage, TextField } from "../components/ui/field";
 import {
@@ -122,12 +121,7 @@ export function CreateForm() {
 
     let createdId: string;
     try {
-      const result = await api.send<unknown>(
-        "POST",
-        "/api/households",
-        { name: trimmedName },
-        needed`create the household "${trimmedName}"`,
-      );
+      const result = await api.send<unknown>("POST", "/api/households", { name: trimmedName });
       createdId = createdHouseholdId(result);
     } catch (caught) {
       if (caught instanceof ApiError && caught.status < 500) {

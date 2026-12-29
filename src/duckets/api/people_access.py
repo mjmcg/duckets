@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from duckets.api.access import DirectoryUnavailable, check_again, needs, requires_confirm
+from duckets.api.access import DirectoryUnavailable, check_again, needs
 from duckets.api.deps import get_session
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
@@ -74,10 +74,7 @@ def get_invites(request: Request, session: DbSession) -> JSONResponse:
     return answer
 
 
-@router.post(
-    "/invites",
-    dependencies=[needs(Need.ADMIN), requires_confirm()],
-)
+@router.post("/invites", dependencies=[needs(Need.ADMIN)])
 def invite_user(
     request: Request,
     body: _Invite,
@@ -128,10 +125,7 @@ def delete_invite(request: Request, invite_id: str, session: DbSession) -> Respo
     return Response(status_code=204)
 
 
-@router.patch(
-    "/users/{user_id}",
-    dependencies=[needs(Need.ADMIN), requires_confirm()],
-)
+@router.patch("/users/{user_id}", dependencies=[needs(Need.ADMIN)])
 def change_household_user(
     request: Request,
     user_id: str,
@@ -230,10 +224,7 @@ def change_household_user(
     return respond({"id": user_id})
 
 
-@router.delete(
-    "/users/{user_id}",
-    dependencies=[needs(Need.ADMIN), requires_confirm()],
-)
+@router.delete("/users/{user_id}", dependencies=[needs(Need.ADMIN)])
 def remove_user(
     request: Request,
     user_id: str,

@@ -16,6 +16,9 @@ const busy = () =>
     { status: 503 },
   );
 
+const mustConfirm = () =>
+  Response.json({ error: { code: "confirm_required", message: "x" } }, { status: 403 });
+
 function held<T>() {
   let release!: (value: T) => void;
   const promise = new Promise<T>((resolve) => {
@@ -568,12 +571,18 @@ describe("the menu on a phone", () => {
   test("a question that opens behind it can be answered, and gives the cursor back to it", async () => {
     const user = userEvent.setup();
     const reset = held<Response>();
+    let confirmed = false;
     const riley = { id: "user-2", email: "riley@example.test", display_name: "Riley", is_admin: false, households: [] };
     stubServer({
       other: (path) => {
         if (path === "/api/admin/users") return Response.json({ users: [riley] });
-        if (path === "/api/auth/confirm") return new Response(null, { status: 204 });
-        if (path === "/api/admin/users/user-2/reset") return reset.promise;
+        if (path === "/api/auth/confirm") {
+          confirmed = true;
+          return new Response(null, { status: 204 });
+        }
+        if (path === "/api/admin/users/user-2/reset") {
+          return confirmed ? reset.promise : mustConfirm();
+        }
       },
     });
     await open("/admin/users", 375);
@@ -1023,6 +1032,7 @@ describe("signing out", () => {
   ])("%s that arrives %s is never drawn", async (what, when) => {
     const user = userEvent.setup();
     const link = held<Response>();
+    let confirmed = false;
     const linkAsked: string[] = [];
     const answer = held<Response>();
     const riley = { id: "user-2", email: "riley@example.test", display_name: "Riley", is_admin: false, households: [] };
@@ -1030,9 +1040,13 @@ describe("signing out", () => {
       signOut: () => answer.promise,
       other: (path, method) => {
         if (path === "/api/admin/users") return Response.json({ users: [riley] });
-        if (path === "/api/auth/confirm") return signedOut();
+        if (path === "/api/auth/confirm") {
+          confirmed = true;
+          return signedOut();
+        }
         if (path === "/api/admin/invites" && method === "GET") return Response.json({ invites: [] });
         if (/\/(reset|invites)$/.test(path)) {
+          if (!confirmed) return mustConfirm();
           linkAsked.push(`${method} ${path}`);
           return link.promise;
         }

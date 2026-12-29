@@ -154,6 +154,8 @@ def test_confirm_sets_the_session_and_uses_its_own_limiter(settings, tmp_path):
         assert _setup(client, app.state.setup_code).status_code == 201
         user = app.state.directory.find("admin@example.test")
         assert user is not None
+        with app.state.directory.transaction() as connection:
+            connection.exec_driver_sql("UPDATE session SET confirmed_at = NULL")
         wrong = client.post("/api/auth/confirm", json={"password": "wrong-password"})
         assert wrong.status_code == 401
         assert app.state.sessions.list(user.id)[0].confirmed_at is None
@@ -559,6 +561,7 @@ def test_reset_dies_when_its_issuer_loses_authority(settings, tmp_path, loss):
                 approver=replacement_id,
                 approver_session=_session_id(app, replacement_id),
                 user_id=admin_id,
+                confirmed=True,
             )
 
         with _client(app) as anonymous:

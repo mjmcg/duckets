@@ -595,6 +595,9 @@ def test_passkey_only_person_can_confirm_and_add_another(settings, tmp_path):
             ).status_code
             == 201
         )
+        with app.state.directory.transaction() as connection:
+            connection.exec_driver_sql("UPDATE session SET confirmed_at = NULL")
+        assert client.post("/api/auth/passkeys/options").status_code == 403
 
         confirm_options = client.post("/api/auth/confirm/options")
         assert (

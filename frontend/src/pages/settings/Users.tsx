@@ -15,7 +15,7 @@ import {
   useAdminDirectory,
 } from "../../households/HouseholdContext";
 import { formatDateTime } from "../../lib/format";
-import { type HouseholdRole, type Invite, type Person, roleName, roleWords } from "./access";
+import { type HouseholdRole, type Invite, type Person, roleWords } from "./access";
 import { AdminsOnly, isTurnedAway, useTurnedAway } from "./AdminsOnly";
 import { Said } from "./parts";
 import { InvitesCard, SignInCard, TabCards } from "./UserCards";
@@ -52,19 +52,12 @@ const retry = (failures: number, error: Error) => !isTurnedAway(error) && failur
 // Back can change the tab behind it.
 type Open =
   | { window: "person" | "remove" | "sign-out"; person: Person }
-  | { window: "account" | "delete"; account: AdminDirectoryUser }
+  | { window: "account" | "admin" | "delete"; account: AdminDirectoryUser }
   | { window: "invite"; asAdmin: boolean }
   | { window: "revoke"; asAdmin: boolean; invite: Invite };
 
-// The answers to a delete that say it can't have begun. `confirm_required` is what's left when the
-// server asked who they are again, and that was cancelled.
-const nothingDeleted = [
-  "confirm_required",
-  "not_allowed",
-  "unknown_user",
-  "cannot_delete_self",
-  "household_busy",
-];
+// The answers to a delete that say it can't have begun.
+const nothingDeleted = ["not_allowed", "unknown_user", "cannot_delete_self", "household_busy"];
 
 function deletedMessage(error: unknown, listCurrent: boolean): string {
   if (error instanceof ApiError && nothingDeleted.includes(error.code)) {
@@ -168,7 +161,7 @@ function UsersPage({ household }: { household?: Household }) {
   if (open && "person" in open && !peopleOff) {
     const now = listed.find((each) => each.id === open.person.id);
     if (!now || (now.role === "admin") !== (open.person.role === "admin")) outdated = "household";
-  } else if (open?.window === "account" && !accountsOff) {
+  } else if ((open?.window === "account" || open?.window === "admin") && !accountsOff) {
     const now = directory.find((each) => each.id === open.account.id);
     if (now?.is_admin !== open.account.is_admin) outdated = "server";
   }
@@ -207,30 +200,18 @@ function UsersPage({ household }: { household?: Household }) {
   }
 
   function savePerson(person: Person, role: HouseholdRole, until: string) {
-    const { email, display_name: name } = person; // the email first: anyone can pick any name
-    const from = roleName(person.role);
-    let what = until
-      ? needed`change ${email} (${name}) from ${from} to ${roleName(role)} until ${until}`
-      : needed`change ${email} (${name}) from ${from} to ${roleName(role)}`;
-    if (person.role === "viewer" && role === "viewer") {
-      what = until
-        ? needed`change the last day for ${email} (${name}) to ${until}`
-        : needed`remove the last day for ${email} (${name})`;
-    }
     const viewer_until = until || null;
     void run({
       name: person.id,
       tab: "household",
-      what,
-      send: (words) =>
+      send: () =>
         api.send(
           "PATCH",
           `${access}/users/${encodeURIComponent(person.id)}`,
           // What the window opened with. The server refuses if they've changed since.
           { was: { role: person.role, viewer_until: person.viewer_until }, role, viewer_until },
-          words,
         ),
-      said: `${name} is now ${role === "editor" ? "an" : "a"} ${roleWords(role, viewer_until)}.`,
+      said: `${person.display_name} is now ${role === "editor" ? "an" : "a"} ${roleWords(role, viewer_until)}.`,
       done: close,
       failed: (error) => {
         // The window started from someone who has changed or gone.
@@ -243,26 +224,19 @@ function UsersPage({ household }: { household?: Household }) {
 
   function removePerson(person: Person) {
     flushSync(() => setOpen(null)); // first, so the cursor is back on the pencil
-    const { email, display_name: name } = person;
     void run({
       name: person.id,
       tab: "household",
-      what: needed`remove ${email} (${name}) from ${household!.name}`,
-      send: async (words) => {
+      send: async () => {
         const users = await readFirst<Person>(`${access}/users`);
         const now = users.find((each) => each.id === person.id);
         if (users.find(isMe)?.role !== "admin" || !now || now.role === "admin" || isMe(now)) {
           throw new NotSent("changed");
         }
         if (!here.current) return;
-        await api.send(
-          "DELETE",
-          `${access}/users/${encodeURIComponent(person.id)}`,
-          undefined,
-          words,
-        );
+        await api.send("DELETE", `${access}/users/${encodeURIComponent(person.id)}`);
       },
-      said: `Removed ${name}.`,
+      said: `Removed ${person.display_name}.`,
       after: (error, current) => {
         if (!error || !current("people")) toHeading();
       },
@@ -282,15 +256,15 @@ function UsersPage({ household }: { household?: Household }) {
 
   function changeAdmin(account: AdminDirectoryUser) {
     flushSync(() => setOpen(null));
-    const { email, display_name: name } = account;
+    const { email, display_name: name } = account; // the email first: anyone can pick any name
     const admin = !account.is_admin;
+    const what = admin
+      ? needed`make ${email} (${name}) an Admin, who can open every household on this server`
+      : needed`stop ${email} (${name}) being an Admin`;
     void run({
       name: account.id,
       tab: "server",
-      what: admin
-        ? needed`make ${email} (${name}) an Admin, who can open every household on this server`
-        : needed`stop ${email} (${name}) being an Admin`,
-      send: (words) => api.send("PATCH", accountPath(account), { admin }, words),
+      send: () => api.send("PATCH", accountPath(account), { admin }, what),
       said: admin ? `${name} is now an Admin.` : `${name} is no longer an Admin. ${whatsLeft(account)}`,
     });
   }
@@ -298,13 +272,13 @@ function UsersPage({ household }: { household?: Household }) {
   function makeResetLink(account: AdminDirectoryUser) {
     flushSync(() => setOpen(null));
     const { email, display_name: name } = account;
+    const what = needed`make a link that resets sign-in for ${email} (${name})`;
     void run({
       name: account.id,
       tab: "server",
-      what: needed`make a link that resets sign-in for ${email} (${name})`,
-      send: async (words) => {
+      send: async () => {
         const path = `${accountPath(account)}/reset`;
-        const made = await api.send<{ link: string }>("POST", path, undefined, words);
+        const made = await api.send<{ link: string }>("POST", path, undefined, what);
         return absoluteLink(made.link, "/reset/");
       },
       done: (url) =>
@@ -321,11 +295,12 @@ function UsersPage({ household }: { household?: Household }) {
 
   function deleteAccount(account: AdminDirectoryUser) {
     const { email, display_name: name } = account;
+    // The server confirms an Admin's only, but they can become one meanwhile.
+    const what = needed`delete the account for ${email} (${name})`;
     void run({
       name: account.id,
       tab: "server",
-      what: needed`delete the account for ${email} (${name})`,
-      send: async (words) => {
+      send: async () => {
         const users = await readFirst<AdminDirectoryUser>("/api/admin/users");
         const now = users.find((each) => each.id === account.id);
         const same = now?.email === email && now.is_admin === account.is_admin;
@@ -333,7 +308,7 @@ function UsersPage({ household }: { household?: Household }) {
           throw new NotSent("changed");
         }
         if (!here.current) return;
-        await api.send("DELETE", accountPath(account), undefined, words);
+        await api.send("DELETE", accountPath(account), undefined, what);
       },
       said: `Deleted ${name}'s account.`,
       done: () => setOpen(null),
@@ -352,22 +327,19 @@ function UsersPage({ household }: { household?: Household }) {
   }
 
   function invite(asAdmin: boolean, email: string, role: HouseholdRole, until: string) {
-    const as = role === "editor" ? "an Editor" : "a Viewer";
+    // The server confirms an Admin's only.
     const what = asAdmin
       ? needed`invite ${email} as an Admin, who can open every household on this server`
-      : until
-        ? needed`invite ${email} to ${household!.name} as ${as} until ${until}`
-        : needed`invite ${email} to ${household!.name} as ${as}`;
+      : undefined;
     const body = asAdmin
       ? { email, admin: true }
       : { email, role, ...(until ? { viewer_until: until } : {}) };
     void run({
       name: "invite",
       tab: asAdmin ? "server" : "household",
-      what,
-      send: async (words) => {
+      send: async () => {
         const path = asAdmin ? "/api/admin/invites" : `${access}/invites`;
-        const made = await api.send<{ link: string }>("POST", path, body, words);
+        const made = await api.send<{ link: string }>("POST", path, body, what);
         return absoluteLink(made.link, "/invite/");
       },
       done: (url) => {
@@ -394,18 +366,13 @@ function UsersPage({ household }: { household?: Household }) {
     });
   }
 
-  function revoke(asAdmin: boolean, { id: inviteId, email, expires_at }: Invite) {
+  function revoke(asAdmin: boolean, { id: inviteId }: Invite) {
     flushSync(() => setOpen(null));
     const path = asAdmin ? "/api/admin/invites" : `${access}/invites`;
     void run({
       name: inviteId,
       tab: asAdmin ? "server" : "household",
-      // The server asks who you are for an Admin's only.
-      what: asAdmin
-        ? needed`revoke the Admin invite for ${email}, which expires ${formatDateTime(expires_at)}`
-        : undefined,
-      send: (words) =>
-        api.send("DELETE", `${path}/${encodeURIComponent(inviteId)}`, undefined, words),
+      send: () => api.send("DELETE", `${path}/${encodeURIComponent(inviteId)}`),
       said: "Revoked the invite.",
       words: (error) =>
         error instanceof ApiError && error.code === "unknown_invite"
@@ -547,10 +514,27 @@ function UsersPage({ household }: { household?: Household }) {
           account={open.account}
           changes={changes}
           off={accountsOff}
-          onAdmin={() => changeAdmin(open.account)}
+          onAdmin={() => setOpen({ ...open, window: "admin" })}
           onDelete={() => setOpen({ ...open, window: "delete" })}
           onReset={() => makeResetLink(open.account)}
         />
+      ) : null}
+      {open?.window === "admin" ? (
+        <AskFirst
+          {...windowProps}
+          answer={open.account.is_admin ? "Stop" : "Make Admin"}
+          email={open.account.email}
+          title={
+            open.account.is_admin
+              ? `Stop ${open.account.display_name} being an Admin?`
+              : `Make ${open.account.display_name} an Admin?`
+          }
+          onAnswer={() => changeAdmin(open.account)}
+        >
+          {open.account.is_admin
+            ? whatsLeft(open.account)
+            : "They can open every household on this server."}
+        </AskFirst>
       ) : null}
       {open?.window === "delete" ? (
         <DeleteWindow

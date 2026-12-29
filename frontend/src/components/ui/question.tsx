@@ -12,6 +12,7 @@ export const questionCard =
 
 export function Question({
   title,
+  describedBy,
   pending = false,
   closeButton = false,
   returnFocusRef,
@@ -19,6 +20,7 @@ export function Question({
   children,
 }: {
   title: string;
+  describedBy?: string; // the id of what a screen reader reads out after the title
   pending?: boolean;
   closeButton?: boolean; // for a window to fill in: it's wider, with an X beside its title
   returnFocusRef?: RefObject<HTMLElement | null>;
@@ -34,6 +36,7 @@ export function Question({
   const question = (
     <div className={`${questionBackdrop} z-40`}>
       <section
+        aria-describedby={describedBy}
         aria-labelledby={titleId}
         aria-modal="true"
         className={`${questionCard} ${closeButton ? "max-w-[30rem]!" : ""}`}

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 
-from duckets.api.access import check_again, needs, requires_confirm
+from duckets.api.access import check_again, confirmed, needs, requires_confirm
 from duckets.api.deps import acquire_write_admission
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
@@ -107,10 +107,7 @@ def invite_admin(request: Request, body: _AdminInvite) -> JSONResponse:
     )
 
 
-@router.delete(
-    "/invites/{invite_id}",
-    dependencies=[needs(Need.ADMIN), requires_confirm()],
-)
+@router.delete("/invites/{invite_id}", dependencies=[needs(Need.ADMIN)])
 def revoke_invite(request: Request, invite_id: str) -> Response:
     if not revoke_admin_invite(
         request.app.state.directory,
@@ -149,10 +146,7 @@ def change_admin(request: Request, user_id: str, body: _AdminUpdate) -> JSONResp
     return respond({"id": user_id, "admin": body.admin})
 
 
-@router.delete(
-    "/users/{user_id}",
-    dependencies=[needs(Need.ADMIN), requires_confirm()],
-)
+@router.delete("/users/{user_id}", dependencies=[needs(Need.ADMIN)])
 def remove_user(request: Request, user_id: str) -> Response:
     if user_id == request.state.principal.user_id:
         return error_response(
@@ -167,6 +161,7 @@ def remove_user(request: Request, user_id: str) -> Response:
             approver=request.state.principal.user_id,
             approver_session=request.state.principal.session_id,
             user_id=user_id,
+            confirmed=confirmed(request, request.state.auth_record),
             admit=partial(acquire_write_admission, request),
         )
     except UnknownUser:

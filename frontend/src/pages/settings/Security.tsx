@@ -21,6 +21,7 @@ import {
   type Passkey,
   PasskeyWindow,
   PasswordWindow,
+  RemoveQuestion,
   type TotpEnrollment,
 } from "./SecurityWindows";
 import { useSecurityChange } from "./useSecurityChange";
@@ -34,7 +35,7 @@ const tabs = [
 const reads = { retry: false, networkMode: "always", refetchOnReconnect: true } as const;
 
 type Open =
-  | { window: "password" }
+  | { window: "password" | "codes-off" }
   | { window: "passkey"; passkey: Passkey | null }
   | { window: "sign-out"; session: AuthSession };
 
@@ -100,25 +101,30 @@ export function Security() {
     forget();
   }
 
-  function turnCodes(pressed: HTMLElement) {
+  function turnCodesOn(pressed: HTMLElement) {
     pressedRef.current = pressed;
-    if (user!.totp_on) {
-      void run({
-        name: "codes",
-        what: needed`turn off authenticator codes`,
-        send: (what) => api.send("DELETE", "/api/auth/totp", undefined, what),
-        said: "Authenticator codes are off.",
-        read: ["account", "sessions"],
-      });
-    } else {
-      void run({
-        name: "codes",
-        what: needed`turn on authenticator codes`,
-        send: (what) => api.send<TotpEnrollment>("POST", "/api/auth/totp/start", undefined, what),
-        done: setEnrollment,
-        read: [],
-      });
-    }
+    void run({
+      name: "codes",
+      send: () =>
+        api.send<TotpEnrollment>(
+          "POST",
+          "/api/auth/totp/start",
+          undefined,
+          needed`turn on authenticator codes`,
+        ),
+      done: setEnrollment,
+      read: [],
+    });
+  }
+
+  function turnCodesOff() {
+    void run({
+      name: "codes",
+      send: () =>
+        api.send("DELETE", "/api/auth/totp", undefined, needed`turn off authenticator codes`),
+      said: "Authenticator codes are off.",
+      read: ["account", "sessions"],
+    });
   }
 
   function signOut({ id, device }: AuthSession) {
@@ -144,7 +150,9 @@ export function Security() {
             <PasswordCard
               changes={changes}
               failure={failureIn("login")}
-              onCodes={turnCodes}
+              onCodes={(pressed) =>
+                user.totp_on ? openWindow({ window: "codes-off" }, pressed) : turnCodesOn(pressed)
+              }
               onPassword={(pressed) => openWindow({ window: "password" }, pressed)}
             />
             <PasskeysCard
@@ -187,6 +195,17 @@ export function Security() {
         <PasskeyWindow {...windowProps} addedRef={addedRef} passkey={open.passkey} />
       ) : null}
       {enrollment && canEnroll ? <CodesWindow {...windowProps} enrollment={enrollment} /> : null}
+      {open?.window === "codes-off" ? (
+        <RemoveQuestion
+          answer="Turn off"
+          returnFocusRef={pressedRef}
+          title="Turn off authenticator codes?"
+          onAnswer={turnCodesOff}
+          onClose={close}
+        >
+          Your other devices are signed out.
+        </RemoveQuestion>
+      ) : null}
       {open?.window === "sign-out" ? (
         <Question
           returnFocusRef={pressedRef}

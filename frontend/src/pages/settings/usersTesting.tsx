@@ -83,14 +83,8 @@ export const refusal = (status: number, code: string) =>
 export const done = () => new Response(null, { status: 204 });
 export const lost = () => Promise.reject<Response>(new TypeError("Failed to fetch"));
 
-// The connection goes as "Confirm it's you" is answered: a `handle`. The test puts it back.
-export function goesOfflineOnceConfirmed({ path }: Call) {
-  if (path === "/api/auth/confirm") {
-    onlineManager.setOnline(false);
-    return undefined;
-  }
-  return onlineManager.isOnline() ? undefined : lost();
-}
+// A `handle` that answers nothing while there's no connection. The test takes it away and puts it back.
+export const whileOnline = () => (onlineManager.isOnline() ? undefined : lost());
 
 export function held() {
   let release!: (response: Response | Promise<Response>) => void;
@@ -100,13 +94,17 @@ export function held() {
   return { answer, release };
 }
 
-// `handle` answers first. `state` is what the server has: a test changes it as another Admin would.
+// It asks who they are as Duckets does, until "Confirm it's you" is answered: not at all with
+// `confirmed`. What it refused for that is in `refused`, not in `calls`. Then `handle` answers first.
+// `state` is what the server has: a test changes it as another Admin would.
 export function serveUsers({
   isAdmin = true,
+  confirmed = false,
   handle = () => undefined,
   ...starts
 }: {
   isAdmin?: boolean;
+  confirmed?: boolean;
   handle?: (call: Call) => Response | undefined | Promise<Response | undefined>;
   people?: Person[];
   accounts?: Account[];
@@ -120,7 +118,17 @@ export function serveUsers({
     adminInvites: Invite[];
   };
   const calls: Call[] = [];
+  const refused: Call[] = [];
   let made = 0;
+
+  // A way to sign in, or who is an Admin.
+  function asksFirst({ method, path }: Call): boolean {
+    if (confirmed) return false;
+    if (method === "POST") return path === adminInvitesPath || path.endsWith("/reset");
+    if (method === "PATCH") return path.startsWith(`${accountsPath}/`);
+    const deleted = state.accounts.find(({ id }) => path === `${accountsPath}/${id}`);
+    return method === "DELETE" && deleted?.is_admin === true;
+  }
 
   function invite(kind: "invites" | "adminInvites", { email, role, viewer_until }: Invite) {
     made += 1;
@@ -230,11 +238,17 @@ export function serveUsers({
         path: String(input),
         body: init?.body ? (JSON.parse(String(init.body)) as Call["body"]) : undefined,
       };
+      if (asksFirst(call)) {
+        refused.push(call);
+        return refusal(403, "confirm_required");
+      }
       calls.push(call);
-      return (await handle(call)) ?? respond(call);
+      const answer = (await handle(call)) ?? respond(call);
+      if (call.path === "/api/auth/confirm") confirmed ||= answer.ok;
+      return answer;
     }),
   );
-  return { state, calls };
+  return { state, calls, refused };
 }
 
 // `before` is the address that Back goes to.
@@ -268,6 +282,8 @@ export const rowOf = (name: string) =>
   within(card().getByText(name, { selector: "li *" }).closest("li")!);
 export const pencil = (name: string) => rowOf(name).getByRole("button", { name: /^Edit / });
 export const box = (name: string | RegExp) => within(screen.getByRole("dialog", { name }));
+
+export const confirmBox = () => screen.queryByRole("dialog", { name: "Confirm it's you" });
 
 export async function confirmIt(user: BrowserUser) {
   const dialog = within(await screen.findByRole("dialog", { name: "Confirm it's you" }));

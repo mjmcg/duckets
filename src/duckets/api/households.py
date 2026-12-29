@@ -13,7 +13,6 @@ from duckets.api.access import (
     check_again,
     household_read_authority,
     needs,
-    requires_confirm,
 )
 from duckets.api.encode import respond
 from duckets.api.security_log import actor
@@ -84,10 +83,7 @@ def list_households(request: Request) -> JSONResponse:
             return respond({"households": households})
 
 
-@router.post(
-    "/households",
-    dependencies=[needs(Need.ADMIN), requires_confirm()],
-)
+@router.post("/households", dependencies=[needs(Need.ADMIN)])
 def create_household(request: Request, body: _CreateHousehold) -> JSONResponse:
     principal = request.state.principal
     registry = request.app.state.households

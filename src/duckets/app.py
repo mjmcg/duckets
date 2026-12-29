@@ -20,7 +20,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from duckets import __version__, web
 from duckets.api import build_router, errors
-from duckets.api.access import ConfirmRequired, needs
+from duckets.api.access import ConfirmRequired, PersonChanged, needs
 from duckets.api.encode import respond
 from duckets.api.limits import (
     MAX_BODY_BYTES,
@@ -418,6 +418,14 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
                 403,
                 "confirm_required",
                 "Confirm it's you to continue.",
+            )
+
+        @app.exception_handler(PersonChanged)
+        async def person_changed(_request: Request, _error: PersonChanged) -> JSONResponse:
+            return errors.error_response(
+                409,
+                "person_changed",
+                "Someone else has signed in here. Reload the page.",
             )
 
         app.include_router(build_router())

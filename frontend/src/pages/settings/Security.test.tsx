@@ -81,12 +81,57 @@ function readCall(input: RequestInfo | URL, init?: RequestInit): Call {
   };
 }
 
+// It asks who they are as Duckets does, until "Confirm it's you" is answered. A test sets `confirmed`
+// where they've just signed in, and `runsOutAt` to the request that finds the half hour over. What it
+// refused is in `refused`, not in the calls.
+const server = {
+  confirmed: false,
+  runsOutAt: null as string | null,
+  hasPassword: true,
+  refused: [] as Call[],
+};
+const named = ({ method, path }: Call) => `${method} ${path}`;
+
+const alwaysAsked = [
+  "DELETE /api/auth/password",
+  "POST /api/auth/passkeys/options",
+  "POST /api/auth/passkeys",
+  "DELETE /api/auth/passkeys/",
+  "POST /api/auth/totp/start",
+  "POST /api/auth/totp/finish",
+  "DELETE /api/auth/totp",
+];
+
+function asksFirst(request: Call): boolean {
+  const write = named(request);
+  if (write === server.runsOutAt) {
+    server.confirmed = false;
+    server.runsOutAt = null;
+  }
+  if (server.confirmed) return false;
+  if (write === "POST /api/auth/password") return !server.hasPassword;
+  return alwaysAsked.some((each) => (each.endsWith("/") ? write.startsWith(each) : write === each));
+}
+
 function installFetch(handle?: (call: Call) => Response | Promise<Response> | undefined) {
   const calls: Call[] = [];
   let sessions = [thisMac, phone];
+  Object.assign(server, { confirmed: false, runsOutAt: null, hasPassword: true, refused: [] });
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = readCall(input, init);
+    if (asksFirst(request)) {
+      server.refused.push(request);
+      return refusal(403, "confirm_required");
+    }
     calls.push(request);
+    const answer = await respond(request);
+    if (request.path === "/api/auth/confirm") server.confirmed ||= answer.ok;
+    if (request.path === "/api/auth/me" && answer.ok) {
+      server.hasPassword = ((await answer.clone().json()) as typeof user).has_password;
+    }
+    return answer;
+  });
+  async function respond(request: Call): Promise<Response> {
     const handled = handle?.(request);
     if (handled !== undefined) return await handled;
     switch (`${request.method} ${request.path}`) {
@@ -110,7 +155,7 @@ function installFetch(handle?: (call: Call) => Response | Promise<Response> | un
       default:
         throw new Error(`Unexpected fetch: ${request.method} ${request.path}`);
     }
-  });
+  }
   vi.stubGlobal("fetch", fetch);
   return calls;
 }
@@ -206,6 +251,15 @@ async function confirmCurrent(browserUser: BrowserUser) {
   await browserUser.click(inBox("Confirm it's you").getByRole("button", { name: "Confirm" }));
 }
 
+// The three questions of the page that take a way in away, and the button that answers each.
+const passwordQuestion = ["Remove your password?", "Remove"] as const;
+const deskKeyQuestion = ['Remove the passkey "Desk key"?', "Remove"] as const;
+const codesQuestion = ["Turn off authenticator codes?", "Turn off"] as const;
+
+async function answerQuestion(browserUser: BrowserUser, [title, answer]: readonly [string, string]) {
+  await browserUser.click(inBox(title).getByRole("button", { name: answer }));
+}
+
 async function typePasswords(browserUser: BrowserUser) {
   await browserUser.click(button("Change password"));
   await browserUser.type(
@@ -219,12 +273,18 @@ async function typePasswords(browserUser: BrowserUser) {
 async function changePassword(browserUser: BrowserUser) {
   await typePasswords(browserUser);
   await browserUser.click(inBox("Change password").getByRole("button", { name: "Save" }));
-  await confirmCurrent(browserUser);
 }
 
 async function removePassword(browserUser: BrowserUser) {
   await browserUser.click(button("Change password"));
   await browserUser.click(button("Remove password"));
+  await answerQuestion(browserUser, passwordQuestion);
+  await confirmCurrent(browserUser);
+}
+
+async function turnCodesOff(browserUser: BrowserUser) {
+  await browserUser.click(button("Turn off authenticator codes"));
+  await answerQuestion(browserUser, codesQuestion);
   await confirmCurrent(browserUser);
 }
 
@@ -232,7 +292,7 @@ const codesWindow = "Turn on authenticator codes";
 
 async function startCodes(browserUser: BrowserUser) {
   await browserUser.click(button("Turn on authenticator codes"));
-  await confirmCurrent(browserUser);
+  if (!server.confirmed) await confirmCurrent(browserUser);
   await screen.findByRole("dialog", { name: codesWindow });
   return field(codesWindow, "Authenticator code");
 }
@@ -264,6 +324,7 @@ async function renameDeskKey(browserUser: BrowserUser) {
 async function removeDeskKey(browserUser: BrowserUser) {
   await browserUser.click(button(editDeskKey));
   await browserUser.click(button("Remove"));
+  await answerQuestion(browserUser, deskKeyQuestion);
   await confirmCurrent(browserUser);
 }
 
@@ -513,7 +574,7 @@ test("an ended device leaves the list when the list had not loaded yet", async (
   }
 });
 
-test("changes the password only after the existing confirmation step", async () => {
+test("changes the password once, with no confirmation: its form asks for the current one", async () => {
   const browserUser = userEvent.setup();
   const calls = installFetch((request) =>
     request.path === "/api/auth/password" ? noContent() : undefined,
@@ -523,11 +584,9 @@ test("changes the password only after the existing confirmation step", async () 
 
   await typePasswords(browserUser);
   await browserUser.click(button("Save"));
-  await screen.findByRole("dialog", { name: "Confirm it's you" });
-  expect(writes(calls)).toHaveLength(0);
-  await confirmCurrent(browserUser);
 
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
+  expect(box("Confirm it's you")).toBeNull();
   expect(asksFor(calls, "POST", "/api/auth/password")[0].body).toEqual({
     current: "a-made-up-current-password",
     new: "a-made-up-new-password",
@@ -573,10 +632,10 @@ const securityChanges: SecurityChange[] = [
     said: "Authenticator codes are on.",
     at: "Password",
     make: async (browserUser) => {
-      await verifyCode(browserUser);
+      const code = await startCodes(browserUser);
       // Starting isn't a change yet.
       expect(screen.queryByText("Authenticator codes are on.")).toBeNull();
-      await confirmCurrent(browserUser);
+      await browserUser.type(code, "123456{Enter}");
     },
   },
   {
@@ -585,10 +644,7 @@ const securityChanges: SecurityChange[] = [
     said: "Authenticator codes are off.",
     totpOn: true,
     at: "Password",
-    make: async (browserUser) => {
-      await browserUser.click(button("Turn off authenticator codes"));
-      await confirmCurrent(browserUser);
-    },
+    make: turnCodesOff,
   },
   {
     change: "adding a passkey",
@@ -705,8 +761,10 @@ test.each(
       expect(isOff(each)).toBe(true);
       await browserUser.click(each);
     }
+    expect(screen.getAllByRole("dialog")).toEqual([box(stays)]); // nor asks its question
   } else {
     for (const name of startsAChange) await browserUser.click(button(new RegExp(`^${name}`)));
+    expect(screen.queryByRole("dialog")).toBeNull();
   }
   expect(writes(calls)).toHaveLength(sentSoFar);
   expect(box("Confirm it's you")).toBeNull();
@@ -1086,6 +1144,7 @@ test.each([
   await waitFor(() => expect(tabButtons().off).toEqual([]));
   await browserUser.click(button("Change password"));
   await browserUser.click(button("Remove password"));
+  await answerQuestion(browserUser, passwordQuestion);
   await screen.findByRole("dialog", { name: "Confirm it's you" });
   await browserUser.click(inBox("Confirm it's you").getByRole("button", { name: "Cancel" }));
   await waitFor(() => expect(box("Confirm it's you")).toBeNull());
@@ -1116,7 +1175,7 @@ test.each([
           : refusal(503, "household_unavailable");
       }
       if (!onlineManager.isOnline()) throw new TypeError("Failed to fetch");
-      if (request.method === "GET" || request.path === "/api/auth/confirm") return undefined;
+      if (request.method === "GET") return undefined;
       onlineManager.setOnline(false);
       return noContent();
     });
@@ -1174,8 +1233,7 @@ test("an answer that comes after going to the other tab isn't said there", async
   });
   renderSecurity();
   await ready();
-  await browserUser.click(button("Turn off authenticator codes"));
-  await confirmCurrent(browserUser);
+  await turnCodesOff(browserUser);
   await screen.findByText("Turning off…");
   await goTo(browserUser, "Active sessions");
 
@@ -1225,6 +1283,7 @@ test.each([
     remove: async (browserUser: BrowserUser) => {
       await browserUser.click(button(editDeskKey));
       await browserUser.click(button("Remove"));
+      await answerQuestion(browserUser, deskKeyQuestion);
       await browserUser.click(await screen.findByRole("button", { name: "Use a passkey" }));
     },
   },
@@ -1304,7 +1363,10 @@ test("two passkeys with the same name are told apart by when they were added", a
   await browserUser.click(button("Edit Desk key, added Dec 20, 2026, 7:00 AM"));
   expect(inBox("Edit passkey").getByText("Added Dec 20, 2026, 7:00 AM.")).not.toBeNull();
   await browserUser.click(button("Remove"));
+  expect(inBox(deskKeyQuestion[0]).getByText(/^Added Dec 20, 2026, 7:00 AM\./)).not.toBeNull();
+  await answerQuestion(browserUser, deskKeyQuestion);
 
+  await screen.findByRole("dialog", { name: "Confirm it's you" });
   expect(confirmationLine()).toBe(
     'This is needed to remove the passkey "Desk key", added Dec 20, 2026, 7:00 AM.',
   );
@@ -1522,7 +1584,6 @@ test("keeps code_failed local and never retries authenticator verification", asy
   renderSecurity();
   await ready();
   await verifyCode(browserUser);
-  await confirmCurrent(browserUser);
 
   const alert = await inBox(codesWindow).findByRole("alert");
   expect(alert.textContent).toBe("That authenticator code isn't correct.");
@@ -1551,7 +1612,6 @@ test("typing another new password takes the last one's message away", async () =
   await ready();
   const password = await typePasswords(browserUser);
   await browserUser.type(password, "{Enter}");
-  await confirmCurrent(browserUser);
   await screen.findByText("Use at least 12 characters.");
 
   await browserUser.type(password, "2");
@@ -1579,7 +1639,6 @@ test.each([
     await ready();
     const password = await typePasswords(browserUser);
     await browserUser.type(password, "{Enter}");
-    await confirmCurrent(browserUser);
 
     const alert = await inBox("Change password").findByRole("alert");
     if (message) expect(alert.textContent).toBe(message);
@@ -1620,7 +1679,6 @@ test("a wrong current password is said at its field", async () => {
   const save = async (says: string) => {
     await waitFor(() => expect(tabButtons().off).toEqual([]));
     await browserUser.type(fresh, "{Enter}");
-    await confirmCurrent(browserUser);
     await waitFor(() => expect(alerts().map((each) => each.textContent)).toEqual([says]));
   };
 
@@ -1691,6 +1749,7 @@ test("removing a password explains that authenticator codes turn off", async () 
     screen.getByText("Removing your password also turns off authenticator codes."),
   ).not.toBeNull();
   await browserUser.click(button("Remove password"));
+  await answerQuestion(browserUser, passwordQuestion);
   await confirmCurrent(browserUser);
 
   expect(await screen.findByText("Not set. You sign in with a passkey.")).not.toBeNull();
@@ -1712,8 +1771,7 @@ test("turns authenticator codes off with one confirmed write", async () => {
   expect(screen.getByText("On. Duckets asks for a code after your password.")).not.toBeNull();
   expect(screen.queryByText(/^With only a password/)).toBeNull();
 
-  await browserUser.click(button("Turn off authenticator codes"));
-  await confirmCurrent(browserUser);
+  await turnCodesOff(browserUser);
 
   expect(
     await screen.findByRole("button", { name: "Turn on authenticator codes" }),
@@ -1735,7 +1793,6 @@ test("finishing authenticator enrollment refreshes the sessions it revokes", asy
   const queryClient = renderSecurity();
   await ready();
   await verifyCode(browserUser);
-  await confirmCurrent(browserUser);
 
   await waitFor(() => expect(asksFor(calls, "GET", "/api/auth/sessions")).toHaveLength(2));
   expect(asksFor(calls, "POST", "/api/auth/totp/finish")[0].body).toEqual({ code: "123456" });
@@ -1777,16 +1834,8 @@ const silent = () => new Response("Internal Server Error", { status: 500 });
 // words, it's as it was.
 test.each([
   { write: "POST /api/auth/password", make: changePassword, answer: lost, says: noAnswer },
-  { write: "DELETE /api/auth/totp", make: null, answer: silent, says: noAnswer },
-  {
-    write: "POST /api/auth/totp/finish",
-    make: async (browserUser: BrowserUser) => {
-      await verifyCode(browserUser);
-      await confirmCurrent(browserUser);
-    },
-    answer: lost,
-    says: noAnswer,
-  },
+  { write: "DELETE /api/auth/totp", make: turnCodesOff, answer: silent, says: noAnswer },
+  { write: "POST /api/auth/totp/finish", make: verifyCode, answer: lost, says: noAnswer },
   { write: "POST /api/auth/passkeys", make: addPasskey, answer: silent, says: noAnswer },
   { write: "PATCH /api/auth/passkeys/key-1", make: renameDeskKey, answer: lost, says: noAnswer },
   { write: "DELETE /api/auth/passkeys/key-1", make: removeDeskKey, answer: lost, says: noAnswer },
@@ -1823,18 +1872,16 @@ test.each([
   const browserUser = userEvent.setup();
   const calls = installFetch((request) => {
     if (`${request.method} ${request.path}` === write) return answer();
-    if (request.path === "/api/auth/me") return Response.json({ ...user, totp_on: make === null });
+    if (request.path === "/api/auth/me") {
+      return Response.json({ ...user, totp_on: make === turnCodesOff });
+    }
     if (request.path === "/api/auth/totp/start") return totpStarted();
     return request.path === "/api/auth/passkeys/options" ? passkeyOptions() : undefined;
   });
   renderSecurity();
   await ready();
 
-  if (make) await make(browserUser);
-  else {
-    await browserUser.click(button("Turn off authenticator codes"));
-    await confirmCurrent(browserUser);
-  }
+  await make(browserUser);
 
   expect((await screen.findByRole("alert")).textContent).toBe(says);
   await waitFor(() => expect(tabButtons().off).toEqual([]));
@@ -1876,7 +1923,7 @@ function confirmationLine() {
     .textContent?.replace(/[\u2068\u2069]/g, "");
 }
 
-// Every click or Enter that asks "Confirm it's you", and every request that can ask again. `ask`
+// Every click or Enter that can ask "Confirm it's you", and every request that can ask for it. `ask`
 // gives back what should have the cursor again; `stays` is the window it was asked from.
 type Asking = {
   asked: string;
@@ -1884,15 +1931,20 @@ type Asking = {
   sends: string[];
   ask: (browserUser: BrowserUser) => Promise<HTMLElement>;
   totpOn?: boolean;
+  hasPassword?: boolean;
   stays?: { window: string; typed: Record<string, string> };
 };
 
-const passwordsTyped = {
-  window: "Change password",
-  typed: {
-    "Current password": "a-made-up-current-password",
-    "New password": "a-made-up-new-password",
-  },
+async function typeFirstPassword(browserUser: BrowserUser) {
+  await browserUser.click(button("Set a password"));
+  const typed = field("Set a password", "New password");
+  await browserUser.type(typed, "a-made-up-new-password");
+  return typed;
+}
+
+const firstPasswordTyped = {
+  window: "Set a password",
+  typed: { "New password": "a-made-up-new-password" },
 };
 const codeTyped = { window: codesWindow, typed: { "Authenticator code": "123456" } };
 const nameTyped = { window: "Add a passkey", typed: { Name: "Laptop key" } };
@@ -1903,53 +1955,65 @@ async function click(browserUser: BrowserUser, target: HTMLElement) {
   return target;
 }
 
-const askings: Asking[] = [
+// Every way to save what's typed in the password window.
+const savings = [
+  { how: "Save", save: (browserUser: BrowserUser) => browserUser.click(button("Save")) },
   {
-    asked: "Save in Change password",
-    needed: "change your password",
-    sends: ["POST /api/auth/password"],
-    stays: passwordsTyped,
-    ask: async (browserUser) => {
-      const typed = await typePasswords(browserUser);
-      await browserUser.click(button("Save"));
-      return typed; // a press leaves the cursor in its field
-    },
+    how: "Enter in New password",
+    save: (browserUser: BrowserUser) =>
+      browserUser.type(screen.getByLabelText("New password"), "{Enter}"),
   },
   {
-    asked: "Enter in New password",
-    needed: "change your password",
-    sends: ["POST /api/auth/password"],
-    stays: passwordsTyped,
-    ask: async (browserUser) => {
-      const typed = await typePasswords(browserUser);
-      await browserUser.type(typed, "{Enter}");
-      return typed;
-    },
-  },
-  {
-    asked: "Enter in Current password",
-    needed: "change your password",
-    sends: ["POST /api/auth/password"],
-    stays: passwordsTyped,
-    ask: async (browserUser) => {
-      await typePasswords(browserUser);
-      const typed = field("Change password", "Current password");
-      await browserUser.type(typed, "{Enter}");
-      return typed;
-    },
-  },
-  {
-    asked: "Save in the question about closing",
-    needed: "change your password",
-    sends: ["POST /api/auth/password"],
-    stays: passwordsTyped,
-    ask: async (browserUser) => {
-      const typed = await typePasswords(browserUser);
+    how: "Save in the question about closing",
+    save: async (browserUser: BrowserUser) => {
       await browserUser.keyboard("{Escape}");
       await browserUser.click(inBox("Save your changes?").getByRole("button", { name: "Save" }));
-      return typed;
     },
   },
+];
+
+test.each([
+  ...savings,
+  {
+    how: "Enter in Current password",
+    save: (browserUser: BrowserUser) =>
+      browserUser.type(field("Change password", "Current password"), "{Enter}"),
+  },
+])("a changed password is sent at once, with nothing to confirm ($how)", async ({ save }) => {
+  const browserUser = userEvent.setup();
+  const calls = installFetch((request) =>
+    request.path === "/api/auth/password" ? noContent() : undefined,
+  );
+  renderSecurity();
+  await ready();
+  await typePasswords(browserUser);
+
+  await save(browserUser);
+
+  await screen.findByText("Password changed.");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(calls.filter(({ method }) => method !== "GET")).toEqual([
+    {
+      method: "POST",
+      path: "/api/auth/password",
+      body: { current: "a-made-up-current-password", new: "a-made-up-new-password" },
+    },
+  ]);
+});
+
+const askings: Asking[] = [
+  ...savings.map(({ how, save }) => ({
+    asked: `${how} in Set a password`,
+    needed: "set a password",
+    sends: ["POST /api/auth/password"],
+    hasPassword: false,
+    stays: firstPasswordTyped,
+    ask: async (browserUser: BrowserUser) => {
+      const typed = await typeFirstPassword(browserUser);
+      await save(browserUser);
+      return typed; // a press leaves the cursor in its field
+    },
+  })),
   {
     asked: "Remove password",
     needed: "remove your password",
@@ -1957,8 +2021,10 @@ const askings: Asking[] = [
     stays: { window: "Change password", typed: { "Current password": "" } },
     ask: async (browserUser) => {
       await browserUser.click(button("Change password"));
+      const first = field("Change password", "Current password");
       await browserUser.click(button("Remove password"));
-      return field("Change password", "Current password");
+      await answerQuestion(browserUser, passwordQuestion);
+      return first;
     },
   },
   {
@@ -1973,8 +2039,10 @@ const askings: Asking[] = [
     sends: ["POST /api/auth/totp/finish"],
     stays: codeTyped,
     ask: async (browserUser) => {
-      await verifyCode(browserUser);
-      return field(codesWindow, "Authenticator code");
+      const code = await startCodes(browserUser);
+      await browserUser.type(code, "123456");
+      await browserUser.click(button("Verify code"));
+      return code;
     },
   },
   {
@@ -1993,7 +2061,11 @@ const askings: Asking[] = [
     needed: "turn off authenticator codes",
     sends: ["DELETE /api/auth/totp"],
     totpOn: true,
-    ask: (browserUser) => click(browserUser, button("Turn off authenticator codes")),
+    ask: async (browserUser) => {
+      const pressed = await click(browserUser, button("Turn off authenticator codes"));
+      await answerQuestion(browserUser, codesQuestion);
+      return pressed;
+    },
   },
   {
     asked: "Add passkey",
@@ -2024,30 +2096,52 @@ const askings: Asking[] = [
     stays: { window: "Edit passkey", typed: { Name: "Desk key" } },
     ask: async (browserUser) => {
       await browserUser.click(button(editDeskKey));
+      const name = field("Edit passkey", "Name");
       await browserUser.click(button("Remove"));
-      return field("Edit passkey", "Name");
+      await answerQuestion(browserUser, deskKeyQuestion);
+      return name;
     },
   },
 ];
 
+// The page with a server that makes every change of `askings`.
+async function openForAsking({ hasPassword = true, totpOn = false }: Partial<Asking>) {
+  const create = stubPasskeyCreation();
+  vi.stubGlobal("navigator", { credentials: { create, get: () => create() } });
+  const calls = installFetch((request) => {
+    switch (request.path) {
+      case "/api/auth/me":
+        return Response.json({ ...user, has_password: hasPassword, totp_on: totpOn });
+      case "/api/auth/totp/start":
+        return totpStarted();
+      case "/api/auth/passkeys/options":
+        return passkeyOptions();
+      case "/api/auth/confirm/options":
+        return Response.json({ challenge_id: "confirm-challenge", challenge: "AQID" });
+    }
+    return request.method === "GET" ? undefined : noContent();
+  });
+  renderSecurity();
+  await ready();
+  return calls;
+}
+
 test.each(askings.flatMap((asking) => ["Cancel", "Escape"].map((way) => ({ ...asking, way }))))(
   "the confirmation says what it's for, and cancelled it leaves everything as it was ($asked, $way)",
-  async ({ ask, needed, stays, totpOn = false, way }) => {
-    stubPasskeyCreation();
+  async ({ way, ...asking }) => {
+    const { ask, needed, sends, stays } = asking;
     const browserUser = userEvent.setup();
-    const calls = installFetch((request) => {
-      if (request.path === "/api/auth/me") return Response.json({ ...user, totp_on: totpOn });
-      return request.path === "/api/auth/totp/start" ? totpStarted() : undefined;
-    });
-    renderSecurity();
-    await ready();
+    const calls = await openForAsking(asking);
+    // Codes are confirmed when they're started: here that has run out before the last step.
+    server.runsOutAt = sends[0];
 
     const back = await ask(browserUser);
-    const sent = writes(calls).length;
     await screen.findByRole("dialog", { name: "Confirm it's you" });
+    const sent = calls.length;
     expect(confirmationLine()).toBe(`This is needed to ${needed}.`);
-    // Above the window: it's the last box in the page.
+    // Above the window: it's the last box in the page. A question has closed.
     expect(screen.getAllByRole("dialog").at(-1)).toBe(box("Confirm it's you"));
+    expect(screen.getAllByRole("dialog")).toHaveLength(stays ? 2 : 1);
 
     if (way === "Escape") await browserUser.keyboard("{Escape}");
     else {
@@ -2063,45 +2157,134 @@ test.each(askings.flatMap((asking) => ["Cancel", "Escape"].map((way) => ({ ...as
     }
     expect(document.activeElement).toBe(back);
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(writes(calls)).toHaveLength(sent);
+    // Nothing was made, so nothing is read again either.
+    expect(calls).toHaveLength(sent);
+    expect(tabButtons().off).toEqual([]);
   },
 );
 
 test.each(askings.flatMap((asking) => asking.sends.map((again) => ({ ...asking, again }))))(
-  "a second confirmation, asked for by the server, says what it's for too ($asked: $again)",
-  async ({ again, ask, needed, stays, totpOn = false }) => {
-    stubPasskeyCreation();
+  "whichever request the server asks at, the confirmation says what it's for, and that request goes again once ($asked: $again)",
+  async ({ again, ...asking }) => {
+    const { ask, needed, stays } = asking;
     const browserUser = userEvent.setup();
-    let refusals = 0;
-    const calls = installFetch((request) => {
-      if (`${request.method} ${request.path}` === again && refusals === 0) {
-        refusals += 1;
-        return refusal(403, "confirm_required");
-      }
-      if (request.path === "/api/auth/me") return Response.json({ ...user, totp_on: totpOn });
-      if (request.path === "/api/auth/totp/start") return totpStarted();
-      if (request.path === "/api/auth/passkeys/options") return passkeyOptions();
-      return request.method === "GET" || request.path === "/api/auth/confirm"
-        ? undefined
-        : noContent();
-    });
-    renderSecurity();
-    await ready();
+    const calls = await openForAsking(asking);
+    server.confirmed = true;
+    server.runsOutAt = again;
     await ask(browserUser);
-    await confirmCurrent(browserUser);
-    await waitFor(() => expect(refusals).toBe(1));
 
     await screen.findByRole("dialog", { name: "Confirm it's you" });
+    expect(server.refused.map(named)).toEqual([again]);
     expect(confirmationLine()).toBe(`This is needed to ${needed}.`);
     if (stays) expect(box(stays.window)).not.toBeNull();
 
     // Confirmed, the same request goes again.
-    await confirmCurrent(browserUser);
-    const [method, path] = again.split(" ");
-    await waitFor(() => expect(asksFor(calls, method, path)).toHaveLength(2));
+    if (server.hasPassword) await confirmCurrent(browserUser);
+    else await browserUser.click(button("Use a passkey"));
     await waitFor(() => expect(box("Confirm it's you")).toBeNull());
+    await waitFor(() => expect(tabButtons().off).toEqual([]));
+    expect(calls.filter((call) => named(call) === again)).toEqual(server.refused);
+    expect(server.refused).toHaveLength(1);
   },
 );
+
+test.each(askings)(
+  "with nothing to confirm it's sent once, and no box opens ($asked)",
+  async (asking) => {
+    const browserUser = userEvent.setup();
+    const calls = await openForAsking(asking);
+    server.confirmed = true;
+
+    await asking.ask(browserUser);
+
+    await waitFor(() => expect(tabButtons().off).toEqual([]));
+    const sent = writes(calls).map(named);
+    expect(sent.filter((write) => asking.sends.includes(write))).toEqual(asking.sends);
+    expect(box("Confirm it's you")).toBeNull();
+    expect(server.refused).toEqual([]);
+    expect(calls.some(({ path }) => path === "/api/auth/confirm")).toBe(false);
+  },
+);
+
+test.each([
+  {
+    question: passwordQuestion,
+    presses: ["Change password", "Remove password"],
+    says: "You'd sign in with a passkey. Your other devices are signed out.",
+    write: "DELETE /api/auth/password",
+  },
+  {
+    question: passwordQuestion,
+    presses: ["Change password", "Remove password"],
+    totpOn: true,
+    says: "You'd sign in with a passkey. Your other devices are signed out. Authenticator codes turn off.",
+    write: "DELETE /api/auth/password",
+  },
+  {
+    question: deskKeyQuestion,
+    presses: [editDeskKey, "Remove"],
+    says: "Added Dec 19, 2026, 7:00 AM. Your other devices are signed out.",
+    write: "DELETE /api/auth/passkeys/key-1",
+  },
+  {
+    question: codesQuestion,
+    presses: ["Turn off authenticator codes"],
+    totpOn: true,
+    says: "Your other devices are signed out.",
+    write: "DELETE /api/auth/totp",
+  },
+])(
+  "$question.0 says what goes, and sends only once it's answered (codes on: $totpOn)",
+  async ({ question, presses, says, write, ...row }) => {
+    const browserUser = userEvent.setup();
+    const calls = await openForAsking(row);
+    server.confirmed = true;
+    const [last] = presses.slice(-1);
+    for (const name of presses) await browserUser.click(button(name));
+    const windows = presses.length - 1;
+
+    for (const way of ["Cancel", "Escape"]) {
+      const asking = inBox(question[0]);
+      expect(asking.getAllByText(/./, { selector: "p" }).map((each) => each.textContent)).toEqual([
+        says,
+      ]);
+      expect(screen.getByRole("dialog", { name: question[0], description: says })).not.toBeNull();
+      // Enter pressed twice removes nothing.
+      expect(document.activeElement).toBe(asking.getByRole("button", { name: "Cancel" }));
+      if (way === "Cancel") await browserUser.click(asking.getByRole("button", { name: way }));
+      else await browserUser.keyboard("{Escape}");
+      await settle();
+      expect(screen.queryAllByRole("dialog")).toHaveLength(windows); // the window under it stays
+      expect(writes(calls)).toEqual([]);
+      await browserUser.click(button(last));
+    }
+
+    await answerQuestion(browserUser, question);
+    await waitFor(() => expect(tabButtons().off).toEqual([]));
+    expect(writes(calls).map(named)).toEqual([write]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  },
+);
+
+test("a confirmation that ran out while the browser made a passkey says none was added", async () => {
+  const browserUser = userEvent.setup();
+  const calls = await openForAsking({});
+  server.runsOutAt = "POST /api/auth/passkeys";
+  await namePasskey(browserUser);
+  server.confirmed = true;
+  await browserUser.click(button("Add passkey"));
+  await screen.findByRole("dialog", { name: "Confirm it's you" });
+  const sent = calls.length;
+
+  await browserUser.click(inBox("Confirm it's you").getByRole("button", { name: "Cancel" }));
+
+  expect((await inBox("Add a passkey").findByRole("alert")).textContent).toBe(
+    "No passkey was added.",
+  );
+  await waitFor(() => expect(tabButtons().off).toEqual([]));
+  expect(calls).toHaveLength(sent);
+  expect(field("Add a passkey", "Name").value).toBe("Laptop key");
+});
 
 test("the confirmation says when it sets a first password", async () => {
   const browserUser = userEvent.setup();
@@ -2150,8 +2333,7 @@ test("a second click while busy sends nothing (turning codes off)", async () => 
   });
   renderSecurity();
   await ready();
-  await browserUser.click(button("Turn off authenticator codes"));
-  await confirmCurrent(browserUser);
+  await turnCodesOff(browserUser);
   await waitFor(() => expect(writes(calls)).toHaveLength(1));
   const turnOff = button("Turning off…");
   expect(document.activeElement).toBe(turnOff);
@@ -2172,7 +2354,6 @@ test.each([
     labels: ["New password", "Current password"],
     send: async (browserUser: BrowserUser) => {
       await browserUser.type(await typePasswords(browserUser), "{Enter}");
-      await confirmCurrent(browserUser);
     },
   },
   {
@@ -2182,7 +2363,6 @@ test.each([
     labels: ["Authenticator code"],
     send: async (browserUser: BrowserUser) => {
       await browserUser.type(await startCodes(browserUser), "123456{Enter}");
-      await confirmCurrent(browserUser);
     },
   },
   {
@@ -2427,7 +2607,6 @@ test.each([
     how: "Save",
     leave: async (browserUser: BrowserUser) => {
       await browserUser.click(button("Save"));
-      await confirmCurrent(browserUser);
       await screen.findByText("Password changed.");
       await waitFor(() => expect(tabButtons().off).toEqual([]));
     },

@@ -24,6 +24,7 @@ import {
   noteVisit,
   pageNavigation,
   publishAuthChange,
+  setPagePerson,
   subscribeToPageLeaving,
 } from "../api/client";
 import { Button } from "../components/ui/button";
@@ -185,6 +186,7 @@ export function AuthGate({ children }: Props) {
     if (!snapshot) return;
     if (!identityChanged && !adminLost) {
       activeUserId.current = nextUserId;
+      setPagePerson(nextUserId);
       activeUserIsAdmin.current = snapshot.user?.is_admin === true;
       return;
     }

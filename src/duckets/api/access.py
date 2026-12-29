@@ -28,6 +28,10 @@ class ConfirmRequired(Exception):
     code = "confirm_required"
 
 
+class PersonChanged(Exception):
+    code = "person_changed"
+
+
 class DirectoryUnavailable(Exception):
     code = "busy_try_again"
 
@@ -46,7 +50,7 @@ class _DirectoryRead:
 class _ConfirmRequirement:
     def __call__(self, request: Request) -> None:
         record = getattr(request.state, "auth_record", None)
-        if record is None or not request.app.state.sessions.confirmed(record, datetime.now(UTC)):
+        if record is None or not confirmed(request, record):
             raise ConfirmRequired()
 
 
@@ -68,6 +72,10 @@ class _AccessRequirement:
         if current is None:
             raise SignedOut()
         _token, record, user = current
+        # An old tab may still show someone else. No header, no check: this stops mix-ups only.
+        page_person = request.headers.get("X-Duckets-Person")
+        if page_person is not None and page_person != user.id:
+            raise PersonChanged()
         principal = Principal(
             user_id=user.id,
             session_id=record.id,
@@ -122,6 +130,10 @@ def check_again(request: Request) -> None:
 
 def requires_confirm() -> DependsParam:
     return Depends(_ConfirmRequirement())
+
+
+def confirmed(request: Request, record: SessionRecord) -> bool:
+    return request.app.state.sessions.confirmed(record, datetime.now(UTC))
 
 
 def signed_in(request: Request, *, touch: bool = True) -> tuple[str, SessionRecord, User] | None:
