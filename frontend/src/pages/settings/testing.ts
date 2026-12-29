@@ -104,7 +104,8 @@ export function serve({
       rows.splice(at, 1);
       return Response.json({ deleted: Number(id) });
     }
-    rows[at] = { id: rows[at].id, ...body };
+    const link = "symbol" in body ? { security_id: body.symbol ? (ids += 1) : null } : {};
+    rows[at] = { ...rows[at], ...body, ...link };
     return Response.json(rows[at]);
   }
 

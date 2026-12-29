@@ -45,6 +45,11 @@ class _Employer(_Input):
     symbol: str | None
 
 
+class _EmployerEdit(_Input):
+    name: str
+    symbol: str | None = None
+
+
 class _Tranche(_Input):
     vest_date: DateText
     units: DecimalText
@@ -258,7 +263,10 @@ def create_employer(body: _Employer, session: DbSession) -> JSONResponse:
 
 
 @router.put("/employers/{employer_id}", dependencies=[needs(Need.WRITE)])
-def update_employer(employer_id: int, body: _Employer, session: DbSession) -> JSONResponse:
+def update_employer(employer_id: int, body: _EmployerEdit, session: DbSession) -> JSONResponse:
+    # Not sent, the link to its stock stays. Sent as null, the link goes.
+    if "symbol" not in body.model_fields_set:
+        return _write(session, lambda: service.rename_employer(session, employer_id, body.name))
     return _write(
         session,
         lambda: service.update_employer(

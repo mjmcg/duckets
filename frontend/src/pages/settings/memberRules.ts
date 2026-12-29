@@ -16,7 +16,7 @@ export type Typed = Record<Field, string> & { is_dependent: boolean };
 // Dates begun and not finished. Their value is empty, so only the field itself knows.
 export type Half = Partial<Record<Field, boolean>>;
 export type Mistakes = Partial<Record<Field, string>>;
-export type Sent = Omit<Person, "id"> | Omit<Employer, "id">;
+export type Sent = Omit<Person, "id"> | { name: string; symbol?: string | null };
 
 export function typedFrom(row: Row | null): Typed {
   const has: Partial<Person & Employer> = row ?? {};
@@ -42,9 +42,14 @@ export function isChanged(typed: Typed, half: Half, row: Row | null): boolean {
 }
 
 // A name that wasn't changed goes back exactly as it's stored: the server then lets it be.
+// A ticker that wasn't changed isn't sent: the server would look its stock up again.
 export function toSend(kind: Kind, typed: Typed, row: Row | null): Sent {
   const name = typed.name === row?.name ? typed.name : typed.name.trim();
-  if (kind === "employers") return { name, symbol: typed.symbol.trim() || null };
+  if (kind === "employers") {
+    const capitals = (ticker: string) => ticker.trim().toUpperCase(); // as the server looks it up
+    const same = row && capitals(typed.symbol) === capitals(typedFrom(row).symbol);
+    return same ? { name } : { name, symbol: typed.symbol.trim() || null };
+  }
   return {
     name,
     birth_date: typed.birth_date,

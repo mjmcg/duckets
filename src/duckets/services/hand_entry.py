@@ -499,6 +499,14 @@ def update_employer(
     return _write_employer(session, row, name, symbol, today, creating=False)
 
 
+def rename_employer(session: Session, employer_id: int, name: str) -> EmployerRow:
+    row = _get(session, Employer, employer_id, "Employer")
+    _not_blank(name, "Name")
+    row.name = name
+    session.flush()
+    return get_employer(session, employer_id)
+
+
 def delete_employer(session: Session, employer_id: int) -> int:
     row = _get(session, Employer, employer_id, "Employer")
     _require_unused(
