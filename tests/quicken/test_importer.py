@@ -31,7 +31,7 @@ from duckets.models.results import AccountValuation
 from duckets.portfolio.facts import build_facts
 from duckets.portfolio.runner import run_engine
 from duckets.services.accounts import list_accounts, update_account
-from duckets.services.details import net_worth_history
+from duckets.services.details import history_summary, net_worth_history
 from duckets.services.standing import where_you_stand
 from tests.quicken.synth import (
     SAccount,
@@ -485,6 +485,30 @@ def test_account_closed_with_money_left_counts_until_its_last_transaction(sessio
     assert _net_worth_by_day(session) == _flat(1500, 1500)
     _summary(_import(session, tmp_path / "second", _move_to_open(600, closed=True)))
     assert _net_worth_by_day(session) == _flat(1500, 1100)
+
+
+def test_closed_account_with_one_transaction_leaves_the_history_alone(session, tmp_path):
+    spec = SynthQuicken(
+        accounts=(
+            SAccount("open", "Example open", "CHECKING"),
+            SAccount("old", "Example old", "CHECKING", closed=True),
+        ),
+        transactions=(
+            STxn("old-only", "old", 1, _DAY, 1000),
+            STxn("open-start", "open", 1, _MOVED, 500),
+        ),
+    )
+    _summary(_import(session, tmp_path, spec))
+
+    def history():
+        assert run_engine(session, _IMPORT_TODAY, "UTC").status == "ok"
+        return history_summary(session, _IMPORT_TODAY)
+
+    with_closed = history()
+    assert (with_closed.points[0].day, with_closed.points[0].total) == (_MOVED, 500)
+    assert with_closed.change == 0
+    _by_ref(session, Account)["old"].is_included = False
+    assert history() == with_closed
 
 
 def test_split_only_a_closed_account_records_corrects_an_open_ones_past(session, tmp_path):

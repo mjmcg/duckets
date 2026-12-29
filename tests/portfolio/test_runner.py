@@ -390,15 +390,13 @@ def test_closed_account_with_a_transaction_on_the_run_day(session):
 
 
 def test_account_opened_again_gets_all_its_values_back(session):
-    account = _account(session, "Example bank", is_closed=True)
+    account = _account(session, "Example bank")
     _cash(session, account, "deposit", START, 100)
-    assert _values(session, account) == [(START, 0, 0, 0, "complete")]
-
-    account.is_closed = False
-
-    assert _values(session, account) == [
-        (day, 100, 0, 0, "complete") for day in (START, SECOND, THIRD, AS_OF)
-    ]
+    every_day = [(day, 100, 0, 0, "complete") for day in (START, SECOND, THIRD, AS_OF)]
+    # With one transaction, nothing comes before the last one: closed, it has no values at all.
+    for is_closed, expected in ((False, every_day), (True, []), (False, every_day)):
+        account.is_closed = is_closed
+        assert _values(session, account) == expected
 
 
 def test_closed_account_leaves_an_open_ones_values_alone(session):
@@ -464,7 +462,7 @@ def test_closed_accounts_bad_data_does_not_stop_the_run(session):
         (day, 100, 0, 0, "complete") for day in (START, SECOND, THIRD, AS_OF)
     ]
     assert [row[0] for row in _values(session, oversold)] == [START, SECOND]
-    assert _values(session, unknown) == [(SECOND, 0, 0, 0, "complete")]
+    assert _values(session, unknown) == []
     assert _values(session, unsupported) == []
 
 

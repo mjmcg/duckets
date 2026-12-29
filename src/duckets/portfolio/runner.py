@@ -43,8 +43,9 @@ def _closed_valuations(rows: list[DailyValuation], last: date | None) -> list[Da
     """A closed account counts up to its last transaction, and for nothing from that day on."""
     if last is None:
         return []
-    nothing = DailyValuation(last, _ZERO, _ZERO, _ZERO, _ZERO, "complete")
-    return [*(row for row in rows if row.date < last), nothing]
+    past = [row for row in rows if row.date < last]
+    # With no past to end, a zero would start the chart at $0 and show a gain nobody made.
+    return [*past, DailyValuation(last, _ZERO, _ZERO, _ZERO, _ZERO, "complete")] if past else []
 
 
 def run_engine(
