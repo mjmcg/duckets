@@ -1,9 +1,9 @@
 """Count-only survey of a Quicken for Mac data file.
 
 Prints counts keyed by codes or labels (transaction types, cost-basis codes, account type
-labels, and so on) and nothing else: never a name, GUID, amount, date, ticker or account
-number. The output is meant to be pasted into a session transcript, so it must not reveal
-anything about the household whose file it reads.
+labels, and so on) and the file's size in megabytes, and nothing else: never a name, GUID,
+amount, date, ticker or account number. The output is meant to be pasted into a session
+transcript, so it must not reveal anything about the household whose file it reads.
 
 Run it with ``uv run python scripts/local/quicken_survey.py <name>.quicken``.
 It never touches the original: it copies ``data`` (and ``data-wal``, ``data-shm`` when
@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import tempfile
 from collections.abc import Callable, Sequence
+from datetime import date
 from pathlib import Path
 
 _MAGIC = b"SQLite format 3\x00"
@@ -29,6 +30,18 @@ _UNREADABLE = "Could not read the Quicken file."
 _LIVE = "COALESCE(ZDELETIONCOUNT, 0) = 0"
 _COST_BASIS_KINDS = ("STOCK", "MUTUALFUND", "ETF", "DEBT", "OPTION", "OTHER", "COMMODITY", "CRYPTO")
 _IDENT = re.compile(r"[A-Za-z0-9_]+")
+# Whole-number columns of ZACCOUNT that aren't yes or no: they point to another table, or hold
+# an id, a number, a count or a kind, which can be 0 or 1 by chance.
+_NOT_YES_NO = {
+    "ZBILLPAYFUNDINGACCOUNT", "ZBILLPAYPROVIDERINSTITUTION", "ZBPSACCOUNT", "ZCLOUDFILOGIN",
+    "ZERROR", "ZFINANCIALINSTITUTION", "ZLOANINTERESTCATEGORY", "ZLOANSMARTTRANSACTION",
+    "ZPRIMARYUSEBUSINESS",
+    "ZQUICKENID", "ZLASTCHECKNUM", "ZSTATUSTRANSACTIONCOUNT", "ZIMPORTQID",
+    "ZMOSTRECENTDOWNLOADSESSIONNUMBER", "ZONLINEBANKINGAGGREGATIONENABLEMENTCOUNT",
+    "ZONLINEBANKINGAGGREGATIONDISABLEMENTCOUNT",
+    "ZLIQUIDITY", "ZLOANCOMPOUNDINGPERIOD", "ZLOANPAYMENTFREQUENCY", "ZLOANPAYMENTPERIOD",
+    "ZLOANRATETYPE", "ZLOANTERMTYPE", "ZSCHEDULELOOKAHEADVALUE",
+}  # fmt: skip
 
 
 def _label(column: str) -> str:
@@ -70,6 +83,66 @@ def _entity_counts(conn: sqlite3.Connection) -> dict[str, int]:
             f"SELECT COUNT(*) FROM {table} WHERE Z_ENT = ? AND {live}", (ent,)
         ).fetchall()
         counts[name] = int(n)
+    return counts
+
+
+def _number(column: str) -> str:
+    """SQL for a column's value if it's stored as a number, else NULL. Text sorts above numbers."""
+    return f"CASE WHEN typeof({column}) IN ('integer', 'real') THEN {column} END"
+
+
+def _dated(column: str) -> str:
+    return f"""CASE WHEN {column} IS NULL THEN 'undated'
+                    WHEN {_number(column)} IS NOT NULL THEN 'dated' ELSE 'other' END"""
+
+
+def _tally(
+    conn: sqlite3.Connection,
+    sql: str,
+    *labels: str,
+    form: str = "",
+    by_type: bool = False,
+) -> dict[str, int]:
+    """Run ``SELECT <part>, ..., COUNT(*)`` and return the counts, with 0 for a label not found.
+
+    The one check on what these sections print. A part is a word from ``labels`` or a whole
+    number from 0 to 999; NULL is ``null`` and anything else ``other``, so a stored value can't
+    get out whatever the SQL selects. The exception is ``by_type``: the first part is ZTYPENAME.
+    """
+    words = {word for label in labels for word in label.split(":")}
+    counts = {} if by_type else dict.fromkeys(labels, 0)
+    for *parts, n in conn.execute(sql):
+        safe = [
+            "null" if part is None
+            else str(part) if part in words or (type(part) is int and 0 <= part <= 999)
+            else "other"
+            for part in parts
+        ]  # fmt: skip
+        if by_type:
+            safe[0] = str(parts[0])
+        label = form.format(*safe) if form else ":".join(safe)
+        counts[label] = counts.get(label, 0) + int(n)
+    return counts
+
+
+def _account_yes_no(conn: sqlite3.Connection, live_acct: str) -> dict[str, int]:
+    # A PRAGMA on a missing table gives no rows, not an error.
+    conn.execute(f"SELECT ZCLOSED FROM {live_acct} LIMIT 1")
+    counts: dict[str, int] = {}
+    for _, name, declared, *_ in conn.execute("PRAGMA table_info(ZACCOUNT)").fetchall():
+        capitals = name.upper()  # SQLite takes either
+        if (
+            declared.upper() not in ("INT", "INTEGER")
+            or not _IDENT.fullmatch(name)
+            or capitals.startswith(("Z_", "ZCOSTBASISALGORITHM"))
+            or capitals == "ZDELETIONCOUNT"
+            or capitals in _NOT_YES_NO
+        ):
+            continue
+        values = {v for (v,) in conn.execute(f'SELECT DISTINCT "{name}" FROM {live_acct}')}
+        if len(values) > 1 and values <= {0, 1, None}:
+            sql = f'SELECT "{name}", ZCLOSED, COUNT(*) FROM {live_acct} GROUP BY 1, 2'
+            counts |= _tally(conn, sql, form=f"{name}={{}} closed={{}}")
     return counts
 
 
@@ -146,11 +219,8 @@ def survey(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
         f"""SELECT COUNT(*) FROM {txn} AND ZTYPE IN (2, 17)
             AND (ZTARGETACCOUNT IS NOT NULL OR ZSENDACCOUNT IS NOT NULL)""",
     )
-    sections["placeholders"] = lambda: _count(
-        conn,
-        f"""SELECT COUNT(*) FROM {txn} AND ZNOTE LIKE '%laceholder%'
-            AND COALESCE(ZUNITS, 0) <> 0""",
-    )
+    placeholder = f"{txn} AND ZNOTE LIKE '%laceholder%' AND COALESCE(ZUNITS, 0) <> 0"
+    sections["placeholders"] = lambda: _count(conn, f"SELECT COUNT(*) FROM {placeholder}")
     sections["cash_transfer_lines"] = lambda: _count(
         conn,
         """SELECT COUNT(*) FROM ZCASHFLOWTRANSACTIONENTRY e
@@ -172,6 +242,141 @@ def survey(conn: sqlite3.Connection) -> dict[str, dict[str, int]]:
                             WHERE l.ZPOSITION = p.Z_PK AND COALESCE(l.ZDELETIONCOUNT, 0) = 0)""",
     )
 
+    acct_pks = "(SELECT a.Z_PK FROM ZACCOUNT a WHERE COALESCE(a.ZDELETIONCOUNT, 0) = 0)"
+    # The import also skips a deleted account's transactions. The sections above count them.
+    read_txn = f"{txn} AND ZACCOUNT IN {acct_pks}"
+    blanks = "char(9, 10, 11, 12, 13, 32)"
+    # A repeated id is also present, so present and missing add up to every transaction.
+    sections["txn_id"] = lambda: _tally(
+        conn,
+        f"""WITH ids AS (SELECT TRIM(COALESCE(ZGUID, ''), {blanks}) = '' AS blank, COUNT(*) AS n
+                         FROM {read_txn} GROUP BY ZGUID)
+            SELECT CASE WHEN blank THEN 'missing' ELSE 'present' END, SUM(n) FROM ids GROUP BY 1
+            UNION ALL
+            SELECT 'repeated', COALESCE(SUM(n), 0) FROM ids WHERE NOT blank AND n > 1""",
+        "present", "missing", "repeated",
+    )  # fmt: skip
+    # A Core Data date is seconds since 2001-01-01 UTC.
+    tomorrow = ((date.today() - date(2001, 1, 1)).days + 1) * 86400
+    sections["txn_date"] = lambda: _tally(
+        conn,
+        f"""SELECT CASE WHEN ZENTEREDDATE IS NULL THEN 'none'
+                        WHEN {_number("ZENTEREDDATE")} IS NULL THEN 'other'
+                        WHEN ZENTEREDDATE < {tomorrow} THEN 'up_to_today'
+                        ELSE 'after_today' END, COUNT(*)
+            FROM {read_txn} GROUP BY 1""",
+        "none", "up_to_today", "after_today",
+    )  # fmt: skip
+    sections["txn_posted"] = lambda: _tally(
+        conn,
+        f"""SELECT CASE WHEN ZFITRANSACTION IS NULL THEN 'own' ELSE 'bank' END,
+                   {_dated("ZPOSTEDDATE")}, COUNT(*)
+            FROM {read_txn} GROUP BY 1, 2
+            UNION ALL
+            SELECT 'record', {_dated("r.ZPOSTEDDATE")}, COUNT(*) FROM ZFITRANSACTION r
+            WHERE COALESCE(r.ZDELETIONCOUNT, 0) = 0
+              AND r.Z_PK IN (SELECT ZFITRANSACTION FROM {read_txn})
+            GROUP BY 1, 2""",
+        "bank:dated", "bank:undated", "own:dated", "own:undated", "record:dated", "record:undated",
+    )  # fmt: skip
+    sections["cleared_mark"] = lambda: _tally(
+        conn, f"SELECT ZRECONCILESTATUS, COUNT(*) FROM {read_txn} GROUP BY 1"
+    )
+    balance = "ZONLINEBANKINGLEDGERBALANCE"
+    sections["bank_balance"] = lambda: _tally(
+        conn,
+        f"""SELECT {_label("ZTYPENAME")},
+                   CASE WHEN {balance}AMOUNT IS NULL THEN 'none'
+                        WHEN {_number(f"{balance}AMOUNT")} IS NULL THEN 'other'
+                        WHEN {balance}AMOUNT < 0 THEN 'negative'
+                        WHEN {balance}AMOUNT > 0 THEN 'positive' ELSE 'zero' END,
+                   {_dated(f"{balance}DATE")}, COUNT(*)
+            FROM {live_acct} GROUP BY 1, 2, 3""",
+        "negative", "zero", "positive", "none", "dated", "undated",
+        by_type=True,
+    )  # fmt: skip
+
+    # Each live account's newest statement, and how many it has. NULL sorts last.
+    newest = f"""newest AS (SELECT * FROM (
+            SELECT s.*, COUNT(*) OVER (PARTITION BY s.ZACCOUNT) AS n,
+                   ROW_NUMBER() OVER (PARTITION BY s.ZACCOUNT
+                                      ORDER BY {_number("s.ZDATEASOF")} DESC, s.Z_PK DESC) AS place
+            FROM ZFISTATEMENT s
+            WHERE COALESCE(s.ZDELETIONCOUNT, 0) = 0
+              AND s.ZACCOUNT IN {acct_pks}
+        ) WHERE place = 1)"""
+    sections["broker_statement"] = lambda: _tally(
+        conn,
+        f"""WITH {newest}
+            SELECT {_label("a.ZTYPENAME")},
+                   CASE WHEN s.n IS NULL THEN 'none' WHEN s.n = 1 THEN 'one' ELSE 'several' END,
+                   {_dated("s.ZDATEASOF")}, COUNT(*)
+            FROM ZACCOUNT a LEFT JOIN newest s ON s.ZACCOUNT = a.Z_PK
+            WHERE COALESCE(a.ZDELETIONCOUNT, 0) = 0 GROUP BY 1, 2, 3""",
+        "none", "one", "several", "dated", "undated",
+        by_type=True,
+    )  # fmt: skip
+    positions = """newest s JOIN ZFIPOSITION p
+            ON p.ZFISTATEMENT = s.Z_PK AND COALESCE(p.ZDELETIONCOUNT, 0) = 0"""
+    # Units of 0 are none, as in placeholders.
+    sections["broker_shares"] = lambda: _tally(
+        conn,
+        f"""WITH {newest}
+            SELECT CASE WHEN COALESCE(p.ZUNITS, 0) = 0 THEN 'without_units'
+                        WHEN {_number("p.ZUNITS")} IS NULL THEN 'other'
+                        ELSE 'with_units' END, COUNT(*)
+            FROM {positions} GROUP BY 1
+            UNION ALL
+            SELECT 'accounts', COUNT(DISTINCT s.ZACCOUNT) FROM {positions}
+            WHERE {_number("p.ZUNITS")} <> 0""",
+        "with_units", "without_units", "accounts",
+    )  # fmt: skip
+    some_cash = f"{_number('s.ZAVAILCASH')} <> 0"
+    market_value = _number("p.ZMARKETVALUE")
+    sections["broker_cash"] = lambda: _tally(
+        conn,
+        f"""WITH {newest}
+            SELECT CASE WHEN s.ZAVAILCASH IS NULL THEN 'none' WHEN {some_cash} THEN 'some'
+                        WHEN s.ZAVAILCASH = 0 THEN 'zero' ELSE 'other' END, COUNT(*)
+            FROM newest s GROUP BY 1
+            UNION ALL
+            SELECT 'same_as_a_position', COUNT(DISTINCT s.ZACCOUNT) FROM {positions}
+            WHERE {some_cash} AND ABS({market_value} - s.ZAVAILCASH) <= 0.005
+            UNION ALL
+            SELECT 'no_value_to_compare', COUNT(*) FROM {positions}
+            WHERE {some_cash} AND {market_value} IS NULL""",
+        "none", "zero", "some", "same_as_a_position", "no_value_to_compare",
+    )  # fmt: skip
+
+    sections["placeholder_accounts"] = lambda: _tally(
+        conn,
+        f"""SELECT 'count', COUNT(DISTINCT ZACCOUNT) FROM {placeholder}
+            AND ZACCOUNT IN {acct_pks}""",
+        "count",
+    )
+    sections["split_transfers"] = lambda: _tally(
+        conn,
+        f"""SELECT CASE WHEN lines = 1 THEN 'one_line'
+                        WHEN transfers = 1 THEN 'several_lines_one_transfer'
+                        ELSE 'several_lines_several_transfers' END, COUNT(*)
+            FROM (SELECT COUNT(*) AS lines, COUNT(e.ZTRANSFER) AS transfers
+                  FROM ZCASHFLOWTRANSACTIONENTRY e
+                  WHERE COALESCE(e.ZDELETIONCOUNT, 0) = 0
+                    AND e.Z_ENT = (SELECT k.Z_ENT FROM Z_PRIMARYKEY k
+                                   WHERE k.Z_NAME = 'CashFlowTransactionEntry')
+                    AND e.ZPARENT IN (SELECT Z_PK FROM {read_txn} AND ZTYPE = 1)
+                  GROUP BY e.ZPARENT)
+            WHERE transfers > 0 GROUP BY 1""",
+        "one_line", "several_lines_one_transfer", "several_lines_several_transfers",
+    )  # fmt: skip
+    sections["account_marks"] = lambda: _tally(
+        conn,
+        f"""SELECT ZACTIVE, ZCLOSED, ZUSEDINREPORTS, ZUSEDINAUTOUPDATES, COUNT(*)
+            FROM {live_acct} GROUP BY 1, 2, 3, 4""",
+        form="active={} closed={} reports={} updates={}",
+    )
+    sections["account_yes_no"] = lambda: _account_yes_no(conn, live_acct)
+
     result: dict[str, dict[str, int]] = {}
     for name, run in sections.items():
         try:
@@ -186,39 +391,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     if len(args) != 1:
         print("Usage: quicken_survey.py <bundle>", file=sys.stderr)
         return 2
-    source = Path(args[0]) / "data"
-    if not source.is_file():
-        # Never echo the path: it can contain a name.
-        print(_MISSING, file=sys.stderr)
-        return 2
-    with tempfile.TemporaryDirectory() as tmp:
-        copy = Path(tmp) / "data"
-        try:
+    try:
+        source = Path(args[0]) / "data"
+        if not source.is_file():
+            # Never echo the path: it can contain a name.
+            print(_MISSING, file=sys.stderr)
+            return 2
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "data"
             for suffix in ("", "-wal", "-shm"):
                 part = Path(f"{source}{suffix}")
                 if part.is_file():
                     shutil.copyfile(part, Path(f"{copy}{suffix}"))
+            sizes = {p.name: p.stat().st_size for p in Path(tmp).iterdir()}
             with copy.open("rb") as fh:
                 magic = fh.read(16)
-        except OSError:
-            print(_UNREADABLE, file=sys.stderr)
-            return 1
-        if magic != _MAGIC:
-            print(_LOCKED, file=sys.stderr)
-            return 1
-        try:
+            if magic != _MAGIC:
+                print(_LOCKED, file=sys.stderr)
+                return 1
             conn = sqlite3.connect(f"file:{copy}?mode=ro", uri=True)
             try:
                 result = survey(conn)
             finally:
                 conn.close()
-        except NotQuickenFileError:
-            print(_NOT_QUICKEN, file=sys.stderr)
-            return 1
-        except sqlite3.DatabaseError:
-            print(_UNREADABLE, file=sys.stderr)
-            return 1
-    print(json.dumps(result, indent=2, sort_keys=True))
+        # Whole megabytes, rounded up.
+        result["file_mb"] = {n: -(-sizes.get(n, 0) // 1_000_000) for n in ("data", "data-wal")}
+        text = json.dumps(result, indent=2, sort_keys=True)
+    except NotQuickenFileError:
+        print(_NOT_QUICKEN, file=sys.stderr)
+        return 1
+    except Exception:  # its message can quote a path or a stored value, so print none of it
+        print(_UNREADABLE, file=sys.stderr)
+        return 1
+    print(text)
     return 0
 
 
