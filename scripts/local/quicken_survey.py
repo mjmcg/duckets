@@ -30,11 +30,13 @@ _UNREADABLE = "Could not read the Quicken file."
 _LIVE = "COALESCE(ZDELETIONCOUNT, 0) = 0"
 _COST_BASIS_KINDS = ("STOCK", "MUTUALFUND", "ETF", "DEBT", "OPTION", "OTHER", "COMMODITY", "CRYPTO")
 _IDENT = re.compile(r"[A-Za-z0-9_]+")
-# Whole-number columns of ZACCOUNT that point to another table, so they aren't yes or no.
-_ACCOUNT_LINKS = {
+# Whole-number columns of ZACCOUNT that aren't yes or no: they point to another table, or hold
+# an id, a check number or a count, which can be 0 or 1 by chance.
+_NOT_YES_NO = {
     "ZBILLPAYFUNDINGACCOUNT", "ZBILLPAYPROVIDERINSTITUTION", "ZBPSACCOUNT", "ZCLOUDFILOGIN",
     "ZERROR", "ZFINANCIALINSTITUTION", "ZLOANINTERESTCATEGORY", "ZLOANSMARTTRANSACTION",
     "ZPRIMARYUSEBUSINESS",
+    "ZQUICKENID", "ZLASTCHECKNUM", "ZSTATUSTRANSACTIONCOUNT",
 }  # fmt: skip
 
 
@@ -130,7 +132,7 @@ def _account_yes_no(conn: sqlite3.Connection, live_acct: str) -> dict[str, int]:
             or not _IDENT.fullmatch(name)
             or capitals.startswith(("Z_", "ZCOSTBASISALGORITHM"))
             or capitals == "ZDELETIONCOUNT"
-            or capitals in _ACCOUNT_LINKS
+            or capitals in _NOT_YES_NO
         ):
             continue
         values = {v for (v,) in conn.execute(f'SELECT DISTINCT "{name}" FROM {live_acct}')}

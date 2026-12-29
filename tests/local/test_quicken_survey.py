@@ -6,6 +6,7 @@ import math
 import re
 import sqlite3
 import tempfile
+from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -603,6 +604,23 @@ def test_account_yes_no_skips_the_same_columns_in_small_letters(tmp_path: Path) 
                ZDELETIONCOUNT = CASE Z_PK WHEN 1 THEN 0 END,
                ZCOSTBASISALGORITHMDEBT = Z_PK = 1, ZPRIMARYUSEBUSINESS = Z_PK = 1;"""
         + "".join(f"ALTER TABLE ZACCOUNT RENAME COLUMN {c} TO {c.lower()};" for c in skipped),
+    )
+    assert _survey_of(bundle)["account_yes_no"] == {
+        "ZACTIVE=1 closed=0": 1, "ZACTIVE=0 closed=0": 1,
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize("spelled", [str.upper, str.lower])
+def test_account_yes_no_skips_numbers_that_fit_by_chance(
+    tmp_path: Path, spelled: Callable[[str], str]
+) -> None:
+    bundle = _made_up(tmp_path, types=("CHECKING", "CHECKING"))
+    numbers = ("ZQUICKENID", "ZLASTCHECKNUM", "ZSTATUSTRANSACTIONCOUNT")
+    _edit(
+        bundle,
+        """UPDATE ZACCOUNT SET ZACTIVE = Z_PK = 1, ZQUICKENID = CASE Z_PK WHEN 1 THEN 1 END,
+               ZLASTCHECKNUM = CASE Z_PK WHEN 1 THEN 1 END, ZSTATUSTRANSACTIONCOUNT = Z_PK = 1;"""
+        + "".join(f"ALTER TABLE ZACCOUNT RENAME COLUMN {c} TO {spelled(c)};" for c in numbers),
     )
     assert _survey_of(bundle)["account_yes_no"] == {
         "ZACTIVE=1 closed=0": 1, "ZACTIVE=0 closed=0": 1,
