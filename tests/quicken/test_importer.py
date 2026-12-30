@@ -676,6 +676,52 @@ def test_reread_moves_a_placeholder_stored_on_its_own_date(session, tmp_path):
     assert (run.added, run.changed, run.removed) == (0, 0, 0)
 
 
+_COSTLY = STxn("costly", "acct", 19, _MOVED, -5, -3, "pos", commission=15)
+_FEE = STxn("fee", "acct", 6, _MOVED, -9)
+_REFUND = STxn("refund", "acct", 6, _MOVED, 4)
+
+
+@pytest.mark.parametrize(
+    ("transactions", "cash", "units"),
+    [
+        pytest.param([_COSTLY], "-105", 7, id="fee-larger-than-the-sale"),
+        pytest.param([replace(_COSTLY, commission=None)], "-105", 7, id="no-fee"),
+        pytest.param([replace(_COSTLY, commission=2)], "-105", 7, id="fee-too-small"),
+        pytest.param([replace(_COSTLY, amount=-0.01, commission=None)], "-100.01", 7, id="cent"),
+        pytest.param([replace(_COSTLY, units=-10)], "-105", 0, id="every-share"),
+        pytest.param([_FEE, _REFUND], "-105", 10, id="fee-and-refund"),
+    ],
+)
+def test_money_the_other_way_matches_quicken(session, tmp_path, transactions, cash, units):
+    spec = _with_shares_left(_TEN, *transactions, units=units, cost=units * 10)
+    _summary(_import(session, tmp_path, spec))
+    shares = {"abc": (units, "match")} if units else {}
+    assert _compared(session) == {None: (Decimal(cash), "match")} | shares
+
+
+def test_reread_turns_money_stored_the_wrong_way(session, tmp_path):
+    spec = _with_shares_left(_TEN, _COSTLY, _REFUND, units=7, cost=70)
+    _summary(_import(session, tmp_path / "first", spec))
+    # As reads before this rule stored them.
+    stored = _by_ref(session, Activity)
+    stored["costly"].amount, stored["costly"].unit_price = Decimal(5), Decimal("6.666666667")
+    stored["refund"].amount = Decimal(4)
+    session.flush()
+    assert _compared(session)[None] == (-99, "units_differ")
+
+    run = _import(session, tmp_path / "second", spec)
+    _summary(run)
+    assert (run.added, run.changed, run.removed) == (0, 2, 0)
+    session.expire_all()
+    stored = _by_ref(session, Activity)
+    assert (stored["costly"].amount, stored["refund"].amount) == (-5, -4)
+    assert _compared(session) == {None: (-101, "match"), "abc": (7, "match")}
+
+    run = _import(session, tmp_path / "third", spec)
+    _summary(run)
+    assert (run.added, run.changed, run.removed) == (0, 0, 0)
+
+
 def test_refresh_fills_missing_institution_and_updates_only_quicken_fields(session, tmp_path):
     first = replace(_BUNDLE, accounts=(replace(_ACCOUNT, institution=None), _CLOSED))
     _summary(_import(session, tmp_path / "first", first))

@@ -255,6 +255,34 @@ def test_ztype_19_sell(tmp_path: Path, code: int) -> None:
     )
 
 
+@pytest.mark.parametrize("code", [19, 20])
+@pytest.mark.parametrize(
+    ("commission", "price", "fee"),
+    [(15, "3.333333333", "15"), (None, "0", "5"), (2, "0", "5"), (5, "0", "5")],
+    ids=["fee-larger", "no-fee", "fee-too-small", "fee-equal"],
+)
+def test_sale_that_cost_money_stays_below_zero(
+    tmp_path: Path, code: int, commission: float | None, price: str, fee: str
+) -> None:
+    data = _investments(tmp_path, STxn("txn", "acct", code, _DAY, -5, -3, "pos", None, commission))
+    assert _map(data) == (
+        [_draft("sell", quantity="3", unit_price=price, amount="-5", fee=fee)],
+        [],
+    )
+
+
+@pytest.mark.parametrize("code", [6, 7])
+def test_refunded_fee_is_below_zero(tmp_path: Path, code: int) -> None:
+    data = _investments(tmp_path, STxn("txn", "acct", code, _DAY, 4, position="pos"))
+    assert _map(data) == ([_draft("fee", amount="-4")], [])
+
+
+@pytest.mark.parametrize("code", [6, 7])
+def test_fee_of_nothing_has_no_sign(tmp_path: Path, code: int) -> None:
+    ((draft,), _) = _map(_investments(tmp_path, STxn("txn", "acct", code, _DAY, 0)))
+    assert (draft.activity_type, str(draft.amount)) == ("fee", "0")
+
+
 def test_ztype_23_split(tmp_path: Path) -> None:
     data = _investments(
         tmp_path,

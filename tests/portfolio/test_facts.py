@@ -188,6 +188,14 @@ def test_build_facts_maps_each_activity_type(
     assert type(facts.activities[0].timestamp) is date
 
 
+@pytest.mark.parametrize(("amount", "kind"), [(-4, "CREDIT"), (9, "FEE"), (0, "FEE")])
+def test_refunded_fee_is_a_credit_but_not_new_money(session, amount, kind):
+    _activity(session, _account(session), "fee", amount=D(amount))
+    (activity,) = _facts(session).activities
+    assert (activity.activity_type, activity.amount) == (kind, amount)
+    assert (activity.subtype, activity.external_transfer) == (None, None)
+
+
 def test_lot_assignment_to_reinvest_names_buy_event(session):
     account = _account(session, cost_basis_method="specific")
     security = _security(session)

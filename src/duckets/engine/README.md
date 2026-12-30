@@ -81,6 +81,11 @@ that date. An instant is converted to the household's zone first, so a UTC time 
 lands on its local date. A host should supply an account's activities all as dates or all as
 instants. Mixing them on the same local day gives `MIXED_DATE_KINDS`.
 
+**A sale for nothing that cost a fee.** A sell whose fee and tax are more than it brought in books
+as money out when quantity × price, less them, gives its amount. Wealthfolio needs a price above
+zero for that; Duckets also accepts a price of 0. So a sell at price 0 with a fee equal to its
+amount takes money out, where Wealthfolio's engine adds it.
+
 ## Tests
 
 `tests/engine/` holds two sets of scenarios:

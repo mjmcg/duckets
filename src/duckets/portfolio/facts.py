@@ -87,6 +87,8 @@ def _activity(
             external = True
     elif row.activity_type in ("add_shares", "remove_shares"):
         external = True
+    elif row.activity_type == "fee" and row.amount is not None and row.amount < 0:
+        kind = "CREDIT"  # A refund. Not marked external: it isn't money the household put in.
     return RawActivity(
         id=f"act{row.id}",
         account_id=f"acct{row.account_id}",

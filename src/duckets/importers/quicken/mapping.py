@@ -129,9 +129,15 @@ def _map_activity(
         return replace(
             draft, activity_type=activity_type, amount=amount.copy_abs(), transfer_partner=partner
         )
-    if code in _INCOME or code in (6, 7):
+    if code in (6, 7):
         assert amount is not None
-        return replace(draft, activity_type=_INCOME.get(code, "fee"), amount=amount.copy_abs())
+        # Below zero is a fee that was refunded. The check keeps a fee of 0 from becoming -0.
+        return replace(
+            draft, activity_type="fee", amount=amount.copy_negate() if amount else amount
+        )
+    if code in _INCOME:
+        assert amount is not None
+        return replace(draft, activity_type=_INCOME[code], amount=amount.copy_abs())
     if code == 23:
         if ratio is None:
             warnings["Stock splits kept as Other, with no ratio"] += 1
@@ -169,8 +175,12 @@ def _map_activity(
         )
 
     assert amount is not None
-    amount = amount.copy_abs()
     fee = txn.commission if txn.commission is not None else Decimal(0)
+    if code in (19, 20) and amount < 0:
+        # The sale cost money: its amount stays below zero, and its fee covers at least that.
+        fee = max(fee, amount.copy_abs())
+    else:
+        amount = amount.copy_abs()
     if code in _BUYS:
         return replace(
             draft,
