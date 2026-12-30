@@ -54,7 +54,7 @@ def _account_type(account: Account) -> str:
     if account.source != "quicken":
         return "SECURITIES"
     kind = account.account_type
-    if kind in ("CHECKING", "SAVINGS", "CASH"):
+    if kind in ("CHECKING", "SAVINGS", "CASH", "MONEYMRKT"):
         return "CASH"
     if kind == "CREDITCARD":
         return "CREDIT_CARD"

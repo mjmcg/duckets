@@ -255,6 +255,7 @@ def test_account_type_mapping(session):
         ("quicken", "CHECKING", "CASH"),
         ("quicken", "SAVINGS", "CASH"),
         ("quicken", "CASH", "CASH"),
+        ("quicken", "MONEYMRKT", "CASH"),
         ("quicken", "CREDITCARD", "CREDIT_CARD"),
         ("quicken", "BROKERAGE_IRA", "SECURITIES"),
         ("quicken", "RETIREMENT_401K", "SECURITIES"),

@@ -690,6 +690,7 @@ def test_propose_hsa(proposal_for: Callable[..., "AccountProposal"]) -> None:
     [
         ("BROKERAGENORMAL", "Synthetic 529", ("education_529", None, "tax_free", "whole")),
         ("RETIREMENTPLAN", "Synthetic 409(a)", ("retirement", "409a", "tax_deferred", "pre_tax")),
+        ("REALESTATE", "Synthetic Account", ("asset", None, "real_estate", "whole")),
         ("MADEUP", "Synthetic Account", (None, None, "real_estate", "whole")),
     ],
 )

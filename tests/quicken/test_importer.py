@@ -358,6 +358,22 @@ def test_reread_leaves_an_unknown_kind_unknown(session, tmp_path):
     assert _settings(session) == before
 
 
+def test_a_house_comes_in_as_an_asset(session, tmp_path):
+    spec = SynthQuicken(
+        accounts=(SAccount("house", "Example house", "REALESTATE"),),
+        transactions=(STxn("value", "house", 1, _DAY, 1000),),
+    )
+    _summary(_import(session, tmp_path / "first", spec))
+    before = _settings(session)
+    ((kind, plan_type, _, _, _, ((_, *part),)),) = before.values()
+    assert (kind, plan_type, part) == ("asset", None, ["real_estate", "whole", None, "quicken"])
+
+    run = _import(session, tmp_path / "second", spec)
+    assert _summary(run)["accounts"] == {"added": 0, "changed": 0}
+    assert (run.added, run.changed, run.removed) == (0, 0, 0)
+    assert _settings(session) == before
+
+
 def _to_check(session):
     rows = list_accounts(session, _IMPORT_TODAY)
     return {row.name: (row.kind, row.mapping_confirmed, row.to_check) for row in rows}

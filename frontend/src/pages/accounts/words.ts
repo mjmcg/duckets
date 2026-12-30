@@ -25,7 +25,12 @@ export const taxHelp: Partial<Record<Choice, string>> = {
   mix: "One account with more than one of these, such as a 401(k) with pre-tax and Roth money.",
 };
 
-const bankTypes: Record<string, string> = { CHECKING: "Checking", SAVINGS: "Savings", CASH: "Cash" };
+const bankTypes: Record<string, string> = {
+  CHECKING: "Checking",
+  SAVINGS: "Savings",
+  CASH: "Cash",
+  MONEYMRKT: "Money market",
+};
 const kindNames: Record<string, string> = {
   credit_card: "Credit card",
   mortgage: "Mortgage",

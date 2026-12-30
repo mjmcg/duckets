@@ -57,8 +57,13 @@ def test_kinds_table():
         ("LOAN", "HSA 401k", "loan", None, DEBT),
         ("LIABILITY", "Example", "loan", None, DEBT),
         ("HOMEEQUITY", "Example", "loan", None, DEBT),
+        ("CREDITLINE", "Example HSA", "loan", None, DEBT),
         ("ASSET", "Roth", "asset", None, OTHER),
+        ("REALESTATE", "Example", "asset", None, OTHER),
+        ("REALESTATE", "Example HSA", "asset", None, OTHER),
+        ("VEHICLE", "Example", "asset", None, OTHER),
         ("mortgage", "Example", "mortgage", None, DEBT),
+        ("realestate", "Example", "asset", None, OTHER),
         # 2. HSA in the name wins over every other type.
         ("CHECKING", "Example HSA", "hsa", None, TAX_FREE),
         ("BROKERAGENORMAL", "hsa 401k", "hsa", None, TAX_FREE),
@@ -78,6 +83,8 @@ def test_kinds_table():
         ("CHECKING", "Example", "bank", None, TAXABLE),
         ("SAVINGS", "Mira savings", "bank", None, TAXABLE),
         ("CASH", "Example", "bank", None, TAXABLE),
+        ("MONEYMRKT", "Example", "bank", None, TAXABLE),
+        ("MONEYMRKT", "Example FSA", "fsa", None, TAX_FREE),
         ("CHECKING", "Roth", "bank", None, TAXABLE),
         ("checking", "Example fsa", "fsa", None, TAX_FREE),
         # 5. A retirement type that doesn't name the plan: the name, else no plan type.
@@ -108,7 +115,6 @@ def test_kinds_table():
         ("BROKERAGE", "Example 403(b)-old", "retirement", "403b", PRE_TAX),
         ("BROKERAGE", "Example 409(a)-old", "retirement", "409a", PRE_TAX),
         # 7. Any other type: the name, else no kind.
-        ("REALESTATE", "Example", None, None, OTHER),
         ("MADEUP", "Mira savings", None, None, OTHER),
         ("MADEUP", "Example FSA", "fsa", None, TAX_FREE),
         ("MADEUP", "Example 529", "education_529", None, TAX_FREE),
