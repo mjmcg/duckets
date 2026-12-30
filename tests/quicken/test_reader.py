@@ -557,6 +557,31 @@ def test_read_quicken_fields(tmp_path: Path) -> None:
     assert data.accounts[1].closed is False
 
 
+def test_reads_a_placeholders_target_date(tmp_path: Path) -> None:
+    from duckets.importers.quicken.reader import read_quicken
+
+    day, later = date(2024, 1, 2), date(2024, 2, 1)
+    bundle = build_quicken(
+        tmp_path,
+        SynthQuicken(
+            accounts=(SAccount("a1", "Test Brokerage"),),
+            transactions=(
+                STxn("placeholder", "a1", 17, day, units=-1, target_day=later),
+                STxn("ordinary", "a1", 17, day, units=-1),
+            ),
+        ),
+    )
+    with closing(sqlite3.connect(bundle / "data")) as conn:
+        assert [(t.guid, t.day, t.target_day) for t in read_quicken(conn).transactions] == [
+            ("placeholder", day, later),
+            ("ordinary", day, None),
+        ]
+        # A file without the column is refused, never read as if it had no such dates.
+        conn.execute("ALTER TABLE ZTRANSACTION DROP COLUMN ZPLACEHOLDERTARGETDATE")
+        with pytest.raises(sqlite3.OperationalError, match="ZPLACEHOLDERTARGETDATE"):
+            read_quicken(conn)
+
+
 def test_reprs_carry_no_household_data(tmp_path: Path) -> None:
     from duckets.importers.quicken.reader import read_quicken
 

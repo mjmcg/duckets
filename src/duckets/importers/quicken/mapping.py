@@ -144,7 +144,9 @@ def _map_activity(
     assert units is not None
     quantity = units.copy_abs()
     if code == 17:
-        return replace(draft, activity_type="remove_shares", quantity=quantity)
+        # Quicken enters a placeholder before the shares it removes have arrived.
+        day = max(draft.date, txn.target_day or draft.date)
+        return replace(draft, activity_type="remove_shares", quantity=quantity, date=day)
     if code in _BASIS_REQUIRED:
         assert basis is not None
         cost = basis.copy_abs()
