@@ -1,6 +1,7 @@
 import io
 import logging
 import os
+import re
 import ssl
 import sys
 import warnings
@@ -596,6 +597,7 @@ def test_commands_refuse_while_served(cli_env, capsys):
             ["households", "remove", household_id, "--yes"],
             ["households", "set", household_id, "--no-price-key"],
             ["reset-admin", ADMIN_EMAIL],
+            ["backup"],
             ["serve"],
         ]
         for argv in commands:
@@ -650,7 +652,7 @@ def test_other_commands_say_the_settings_are_invalid(cli_env, monkeypatch, capsy
 @pytest.mark.parametrize("problem", ["no-key", "wrong-key"])
 @pytest.mark.parametrize(
     "command",
-    ["serve", "households", "households create", f"reset-admin {ADMIN_EMAIL}", "demo"],
+    ["serve", "households", "households create", f"reset-admin {ADMIN_EMAIL}", "backup", "demo"],
 )
 def test_commands_need_the_server_key(command, problem, cli_env, tmp_path, monkeypatch, capfd):
     import uvicorn
@@ -2300,6 +2302,171 @@ def test_removing_a_household_is_logged(cli_env, monkeypatch):
     assert main([*remove, "--yes"]) == 0
     assert _household_ids(cli_env) == []
     assert _accounts_log(cli_env) == [_on_the_accounts_file("household_removed", household_id)]
+
+
+BACKUP_NAME = r"duckets-full-\d{8}T\d{6}Z-hand\.zip"
+
+
+@pytest.fixture
+def backup_env(cli_env, tmp_path, monkeypatch):
+    """One household, an Admin, and a backup folder that says it's on another disk."""
+    _create_admin(cli_env)
+    cli_env.backup_dir = tmp_path / "nas"
+    cli_env.backup_dir.mkdir()
+    monkeypatch.setenv("DUCKETS_BACKUP_DIR", str(cli_env.backup_dir))
+    monkeypatch.setattr("duckets.backups.full.same_disk", lambda *_folders: False)
+    return cli_env
+
+
+def test_backup_command(backup_env, capsys, caplog):
+    caplog.set_level(logging.DEBUG)
+
+    assert main(["backup"]) == 0
+
+    out = capsys.readouterr()
+    [made] = os.listdir(backup_env.backup_dir)
+    assert re.fullmatch(BACKUP_NAME, made)
+    assert (out.out, out.err) == (f"Backup made: {made}\n", "")
+    assert _accounts_log(backup_env) == [_on_the_accounts_file("backup_made", "hand")]
+    assert str(backup_env.backup_dir) not in caplog.text
+    OwnerLock.acquire(backup_env).release()
+
+
+@pytest.mark.parametrize("folder", ["missing", "without-accounts"])
+def test_backup_without_an_accounts_file_creates_nothing(folder, cli_env_empty, capsys):
+    if folder == "without-accounts":
+        _create_household(cli_env_empty, "Existing household")
+        before = snapshot(cli_env_empty.data_dir)
+
+    assert main(["backup"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        "No one has set up sign-in in this data folder. Check DUCKETS_DATA_DIR.\n",
+    )
+    if folder == "missing":
+        assert not cli_env_empty.data_dir.exists()
+    else:
+        assert snapshot(cli_env_empty.data_dir) == before
+
+
+def test_backup_on_the_same_disk_says_so(cli_env, capsys):
+    _create_admin(cli_env)
+
+    assert main(["backup"]) == 0
+
+    out = capsys.readouterr()
+    [made] = os.listdir(cli_env.default_backup_folder)
+    assert out.out == f"Backup made: {made}\n"
+    assert out.err == (
+        "This backup is on the same disk as your data, so losing that disk loses both. "
+        "Set DUCKETS_BACKUP_DIR to a folder somewhere else.\n"
+    )
+
+
+def test_backup_into_a_folder_that_is_suddenly_empty(backup_env, capsys):
+    assert main(["backup"]) == 0
+    [made] = backup_env.backup_dir.iterdir()
+    made.unlink()
+    capsys.readouterr()
+
+    assert main(["backup"]) == 0
+
+    out = capsys.readouterr()
+    assert out.out.startswith("Backup made: ")
+    assert out.err == (
+        "The backup folder was empty, and it wasn't before. "
+        "If its drive isn't connected, connect it and run this again.\n"
+    )
+    assert main(["backup"]) == 0  # Now it has one, so there's nothing to say.
+    assert capsys.readouterr().err == ""
+
+
+def test_an_incomplete_backup_exits_1(backup_env, capsys):
+    household_id = _one_household_id(backup_env)
+    (backup_env.households_dir / f"{household_id}.sqlite3").unlink()
+
+    assert main(["backup"]) == 1
+
+    out = capsys.readouterr()
+    [made] = os.listdir(backup_env.backup_dir)
+    assert out.out == f"Backup made: {made}\n"
+    assert out.err == f"Some of it couldn't be copied cleanly: {household_id}\n"
+    assert _accounts_log(backup_env) == [_on_the_accounts_file("backup_made", "hand")]
+    assert main(["backups"]) == 0
+    assert capsys.readouterr().out == f"{made}  1 household, incomplete\n"
+
+
+@pytest.mark.parametrize(
+    ("code", "sentence"),
+    [
+        ("folder_missing", "The backup folder isn't there. Is its drive connected?"),
+        (
+            "folder_empty",
+            "The backup folder is empty, and it wasn't before. Is its drive connected?",
+        ),
+        ("folder_unusable", "Duckets can't write to the backup folder."),
+        ("no_space", "There isn't enough free space for a backup."),
+        ("copy_failed", "A file couldn't be copied. Try again."),
+    ],
+)
+def test_a_failed_backup_says_why(code, sentence, backup_env, monkeypatch, capsys):
+    from duckets.backups.full import BackupFailed
+
+    if code == "folder_missing":
+        backup_env.backup_dir.rmdir()
+    else:
+
+        def fail(*_args, **_kwargs):
+            raise BackupFailed(code)
+
+        monkeypatch.setattr("duckets.backups.full.write_full_backup", fail)
+
+    assert main(["backup"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{sentence}\n")
+    assert _accounts_log(backup_env) == []
+    OwnerLock.acquire(backup_env).release()
+
+
+def test_backup_that_cannot_open_the_data_lets_go_of_the_folder(backup_env, monkeypatch, capsys):
+    def refuse(_settings):
+        raise PermissionError(13, "synthetic", "/private/synthetic")
+
+    with monkeypatch.context() as failing:
+        failing.setattr("duckets.auth.directory.UserDirectory", refuse)
+        assert main(["backup"]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "The data folder can't be used.\n")
+    assert os.listdir(backup_env.backup_dir) == []
+    OwnerLock.acquire(backup_env).release()
+
+
+def test_backups_command_works_beside_a_running_server_and_without_a_key(
+    backup_env, monkeypatch, capsys
+):
+    assert main(["backup"]) == 0
+    [made] = os.listdir(backup_env.backup_dir)
+    unreadable = "duckets-full-20200101T000000Z-daily.zip"
+    (backup_env.backup_dir / unreadable).write_bytes(b"not a ZIP")
+    capsys.readouterr()
+
+    with closing(HouseholdRegistry(backup_env)):
+        monkeypatch.delenv("DUCKETS_KEY_FILE")
+        assert main(["backups"]) == 0
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (f"{made}  1 household\n{unreadable}  can't be read\n", "")
+
+
+def test_backups_command_before_the_first_one(cli_env_empty, capsys):
+    assert main(["backups"]) == 0
+
+    assert capsys.readouterr().out == "No backups yet. Make one with: duckets backup\n"
+    assert not cli_env_empty.data_dir.exists()
 
 
 def test_removing_a_household_without_an_accounts_file_creates_none(cli_env):
