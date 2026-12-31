@@ -637,6 +637,16 @@ def test_serve_invalid_settings_print_a_fixed_message(cli_env, monkeypatch, caps
     assert capsys.readouterr().err == ("The settings are invalid; check the DUCKETS_ variables.\n")
 
 
+@pytest.mark.parametrize("command", [["households"], ["accounts"], ["reset-admin", ADMIN_EMAIL]])
+def test_other_commands_say_the_settings_are_invalid(cli_env, monkeypatch, capsys, command):
+    monkeypatch.setenv("DUCKETS_BACKUP_DIR", "Marmoset/backups")
+
+    assert main(command) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == "The settings are invalid; check the DUCKETS_ variables.\n"
+
+
 @pytest.mark.parametrize("problem", ["no-key", "wrong-key"])
 @pytest.mark.parametrize(
     "command",

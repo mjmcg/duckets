@@ -45,6 +45,7 @@ TLS_FILES_UNREADABLE = "The TLS certificate or key file can't be read."
 NETWORK_NAMES_WARNING = (
     "No approved names are set (DUCKETS_HOSTS), so requests from other computers will be refused."
 )
+SETTINGS_INVALID = "The settings are invalid; check the DUCKETS_ variables."
 DATA_FOLDER_BUSY = "Duckets is already running on this data folder. Stop it, then try again."
 HOUSEHOLD_NEEDED = "Name a household with --household (see: duckets households)."
 NO_HOUSEHOLD = "No such household."
@@ -541,10 +542,10 @@ def _serve(args) -> int:
     try:
         settings = Settings(**overrides)
     except (SettingsError, ValidationError):
-        print("The settings are invalid; check the DUCKETS_ variables.", file=sys.stderr)
+        print(SETTINGS_INVALID, file=sys.stderr)
         return 2
     if not 1 <= settings.port <= 65535:
-        print("The settings are invalid; check the DUCKETS_ variables.", file=sys.stderr)
+        print(SETTINGS_INVALID, file=sys.stderr)
         return 2
     try:
         import uvicorn
@@ -681,6 +682,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "reset-admin":
             return _reset_admin(args, settings)
         return _run_command(args, settings)
+    except (SettingsError, ValidationError):
+        print(SETTINGS_INVALID, file=sys.stderr)
+        return 2
     except ServerKeyError as error:
         print(str(error), file=sys.stderr)
         return 2

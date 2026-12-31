@@ -19,8 +19,8 @@ NOT_SET = (
 UNREADABLE = "The server key file can't be read (DUCKETS_KEY_FILE)."
 INVALID = "The server key file doesn't hold a valid key."
 INSIDE = (
-    "The server key file is inside the data folder or Duckets' own source folder. Keep it "
-    "somewhere else, so a copy of either never includes the key."
+    "The server key file is inside the data folder, the backup folder or Duckets' own source "
+    "folder. Keep it somewhere else, so a copy of any of them never includes the key."
 )
 WRONG_KEY = (
     "The server key doesn't open the accounts file. Either it isn't the key this data was made "
@@ -197,6 +197,35 @@ def test_bad_key_files_refused(tmp_path, monkeypatch, make, message, data_exists
     assert_refused(Settings(data_dir=data), message)
 
     assert (snapshot(data) if data.exists() else None) == before
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        "inside",
+        pytest.param("link-to-inside", marks=posix),
+        pytest.param("link-from-inside", marks=posix),
+    ],
+)
+def test_a_key_in_the_backup_folder_is_refused(tmp_path, monkeypatch, place):
+    backups, outside = tmp_path / "nas" / "Backup", tmp_path / "outside"
+    (backups / "keys").mkdir(parents=True)
+    outside.mkdir()
+    inner, outer = backups / "keys" / "server.key", outside / "server.key"
+    if place == "inside":
+        key_file = write_key_file(inner)
+    elif place == "link-to-inside":
+        write_key_file(inner)
+        outer.symlink_to(inner)
+        key_file = outer
+    else:
+        write_key_file(outer)
+        inner.symlink_to(outer)
+        key_file = inner
+    monkeypatch.setenv("DUCKETS_KEY_FILE", str(key_file))
+    monkeypatch.setenv("DUCKETS_BACKUP_DIR", str(backups))
+
+    assert_refused(Settings(data_dir=tmp_path / "data"), INSIDE)
 
 
 @pytest.mark.parametrize("problem", ["folder", "link", "busy"])
