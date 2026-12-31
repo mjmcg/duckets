@@ -204,6 +204,43 @@ def test_ztype_17_remove_shares(tmp_path: Path) -> None:
     assert _map(data) == ([_draft("remove_shares", quantity="3")], [])
 
 
+@pytest.mark.parametrize("note", [None, "Synthetic placeholder entry"])
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        (date(2001, 2, 2), date(2001, 2, 2)),
+        (date(2001, 6, 1), date(2001, 6, 1)),
+        (_DAY, _DAY),
+        (_EARLIER, _DAY),
+        (None, _DAY),
+    ],
+    ids=["next-day", "later", "equal", "earlier", "none"],
+)
+def test_removed_shares_leave_on_a_later_target_date(
+    tmp_path: Path, note: str | None, target: date | None, expected: date
+) -> None:
+    txn = STxn("txn", "acct", 17, _DAY, units=-3, position="pos", note=note, target_day=target)
+    assert _map(_investments(tmp_path, txn)) == (
+        [_draft("remove_shares", day=expected, quantity="3", is_placeholder=note is not None)],
+        [],
+    )
+
+
+def test_only_removed_shares_take_the_target_date(tmp_path: Path) -> None:
+    data = _investments(
+        tmp_path,
+        *(
+            STxn(f"type-{code}", "acct", code, _DAY, 20, 4, "pos", cost_basis=20,
+                 numerator=2, denominator=1, target_day=date(2001, 6, 1))
+            for code in range(1, 24)
+            if code != 17
+        ),
+    )  # fmt: skip
+    drafts, _ = _map(data)
+    assert drafts[1].activity_type == "add_shares"
+    assert {draft.date for draft in drafts} == {_DAY}
+
+
 def test_ztype_18_return_of_capital(tmp_path: Path) -> None:
     data = _investments(tmp_path, STxn("txn", "acct", 18, _DAY, 20, position="pos"))
     assert _map(data) == ([_draft("return_of_capital", amount="20")], [])
@@ -216,6 +253,34 @@ def test_ztype_19_sell(tmp_path: Path, code: int) -> None:
         [_draft("sell", quantity="4", unit_price="13.5", amount="52", fee="2")],
         [],
     )
+
+
+@pytest.mark.parametrize("code", [19, 20])
+@pytest.mark.parametrize(
+    ("commission", "price", "fee"),
+    [(15, "3.333333333", "15"), (None, "0", "5"), (2, "0", "5"), (5, "0", "5")],
+    ids=["fee-larger", "no-fee", "fee-too-small", "fee-equal"],
+)
+def test_sale_that_cost_money_stays_below_zero(
+    tmp_path: Path, code: int, commission: float | None, price: str, fee: str
+) -> None:
+    data = _investments(tmp_path, STxn("txn", "acct", code, _DAY, -5, -3, "pos", None, commission))
+    assert _map(data) == (
+        [_draft("sell", quantity="3", unit_price=price, amount="-5", fee=fee)],
+        [],
+    )
+
+
+@pytest.mark.parametrize("code", [6, 7])
+def test_refunded_fee_is_below_zero(tmp_path: Path, code: int) -> None:
+    data = _investments(tmp_path, STxn("txn", "acct", code, _DAY, 4, position="pos"))
+    assert _map(data) == ([_draft("fee", amount="-4")], [])
+
+
+@pytest.mark.parametrize("code", [6, 7])
+def test_fee_of_nothing_has_no_sign(tmp_path: Path, code: int) -> None:
+    ((draft,), _) = _map(_investments(tmp_path, STxn("txn", "acct", code, _DAY, 0)))
+    assert (draft.activity_type, str(draft.amount)) == ("fee", "0")
 
 
 def test_ztype_23_split(tmp_path: Path) -> None:
@@ -625,6 +690,7 @@ def test_propose_hsa(proposal_for: Callable[..., "AccountProposal"]) -> None:
     [
         ("BROKERAGENORMAL", "Synthetic 529", ("education_529", None, "tax_free", "whole")),
         ("RETIREMENTPLAN", "Synthetic 409(a)", ("retirement", "409a", "tax_deferred", "pre_tax")),
+        ("REALESTATE", "Synthetic Account", ("asset", None, "real_estate", "whole")),
         ("MADEUP", "Synthetic Account", (None, None, "real_estate", "whole")),
     ],
 )

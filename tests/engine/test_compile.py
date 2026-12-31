@@ -68,6 +68,16 @@ def test_sell_reverses_only_when_economics_prove_it():
     assert events[1].cash.gross == D(112)
 
 
+def test_sell_for_nothing_reverses_only_when_its_fee_is_what_it_cost():
+    proven = raw("s1", "a1", "SELL", "2025-01-02T10:00:00Z", asset_id="aapl", quantity=D(3),
+                 unit_price=D(0), fee=D(5), amount=D(5))  # fmt: skip
+    inconsistent = replace(
+        proven, id="s2", timestamp=datetime(2025, 1, 2, 11, tzinfo=UTC), amount=D(100)
+    )
+    events = ledger([proven, inconsistent]).events
+    assert [event.cash.amount for event in events] == [D(-5), D(100)]
+
+
 def test_missing_final_cash_books_nothing_and_diagnoses():
     buy = raw("b", "a1", "BUY", "2025-01-02T10:00:00Z", asset_id="aapl", quantity=D(2),
               unit_price=D(10))  # fmt: skip

@@ -27,8 +27,9 @@ from duckets.models.portfolio import (
     Price,
     Security,
 )
-from duckets.models.results import AccountValuation
+from duckets.models.results import AccountValuation, EngineDiagnostic
 from duckets.portfolio.facts import build_facts
+from duckets.portfolio.numbers import reconcile
 from duckets.portfolio.runner import run_engine
 from duckets.services.accounts import list_accounts, update_account
 from duckets.services.details import history_summary, net_worth_history
@@ -357,6 +358,22 @@ def test_reread_leaves_an_unknown_kind_unknown(session, tmp_path):
     assert _settings(session) == before
 
 
+def test_a_house_comes_in_as_an_asset(session, tmp_path):
+    spec = SynthQuicken(
+        accounts=(SAccount("house", "Example house", "REALESTATE"),),
+        transactions=(STxn("value", "house", 1, _DAY, 1000),),
+    )
+    _summary(_import(session, tmp_path / "first", spec))
+    before = _settings(session)
+    ((kind, plan_type, _, _, _, ((_, *part),)),) = before.values()
+    assert (kind, plan_type, part) == ("asset", None, ["real_estate", "whole", None, "quicken"])
+
+    run = _import(session, tmp_path / "second", spec)
+    assert _summary(run)["accounts"] == {"added": 0, "changed": 0}
+    assert (run.added, run.changed, run.removed) == (0, 0, 0)
+    assert _settings(session) == before
+
+
 def _to_check(session):
     rows = list_accounts(session, _IMPORT_TODAY)
     return {row.name: (row.kind, row.mapping_confirmed, row.to_check) for row in rows}
@@ -534,6 +551,191 @@ def test_split_only_a_closed_account_records_corrects_an_open_ones_past(session,
         .order_by(AccountValuation.date)
     ).all()
     assert values[:4] == [100, 100, 100, 0]
+
+
+def _compared(session):
+    """The engine's figures against Quicken's: each row's shares or cash, and its status."""
+    run = run_engine(session, _IMPORT_TODAY, "UTC")
+    assert run.status == "ok", run.summary
+    symbols = {row.id: row.symbol for row in session.scalars(select(Security))}
+    rows = reconcile(session, run)
+    return {symbols.get(row.security_id): (row.engine_units, row.status) for row in rows}
+
+
+# Quicken's placeholder: entered the day before the first purchase, for shares held days later.
+_BEFORE = _DAY - timedelta(days=1)
+_TARGET = _DAY + timedelta(days=5)
+_REMOVED = STxn("removed", "acct", 17, _BEFORE, units=-6, position="pos", target_day=_TARGET)
+_TEN = STxn("ten", "acct", 3, _DAY, -100, 10, "pos")
+
+
+def _with_shares_left(*transactions, units, cost, account=_ACCOUNT):
+    """These transactions, and the shares Quicken says are left."""
+    return SynthQuicken(
+        accounts=(account,),
+        securities=(_STOCK,),
+        positions=(_POS,),
+        transactions=transactions,
+        lots=(SLot("lot", "pos", _DAY, 10, 100, units, cost),),
+        quotes=(SQuote("stock", _BEFORE, 10),),
+    )
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        pytest.param(
+            _with_shares_left(_REMOVED, _TEN, units=4, cost=40),
+            {None: (-100, "match"), "abc": (4, "match")},
+            id="no-addition",
+        ),
+        pytest.param(
+            _with_shares_left(replace(_REMOVED, units=-10), _TEN, units=0, cost=0),
+            {None: (-100, "match")},
+            id="every-share",
+        ),
+        pytest.param(
+            _with_shares_left(
+                STxn("added", "acct", 2, _BEFORE, units=2, position="pos", cost_basis=10),
+                _REMOVED,
+                _TEN,
+                units=6,
+                cost=60,
+            ),
+            {None: (-100, "match"), "abc": (6, "match")},
+            id="smaller-addition",
+        ),
+        pytest.param(
+            _with_shares_left(
+                _REMOVED, _TEN, STxn("sold", "acct", 19, _MOVED, 36, -3, "pos"), units=1, cost=10
+            ),
+            {None: (-64, "match"), "abc": (1, "match")},
+            id="sale-between",
+        ),
+        pytest.param(
+            # The removal comes first in the file, and still takes shares bought that day.
+            _with_shares_left(
+                _REMOVED,
+                STxn("four", "acct", 3, _DAY, -40, 4, "pos"),
+                STxn("eight", "acct", 3, _TARGET, -160, 8, "pos"),
+                units=6,
+                cost=120,
+            ),
+            {None: (-200, "match"), "abc": (6, "match")},
+            id="purchase-on-the-target-day",
+        ),
+        pytest.param(
+            # Right before this rule too: the addition covers the removal.
+            _with_shares_left(
+                STxn("added", "acct", 2, _BEFORE, units=6, position="pos", cost_basis=30),
+                _REMOVED,
+                _TEN,
+                units=10,
+                cost=100,
+            ),
+            {None: (-100, "match"), "abc": (10, "match")},
+            id="covering-addition",
+        ),
+    ],
+)
+def test_placeholder_removal_matches_quicken(session, tmp_path, spec, expected):
+    _summary(_import(session, tmp_path, spec))
+    assert _compared(session) == expected
+    codes = set(session.scalars(select(EngineDiagnostic.code)))
+    assert codes.isdisjoint({"NO_POSITION_TO_REDUCE", "INSUFFICIENT_QUANTITY"})
+
+
+def _values(session):
+    """The account's market value on each day it has one."""
+    assert run_engine(session, _IMPORT_TODAY, "UTC").status == "ok"
+    rows = session.scalars(select(AccountValuation).order_by(AccountValuation.date))
+    return {row.date: row.market_value for row in rows}
+
+
+def _days(first, end, value):
+    return {first + timedelta(days=n): value for n in range((end - first).days)}
+
+
+def test_shares_count_until_a_placeholder_removes_them(session, tmp_path):
+    _summary(_import(session, tmp_path, _with_shares_left(_REMOVED, _TEN, units=4, cost=40)))
+    after_today = _IMPORT_TODAY + timedelta(days=1)
+    assert _values(session) == _days(_DAY, _TARGET, 100) | _days(_TARGET, after_today, 40)
+
+
+def test_closed_account_counts_until_a_placeholder_empties_it(session, tmp_path):
+    spec = _with_shares_left(
+        replace(_REMOVED, units=-10), _TEN, units=0, cost=0, account=replace(_ACCOUNT, closed=True)
+    )
+    _summary(_import(session, tmp_path, spec))
+    assert _values(session) == _days(_DAY, _TARGET, 100) | {_TARGET: 0}
+
+
+def test_reread_moves_a_placeholder_stored_on_its_own_date(session, tmp_path):
+    spec = _with_shares_left(_REMOVED, _TEN, units=4, cost=40)
+    _summary(_import(session, tmp_path / "first", spec))
+    removed = _by_ref(session, Activity)["removed"]
+    activity_id = removed.id
+    removed.date = _BEFORE  # As reads before this rule stored it.
+    session.flush()
+    assert _compared(session)["abc"] == (10, "units_differ")
+
+    run = _import(session, tmp_path / "second", spec)
+    _summary(run)
+    assert (run.added, run.changed, run.removed) == (0, 1, 0)
+    session.expire_all()
+    removed = _by_ref(session, Activity)["removed"]
+    assert (removed.id, removed.date) == (activity_id, _TARGET)
+    assert _compared(session) == {None: (-100, "match"), "abc": (4, "match")}
+
+    run = _import(session, tmp_path / "third", spec)
+    _summary(run)
+    assert (run.added, run.changed, run.removed) == (0, 0, 0)
+
+
+_COSTLY = STxn("costly", "acct", 19, _MOVED, -5, -3, "pos", commission=15)
+_FEE = STxn("fee", "acct", 6, _MOVED, -9)
+_REFUND = STxn("refund", "acct", 6, _MOVED, 4)
+
+
+@pytest.mark.parametrize(
+    ("transactions", "cash", "units"),
+    [
+        pytest.param([_COSTLY], "-105", 7, id="fee-larger-than-the-sale"),
+        pytest.param([replace(_COSTLY, commission=None)], "-105", 7, id="no-fee"),
+        pytest.param([replace(_COSTLY, commission=2)], "-105", 7, id="fee-too-small"),
+        pytest.param([replace(_COSTLY, amount=-0.01, commission=None)], "-100.01", 7, id="cent"),
+        pytest.param([replace(_COSTLY, units=-10)], "-105", 0, id="every-share"),
+        pytest.param([_FEE, _REFUND], "-105", 10, id="fee-and-refund"),
+    ],
+)
+def test_money_the_other_way_matches_quicken(session, tmp_path, transactions, cash, units):
+    spec = _with_shares_left(_TEN, *transactions, units=units, cost=units * 10)
+    _summary(_import(session, tmp_path, spec))
+    shares = {"abc": (units, "match")} if units else {}
+    assert _compared(session) == {None: (Decimal(cash), "match")} | shares
+
+
+def test_reread_turns_money_stored_the_wrong_way(session, tmp_path):
+    spec = _with_shares_left(_TEN, _COSTLY, _REFUND, units=7, cost=70)
+    _summary(_import(session, tmp_path / "first", spec))
+    # As reads before this rule stored them.
+    stored = _by_ref(session, Activity)
+    stored["costly"].amount, stored["costly"].unit_price = Decimal(5), Decimal("6.666666667")
+    stored["refund"].amount = Decimal(4)
+    session.flush()
+    assert _compared(session)[None] == (-99, "units_differ")
+
+    run = _import(session, tmp_path / "second", spec)
+    _summary(run)
+    assert (run.added, run.changed, run.removed) == (0, 2, 0)
+    session.expire_all()
+    stored = _by_ref(session, Activity)
+    assert (stored["costly"].amount, stored["refund"].amount) == (-5, -4)
+    assert _compared(session) == {None: (-101, "match"), "abc": (7, "match")}
+
+    run = _import(session, tmp_path / "third", spec)
+    _summary(run)
+    assert (run.added, run.changed, run.removed) == (0, 0, 0)
 
 
 def test_refresh_fills_missing_institution_and_updates_only_quicken_fields(session, tmp_path):

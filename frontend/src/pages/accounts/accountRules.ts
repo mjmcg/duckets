@@ -123,7 +123,9 @@ export function taxChange(account: Account, choice: Choice, had: string | null):
   });
   switch (choice) {
     case "taxable": {
-      const banks = ["CHECKING", "SAVINGS", "CASH"].includes(account.account_type.toUpperCase());
+      const banks = ["CHECKING", "SAVINGS", "CASH", "MONEYMRKT"].includes(
+        account.account_type.toUpperCase(),
+      );
       return { kind: banks && !account.holds_investments ? "bank" : "brokerage" };
     }
     case "deferred":

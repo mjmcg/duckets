@@ -131,6 +131,7 @@ class QTransaction:
     send_account_pk: int | None
     transfer_partner_pk: int | None
     payee: str | None = field(default=None, repr=False)
+    target_day: date | None = None
 
 
 @dataclass(frozen=True)
@@ -410,7 +411,7 @@ def _transactions(
         SELECT t.Z_PK, t.ZGUID, t.Z_ENT, t.ZACCOUNT, t.ZPOSITION, t.ZTYPE, t.ZENTEREDDATE,
                t.ZAMOUNT, t.ZUNITS, t.ZCOSTBASIS, t.ZCOMMISSION, t.ZACQUISITIONDATE,
                t.ZNUMERATOR, t.ZDENOMINATOR, t.ZNOTE, t.ZTARGETACCOUNT, t.ZSENDACCOUNT,
-               partner.parent, payee.ZNAME
+               partner.parent, payee.ZNAME, t.ZPLACEHOLDERTARGETDATE
         FROM ZTRANSACTION AS t
         LEFT JOIN ordered_transfers AS line ON line.ZPARENT = t.Z_PK AND line.ordinal = 1
         LEFT JOIN counterparts AS partner ON partner.quicken_id = line.ZTRANSFER
@@ -442,6 +443,7 @@ def _transactions(
             send,
             partner if partner in txn_pks else None,
             payee,
+            qdate(target_day),
         )
         for (
             pk,
@@ -463,6 +465,7 @@ def _transactions(
             send,
             partner,
             payee,
+            target_day,
         ) in rows
         if pk in txn_pks
     )

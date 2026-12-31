@@ -80,6 +80,12 @@ describe("the page", () => {
     expect(taxShown("Sweep")).toBe("Choose…");
   });
 
+  test("a money market account's row says so", async () => {
+    serveAccounts({ accounts: [account("Reserve", { kind: "bank", account_type: "MONEYMRKT" })] });
+    await openPage();
+    expect(rowWords("Reserve")).toContain("Money market · $1,000.00");
+  });
+
   test("one account to check, and none", async () => {
     const one = account("Fund");
     const { change } = serveAccounts({ accounts: [one] });

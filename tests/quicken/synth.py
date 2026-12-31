@@ -125,6 +125,7 @@ class STxn:
     scheduled: bool = False
     payee: str | None = None
     lines: tuple[SLine, ...] = ()
+    target_day: date | None = None
 
 
 @dataclass(frozen=True)
@@ -332,6 +333,7 @@ def _fill(con: sqlite3.Connection, spec: SynthQuicken) -> None:
             ZTARGETACCOUNT=acct_pk[t.target_account] if t.target_account else None,
             ZSENDACCOUNT=acct_pk[t.send_account] if t.send_account else None,
             ZUSERPAYEE=payee_pk[t.payee] if t.payee is not None else None,
+            ZPLACEHOLDERTARGETDATE=_seconds(t.target_day),
         )  # fmt: skip
 
     for i, lot in enumerate(spec.lots, 1):

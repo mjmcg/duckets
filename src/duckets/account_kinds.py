@@ -93,7 +93,10 @@ _FIXED_TYPES = {
     "LOAN": "loan",
     "LIABILITY": "loan",
     "HOMEEQUITY": "loan",
+    "CREDITLINE": "loan",
     "ASSET": "asset",
+    "REALESTATE": "asset",
+    "VEHICLE": "asset",
 }
 _PLAN_BY_TYPE = {
     "RETIREMENTIRA": "traditional_ira",
@@ -147,7 +150,7 @@ def propose(quicken_type: str, name: str, *, cash_only: bool = False) -> Proposa
             if plan_type.upper() in type_name:
                 return _proposal("retirement", plan_type, roth="ROTH" in type_name)
     named = _named(name)
-    if type_name in ("CHECKING", "SAVINGS", "CASH"):
+    if type_name in ("CHECKING", "SAVINGS", "CASH", "MONEYMRKT"):
         return named if named is not None and named.kind == "fsa" else _proposal("bank")
     if is_retirement:
         return named or _proposal("retirement")

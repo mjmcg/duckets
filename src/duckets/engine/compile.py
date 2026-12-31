@@ -197,7 +197,7 @@ def _sell_is_proven_negative(activity: Activity, multiplier: Decimal, final: Dec
     """A SELL whose charges exceed proceeds books as an outflow, but only when the quantity/price
     economics reproduce the stored magnitude within one minor unit (or 1e-8 relative)."""
     gross = arith.product([activity.quantity, activity.unit_price, multiplier])
-    if gross is None or gross <= 0:
+    if gross is None or gross < 0:
         return False
     expected = gross - activity.fee - activity.tax
     if expected >= 0:
