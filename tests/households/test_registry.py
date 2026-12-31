@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import date
@@ -2236,3 +2237,232 @@ def test_closed_registry_refuses_every_call(settings):
         assert _row(second).uid == household_id
     finally:
         fresh.close()
+
+
+@contextmanager
+def _in_another_thread(enter):
+    """Hold a lock from another thread, as a job does, until this block ends."""
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with enter():
+            held.set()
+            assert release.wait(5)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        holder = executor.submit(hold)
+        try:
+            assert held.wait(2)
+            yield
+        finally:
+            release.set()
+        holder.result(timeout=2)
+
+
+def test_maintaining_is_one_at_a_time(settings):
+    with closing(HouseholdRegistry(settings)) as registry:
+        with _in_another_thread(registry.maintaining):
+            with pytest.raises(HouseholdBusy):
+                with registry.maintaining(timeout=0.1):
+                    pass
+        with pytest.raises(ZeroDivisionError), registry.maintaining():
+            raise ZeroDivisionError
+        with registry.maintaining(timeout=0.1):
+            pass
+
+
+def test_a_read_only_registry_has_nothing_to_maintain(settings):
+    HouseholdRegistry(settings).close()
+    reader = HouseholdRegistry(settings, read_only=True)
+
+    with pytest.raises(ReadOnlyRegistry), reader.maintaining():
+        pass
+    with pytest.raises(ReadOnlyRegistry), reader.holding("0123456789abcdef"):
+        pass
+
+    assert not settings.work_dir.exists()
+    reader.close()
+    with pytest.raises(HouseholdUnavailable):
+        reader.ids()
+
+
+def test_close_waits_for_maintenance(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with _in_another_thread(registry.maintaining):
+            closed = executor.submit(registry.close)
+            with pytest.raises(TimeoutError):
+                closed.result(timeout=0.1)
+            # A backup under way still opens and holds households.
+            assert registry.ids() == [household_id]
+            with registry.open(household_id).writing(timeout=0.1):
+                pass
+        closed.result(timeout=2)
+
+    with pytest.raises(HouseholdUnavailable):
+        registry.ids()
+
+
+def test_maintaining_after_close_is_refused(settings):
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+
+    def maintain():
+        with registry.maintaining():
+            raise AssertionError("maintenance started on a closed registry")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        with _in_another_thread(registry.open(household_id).writing):
+            closed = executor.submit(registry.close)
+            deadline = time.monotonic() + 2
+            while not registry._closing:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            waiting = executor.submit(maintain)
+            with pytest.raises(TimeoutError):
+                waiting.result(timeout=0.1)
+        closed.result(timeout=2)
+        with pytest.raises(HouseholdUnavailable):
+            waiting.result(timeout=2)
+
+    with pytest.raises(HouseholdUnavailable), registry.maintaining():
+        pass
+    with pytest.raises(HouseholdUnavailable), registry.holding(household_id):
+        pass
+
+
+@pytest.mark.parametrize("state", ["open", "never-opened", "broken", "unlisted"])
+def test_holding_blocks_writers_and_works_on_a_broken_household(settings, state):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        opened = registry.open(household_id) if state == "open" else None
+        if state == "broken":
+            (settings.households_dir / f"{household_id}.sqlite3").write_bytes(b"broken")
+            with pytest.raises(HouseholdUnavailable):
+                registry.open(household_id)
+        if state == "unlisted":
+            registry.remove(household_id)
+
+        with _in_another_thread(lambda: registry.holding(household_id)):
+            with pytest.raises(HouseholdBusy), registry.holding(household_id, timeout=0.1):
+                pass
+            if opened is not None:
+                with pytest.raises(HouseholdBusy), opened.writing(timeout=0.1):
+                    pass
+            with registry.holding("0123456789abcdef", timeout=0.1):
+                pass  # Another household isn't held.
+
+        with registry.holding(household_id, timeout=0.1):
+            pass
+        with pytest.raises(UnknownHousehold), registry.holding("../x"):
+            pass
+
+
+def test_holding_waits_for_a_writer(settings):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        with _in_another_thread(registry.open(household_id).writing):
+            with pytest.raises(HouseholdBusy), registry.holding(household_id, timeout=0.1):
+                pass
+
+
+def test_holding_blocks_a_household_opened_later(settings):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        with registry.holding(household_id):
+            opened = registry.open(household_id)
+            with pytest.raises(HouseholdBusy), opened.writing(timeout=0.1):
+                pass
+        with opened.writing(timeout=0.1):
+            pass
+
+
+def test_holding_while_the_household_is_removed(settings):
+    """`remove` drops the lock, so whoever was waiting for it mustn't get in beside a new one."""
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    waiting, removed = threading.Event(), threading.Event()
+
+    class LateLock:
+        """Hands the waiting thread the lock only once the household has been removed."""
+
+        def __init__(self):
+            self._lock = threading.Lock()
+
+        def acquire(self, *args, **kwargs):
+            if threading.current_thread() is not threading.main_thread():
+                waiting.set()
+                assert removed.wait(2)
+            return self._lock.acquire(*args, **kwargs)
+
+        def release(self):
+            self._lock.release()
+
+    registry._write_locks[household_id] = LateLock()
+    inside = threading.Event()
+
+    def wait_for_it():
+        with registry.holding(household_id):
+            inside.set()
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            waiter = executor.submit(wait_for_it)
+            assert waiting.wait(2)
+            registry.remove(household_id)
+            with registry.holding(household_id):
+                removed.set()
+                assert not inside.wait(0.2)
+            waiter.result(timeout=2)
+        assert inside.is_set()
+    finally:
+        removed.set()
+        registry.close()
+
+
+def test_maintaining_empties_the_working_folder(settings, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept").write_bytes(b"kept")
+    with closing(HouseholdRegistry(settings)) as registry:
+        with registry.maintaining():
+            assert list(settings.work_dir.iterdir()) == []
+            (settings.work_dir / "crashed").mkdir()
+            (settings.work_dir / "crashed" / "copy.sqlite3").write_bytes(b"left over")
+            (settings.work_dir / "loose.sqlite3").write_bytes(b"left over")
+            if os.name != "nt":
+                assert stat.S_IMODE(settings.work_dir.stat().st_mode) == 0o700
+                (settings.work_dir / "link").symlink_to(outside, target_is_directory=True)
+        with registry.maintaining():
+            assert list(settings.work_dir.iterdir()) == []
+
+    assert (outside / "kept").read_bytes() == b"kept"
+
+
+def test_close_goes_on_past_a_busy_household(settings, monkeypatch):
+    """A handle whose file was swapped says it's busy for good, so trying it again never ends."""
+    registry = HouseholdRegistry(settings)
+    opened = registry.open(registry.create("Example household"))
+    writing, asked = opened.writing, []
+
+    @contextmanager
+    def busy(timeout=None):
+        asked.append(timeout)
+        if len(asked) < 4:  # Then it stops, so that a close that asks again fails this test.
+            raise HouseholdBusy("Household is busy.")
+        with writing(timeout):
+            yield
+
+    monkeypatch.setattr(opened, "writing", busy)
+
+    with pytest.raises(HouseholdBusy):
+        registry.close()
+
+    assert asked == [None]
+    OwnerLock.acquire(settings).release()
+
+
+def test_the_registry_gives_the_server_key(settings):
+    with closing(HouseholdRegistry(settings)) as registry:
+        assert registry.server_key == load_server_key(settings)

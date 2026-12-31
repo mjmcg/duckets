@@ -6,10 +6,12 @@ import errno
 import logging
 import os
 import secrets
+import shutil
 import stat
 import threading
+import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from weakref import WeakSet
@@ -42,7 +44,7 @@ from duckets.households.store import (
     valid_id,
     valid_name,
 )
-from duckets.keys import load_server_key
+from duckets.keys import ServerKey, load_server_key
 from duckets.models import Household
 from duckets.settings import Settings
 
@@ -83,10 +85,19 @@ class OpenHousehold:
 
 
 class HouseholdRegistry:
+    """Every household's database, and the locks around them.
+
+    Locks are always taken in this order: `maintaining`, `changing_admins`, a household's own
+    (`holding` or `writing`), then the registry's.
+    """
+
+    # `duckets.backups` imports this package, so import from it inside functions only.
+
     def __init__(self, settings: Settings, *, read_only: bool = False):
         self._key = load_server_key(settings)  # First: a refused key must change nothing.
         self.settings = settings
         self._households = HouseholdList(settings)
+        self._maintenance_lock = threading.Lock()
         self._lock = threading.Lock()
         self._admin_changes_lock = threading.Lock()
         self._state_changed = threading.Condition(self._lock)
@@ -115,6 +126,51 @@ class HouseholdRegistry:
                     raise _clean_os_error(error) from None
                 raise
             self._owner = owner
+
+    @property
+    def server_key(self) -> ServerKey:
+        return self._key
+
+    @contextmanager
+    def maintaining(self, timeout: float = 30) -> Iterator[None]:
+        """Run one backup, check, restore or delete at a time, from an empty working folder.
+
+        Never call registry.close() inside this context: it waits for it to end.
+        """
+        self._require_writable()
+        if not self._maintenance_lock.acquire(timeout=timeout):
+            raise HouseholdBusy("Household is busy.")
+        try:
+            with self._state_changed:
+                self._wait_for_close()
+            self._empty_work_dir()
+            yield
+        finally:
+            self._maintenance_lock.release()
+
+    @contextmanager
+    def holding(self, household_id: str, timeout: float = 30) -> Iterator[None]:
+        """Keep every writer out of a household, open or not, even one that can't be opened."""
+        self._require_writable()
+        if not valid_id(household_id):
+            raise UnknownHousehold("Unknown household.")
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._state_changed:
+                self._wait_for_close()
+                write_lock = self._write_locks.setdefault(household_id, threading.Lock())
+            if not write_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                raise HouseholdBusy("Household is busy.")
+            try:
+                with self._state_changed:
+                    self._wait_for_close()
+                    # remove() drops a household's lock, and the next caller then makes a new one.
+                    current = self._write_locks.get(household_id) is write_lock
+                if current:
+                    yield
+                    return
+            finally:
+                write_lock.release()
 
     @contextmanager
     def changing_admins(self, timeout: float) -> Iterator[None]:
@@ -378,7 +434,15 @@ class HouseholdRegistry:
             return self._households.entries()
 
     def close(self) -> None:
-        """Drain handles, then finish the registry; never call this from writing()."""
+        """Drain handles, then finish the registry.
+
+        Never call this from writing(), holding() or maintaining().
+        """
+        # First, so a backup under way can still open and hold households until it's done.
+        with nullcontext() if self._read_only else self._maintenance_lock:
+            self._close()
+
+    def _close(self) -> None:
         with self._state_changed:
             while self._closing:
                 self._state_changed.wait()
@@ -401,7 +465,7 @@ class HouseholdRegistry:
                             entered = True
                             household._retire()
                             household.engine.dispose()
-                    except HouseholdUnavailable as caught:
+                    except (HouseholdBusy, HouseholdUnavailable) as caught:
                         if error is None:
                             error = caught
                         break
@@ -514,6 +578,15 @@ class HouseholdRegistry:
             opened.engine.dispose()
         except Exception as error:
             logger.warning("Household disposal failed: %s", type(error).__name__)
+
+    def _empty_work_dir(self) -> None:
+        """Whatever is in it was left by a crash: everyone who uses it is in `maintaining`."""
+        self.settings.work_dir.mkdir(exist_ok=True, mode=0o700)
+        for left_over in self.settings.work_dir.iterdir():
+            if left_over.is_dir() and not left_over.is_symlink():
+                shutil.rmtree(left_over)
+            else:
+                left_over.unlink()
 
     def _check_households_dir(self) -> None:
         try:
