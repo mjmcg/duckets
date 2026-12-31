@@ -35,6 +35,28 @@ export DUCKETS_KEY_FILE=~/duckets-server.key
 
 Never change or replace the file once Duckets has data. If you back up the whole computer, leave the key out or encrypt that backup.
 
+## Backups
+
+Stop Duckets, then run this with the same settings to back up everything:
+
+```bash
+duckets backup
+```
+
+It makes one ZIP file with everyone's sign-ins and every household, encrypted as they are on disk. Only the household ids, the time and Duckets' version can be read without the key. `duckets backups` lists the backups you have, whether Duckets is running or not.
+
+Backups go in the data folder unless you choose another place, and there a failed disk takes them too. Set `DUCKETS_BACKUP_DIR` to a folder on another disk or a NAS:
+
+```bash
+export DUCKETS_BACKUP_DIR=/mnt/nas/duckets-backups
+```
+
+For a Docker install, put it in the `.env` file, as the path Duckets sees inside the container. The folder must exist: Duckets doesn't make it, because a missing folder usually means its drive isn't connected.
+
+The server key is never in a backup, and no backup opens without it. Keep a copy somewhere else, such as a password manager, and never in the backup folder.
+
+Duckets can't restore a backup yet; that comes next. Until then it doesn't make backups by itself or delete old ones either.
+
 ## If an Admin is locked out
 
 If an Admin can't sign in, or their password is locked after 10 wrong tries, and no other Admin can help, stop Duckets. Then, on the computer that runs it and with the same settings, run:
