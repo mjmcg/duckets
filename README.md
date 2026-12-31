@@ -43,7 +43,7 @@ Stop Duckets, then run this with the same settings to back up everything:
 duckets backup
 ```
 
-It makes one ZIP file with everyone's sign-ins and every household, encrypted as they are on disk. Only the household ids, the time and Duckets' version can be read without the key. `duckets backups` lists the backups you have, whether Duckets is running or not.
+It makes one ZIP file with everyone's sign-ins and every household, encrypted as they are on disk. Without the key it shows only when and why it was made, Duckets' version, and each household's id and whether it was copied cleanly. `duckets backups` lists the backups you have, whether Duckets is running or not.
 
 Backups go in the data folder unless you choose another place, and there a failed disk takes them too. Set `DUCKETS_BACKUP_DIR` to a folder on another disk or a NAS:
 
