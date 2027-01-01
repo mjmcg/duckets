@@ -147,19 +147,20 @@ def _restore(
                 registry, directory, Why.RESTORE, held={household_id}, extra=extra, now=now
             )
 
-            log = None
+            log, stay = None, set()
             linked = _linked(directory, household_id)
-            stay = linked if is_listed else set()
-            if safety.good_for(household_id):
+            readable = safety.good_for(household_id)
+            if readable:
                 with closing(_connect(file, key.for_household(household_id), "rw")) as today:
                     log = _rows(today, "SELECT * FROM security_event ORDER BY id")
                     members = _members(today, now)
                 if is_listed:
                     stay = {id_ for id_, member in members.items() if member.can_open}
-            _unlink(directory, household_id, linked - stay)
-            linked &= stay
+            if readable or not is_listed:  # Else some may have access: they lose it with the swap.
+                _unlink(directory, household_id, linked - stay)
+                linked &= stay
             accounts = directory.list_users()
-            may_open = linked & {user.id for user in accounts}
+            may_open = linked & stay & {user.id for user in accounts}
 
             prepared = work / "prepared.sqlite3"
             dropped = prepare_household(
@@ -176,7 +177,7 @@ def _restore(
                 if member is not None and member.can_open:
                     person = RestoredPerson(user.display_name, member.role, member.viewer_until)
                     restored.people.append(person)
-                elif user.id in may_open or user.id in dropped:
+                elif user.id in linked or user.id in dropped:
                     restored.kept_out.append(user.display_name)
 
             _swap(registry, household_id, prepared, name)

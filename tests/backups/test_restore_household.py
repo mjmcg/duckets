@@ -580,22 +580,47 @@ def test_a_household_not_listed_can_take_a_new_name(install):
     assert _read(install, select(Household.name)) == [("Another household",)]
 
 
-def test_a_damaged_household_can_be_restored(install):
-    backup = _back_up(install)
-    _remove_member(install, install.viewer)
-    install.directory.remove_household(install.viewer, install.first)
-    _write(install, _add_person())
+def _damage(install):
     data = _file(install).read_bytes()
     _file(install).write_bytes(data[: len(data) // 2])
 
+
+@pytest.mark.parametrize("problem", ["damaged", "missing"])
+def test_a_damaged_household_can_be_restored(problem, install):
+    """Only for Admins: it can't say who had access, and a link may be left from someone removed."""
+    backup = _back_up(install)
+    _remove_member(install, install.viewer)
+    assert _links(install) == {install.editor, install.viewer}
+    _write(install, _add_person())
+    if problem == "damaged":
+        _damage(install)
+    else:
+        _file(install).unlink()
+
     restored = _restore(install, backup)
 
-    assert _safety_backup(install).manifest.problems == {install.first: "damaged"}
+    assert _safety_backup(install).manifest.problems == {install.first: problem}
     assert _read(install, select(Account.name)) == [("Test Cash",)]
-    assert _members(install) == _links(install) == {install.editor}
-    assert restored.people == [RestoredPerson(EDITOR, "editor", None)]
-    assert restored.kept_out == [VIEWER]
+    assert _members(install) == _links(install) == set()
+    assert restored.people == []
+    assert restored.kept_out == [EDITOR, VIEWER]
+    assert not _can_open(install, install.editor)
+    assert not _can_open(install, install.viewer)
+    assert _can_open(install, install.admin)
+    assert _can_open(install, install.editor, install.second)
     assert _actions(install)[-1] == "household_restored"
+
+
+def test_a_damaged_household_keeps_its_links_when_the_restore_fails(install, monkeypatch):
+    backup = _back_up(install)
+    _damage(install)
+    links = _links(install)
+    monkeypatch.setattr(install.registry, "replace_file", _fail(RuntimeError("synthetic")))
+
+    with pytest.raises(RuntimeError):
+        _restore(install, backup)
+
+    assert _links(install) == links == {install.editor, install.viewer}
 
 
 def test_a_household_in_gone_keeps_todays_log(install, tmp_path):
