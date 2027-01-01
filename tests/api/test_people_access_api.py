@@ -13,6 +13,7 @@ from duckets.api import deps
 from duckets.api.access import household_read_authority
 from duckets.auth.directory import DatabaseBusy, UnknownUser
 from duckets.households.errors import HouseholdBusy, UnknownHousehold
+from duckets.services import people_access
 from duckets.services.people_access import set_admin
 from tests.api.conftest import _signed_client, was
 from tests.api.test_access import _stored, _waiting
@@ -923,10 +924,18 @@ def test_double_household_invite_acceptance_keeps_its_one_link(
 
     monkeypatch.setattr(household, "writing", observe_writing)
     monkeypatch.setattr(api_app.state.directory, "add_household", observe_add)
-    barrier = threading.Barrier(2)
+    both = threading.Barrier(2, timeout=3)
+    original_read = people_access.read_household_invite
+
+    def read_together(*args):
+        """Each request looks twice. One that ended between the other's looks would be a 404."""
+        invite = original_read(*args)
+        both.wait()
+        return invite
+
+    monkeypatch.setattr(people_access, "read_household_invite", read_together)
 
     def submit(client):
-        barrier.wait()
         return client.post(f"/api/auth/invite/{token}", json={})
 
     pool = ThreadPoolExecutor(max_workers=2)
