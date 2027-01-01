@@ -16,10 +16,11 @@ from duckets.auth.directory import INSTALL_MIGRATIONS, UserDirectory
 from duckets.backups import databases, update
 from duckets.backups.archive import ACCOUNTS, Why, extract, list_backups
 from duckets.backups.full import write_full_backup
-from duckets.backups.state import save_bad
+from duckets.backups.state import remember_folder, save_bad
 from duckets.backups.update import back_up_before_update
 from duckets.db.engine import MIGRATIONS, connect_encrypted, open_existing_engine
-from duckets.households.errors import HouseholdUnavailable
+from duckets.households.errors import HouseholdUnavailable, UpdateBackupFailed
+from duckets.households.owner import OwnerLock
 from duckets.households.registry import HouseholdRegistry
 from duckets.keys import ServerKey, load_server_key
 from duckets.models.household import Person
@@ -28,6 +29,8 @@ from tests.conftest import write_key_file
 from tests.test_keys import snapshot
 
 OLDER = {ACCOUNTS: "i0006", "household": "0013"}
+
+posix = pytest.mark.skipif(os.name == "nt", reason="POSIX files and permissions")
 
 
 def file_and_key(settings, id_):
@@ -74,6 +77,10 @@ def ask_backup(settings, backup, id_, query):
 
 
 VERSION = "SELECT version_num FROM alembic_version"
+NOT_BACKED_UP = (
+    "Duckets needs to update your data, and couldn't back it up first, so nothing was changed. "
+    "Check the backup folder and the free space, then try again."
+)
 
 
 @pytest.fixture(scope="module")
@@ -326,6 +333,112 @@ def test_a_damaged_household_does_not_stop_the_update(install):
 
     [made] = list_backups(settings)
     assert made.manifest.problems == {install.first: "damaged"}
+
+
+def test_a_damaged_accounts_file_does_not_stop_the_update(install):
+    """It opens, but what it knows about backups can't be read."""
+    settings = install.settings
+    make_older(settings, install.first)
+    query = "SELECT rootpage FROM sqlite_master WHERE name = 'backup_state'"
+    [(page,)] = ask(settings, ACCOUNTS, query)
+    contents = bytearray(settings.install_db_path.read_bytes())
+    contents[(page - 1) * 4096 + 2000] ^= 1
+    settings.install_db_path.write_bytes(contents)
+
+    HouseholdRegistry(settings).close()
+
+    [made] = list_backups(settings)
+    assert made.manifest.problems == {ACCOUNTS: "damaged"}
+
+
+def _remember_the_folder(install):
+    with (
+        closing(UserDirectory(install.settings)) as directory,
+        directory.transaction() as connection,
+    ):
+        remember_folder(connection, install.folder)
+
+
+@pytest.mark.parametrize(
+    ("problem", "code"),
+    [
+        ("missing", "folder_missing"),
+        ("not-a-folder", "folder_unusable"),
+        pytest.param("unwritable", "folder_unusable", marks=posix),
+        pytest.param("unreadable", "folder_unusable", marks=posix),
+        ("empty", "folder_empty"),
+    ],
+)
+def test_update_backup_uses_the_default_folder(problem, code, install, caplog):
+    settings = install.settings
+    make_older(settings, install.first)
+    _remember_the_folder(install)
+    if problem in ("missing", "not-a-folder"):
+        install.folder.rmdir()
+    if problem == "not-a-folder":
+        install.folder.write_bytes(b"kept")
+    elif problem == "unwritable":
+        _back_up(install, [install.second])  # So it isn't empty.
+        install.folder.chmod(0o500)
+    elif problem == "unreadable":
+        install.folder.chmod(0o300)
+
+    try:
+        HouseholdRegistry(settings).close()
+    finally:
+        if problem in ("unwritable", "unreadable"):
+            install.folder.chmod(0o700)
+
+    [name] = os.listdir(settings.default_backup_folder)
+    assert name.endswith("-update.zip")
+    [record] = caplog.records
+    assert (record.levelname, record.getMessage()) == (
+        "WARNING",
+        f"Backup folder not used ({code}): the backup before an update goes in the data folder.",
+    )
+    assert str(install.folder) not in caplog.text
+    if problem == "missing":
+        assert not install.folder.exists()
+    elif problem == "not-a-folder":
+        assert install.folder.read_bytes() == b"kept"
+
+
+@pytest.mark.parametrize("known", ["nothing-yet", "no-table-yet"])
+def test_an_empty_folder_is_used_when_no_backup_was_there(known, install, caplog):
+    make_older(install.settings, install.first)
+    if known == "no-table-yet":
+        _remember_the_folder(install)
+        make_older(install.settings, ACCOUNTS)
+
+    made = back_up_before_update(install.settings, install.key)
+
+    assert made.path.parent == install.folder
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("folder", ["set", "default"])
+def test_no_backup_no_update(folder, install):
+    settings = install.settings
+    for id_ in (ACCOUNTS, install.first):
+        make_older(settings, id_)
+    if folder == "set":
+        install.folder.rmdir()
+    else:
+        settings.backup_dir = None
+    settings.default_backup_folder.write_bytes(b"not a folder")
+    before = snapshot(settings.data_dir)
+
+    with pytest.raises(UpdateBackupFailed) as raised:
+        HouseholdRegistry(settings)
+
+    assert raised.value.code == "folder_unusable"
+    assert raised.value.__cause__ is raised.value.__context__ is None
+    assert snapshot(settings.data_dir) == before
+    OwnerLock.acquire(settings).release()
+
+    settings.default_backup_folder.unlink()
+    HouseholdRegistry(settings).close()
+    assert len(list_backups(settings)) == 1
 
 
 def test_an_unreadable_list_still_protects_the_accounts_file(install):

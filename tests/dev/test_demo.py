@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from contextlib import closing
 from dataclasses import fields
 from datetime import date
 from decimal import Decimal
@@ -24,6 +25,7 @@ from duckets.models import (
     RealEstate,
     Security,
 )
+from tests.backups.test_update import NOT_BACKED_UP, make_older
 
 
 @pytest.fixture
@@ -362,6 +364,26 @@ def test_demo_interrupt_leaves_nothing_half_listed(settings, monkeypatch, capsys
                 household.engine.dispose()
     finally:
         registry.close()
+
+
+def test_demo_updates_nothing_it_cannot_back_up(settings, monkeypatch, capsys):
+    from duckets.dev.demo import _main
+
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+    monkeypatch.setenv("DUCKETS_DENYLIST", str(settings.denylist))
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+    path = make_older(settings, household_id)
+    before = path.read_bytes()
+    settings.default_backup_folder.write_bytes(b"not a folder")
+
+    assert _main() == 2
+
+    output = capsys.readouterr()
+    assert (output.out, output.err) == ("", f"{NOT_BACKED_UP}\n")
+    assert path.read_bytes() == before
+    with closing(HouseholdRegistry(settings, read_only=True)) as registry:
+        assert registry.ids() == [household_id]
 
 
 def test_demo_needs_a_work_tree(settings, tmp_path, monkeypatch, capsys):

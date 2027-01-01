@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import stat
 from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 from sqlalchemy import Connection
@@ -14,21 +16,25 @@ from sqlcipher3 import dbapi2 as sqlcipher
 
 from duckets.backups.archive import ACCOUNTS, Backup, Why, list_backups
 from duckets.backups.databases import DamagedDatabase, DatabaseVersion, database_version
-from duckets.backups.full import write_full_backup
+from duckets.backups.full import BackupFailed, suddenly_empty, write_full_backup
 from duckets.backups.state import read_state
 from duckets.db.engine import MIGRATIONS, open_existing_engine
-from duckets.households.errors import HouseholdUnavailable
+from duckets.households.errors import HouseholdUnavailable, UpdateBackupFailed
 from duckets.households.store import HouseholdList, HouseholdListError
 from duckets.keys import ServerKey
 from duckets.settings import Settings
+
+logger = logging.getLogger("duckets")
 
 
 def back_up_before_update(settings: Settings, key: ServerKey) -> Backup | None:
     """Make a Full backup if opening any file here would update it, unless there's one already.
 
-    The caller has the data folder to itself, and hasn't opened anything in it yet.
+    The caller has the data folder to itself, and hasn't opened anything in it yet. If no backup
+    can be made, nothing may be opened: that's `UpdateBackupFailed`.
     """
-    from duckets.auth.directory import INSTALL_MIGRATIONS  # At the top it's a circle.
+    # Here, as in `registry.py`: `auth`, `households` and this package need each other.
+    from duckets.auth.directory import INSTALL_MIGRATIONS
 
     try:
         ids = [entry.id for entry in HouseholdList(settings).entries()]
@@ -45,9 +51,24 @@ def back_up_before_update(settings: Settings, key: ServerKey) -> Backup | None:
         return None
     if _is_backed_up(settings, key, older):
         return None
-    return write_full_backup(
-        settings, key, ids, Why.UPDATE, folder=settings.backup_folder, hold=nullcontext
-    )
+
+    write = partial(write_full_backup, settings, key, ids, Why.UPDATE, hold=nullcontext)
+    try:
+        if _ask_accounts(settings, key, partial(suddenly_empty, settings), False):
+            raise BackupFailed("folder_empty")
+        return write(folder=settings.backup_folder)
+    except BackupFailed as failed:
+        code = failed.code
+    if settings.backup_folder != settings.default_backup_folder:
+        logger.warning(
+            "Backup folder not used (%s): the backup before an update goes in the data folder.",
+            code,
+        )
+        try:
+            return write(folder=settings.default_backup_folder)
+        except BackupFailed as failed:
+            code = failed.code
+    raise UpdateBackupFailed(code)
 
 
 def _is_older(path: Path, key: bytes, migrations: Path) -> bool:

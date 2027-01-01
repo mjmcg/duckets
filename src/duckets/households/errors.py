@@ -20,6 +20,17 @@ class HouseholdNameTaken(Exception):
         super().__init__("A household with that name already exists.")
 
 
+class UpdateBackupFailed(Exception):
+    """Files need updating and couldn't be backed up. `code` is `BackupFailed`'s."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(
+            "Duckets needs to update your data, and couldn't back it up first, so nothing was "
+            "changed. Check the backup folder and the free space, then try again."
+        )
+        self.code = code
+
+
 class ReadOnlyRegistry(Exception):
     """A write was attempted on a read-only registry."""
 

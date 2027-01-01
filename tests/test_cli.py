@@ -31,7 +31,7 @@ from duckets.importers import pipeline
 from duckets.importers.snapshot import parse_snapshot
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, ImportRun
-from tests.backups.test_update import VERSION, ask_backup, make_older
+from tests.backups.test_update import NOT_BACKED_UP, VERSION, ask_backup, make_older
 from tests.conftest import connect_accounts, write_key_file
 from tests.quicken.synth import (
     SAccount,
@@ -2645,6 +2645,21 @@ def test_every_command_backs_up_first(command, code, older_env):
     assert (made.manifest.households, made.manifest.problems) == ((household_id,), {})
     versions = [ask_backup(older_env, made, id_, VERSION) for id_ in (household_id, ACCOUNTS)]
     assert versions == [[("0013",)], [("i0006",)]]
+
+
+@pytest.mark.parametrize("command", ["serve", "accounts", f"reset-admin {ADMIN_EMAIL}", "backup"])
+def test_no_command_updates_what_it_cannot_back_up(command, older_env, capsys):
+    older_env.default_backup_folder.write_bytes(b"not a folder")
+    files = [older_env.install_db_path, *older_env.households_dir.iterdir()]
+    before = [path.read_bytes() for path in files]
+    capsys.readouterr()
+
+    assert main(command.split()) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{NOT_BACKED_UP}\n")
+    assert [path.read_bytes() for path in files] == before
+    OwnerLock.acquire(older_env).release()
 
 
 def test_removing_a_household_without_an_accounts_file_creates_none(cli_env):
