@@ -61,6 +61,24 @@ The server key is never in a backup, and no backup opens without it. Keep a copy
 
 Duckets doesn't tell you yet when a backup fails: look for `Job backup:` in its log.
 
+## Taking a household with you
+
+A Household backup is one household in one file, to open in another program or keep for yourself. Stop Duckets, find the household's id with `duckets households`, then run this with the same settings:
+
+```bash
+duckets households backup ID FILE
+```
+
+It asks twice for a passphrase of at least 12 characters. The file is an SQLite database encrypted with it (SQLCipher 4, standard settings), and needs no server key. Duckets doesn't keep the passphrase: if you lose it, nobody can open the file. To give the passphrase from a script, pipe it in as one line.
+
+To open the file in any SQLite program, make it without encryption. Anyone who gets that file can read everything in it:
+
+```bash
+duckets households backup ID FILE --no-encryption
+```
+
+It holds all the household's data: people, accounts, transactions, holdings, prices, and everything you've typed, notes included. It leaves out who can sign in, invites, the household's security log, the saved price key and where the Quicken file is. It isn't a Full backup, and `duckets restore` can't read it.
+
 ## Restoring
 
 Stop Duckets first, and use the same settings. In these commands `BACKUP` is a name from `duckets backups`, or the full path of the file. Without `--yes`, each only says what it would do.
