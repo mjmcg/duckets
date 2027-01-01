@@ -95,9 +95,9 @@ duckets households spreadsheets ID FILE
 
 `FILE` is a ZIP of four CSV files, `accounts.csv`, `transactions.csv`, `holdings.csv` and `prices.csv`, for Excel or Numbers. It isn't encrypted: anyone who gets it can read it, whole account numbers in names and memos included. Duckets can't read it back.
 
-Text that could run as a formula has a `'` in front. In Excel, don't open a file with a double-click. Import each one with Data, then From Text/CSV, and check that it's split at commas. Otherwise the `'` may not protect you.
+Text that could run as a formula has a `'` in front. Unzip the file first. In Excel, don't open a CSV file with a double-click. Import each one with Data, then From Text/CSV. If the preview isn't split at commas, choose Comma as the delimiter. In Numbers, check that it's split at commas too. Otherwise the `'` may not protect you.
 
-An account's amounts don't always add up to its balance: some accounts start from Quicken's tax lots, ignoring earlier transactions, and with Quicken's holdings the balance is Quicken's own. Balances and holdings count transactions up to `balance_date` and use the newest prices, but `transactions.csv` has later transactions too.
+An account's amounts don't always add up to its balance. Some accounts start from Quicken's tax lots, ignoring earlier transactions. Others show the holdings Quicken has, which the transactions needn't add up to. Balances and holdings count transactions up to `balance_date` and use the newest prices, but `transactions.csv` has later transactions too.
 
 ## Restoring
 
