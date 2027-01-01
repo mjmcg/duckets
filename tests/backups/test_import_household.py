@@ -1,5 +1,6 @@
 """Bring a Household backup into another install. Every hostile file here is a good one, changed."""
 
+import errno
 import hashlib
 import io
 import logging
@@ -7,6 +8,8 @@ import shutil
 import sqlite3
 import zipfile
 from contextlib import closing, suppress
+from decimal import InvalidOperation
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,11 +18,13 @@ from sqlcipher3 import dbapi2 as sqlcipher
 
 from duckets.auth.directory import UserDirectory
 from duckets.backups import importing
+from duckets.backups.full import BackupFailed
 from duckets.backups.household import copy_rows, make_household_backup
 from duckets.backups.importing import ImportRefused, import_household, needs_passphrase
 from duckets.db.engine import alembic_config, connect_encrypted, engine_on, migrate
 from duckets.dev.demo import DEMO_TODAY
 from duckets.households.registry import HouseholdRegistry
+from duckets.households.store import HouseholdList
 from duckets.services.standing import where_you_stand
 from duckets.settings import Settings
 from tests.backups import test_household_backup as scene
@@ -531,3 +536,150 @@ def test_nothing_in_the_file_is_run(passphrase, taken_out, there, tmp_path):
     made = import_household(there.registry, data, passphrase=passphrase)
 
     assert _is_whole(there, made, taken_out)
+
+
+# Failing
+
+
+def _fail(monkeypatch, target, name, error, call=1):
+    """Make one step of an import fail, the first or a later time it's run."""
+    real, calls = getattr(target, name), []
+
+    def run(*args, **kwargs):
+        calls.append(name)
+        if len(calls) == call:
+            raise error
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, run)
+    return calls
+
+
+def _failed(there, error, code, data):
+    """It fails with this code and nothing else, and the data folder is as it was."""
+    before = _files(there)
+    with pytest.raises(error) as raised:
+        import_household(there.registry, data, passphrase=PASSPHRASE)
+    assert raised.value.code == code
+    assert raised.value.args == (code,)
+    assert raised.value.__cause__ is raised.value.__context__ is None
+    assert _files(there) == before
+    assert list(there.settings.work_dir.glob("*")) == []
+
+
+FULL = OSError(errno.ENOSPC, "synthetic", "/private/synthetic")
+OTHER = RuntimeError("synthetic")
+
+
+@pytest.mark.parametrize("error", [FULL, OTHER], ids=["full", "other"])
+@pytest.mark.parametrize(
+    ("step", "call"),
+    [
+        ("_new_work_folder", 1),
+        ("write_bytes", 1),  # The file that was given, for SQLCipher to open.
+        ("migrate", 1),
+        ("copy_rows", 1),
+        ("migrate", 2),
+        ("record_household", 1),
+        ("check_database", 1),
+        ("replace_file", 1),
+        ("open", 1),
+        ("add", 1),  # To the list. Only a log line says so, and then it can't be opened.
+    ],
+)
+def test_a_failure_at_each_step_leaves_nothing(step, call, error, taken_out, there, monkeypatch):
+    targets = {
+        "write_bytes": Path,
+        "replace_file": there.registry,
+        "open": there.registry,
+        "add": HouseholdList,
+    }
+    calls = _fail(monkeypatch, targets.get(step, importing), step, error, call)
+    data = taken_out.files[PASSPHRASE]
+
+    if error is FULL and step != "add":
+        _failed(there, BackupFailed, "no_space", data)
+    elif step in ("replace_file", "open", "add"):
+        _failed(there, BackupFailed, "copy_failed", data)
+    else:
+        _failed(there, ImportRefused, "unreadable", data)
+
+    assert len(calls) == call
+    made = import_household(there.registry, data, passphrase=PASSPHRASE)
+    assert _is_whole(there, made, taken_out)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        sqlite3.DatabaseError("synthetic"),
+        sqlcipher.DatabaseError("synthetic"),
+        scene._around(sqlite3.DatabaseError("synthetic")),
+        scene._around(sqlcipher.DatabaseError("synthetic")),
+        InvalidOperation("synthetic"),
+        TypeError("synthetic"),
+    ],
+    ids=lambda error: type(getattr(error, "orig", error)).__module__ + type(error).__name__,
+)
+def test_every_kind_of_error_is_unreadable(error, taken_out, there, monkeypatch):
+    _fail(monkeypatch, importing, "migrate", error, 2)
+
+    _failed(there, ImportRefused, "unreadable", taken_out.files[PASSPHRASE])
+
+
+@pytest.mark.parametrize("when", ["making-it", "filling-it"])
+def test_the_disk_fills_up(when, taken_out, there, tmp_path, monkeypatch):
+    """A file that may not grow gets SQLite's own error for a full disk."""
+    real_connect, real_copy = importing._connect, importing.copy_rows
+
+    def small(*args):
+        connection = real_connect(*args)
+        connection.execute("PRAGMA max_page_count = 20")
+        return connection
+
+    def fill(source, target):
+        target.execute("PRAGMA max_page_count = 1")  # No more than it has now.
+        real_copy(source, target)
+
+    if when == "making-it":
+        monkeypatch.setattr(importing, "_connect", small)
+    else:
+        monkeypatch.setattr(importing, "copy_rows", fill)
+    long = ["UPDATE activity SET memo = hex(zeroblob(500000))"]
+
+    data = _changed(taken_out.files[PASSPHRASE], PASSPHRASE, long, tmp_path)
+    _failed(there, BackupFailed, "no_space", data)
+
+
+def test_stopping_it_leaves_nothing(taken_out, there, monkeypatch):
+    before = _files(there)
+    _fail(monkeypatch, there.registry, "open", KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        import_household(there.registry, taken_out.files[None])
+
+    assert _files(there) == before
+    assert list(there.settings.work_dir.glob("*")) == []
+
+
+def test_a_name_taken_during_the_import(taken_out, there, monkeypatch):
+    real, created = importing.check_database, []
+
+    def check_then_create(*args):  # The last thing before it's put in place.
+        real(*args)
+        created.append(there.registry.create(NAME.upper()))
+
+    monkeypatch.setattr(importing, "check_database", check_then_create)
+
+    with pytest.raises(ImportRefused) as raised:
+        import_household(there.registry, taken_out.files[None])
+
+    assert raised.value.code == "name_taken"
+    assert raised.value.__cause__ is raised.value.__context__ is None
+    assert there.registry.ids() == [there.first, *created]
+    assert {path.stem for path in there.settings.households_dir.iterdir()} == {
+        there.first,
+        *created,
+    }
+    assert list(there.settings.work_dir.iterdir()) == []
+    assert _ask(there, created[0], "SELECT name FROM household") == [(NAME.upper(),)]

@@ -25,7 +25,7 @@ from duckets.backups.databases import (
     _versions,
     check_database,
 )
-from duckets.backups.full import _log_not_removed, _new_work_folder
+from duckets.backups.full import BackupFailed, _is_full, _log_not_removed, _new_work_folder
 from duckets.backups.household import MAX_IMPORT_BYTES, STAYS, _Connection, copy_rows
 from duckets.backups.restore import RestoreRefused, _name_to_use, _swap
 from duckets.db.engine import (
@@ -68,6 +68,8 @@ def import_household(
     """Make a new household from a Household backup. Only Admins can open it.
 
     `name` is used instead of the one in the file. A passphrase for a plain file is ignored.
+    It raises `ImportRefused`, or `BackupFailed` with `no_space` or `copy_failed`: then nothing of
+    it is left.
     """
     with registry.maintaining():
         if len(data) > MAX_IMPORT_BYTES:
@@ -80,28 +82,31 @@ def import_household(
             raise ImportRefused("passphrase_needed")
         listed = {entry.id: entry.name for entry in registry.households()}
         id_ = _new_id(registry, listed)
-        work = _new_work_folder(registry.settings.work_dir)
+        unreadable = ImportRefused("unreadable")
+        work = _step(unreadable, _new_work_folder, registry.settings.work_dir)
         try:
             prepared = work / "prepared.sqlite3"
-            name = _step(_prepare, registry, prepared, id_, data, passphrase, listed, name)
-            _put_in_place(registry, id_, prepared, name)
+            name = _step(
+                unreadable, _prepare, registry, prepared, id_, data, passphrase, listed, name
+            )
+            _step(BackupFailed("copy_failed"), _put_in_place, registry, id_, prepared, name)
         finally:
             shutil.rmtree(work, onexc=_log_not_removed)
         return HouseholdEntry(id_, f"households/{id_}.sqlite3", name)
 
 
-def _step[**P, T](run: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+def _step[**P, T](failure: Exception, run: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     """Run one part. If it fails, only a code gets out, never a value, a name or a path."""
-    code = "unreadable"
     try:
         return run(*args, **kwargs)
     except ImportRefused:
         raise
     except RestoreRefused as refused:
-        code = refused.code
-    except Exception:  # An odd file can fail anywhere, with any class of error.
-        pass
-    raise ImportRefused(code)
+        failure = ImportRefused(refused.code)
+    except Exception as error:  # An odd file can fail anywhere, with any class of error.
+        if _is_full(getattr(error, "orig", error)):
+            failure = BackupFailed("no_space")
+    raise failure
 
 
 def _new_id(registry: HouseholdRegistry, listed: dict[str, str]) -> str:
@@ -242,5 +247,11 @@ def _clear_what_stays(execute: Callable[[str], object]) -> None:
 
 def _put_in_place(registry: HouseholdRegistry, id_: str, prepared: Path, name: str) -> None:
     with registry.holding(id_):
-        _swap(registry, id_, prepared, name)
-        registry.open(id_)
+        opened = False
+        try:
+            _swap(registry, id_, prepared, name)
+            registry.open(id_)
+            opened = True
+        finally:
+            if not opened:  # Listed or not, and whether its file is there or not.
+                registry.remove(id_)
