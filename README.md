@@ -90,27 +90,28 @@ If the command says a household wasn't restored, restore that one from an older 
 
 People, roles and passwords are as they were when the backup was made, so check Settings, Users for anyone you've removed since.
 
-If the command gives an error, there's nothing to delete. Fix what it says, then run it again. If it says the data folder already has data in it, keep that folder: the data is real. Rename it, or set `DUCKETS_DATA_DIR` to a new folder.
+If the command gives an error, there's nothing to delete. Fix what it says, then run it again. If it says the data folder already has data in it, keep that folder: it holds your data. Rename it, or set `DUCKETS_DATA_DIR` to a new folder.
 
 If the computer stops during a restore, don't start Duckets: part of your data could be missing. Delete the new data folder, then run the command again.
 
 ## Going back after an update
 
-Duckets makes a backup before an update changes your data, and an older version can't open the data after that. The older version must have `duckets restore` too.
+Before an update changes your data, Duckets makes sure there's a backup of it. An older version can't open the data after that, but it can restore that backup. The older version must be able to restore everything, as above. Versions from before that was added can't: they have no `duckets restore`, or it restores only one household.
 
 1. Stop Duckets.
 2. Rename the data folder (on Linux `~/.local/share/duckets`, unless you set `DUCKETS_DATA_DIR`).
 3. Put the older version back.
-4. With that version, restore everything from the newest backup with `update` in its name:
+4. Find your newest backup. Look in your backup folder, if you set one, and in the `backups` folder inside the data folder you renamed. The date and time are in each name: `duckets-full-20270102T030405Z-daily.zip` was made on 2 January 2027 at 03:04:05 UTC.
+5. With the older version, restore everything from it. Give its full path:
 
    ```bash
-   duckets restore BACKUP --yes
+   duckets restore /full/path/to/BACKUP --yes
    ```
 
-   If your backups are in the data folder, this one is inside the folder you renamed, so give its full path. If Duckets says it was made by a newer one, use the `update` backup before it.
-5. Start Duckets.
+   If Duckets says a newer Duckets made it, use the backup before it, and so on until one is accepted. That's the last one from before the update.
+6. Start Duckets.
 
-Anything done since the update is only in the folder you renamed. Keep that folder until you're sure. If the computer stops during the restore, delete the new data folder, never the one you renamed, and run the command again.
+Anything done since that backup is only in the folder you renamed. Keep that folder until you're sure. If the computer stops during the restore, delete the new data folder, never the one you renamed, and run the command again.
 
 ## If an Admin is locked out
 
