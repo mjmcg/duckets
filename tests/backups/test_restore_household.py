@@ -42,6 +42,7 @@ from duckets.db.engine import alembic_config, connect_encrypted, open_existing_e
 from duckets.households import registry as registry_module
 from duckets.households.errors import HouseholdBusy, HouseholdUnavailable, UnknownHousehold
 from duckets.households.registry import HouseholdRegistry
+from duckets.households.store import HouseholdList
 from duckets.models.access import Invite, Membership, Principal
 from duckets.models.household import Account, Household, Person
 from duckets.models.portfolio import Activity
@@ -572,7 +573,7 @@ def test_an_admin_who_was_taken_out_gets_no_role_back(install):
 def test_a_household_not_listed_opens_only_for_admins(file_kept, install):
     backup = _back_up(install)
     _log_something(install)
-    install.registry.remove(install.first)
+    HouseholdList(install.settings).remove(install.first)
     if not file_kept:
         _file(install).unlink()
 
@@ -592,7 +593,7 @@ def test_a_household_not_listed_opens_only_for_admins(file_kept, install):
 
 def test_a_household_not_listed_can_take_a_new_name(install):
     backup = _back_up(install)
-    install.registry.remove(install.first)
+    HouseholdList(install.settings).remove(install.first)
     install.registry.create(FIRST_NAME.upper())
 
     _restore(install, backup, name="Another household")
@@ -755,7 +756,7 @@ def test_refusals_change_nothing(case, install):
     install.asked = "a" * 16 if case == "not-there" else install.first
     backup = make(install)
     if code in ("name_invalid", "name_taken"):
-        install.registry.remove(install.first)
+        HouseholdList(install.settings).remove(install.first)
     before = _everything(install)
 
     with pytest.raises(RestoreRefused) as raised:
@@ -846,7 +847,7 @@ def test_a_restore_that_cannot_be_opened_says_it_happened(step, install, monkeyp
     backup = _back_up(install)
     _write(install, _add_person())
     if step == "list":
-        install.registry.remove(install.first)
+        HouseholdList(install.settings).remove(install.first)
         monkeypatch.setattr(install.registry._households, "add", _fail(OSError("synthetic")))
     else:
         monkeypatch.setattr(registry_module, "migrate", _fail(RuntimeError("synthetic")))

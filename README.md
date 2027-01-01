@@ -47,7 +47,7 @@ duckets backup
 
 A backup is one ZIP file with everyone's sign-ins and every household, encrypted as they are on disk. Without the key it shows only when and why it was made, Duckets' version, and each household's id and whether it was copied cleanly. A damaged household is left out, and the backup says so. `duckets backups` lists the backups you have, and `duckets backups BACKUP` lists the households in one, whether Duckets is running or not.
 
-After each daily backup, Duckets deletes the old ones. It keeps the last 7 daily ones and 3 weekly ones from before those, and the newest good copy of every household however old it is. Backups made before an update or a restore are deleted after 30 days. Duckets never deletes one you made yourself. Once a week it checks that every backup still opens.
+After each daily backup, Duckets deletes the old ones. It keeps the last 7 daily ones and 3 weekly ones from before those, and the newest good copy of every household however old it is. Backups made before an update, a restore or a delete are deleted after 30 days. Duckets never deletes one you made yourself. Once a week it checks that every backup still opens.
 
 Backups go in the data folder unless you choose another place, and there a failed disk takes them too. Set `DUCKETS_BACKUP_DIR` to a folder on another disk or a NAS:
 
@@ -110,6 +110,22 @@ People, roles and passwords are as they were when the backup was made, so check 
 If the command stops with an error before it says "Restored", there's nothing to delete. Fix what it says, then run it again. If it says the data folder already has data in it, keep that folder: it holds your data. Rename it, or set `DUCKETS_DATA_DIR` to a new folder.
 
 If the computer stops during a restore, don't start Duckets: part of your data could be missing. If there's a backup in the new data folder, move it out. Then delete that folder and run the command again.
+
+## Deleting a household
+
+Stop Duckets first, and use the same settings. Find the household's id with `duckets households`, then run this. Without `--yes`, it only says what it would do.
+
+```bash
+duckets households remove ID --yes
+```
+
+Duckets backs everything up, then deletes the household's file and everyone's access to it. If the backup fails, nothing is deleted. A damaged household can't be backed up, so what's in it is gone for good: the command says so if you run it without `--yes` first.
+
+People keep their sign-ins, other households aren't touched, and your backups stay. The one made first is deleted after 30 days, and the daily and weekly ones go as they always do. After that the household is only in a backup you made yourself. If you may want it later, first make a Household backup (see "Taking a household with you") or run `duckets backup`, the only one of the two that `duckets restore` can bring it back from.
+
+To bring it back, restore that one household from a backup that has it, as above. Only Admins can open it until you invite people again.
+
+If Duckets says the household's file couldn't be removed, run the command again.
 
 ## Going back after an update
 
