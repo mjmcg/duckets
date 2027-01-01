@@ -60,6 +60,7 @@ class OpenHousehold:
     write_lock: threading.Lock
     _retirement: threading.Event = field(repr=False)
     _read_only: bool = field(default=False, repr=False)
+    _replaced: bool = field(default=False, repr=False)  # By a restore: opening it again works.
 
     @contextmanager
     def writing(self, timeout: float | None = None) -> Iterator[None]:
@@ -74,6 +75,8 @@ class OpenHousehold:
         if not acquired:
             raise HouseholdBusy("Household is busy.")
         try:
+            if self._replaced:
+                raise HouseholdBusy("Household is busy.")
             if self._retirement.is_set():
                 raise HouseholdUnavailable("Household is unavailable.")
             yield
@@ -406,14 +409,15 @@ class HouseholdRegistry:
         try:
             with self._state_changed:
                 self._wait_for_close()
+                # Another removal got here first, and a restore may have brought it back since.
+                if self._write_locks.get(household_id) is not write_lock:
+                    return
                 opened = self._open.get(household_id)
                 self._households.remove(household_id)
                 if opened is not None:
                     self._open.pop(household_id, None)
                     opened._retire()
-                # Another removal may have dropped it already, and someone may hold a newer one.
-                if self._write_locks.get(household_id) is write_lock:
-                    self._write_locks.pop(household_id)
+                self._write_locks.pop(household_id)
                 if opened is not None:
                     try:
                         opened.engine.dispose()
@@ -424,6 +428,58 @@ class HouseholdRegistry:
                         )
         finally:
             write_lock.release()
+
+    def replace_file(self, household_id: str, prepared: Path, name: str) -> None:
+        """Swap a household's file for `prepared`, and list it as `name` if it isn't listed.
+
+        The caller is in `holding`, and opens the household after. An error means the old file is
+        still in place: once it's replaced, a failure is only logged, and `open` shows it.
+        """
+        with self._state_changed:
+            self._wait_for_close()
+            self._require_writable()
+            entry = HouseholdEntry(household_id, f"households/{household_id}.sqlite3", name)
+            entries = self._households.entries()
+            listed = any(existing.id == household_id for existing in entries)
+            if not listed:
+                self._households._check_entry(entry)
+                key = household_name_key(name)
+                if any(household_name_key(existing.name) == key for existing in entries):
+                    raise HouseholdNameTaken()
+            self._check_households_dir()
+            ensure_private_dirs(self.settings)
+            path = self.settings.data_dir / entry.file
+            self._check_database_path(path, allow_missing=True)
+            with prepared.open("rb+") as file:  # All of it is on the disk before it's in place.
+                os.fsync(file.fileno())
+
+            opened = self._open.pop(household_id, None)
+            if opened is not None:
+                opened._replaced = True
+                opened._retire()
+                try:
+                    opened.engine.dispose()
+                except Exception as error:
+                    logger.warning("Household disposal failed: %s", type(error).__name__)
+            # SQLite would play the old file's journal into the new one.
+            path.with_name(f"{path.name}-journal").unlink(missing_ok=True)
+            os.replace(prepared, path)
+
+            self._gone.discard(household_id)
+            if os.name != "nt":
+                try:
+                    folder = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(folder)
+                    finally:
+                        os.close(folder)
+                except OSError as error:
+                    logger.warning("Household folder sync failed: %s", type(error).__name__)
+            if not listed:
+                try:
+                    self._households.add(entry)
+                except Exception as error:
+                    logger.warning("Restored household not listed: %s", type(error).__name__)
 
     def ids(self) -> list[str]:
         with self._state_changed:

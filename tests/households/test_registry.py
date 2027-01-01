@@ -2558,6 +2558,269 @@ def test_a_late_remove_leaves_a_newer_lock_alone(settings):
         registry.close()
 
 
+def test_a_late_remove_leaves_a_restored_household_alone(settings):
+    """Two removals of one household, and a restore that finishes before the second goes on."""
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    prepared = _prepared_copy(settings, household_id, "Restored household")
+    waiting, restored = threading.Event(), threading.Event()
+
+    class LateLock:
+        """Hands the waiting thread the lock only once the household has been restored."""
+
+        def __init__(self):
+            self._lock = threading.Lock()
+
+        def acquire(self, *args, **kwargs):
+            if threading.current_thread() is not threading.main_thread():
+                waiting.set()
+                assert restored.wait(5)
+            return self._lock.acquire(*args, **kwargs)
+
+        def release(self):
+            self._lock.release()
+
+    registry._write_locks[household_id] = LateLock()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            late = executor.submit(registry.remove, household_id)
+            assert waiting.wait(2)
+            registry.remove(household_id)
+            _swap(registry, household_id, prepared, "Restored household")
+            opened = registry.open(household_id)
+            restored.set()
+            late.result(timeout=2)
+
+        assert registry.ids() == [household_id]
+        assert registry.open(household_id) is opened
+        with opened.writing(timeout=0.1):
+            pass
+    finally:
+        restored.set()
+        registry.close()
+
+
+def _prepared_copy(settings, household_id, name):
+    """A household's file as it is now but for the names in it, ready to be swapped in."""
+    prepared = settings.data_dir / "prepared.sqlite3"
+    shutil.copyfile(settings.households_dir / f"{household_id}.sqlite3", prepared)
+    with closing(_connect_household(settings, household_id, prepared)) as connection, connection:
+        connection.execute("UPDATE household SET name = ?", (name,))
+        connection.execute("UPDATE person SET name = ?", (name,))
+    return prepared
+
+
+def _swap(registry, household_id, prepared, name="Example household"):
+    with registry.holding(household_id, timeout=2):
+        registry.replace_file(household_id, prepared, name)
+
+
+def _add_person(session):
+    born = date(1980, 1, 1)
+    session.add(Person(household_id=1, name="Example household", birth_date=born))
+
+
+def test_replace_file_while_open(settings):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        prepared = _prepared_copy(settings, household_id, "Restored household")
+        old = registry.open(household_id)
+
+        _swap(registry, household_id, prepared)
+
+        assert not prepared.exists()
+        with pytest.raises(HouseholdUnavailable), old.factory() as session:
+            session.get(Household, 1)
+        with pytest.raises(HouseholdBusy), old.writing(timeout=0.1):
+            pass
+        opened = registry.open(household_id)
+        assert _row(opened).name == "Restored household"
+        with opened.writing(timeout=0.1), opened.factory() as session:
+            _add_person(session)
+            session.commit()
+        # It was listed, so the list keeps its name.
+        assert [entry.name for entry in registry.households()] == ["Example household"]
+        assert registry.open(household_id) is opened
+
+
+def test_replace_deletes_the_old_journal(settings):
+    """SQLite would take it for the new file's own, and write old pages over the new ones."""
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        prepared = _prepared_copy(settings, household_id, "Restored household")
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        journal = path.with_name(f"{path.name}-journal")
+        with closing(_connect_household(settings, household_id, path)) as writer:
+            writer.isolation_level = None
+            writer.execute("PRAGMA cache_size = 2")  # Too small for the write: it reaches the disk.
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE household SET name = 'Unfinished'")
+            writer.execute("CREATE TABLE unfinished (filler BLOB)")
+            for _ in range(50):
+                writer.execute("INSERT INTO unfinished VALUES (randomblob(1000))")
+            crashed = path.read_bytes(), journal.read_bytes()
+            writer.execute("ROLLBACK")
+        path.write_bytes(crashed[0])
+        journal.write_bytes(crashed[1])
+
+        _swap(registry, household_id, prepared)
+
+        assert not journal.exists()
+        opened = registry.open(household_id)
+        assert _row(opened).name == "Restored household"
+        with opened.engine.connect() as connection:
+            assert connection.exec_driver_sql("PRAGMA integrity_check").all() == [("ok",)]
+
+
+def test_a_waiting_writer_is_told_to_try_again(settings):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        prepared = _prepared_copy(settings, household_id, "Restored household")
+        old = registry.open(household_id)
+
+        def write():
+            with old.writing(timeout=5):
+                raise AssertionError("wrote to the old file")
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with registry.holding(household_id):
+                waiting = executor.submit(write)
+                with pytest.raises(TimeoutError):
+                    waiting.result(timeout=0.1)
+                registry.replace_file(household_id, prepared, "Example household")
+            with pytest.raises(HouseholdBusy):
+                waiting.result(timeout=2)
+
+
+def test_a_read_under_way_finishes_or_is_refused(settings):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household", _add_person)
+        prepared = _prepared_copy(settings, household_id, "Restored household")
+        old = registry.open(household_id)
+
+        with old.factory() as under_way, old.factory() as not_begun:
+            assert under_way.scalar(select(Household.name)) == "Example household"
+            _swap(registry, household_id, prepared)
+            registry.open(household_id)
+
+            assert under_way.scalar(select(Person.name)) == "Example household"
+            with pytest.raises(HouseholdUnavailable):
+                not_begun.scalar(select(Person.name))
+            under_way.commit()
+            with pytest.raises(HouseholdUnavailable):
+                under_way.scalar(select(Person.name))
+
+        with registry.open(household_id).factory() as session:
+            assert session.scalar(select(Person.name)) == "Restored household"
+
+
+def test_replace_lists_a_household_that_was_not(settings):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        other = registry.create("Another household")
+        prepared = _prepared_copy(settings, household_id, "Restored household")
+        registry.remove(household_id)
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        before = _digest(path)
+
+        with pytest.raises(household_errors.HouseholdNameTaken):
+            _swap(registry, household_id, prepared, "ANOTHER household")
+        with pytest.raises(ValueError):
+            _swap(registry, household_id, prepared, " ")
+        assert (_digest(path), registry.ids()) == (before, [other])
+
+        path.unlink()  # It comes back with or without its old file.
+        _swap(registry, household_id, prepared, "Restored household")
+
+        assert [(entry.id, entry.name) for entry in registry.households()] == [
+            (other, "Another household"),
+            (household_id, "Restored household"),
+        ]
+        assert _row(registry.open(household_id)).name == "Restored household"
+
+
+def test_replace_failure_keeps_the_old_file(settings, monkeypatch):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        prepared = _prepared_copy(settings, household_id, "Restored household")
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        before = _digest(path)
+        registry.open(household_id)
+
+        def fail(*_args):
+            raise PermissionError(errno.EACCES, "synthetic")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(registry_module.os, "replace", fail)
+            with pytest.raises(PermissionError):
+                _swap(registry, household_id, prepared)
+
+        assert _digest(path) == before
+        opened = registry.open(household_id)
+        assert _row(opened).name == "Example household"
+        with opened.writing(timeout=0.1):
+            pass
+
+
+def test_replace_that_cannot_be_listed_has_still_happened(settings, monkeypatch, caplog):
+    """An error from `replace_file` always means the old file is still there."""
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        prepared = _prepared_copy(settings, household_id, "Restored household")
+        registry.remove(household_id)
+
+        def fail(_list, _entry):
+            raise OSError(errno.EIO, "synthetic", str(settings.data_dir))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(HouseholdList, "add", fail)
+            _swap(registry, household_id, prepared, "Restored household")
+
+        assert not prepared.exists()
+        with pytest.raises(UnknownHousehold):
+            registry.open(household_id)
+        assert caplog.messages == ["Restored household not listed: OSError"]
+
+
+def test_replace_brings_back_an_unavailable_household(settings):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        prepared = _prepared_copy(settings, household_id, "Restored household")
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        by_hand = settings.data_dir / "by-hand.sqlite3"
+        registry.open(household_id)
+        shutil.copyfile(path, by_hand)
+        os.replace(by_hand, path)
+        with pytest.raises(HouseholdUnavailable):
+            registry.open(household_id)
+
+        _swap(registry, household_id, prepared)
+
+        assert _row(registry.open(household_id)).name == "Restored household"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX links")
+def test_replace_refuses_a_link(settings, tmp_path):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        prepared = _prepared_copy(settings, household_id, "Restored household")
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        outside = path.rename(tmp_path / "outside.sqlite3")
+        path.symlink_to(outside)
+
+        with pytest.raises(HouseholdUnavailable):
+            _swap(registry, household_id, prepared)
+
+        assert path.is_symlink()
+        assert prepared.exists()
+
+    with pytest.raises(HouseholdUnavailable):
+        registry.replace_file(household_id, prepared, "Example household")
+    with closing(HouseholdRegistry(settings, read_only=True)) as reader:
+        with pytest.raises(ReadOnlyRegistry):
+            reader.replace_file(household_id, prepared, "Example household")
+
+
 def test_close_goes_on_past_a_busy_household(settings, monkeypatch):
     """A handle whose file was swapped says it's busy for good, so trying it again never ends."""
     registry = HouseholdRegistry(settings)
