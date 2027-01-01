@@ -430,18 +430,18 @@ def _backup(settings: Settings) -> int:
         except BackupFailed as failed:
             print(BACKUP_FAILED[failed.code], file=sys.stderr)
             return 1
-        print(f"Backup made: {made.name}")  # First: it's there even if the log can't be written.
+        # All of this before the log: the backup is there even if that can't be written.
+        print(f"Backup made: {made.name}")
+        if same_disk(made.path.parent, settings.data_dir):
+            print(BACKUP_ON_THE_SAME_DISK, file=sys.stderr)
+        if was_empty:
+            print(BACKUP_FOLDER_WAS_EMPTY, file=sys.stderr)
+        if made.manifest.problems:
+            ids = ", ".join(made.manifest.problems)
+            print(f"Some of it couldn't be copied cleanly: {ids}", file=sys.stderr)
         with directory.transaction() as connection:
             record_install(connection, "backup_made", maintenance=True, detail=Why.HAND.value)
-    if same_disk(made.path.parent, settings.data_dir):
-        print(BACKUP_ON_THE_SAME_DISK, file=sys.stderr)
-    if was_empty:
-        print(BACKUP_FOLDER_WAS_EMPTY, file=sys.stderr)
-    if made.manifest.problems:
-        ids = ", ".join(made.manifest.problems)
-        print(f"Some of it couldn't be copied cleanly: {ids}", file=sys.stderr)
-        return 1
-    return 0
+    return 1 if made.manifest.problems else 0
 
 
 def _list_backups(settings: Settings) -> int:

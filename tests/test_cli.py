@@ -2499,17 +2499,26 @@ def test_the_app_never_empties_a_folder_through_a_link(linked_work, backup_env, 
     assert snapshot(linked_work) == before
 
 
-def test_a_backup_that_cannot_be_logged_is_still_announced(backup_env, monkeypatch, capsys):
+@pytest.mark.parametrize("complete", [True, False])
+def test_a_backup_that_cannot_be_logged_is_still_announced(
+    complete, backup_env, monkeypatch, capsys
+):
     def fail(*_args, **_kwargs):
         raise OSError("synthetic")
 
     monkeypatch.setattr("duckets.auth.directory.record_install", fail)
+    warning = ""
+    if not complete:
+        household_id = _one_household_id(backup_env)
+        (backup_env.households_dir / f"{household_id}.sqlite3").unlink()
+        warning = f"Some of it couldn't be copied cleanly: {household_id}\n"
 
     assert main(["backup"]) == 1
 
     out = capsys.readouterr()
     [made] = os.listdir(backup_env.backup_dir)
-    assert (out.out, out.err) == (f"Backup made: {made}\n", "Unexpected error: OSError\n")
+    assert out.out == f"Backup made: {made}\n"
+    assert out.err == f"{warning}Unexpected error: OSError\n"
 
 
 @pytest.mark.parametrize("in_default", [True, False])
