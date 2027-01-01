@@ -414,7 +414,10 @@ def _read_passphrase(*, twice: bool) -> str | None:
 
 
 def _into_new_file(requested: str, fill: Callable[[BinaryIO], int]) -> int:
-    """Make a file only its owner can read, then fill it. Unless `fill` gives 0, it's removed."""
+    """Make a file only its owner can read, then fill it. Unless `fill` gives 0, it's removed.
+
+    0 means it's finished and there. Say so after this, never in `fill`.
+    """
     try:
         path = Path(requested).expanduser()
         file = open(path, "xb", opener=partial(os.open, mode=0o600))
@@ -428,6 +431,8 @@ def _into_new_file(requested: str, fill: Callable[[BinaryIO], int]) -> int:
     try:
         with file:
             code = fill(file)
+        if code == 0:
+            path.stat()  # Duckets may have emptied the folder it's in: then this fails.
     except OSError:  # Closing it can fail too: that writes what an earlier failure left.
         print(FILE_NOT_WRITTEN, file=sys.stderr)
         code = 2
@@ -441,10 +446,17 @@ def _back_up_household(args, registry: HouseholdRegistry) -> int:
     household_id = _listed_id(registry, args.household_id)
     if household_id is None:
         return 2
-    return _into_new_file(args.file, partial(_fill_household_backup, args, registry))
+    output: list[str] = []
+    code = _into_new_file(args.file, partial(_fill_household_backup, args, registry, output))
+    if code == 0:
+        print("\n".join(output))
+    return code
 
 
-def _fill_household_backup(args, registry: HouseholdRegistry, file: BinaryIO) -> int:
+def _fill_household_backup(
+    args, registry: HouseholdRegistry, output: list[str], file: BinaryIO
+) -> int:
+    """Write the backup. What to say goes in `output`, for once the file is finished."""
     from duckets.auth.passwords import WeakPassword
     from duckets.backups import household
     from duckets.backups.full import BackupFailed
@@ -465,13 +477,13 @@ def _fill_household_backup(args, registry: HouseholdRegistry, file: BinaryIO) ->
     file.write(made)
     file.flush()
     os.fsync(file.fileno())  # A full disk may not say so before this.
-    print(f"Backup made: {args.file}")
+    output.append(f"Backup made: {args.file}")
     if passphrase is None:
-        print("It isn't encrypted: anyone with this file can read everything in it.")
+        output.append("It isn't encrypted: anyone with this file can read everything in it.")
     else:
-        print("Only its passphrase opens it. Duckets doesn't keep the passphrase.")
+        output.append("Only its passphrase opens it. Duckets doesn't keep the passphrase.")
     if len(made) > household.MAX_IMPORT_BYTES:
-        print("It's over 200 MB, so Duckets can't import it back.")
+        output.append("It's over 200 MB, so Duckets can't import it back.")
     return 0
 
 

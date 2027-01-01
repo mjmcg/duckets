@@ -3308,6 +3308,41 @@ def test_a_household_backup_that_cannot_be_written_leaves_no_file(taken_out, mon
     assert not taken_out.file.exists()
 
 
+def test_a_household_backup_that_cannot_be_closed_is_not_made(taken_out, monkeypatch, capsys):
+    monkeypatch.setattr(os, "fsync", os.close)  # So closing the file itself fails.
+
+    assert main([*taken_out.argv, "--no-encryption"]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "Duckets can't write that file.\n")
+    assert not taken_out.file.exists()
+
+
+def test_a_household_backup_stays_when_nothing_can_be_printed(taken_out, monkeypatch):
+    class Closed(io.StringIO):
+        def write(self, _text):
+            raise BrokenPipeError(errno.EPIPE, "synthetic")
+
+    monkeypatch.setattr(sys, "stdout", Closed())
+
+    assert main([*taken_out.argv, "--no-encryption"]) == 1
+
+    assert _household_in(taken_out.file, None) == [("Existing household",)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="an open file can't be removed there")
+def test_a_household_backup_that_is_gone_is_not_made(taken_out, capsys):
+    """Duckets empties its own working folder while it makes one."""
+    taken_out.settings.work_dir.mkdir()
+    file = taken_out.settings.work_dir / "holiday.sqlite3"
+
+    assert main([*taken_out.argv[:3], str(file), "--no-encryption"]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "Duckets can't write that file.\n")
+    assert not file.exists()
+
+
 @pytest.mark.parametrize("size", [20_000, 2_000_000])
 def test_a_household_backup_that_does_not_fit_leaves_no_file(size, taken_out, monkeypatch, capsys):
     """Closing the file tries to write the rest again, and that fails too."""
