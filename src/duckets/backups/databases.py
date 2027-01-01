@@ -70,6 +70,10 @@ def database_version(path: Path, key: bytes, migrations: Path) -> DatabaseVersio
     """Compare a file's own migration with the ones this Duckets has in `migrations`."""
     with closing(_connect(path, key, "rw")) as connection:
         versions = _refusing_damage(_versions, connection)
+    return _compare(versions, migrations)
+
+
+def _compare(versions: list[object], migrations: Path) -> DatabaseVersion:
     if len(versions) != 1:
         return DatabaseVersion.NONE
     script = ScriptDirectory(str(migrations))
