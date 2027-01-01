@@ -121,7 +121,7 @@ duckets households remove ID --yes
 
 Duckets backs everything up, then deletes the household's file and everyone's access to it. If the backup fails, nothing is deleted. A damaged household can't be backed up, so what's in it is gone for good: the command says so if you run it without `--yes` first.
 
-People keep their sign-ins, other households aren't touched, and your backups stay. The one made first is deleted after 30 days, and the daily and weekly ones go as they always do. After that the household is only in a backup you made yourself, so run `duckets backup` first if you may want it later.
+People keep their sign-ins, other households aren't touched, and your backups stay. The one made first is deleted after 30 days, and the daily and weekly ones go as they always do. After that the household is only in a backup you made yourself. If you may want it later, first make a Household backup (see "Taking a household with you") or run `duckets backup`, the only one of the two that `duckets restore` can bring it back from.
 
 To bring it back, restore that one household from a backup that has it, as above. Only Admins can open it until you invite people again.
 
