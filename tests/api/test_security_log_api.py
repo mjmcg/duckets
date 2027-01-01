@@ -1667,7 +1667,7 @@ _INSTALL_ACTIONS = {
     *("password_set", "password_removed", "passkey_added", "passkey_removed"),
     *("code_turned_on", "code_turned_off", "admin_invite_created", "admin_invite_removed"),
     *("admin_added", "admin_removed", "reset_link_created", "account_deleted"),
-    "household_removed",
+    "household_deleted",
 }
 _HOUSEHOLD_ACTIONS = {
     *("household_created", "setting_changed", "command_run"),
