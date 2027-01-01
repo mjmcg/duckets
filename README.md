@@ -45,7 +45,7 @@ To make one yourself, stop Duckets, then run this with the same settings:
 duckets backup
 ```
 
-A backup is one ZIP file with everyone's sign-ins and every household, encrypted as they are on disk. Without the key it shows only when and why it was made, Duckets' version, and each household's id and whether it was copied cleanly. A damaged household is left out, and the backup says so. `duckets backups` lists the backups you have, whether Duckets is running or not.
+A backup is one ZIP file with everyone's sign-ins and every household, encrypted as they are on disk. Without the key it shows only when and why it was made, Duckets' version, and each household's id and whether it was copied cleanly. A damaged household is left out, and the backup says so. `duckets backups` lists the backups you have, and `duckets backups BACKUP` lists the households in one, whether Duckets is running or not.
 
 After each daily backup, Duckets deletes the old ones. It keeps the last 7 daily ones and 3 weekly ones from before those, and the newest good copy of every household however old it is. Backups made before an update or a restore are deleted after 30 days. Duckets never deletes one you made yourself. Once a week it checks that every backup still opens.
 
@@ -55,11 +55,58 @@ Backups go in the data folder unless you choose another place, and there a faile
 export DUCKETS_BACKUP_DIR=/mnt/nas/duckets-backups
 ```
 
-For a Docker install, put it in the `.env` file, as the path Duckets sees inside the container. The folder must exist: Duckets doesn't make it, because a missing folder usually means its drive isn't connected. If you run more than one Duckets, give each a backup folder of its own: sharing one, they can overwrite each other's backups.
+For a Docker install, put it in the `.env` file, as the path Duckets sees inside the container. The folder must exist: Duckets doesn't make it, because a missing folder usually means its drive isn't connected. If you run more than one Duckets, give each a backup folder of its own: sharing one, they can overwrite or delete each other's backups. Never keep a backup in the data folder's `work` folder: Duckets empties it.
 
 The server key is never in a backup, and no backup opens without it. Keep a copy somewhere else, such as a password manager, and never in the backup folder.
 
-Duckets can't restore a backup yet; that comes next. It doesn't tell you yet when a backup fails either: look for `Job backup:` in its log.
+Duckets doesn't tell you yet when a backup fails: look for `Job backup:` in its log.
+
+## Restoring
+
+Stop Duckets first, and use the same settings. In these commands `BACKUP` is a name from `duckets backups`, or the full path of the file. Without `--yes`, each only says what it would do.
+
+**One household.** Find its id with `duckets backups BACKUP`, then run:
+
+```bash
+duckets restore BACKUP --household ID --yes
+```
+
+It replaces that household and nothing else, after backing up today's data. It also brings back one that was removed; if its name is taken by now, give another with `--name`.
+
+**Everything, onto a new computer.**
+
+1. Install the same Duckets or a newer one. Don't start it yet.
+2. Put the server key back from your copy, and set `DUCKETS_KEY_FILE` to it.
+3. Set `DUCKETS_BACKUP_DIR` to your backup folder, or copy the backup to the computer, outside the data folder, and use its full path.
+4. Run:
+
+   ```bash
+   duckets restore BACKUP --yes
+   ```
+
+5. Start Duckets. Everyone signs in again.
+
+This works only where there's no data yet. People, roles and passwords are as they were when the backup was made, so check Settings, Users for anyone you've removed since.
+
+If a restore stops before it says "Restored", delete the new data folder and start again. Don't start Duckets on it: part of your data could be missing.
+
+## Going back after an update
+
+Duckets makes a backup before an update changes your data, and an older version can't open the data after that. The older version must have `duckets restore` too.
+
+1. Stop Duckets.
+2. Rename the data folder (on Linux `~/.local/share/duckets`, unless you set `DUCKETS_DATA_DIR`).
+3. Put the older version back.
+4. With that version, restore everything from the newest backup with `update` in its name:
+
+   ```bash
+   duckets restore BACKUP --yes
+   ```
+
+   If your backups are in the data folder, this one is inside the folder you renamed, so give its full path. If Duckets says it was made by a newer one, use the `update` backup before it.
+5. Start Duckets.
+
+Anything done since the update is only in the folder you renamed. Keep that folder until you're sure. If the restore stops before it says "Restored", delete the new data folder, not the one you renamed, and start again.
 
 ## If an Admin is locked out
 
