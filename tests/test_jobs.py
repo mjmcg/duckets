@@ -530,7 +530,8 @@ def test_one_failing_job_does_not_stop_the_others(duckets, settings, tmp_path, m
         ("failed", 2),
         ("failed", 2),
     ]
-    assert "Unexpected error: RuntimeError" in caplog.text
+    for message in ("Unexpected error: RuntimeError", "Job backup: failed", "Job check: failed"):
+        assert message in caplog.text
     assert "Marmoset" not in caplog.text
 
 

@@ -309,10 +309,9 @@ def _has_backups(settings: Settings) -> bool:
 async def _run_install_job(
     state: _BackgroundState, jobs: JobStore, kind: JobKind, due: Due, work: Callable[[], str]
 ) -> None:
-    result = await _step(state, _run_job, jobs, kind, "", work, str, retry=due is Due.AGAIN)
-    if result is not None:
-        level = logging.INFO if result == "ok" else logging.WARNING
-        logger.log(level, "Job %s: %s", kind, result)
+    retry = due is Due.AGAIN
+    result = await _step(state, _run_job, jobs, kind, "", work, str, retry=retry) or "failed"
+    logger.log(logging.INFO if result == "ok" else logging.WARNING, "Job %s: %s", kind, result)
 
 
 async def _background(
