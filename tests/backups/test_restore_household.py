@@ -60,6 +60,7 @@ from duckets.services.people_access import (
 )
 from duckets.services.security_log import MAINTENANCE, record_household
 from duckets.settings import Settings
+from tests.backups.test_update import make_older
 from tests.conftest import write_key_file
 
 MADE_AT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
@@ -369,6 +370,24 @@ def test_an_older_backup_is_brought_up_to_date(install):
 
     assert [person.role for person in restored.people] == ["editor", "viewer"]
     assert _can_open(install, install.editor)
+
+
+def test_a_household_the_start_could_not_back_up_can_be_restored(install, tmp_path):
+    """It's older and can't be opened, so it isn't updated. What's restored is up to date."""
+    backup = _back_up_older(install)
+    install.registry.close()
+    make_older(install.settings, install.first)
+    aside = _file(install).rename(tmp_path / "aside")
+    with closing(HouseholdRegistry(install.settings)) as install.registry:
+        aside.rename(_file(install))
+        with pytest.raises(HouseholdUnavailable):
+            install.registry.open(install.first)
+
+        restored = _restore(install, backup)
+
+        assert [person.name for person in restored.people] == [EDITOR, VIEWER]
+        assert _read(install, select(Account.name)) == [("Test Cash",)]
+        _write(install, _add_person())
 
 
 def test_todays_log_stays(install):
