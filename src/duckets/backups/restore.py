@@ -1,8 +1,9 @@
-"""Put one household back from a Full backup, while Duckets runs.
+"""Put one household back from a Full backup, while Duckets runs, or everything into a new folder.
 
 Who can open a household is in two files: a `membership` in the household, and a link
-(`user_household`) in the accounts file. Only the household comes back here, so people who can't
-open it today must not get in again with what the backup says.
+(`user_household`) in the accounts file. When only the household comes back, people who can't
+open it today must not get in again with what the backup says. When everything does, people are
+as they were in the backup, but nobody is signed in and no unused link works.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from sqlalchemy import delete, insert, select
 from sqlalchemy.exc import DBAPIError
 from sqlcipher3 import dbapi2 as sqlcipher
 
-from duckets.auth.directory import UserDirectory
+from duckets.auth.directory import UserDirectory, _install_engine, record_install
 from duckets.backups.archive import (
     _TIME,
     ACCOUNTS,
@@ -50,11 +51,19 @@ from duckets.db.engine import MIGRATIONS, migrate, open_existing_engine, session
 from duckets.households.errors import HouseholdNameTaken
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import household_today_in_zone
-from duckets.households.store import household_name_key, valid_listed_name, valid_name
+from duckets.households.store import (
+    HouseholdEntry,
+    HouseholdList,
+    ensure_private_dirs,
+    household_name_key,
+    valid_listed_name,
+    valid_name,
+)
 from duckets.keys import ServerKey
 from duckets.models import Household, SecurityEvent
 from duckets.models.access import Invite, Membership
 from duckets.services.security_log import MAINTENANCE, record_household
+from duckets.settings import Settings
 
 logger = logging.getLogger("duckets")
 
@@ -88,6 +97,12 @@ class Restored:
 
     people: list[RestoredPerson]  # Who can open it now.
     kept_out: list[str]  # Who can't, but could before, or could when the backup was made.
+
+
+@dataclass(frozen=True)
+class RestoredInstall:
+    households: int  # How many were restored.
+    left_out: tuple[str, ...]  # The ids of those whose copy is damaged or missing.
 
 
 @dataclass(frozen=True)
@@ -197,6 +212,63 @@ def _restore(
         except Exception as error:
             logger.warning("Restored household not opened: %s", type(error).__name__)
         raise RestoredNotOpened
+
+
+def restore_everything(registry: HouseholdRegistry, backup: Backup) -> RestoredInstall:
+    """Put a whole backup into a data folder that has no data in it yet."""
+    settings, key = registry.settings, registry.server_key
+    with registry.maintaining():
+        work = _new_work_folder(settings.work_dir)
+        try:
+            backup = _read_again(backup)
+            accounts = work / "install.sqlite3"
+            extract(backup, ACCOUNTS, accounts)
+            names = {}
+            for id_ in backup.manifest.households:
+                names[id_] = take_out(backup, id_, work / f"{id_}.sqlite3", key)
+            for id_, name in names.items():
+                prepare_household(work / f"{id_}.sqlite3", id_, key, backup.made_at, name=name)
+            _prepare_accounts(accounts, key, list(names), backup.made_at)
+            _put_in_place(settings, work, names)
+            return RestoredInstall(len(names), ())
+        finally:
+            shutil.rmtree(work, onexc=_log_not_removed)
+
+
+def _prepare_accounts(
+    target: Path, key: ServerKey, household_ids: list[str], made_at: datetime
+) -> None:
+    """Bring it up to date, and forget every way in that may have ended since the backup."""
+    engine = _install_engine(target, key.for_accounts())
+    try:
+        UserDirectory._migrate(engine)
+        with engine.connect() as connection:
+            connection.info["duckets_write"] = True  # Else this engine begins no transaction.
+            with connection.begin():
+                for table in ("session", "totp_pending", "job"):
+                    connection.exec_driver_sql(f"DELETE FROM {table}")
+                for table in ("reset_token", "admin_invite"):
+                    connection.exec_driver_sql(f"DELETE FROM {table} WHERE used_at IS NULL")
+                marks = ", ".join("?" for _id in household_ids)
+                connection.exec_driver_sql(
+                    f"DELETE FROM user_household WHERE household_id NOT IN ({marks})",
+                    tuple(household_ids),
+                )
+                connection.exec_driver_sql("UPDATE backup_state SET last_folder = NULL")
+                detail = made_at.strftime(_TIME)
+                record_install(connection, "install_restored", maintenance=True, detail=detail)
+    finally:
+        engine.dispose()
+
+
+def _put_in_place(settings: Settings, work: Path, names: dict[str, str]) -> None:
+    ensure_private_dirs(settings)
+    for id_ in names:
+        os.replace(work / f"{id_}.sqlite3", settings.households_dir / f"{id_}.sqlite3")
+    households = HouseholdList(settings)
+    for id_, name in names.items():
+        households.add(HouseholdEntry(id_, f"households/{id_}.sqlite3", name))
+    os.replace(work / "install.sqlite3", settings.install_db_path)
 
 
 def prepare_household(
