@@ -3,8 +3,8 @@ import shutil
 import subprocess
 import sys
 import time
-from contextlib import closing
-from datetime import date
+from contextlib import closing, nullcontext
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,10 +13,13 @@ from alembic import command
 from alembic.config import Config
 
 from duckets.auth.directory import INSTALL_MIGRATIONS, UserDirectory
-from duckets.backups import databases
+from duckets.backups import databases, update
 from duckets.backups.archive import ACCOUNTS, Why, extract, list_backups
+from duckets.backups.full import write_full_backup
+from duckets.backups.state import save_bad
 from duckets.backups.update import back_up_before_update
 from duckets.db.engine import MIGRATIONS, connect_encrypted, open_existing_engine
+from duckets.households.errors import HouseholdUnavailable
 from duckets.households.registry import HouseholdRegistry
 from duckets.keys import ServerKey, load_server_key
 from duckets.models.household import Person
@@ -219,13 +222,110 @@ def test_nothing_out_of_date_leaves_the_folder_alone(install, tmp_path, monkeypa
 
         return call
 
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("the backup folder was asked about")
+
     before = snapshot(install.settings.data_dir)
     with monkeypatch.context() as patch:
         for name in ("stat", "lstat", "scandir", "mkdir", "open"):
             patch.setattr(os, name, refusing(getattr(os, name)))
+        patch.setattr(update, "list_backups", refuse)
         HouseholdRegistry(install.settings).close()
 
     assert snapshot(install.settings.data_dir) == before
+
+
+def test_a_failed_update_does_not_add_backups(install, monkeypatch):
+    settings = install.settings
+    make_older(settings, install.first)
+
+    def fail(_engine):
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr("duckets.households.registry.migrate", fail)
+    for _restart in range(3):
+        with closing(HouseholdRegistry(settings)) as registry:
+            with pytest.raises(HouseholdUnavailable):
+                registry.open(install.first)
+
+    [made] = list_backups(settings)
+    assert ask_backup(settings, made, install.first, VERSION) == [("0013",)]
+
+
+@pytest.mark.parametrize(("seconds", "another"), [(-1, False), (0, True), (1, True)])
+def test_a_change_since_the_backup_makes_another(seconds, another, install):
+    """Names hold whole seconds, so the same second counts as since."""
+    path = make_older(install.settings, install.first)
+    make_older(install.settings, ACCOUNTS)  # Not changed since: the latest change decides.
+    made = back_up_before_update(install.settings, install.key)
+    change_time(path, made.made_at.timestamp() + seconds)
+
+    again = back_up_before_update(install.settings, install.key)
+
+    assert (again is not None) is another
+    assert len(list_backups(install.settings)) == (2 if another else 1)
+
+
+def _back_up(install, ids, now=None):
+    return write_full_backup(
+        install.settings,
+        install.key,
+        ids,
+        Why.DAILY,
+        folder=install.folder,
+        hold=nullcontext,
+        now=now,
+    )
+
+
+def test_any_backup_since_the_last_change_is_enough(install):
+    make_older(install.settings, install.first)
+    _back_up(install, [install.first])
+
+    assert back_up_before_update(install.settings, install.key) is None
+
+
+def test_a_backup_from_the_future_does_not_count(install):
+    make_older(install.settings, install.first)
+    _back_up(install, [install.first], datetime.now(UTC) + timedelta(hours=1))
+
+    assert back_up_before_update(install.settings, install.key) is not None
+    assert back_up_before_update(install.settings, install.key) is None
+
+
+@pytest.mark.parametrize("problem", ["not-in-it", "missing-then", "unreadable", "marked-bad"])
+def test_a_backup_without_a_good_copy_does_not_count(problem, install, tmp_path):
+    settings = install.settings
+    path = make_older(settings, install.first)
+    if problem == "missing-then":
+        path.rename(tmp_path / "aside")
+    made = _back_up(install, [install.second] if problem == "not-in-it" else [install.first])
+    if problem == "missing-then":
+        (tmp_path / "aside").rename(path)
+    elif problem == "unreadable":
+        made.path.write_bytes(b"not a ZIP")
+    elif problem == "marked-bad":
+        with closing(UserDirectory(settings)) as directory, directory.transaction() as connection:
+            save_bad(connection, {made.name: "damaged"})
+
+    assert back_up_before_update(settings, install.key) is not None
+    assert back_up_before_update(settings, install.key) is None
+
+
+def test_a_damaged_household_does_not_stop_the_update(install):
+    """It's left out of every backup, so another one wouldn't help it either."""
+    settings = install.settings
+    path = make_older(settings, install.first)
+    contents = bytearray(path.read_bytes())
+    contents[-2000] ^= 1  # On the last page: the household still says how old it is.
+    path.write_bytes(contents)
+    change_time(path, time.time() - 60)
+
+    for _restart in range(2):
+        HouseholdRegistry(settings).close()
+
+    [made] = list_backups(settings)
+    assert made.manifest.problems == {install.first: "damaged"}
 
 
 def test_an_unreadable_list_still_protects_the_accounts_file(install):
