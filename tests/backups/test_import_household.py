@@ -1,18 +1,23 @@
 """Bring a Household backup into another install. Every hostile file here is a good one, changed."""
 
+import hashlib
+import io
 import logging
 import shutil
 import sqlite3
-from contextlib import closing
+import zipfile
+from contextlib import closing, suppress
 from types import SimpleNamespace
 
 import pytest
+from alembic import command
+from sqlcipher3 import dbapi2 as sqlcipher
 
 from duckets.auth.directory import UserDirectory
 from duckets.backups import importing
 from duckets.backups.household import copy_rows, make_household_backup
-from duckets.backups.importing import import_household, needs_passphrase
-from duckets.db.engine import engine_on, migrate
+from duckets.backups.importing import ImportRefused, import_household, needs_passphrase
+from duckets.db.engine import alembic_config, connect_encrypted, engine_on, migrate
 from duckets.dev.demo import DEMO_TODAY
 from duckets.households.registry import HouseholdRegistry
 from duckets.services.standing import where_you_stand
@@ -30,6 +35,8 @@ from tests.backups.test_restore_household import (
 from tests.conftest import write_key_file
 
 NAME = "Marmoset Family"
+ODD_PASSPHRASE = "  it's a 'made up' phrase e\u0301 "
+FAILS = "abs(-9223372036854775808)"  # SQLite can't work it out, so it fails whenever it's run.
 made_once = scene.made_once
 
 
@@ -39,7 +46,8 @@ def taken_out(made_once):
     settings, id_ = made_once
     with closing(HouseholdRegistry(settings)) as registry:
         files = {
-            phrase: make_household_backup(registry, id_, phrase) for phrase in (None, PASSPHRASE)
+            phrase: make_household_backup(registry, id_, phrase)
+            for phrase in (None, PASSPHRASE, ODD_PASSPHRASE)
         }
         with closing(scene._source(registry, id_)) as source:
             rows = _stored(source)
@@ -207,3 +215,319 @@ def test_an_older_file_is_brought_up_to_date(taken_out, there):
     versions = _ask(there, made.id, "SELECT version_num FROM alembic_version")
     assert versions == _ask(there, there.first, "SELECT version_num FROM alembic_version")
     assert versions != [("0013",)]
+
+
+# Good files that look different
+
+
+def _went_back(data):
+    """The same file after an update was undone and done again: its rules are in another order."""
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as source,
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as other,
+    ):
+        engine = engine_on(other)
+        migrate(engine)
+        config = alembic_config()
+        with engine.begin() as connection:
+            config.attributes["connection"] = connection
+            command.downgrade(config, "0012")
+        migrate(engine)
+        source.deserialize(data)
+        query = "SELECT sql FROM sqlite_master WHERE name = 'account'"
+        assert source.execute(query).fetchone() != other.execute(query).fetchone()
+        source.execute("BEGIN")
+        copy_rows(source, other)
+        return other.serialize()
+
+
+def _changed(data, passphrase, statements, folder):
+    """Change a file as another tool could."""
+    with closing(scene._opened(data, passphrase, folder)) as connection:
+        connection.isolation_level = None
+        for statement in statements:
+            connection.execute(statement)
+    return (folder / "made.sqlite3").read_bytes()
+
+
+@pytest.mark.parametrize("difference", ["order-of-rules", "looked-at-by-a-tool"])
+def test_a_good_file_that_looks_different(difference, taken_out, there, tmp_path):
+    data = taken_out.files[None]
+    if difference == "order-of-rules":
+        data = _went_back(data)
+    else:  # Its notes on the indexes are tables named `sqlite_...`.
+        data = _changed(data, None, ["ANALYZE", "VACUUM"], tmp_path)
+
+    made = import_household(there.registry, data)
+
+    assert _is_whole(there, made, taken_out)
+
+
+def test_an_odd_passphrase_opens_its_file(taken_out, there):
+    data = taken_out.files[ODD_PASSPHRASE]
+
+    made = import_household(there.registry, data, passphrase=ODD_PASSPHRASE)
+
+    assert _is_whole(there, made, taken_out)
+
+
+# Hostile files
+
+
+def _refused(there, code, data, **kwargs):
+    """It's refused with this code and nothing else, and the data folder is as it was."""
+    before = _files(there)
+    with pytest.raises(ImportRefused) as raised:
+        import_household(there.registry, data, **kwargs)
+    assert raised.value.code == code
+    assert raised.value.args == (code,)
+    assert raised.value.__cause__ is raised.value.__context__ is None
+    assert _files(there) == before
+    assert list(there.settings.work_dir.glob("*")) == []
+
+
+def _schema(name, sql):
+    """Change how a table or an index says it was made, and nothing else."""
+    return ["PRAGMA writable_schema = ON", f"UPDATE sqlite_master SET {sql} WHERE name = '{name}'"]
+
+
+RULES_OFF = "PRAGMA ignore_check_constraints = ON"
+NO_VERSION = "DROP TABLE alembic_version"
+COMPUTED = "CREATE TABLE planted (id INTEGER PRIMARY KEY, name TEXT NOT NULL AS ('Quokka'))"
+AS_SQLITES = (
+    "name = 'sqlite_planted', tbl_name = 'sqlite_planted', "
+    "sql = replace(sql, 'planted', 'sqlite_planted')"
+)
+HOSTILE = {
+    "trigger": ["CREATE TRIGGER planted AFTER INSERT ON tag BEGIN DELETE FROM tag; END"],
+    "view": ["CREATE VIEW planted AS SELECT 1"],
+    "view-with-a-tables-name": [
+        "DROP TABLE tag",
+        "CREATE VIEW tag AS SELECT 1 AS id, 'Quokka' AS name",
+    ],
+    "extra-table": ["CREATE TABLE planted (id INTEGER PRIMARY KEY)"],
+    "extra-index": ["CREATE INDEX planted ON tag (name)"],
+    "missing-table": ["DROP TABLE key_date"],
+    "missing-index": ["DROP INDEX uq_holding_snapshot_key"],
+    "extra-column": ["ALTER TABLE tag ADD COLUMN planted TEXT"],
+    "renamed-column": ["ALTER TABLE key_date RENAME COLUMN label TO planted"],
+    "virtual-table": ["DROP TABLE tag", "CREATE VIRTUAL TABLE tag USING fts5(id, name)"],
+    "generated-column": [
+        "CREATE TABLE planted (id INTEGER PRIMARY KEY, name TEXT AS ('Quokka'))",
+        "INSERT INTO planted (id) SELECT id FROM tag",
+        "DROP TABLE tag",
+        "ALTER TABLE planted RENAME TO tag",
+    ],
+    # A name that's SQLite's own doesn't get past the checks. SQLite reads the type in any case.
+    "generated-column-in-a-table-of-sqlites": [COMPUTED, *_schema("planted", AS_SQLITES)],
+    "the-same-in-capitals": [COMPUTED, *_schema("planted", f"{AS_SQLITES}, type = 'TABLE'")],
+    "view-with-a-name-of-sqlites": [
+        "CREATE VIEW planted AS SELECT 1",
+        *_schema("planted", AS_SQLITES),
+    ],
+    "second-household": [RULES_OFF, "INSERT INTO household (id, name) VALUES (2, 'Example')"],
+    "points-at-nothing": ["INSERT INTO activity_tag VALUES (999999, 999999, 'quicken')"],
+    "forbidden-value": [RULES_OFF, "UPDATE account SET kind = 'planted'"],
+    "not-text": ["UPDATE tag SET name = CAST(x'ff41' AS TEXT)"],
+    "unknown-time-zone": ["UPDATE household SET time_zone = 'Nowhere/Planted'"],
+    "not-a-number": ["UPDATE household SET concentration_threshold = 'planted'"],
+    "no-version": ["DELETE FROM alembic_version"],
+    "no-version-table": [NO_VERSION],
+    "two-versions": ["INSERT INTO alembic_version VALUES ('0013')"],
+    # These say 9999, so they'd be called newer if Duckets read them.
+    "version-in-a-view": [NO_VERSION, "CREATE VIEW alembic_version AS SELECT '9999' version_num"],
+    "version-in-a-virtual-table": [
+        NO_VERSION,
+        "CREATE VIRTUAL TABLE alembic_version USING fts5(version_num)",
+        "INSERT INTO alembic_version VALUES ('9999')",
+    ],
+    "version-generated": [
+        NO_VERSION,
+        "CREATE TABLE alembic_version (planted TEXT, version_num TEXT AS ('9999'))",
+        "INSERT INTO alembic_version VALUES ('planted')",
+    ],
+}
+
+
+@BOTH
+@pytest.mark.parametrize("change", HOSTILE)
+def test_a_hostile_file_is_refused(change, passphrase, taken_out, there, tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    data = _changed(taken_out.files[passphrase], passphrase, HOSTILE[change], tmp_path)
+
+    _refused(there, "unreadable", data, passphrase=passphrase)
+
+    for private in ("planted", NAME, str(there.settings.data_dir)):
+        assert private not in caplog.text
+
+
+@BOTH
+def test_a_newer_file_is_refused(passphrase, taken_out, there, tmp_path):
+    newer = ["UPDATE alembic_version SET version_num = '9999'"]
+    data = _changed(taken_out.files[passphrase], passphrase, newer, tmp_path)
+
+    _refused(there, "newer", data, passphrase=passphrase)
+
+
+def test_an_older_file_that_cannot_be_updated(there, tmp_path):
+    """The update itself finds the second household, and says so with a plain RuntimeError."""
+    second = ["INSERT INTO household (id, name) VALUES (2, 'Example')"]
+
+    _refused(there, "unreadable", _changed(_at_version("0008"), None, second, tmp_path))
+
+
+def test_damage_in_a_plain_file(taken_out, there):
+    data = taken_out.files[None]
+
+    for damaged in (b"", data[:100], data[: len(data) // 2]):
+        _refused(there, "unreadable", damaged)
+    page = bytearray(data)
+    middle = len(data) // scene.PAGE // 2 * scene.PAGE
+    page[middle : middle + scene.PAGE] = b"\xff" * scene.PAGE
+    _refused(there, "unreadable", bytes(page))
+
+
+def _flipped(data, page):
+    damaged = bytearray(data)
+    damaged[page * scene.PAGE + 2000] ^= 1
+    return bytes(damaged)
+
+
+def _missed_by_sqlite(data, path):
+    """A page whose damage SQLite's own check doesn't find."""
+    # SQLCipher's own way from a passphrase to a key. With the key, opening it is quick.
+    key = hashlib.pbkdf2_hmac("sha512", PASSPHRASE.encode(), data[:16], 256_000, 32)
+    for page in range(1, len(data) // scene.PAGE):
+        path.write_bytes(_flipped(data, page))
+        with closing(connect_encrypted(str(path), key)) as connection, suppress(sqlcipher.Error):
+            if connection.execute("PRAGMA quick_check").fetchall() == [("ok",)]:
+                return page
+    raise AssertionError("It found them all.")
+
+
+def test_damage_in_an_encrypted_file(taken_out, there, tmp_path):
+    unused = [  # It leaves pages that are in the file, and in no table.
+        "CREATE TABLE planted (words TEXT)",
+        "INSERT INTO planted VALUES (replace(hex(zeroblob(9000)), '0', 'q'))",
+        "DROP TABLE planted",
+    ]
+    data = _changed(taken_out.files[PASSPHRASE], PASSPHRASE, unused, tmp_path)
+    missed = _missed_by_sqlite(data, tmp_path / "damaged.sqlite3")
+
+    def flipped(page):
+        return _flipped(data, page)
+
+    pages = len(data) // scene.PAGE
+    for page in (1, missed, pages // 2, pages - 1):
+        _refused(there, "unreadable", flipped(page), passphrase=PASSPHRASE)
+    # Its first page is read first, and says how long the file should be.
+    for damaged in (flipped(0), data[: len(data) // 2], data[:100]):
+        _refused(there, "wrong_passphrase", damaged, passphrase=PASSPHRASE)
+    _refused(there, "unreadable", b"", passphrase=PASSPHRASE)
+
+
+@pytest.mark.parametrize(
+    "passphrase",
+    ["", "Old-uncommon-secret-57391!", f"{PASSPHRASE} ", f"{PASSPHRASE}\0", f"{PASSPHRASE}\udcff"],
+    ids=["empty", "another", "a-space-more", "nul", "not-text"],
+)
+def test_the_wrong_passphrase(passphrase, taken_out, there):
+    _refused(there, "wrong_passphrase", taken_out.files[PASSPHRASE], passphrase=passphrase)
+
+
+def test_no_passphrase(taken_out, there):
+    _refused(there, "passphrase_needed", taken_out.files[PASSPHRASE])
+
+
+def test_a_zip_is_not_a_household_backup(there):
+    made = io.BytesIO()
+    with zipfile.ZipFile(made, "w") as archive:
+        archive.writestr("manifest.json", "{}")
+
+    _refused(there, "passphrase_needed", made.getvalue())
+    _refused(there, "wrong_passphrase", made.getvalue(), passphrase=PASSPHRASE)
+
+
+def test_a_file_that_is_too_large(taken_out, there, monkeypatch):
+    data = taken_out.files[None]
+    assert importing.MAX_IMPORT_BYTES == 200_000_000
+    monkeypatch.setattr(importing, "MAX_IMPORT_BYTES", len(data) - 1)
+    _refused(there, "too_large", data)
+
+    monkeypatch.setattr(importing, "MAX_IMPORT_BYTES", len(data))
+    assert import_household(there.registry, data).name == NAME
+
+
+@pytest.mark.parametrize(
+    ("inside", "asked", "code"),
+    [
+        (SECOND_NAME.upper(), None, "name_taken"),
+        (NAME, SECOND_NAME, "name_taken"),
+        (f"{NAME}\u202e", None, "name_invalid"),
+        (" ", None, "name_invalid"),
+        (NAME, "", "name_invalid"),
+        (NAME, "x" * 101, "name_invalid"),
+    ],
+)
+def test_a_name_that_cannot_be_used(inside, asked, code, taken_out, there, tmp_path):
+    named = [f"UPDATE household SET name = '{inside}'"]
+    data = _changed(taken_out.files[None], None, named, tmp_path)
+
+    _refused(there, code, data, name=asked)
+
+    assert import_household(there.registry, data, name="Example").name == "Example"
+
+
+@pytest.mark.parametrize("source", ["file", "update"])
+def test_what_stays_is_cleared(source, taken_out, there, tmp_path, monkeypatch):
+    """Whoever made the file can't get in, and no key or path comes from it or from an update."""
+    statements = [
+        "UPDATE household SET uid = 'f00df00df00df00d', quicken_path = '/private/synthetic', "
+        "finnhub_api_key = 'synthetic-price-key'",
+        f"INSERT INTO membership VALUES ('{there.editor}', 'editor', NULL, '2026-12-20')",
+        f"INSERT INTO invite VALUES ('{'2' * 16}', '{'3' * 64}', 'new@example.test', 'editor', "
+        f"NULL, '{'4' * 16}', '2999-01-01', NULL)",
+        "INSERT INTO security_event (at, actor_kind, action) "
+        "VALUES ('2026-12-20', 'maintenance', 'planted')",
+    ]
+    data = taken_out.files[None]
+    if source == "file":
+        data = _changed(data, None, statements, tmp_path)
+    else:
+        real = importing.migrate
+
+        def fill(engine, *version):
+            real(engine, *version)
+            if not version:
+                with engine.begin() as connection:
+                    for statement in statements:
+                        connection.exec_driver_sql(statement)
+
+        monkeypatch.setattr(importing, "migrate", fill)
+
+    made = import_household(there.registry, data)
+
+    query = "SELECT uid, quicken_path, finnhub_api_key FROM household"
+    assert _ask(there, made.id, query) == [(made.id, None, None)]
+    for table in ("membership", "invite"):
+        assert _ask(there, made.id, f"SELECT * FROM {table}") == []
+    assert _ask(there, made.id, LOGGED) == [("household_imported", "maintenance", "not_encrypted")]
+    assert not _can_open(there, there.editor, made.id)
+
+
+@BOTH
+def test_nothing_in_the_file_is_run(passphrase, taken_out, there, tmp_path):
+    planted = [
+        *_schema("tag", f"sql = substr(sql, 1, length(sql) - 1) || ', CHECK ({FAILS} = 1))'"),
+        *_schema("uq_holding_snapshot_key", f"sql = replace(sql, 'date', '{FAILS}')"),
+    ]
+    data = _changed(taken_out.files[passphrase], passphrase, planted, tmp_path)
+    with (
+        closing(scene._opened(data, passphrase, tmp_path)) as connection,
+        pytest.raises((sqlite3.OperationalError, sqlcipher.OperationalError)),
+    ):
+        connection.execute("PRAGMA quick_check").fetchall()  # It's there, and it would run.
+
+    made = import_household(there.registry, data, passphrase=passphrase)
+
+    assert _is_whole(there, made, taken_out)
