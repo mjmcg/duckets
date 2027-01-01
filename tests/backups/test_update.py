@@ -495,6 +495,55 @@ def test_one_backup_that_cannot_be_read_does_not_hide_another(install, monkeypat
     assert len(list_backups(install.settings)) == 2
 
 
+@pytest.mark.parametrize("older", [True, False])
+def test_what_a_crash_left_in_the_working_folder_goes_before_a_backup(older, install):
+    """Left there, it could take the room that the backup needs, at every start."""
+    left = install.settings.work_dir / "left"
+    left.mkdir(parents=True)
+    (left / "copy.sqlite3").write_bytes(b"left by a crash")
+    if older:
+        make_older(install.settings, install.first)
+
+    HouseholdRegistry(install.settings).close()
+
+    assert os.listdir(install.settings.work_dir) == ([] if older else ["left"])
+
+
+@posix
+@pytest.mark.parametrize("backed_up", [False, True])
+def test_a_working_folder_that_is_a_link_is_not_followed(backed_up, install, tmp_path):
+    make_older(install.settings, install.first)
+    if backed_up:
+        _back_up(install, [install.first])
+        install.settings.work_dir.rmdir()
+    outside = tmp_path / "outside"
+    (outside / "folder").mkdir(parents=True)
+    (outside / "folder" / "kept").write_bytes(b"kept")
+    install.settings.work_dir.symlink_to(outside, target_is_directory=True)
+    before = snapshot(outside)
+
+    HouseholdRegistry(install.settings).close()
+
+    assert snapshot(outside) == before
+    assert len(list_backups(install.settings)) == 1
+
+
+@posix
+def test_a_working_folder_that_cannot_be_cleared_does_not_stop_the_start(install):
+    make_older(install.settings, install.first)
+    stuck = install.settings.work_dir / "stuck"
+    stuck.mkdir(parents=True)
+    (stuck / "copy.sqlite3").write_bytes(b"left by a crash")
+    stuck.chmod(0o500)
+
+    try:
+        HouseholdRegistry(install.settings).close()
+    finally:
+        stuck.chmod(0o700)
+
+    assert len(list_backups(install.settings)) == 1
+
+
 def test_a_damaged_household_does_not_stop_the_update(install):
     """It's left out of every backup, so another one wouldn't help it either."""
     settings = install.settings

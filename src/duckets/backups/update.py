@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import stat
 from collections.abc import Iterator
 from contextlib import nullcontext, suppress
@@ -61,6 +62,7 @@ def back_up_before_update(settings: Settings, key: ServerKey) -> Backup | None:
             older[id_] = path
     if not older:  # Before any look at the backup folder: it can be a share that's asleep.
         return None
+    _clear_work(settings.work_dir)
     if _is_backed_up(settings, key, older):
         return None
 
@@ -92,6 +94,14 @@ def _is_older(path: Path, key: bytes, migrations: Path) -> bool:
         )
     except (OSError, sqlcipher.Error, DamagedDatabase):
         return False
+
+
+def _clear_work(work_dir: Path) -> None:
+    """Whatever is in it was left by a crash, and could take the room a backup needs."""
+    with suppress(OSError):
+        if work_dir.is_symlink():  # It goes, and what it leads to stays as it is.
+            work_dir.unlink()
+    shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def _is_backed_up(settings: Settings, key: ServerKey, older: dict[str, Path]) -> bool:
