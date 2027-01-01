@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import shutil
 import stat
@@ -33,6 +34,8 @@ from duckets.backups.state import read_state, remember_folder
 from duckets.households.registry import HouseholdRegistry
 from duckets.keys import _PLAIN_HEADER, ServerKey
 from duckets.settings import Settings
+
+logger = logging.getLogger("duckets")
 
 
 class BackupFailed(Exception):
@@ -70,8 +73,11 @@ def make_full_backup(
         hold=lambda id_: nullcontext() if id_ in held else registry.holding(id_),
         now=now,
     )
-    with directory.transaction() as connection:
-        remember_folder(connection, settings.backup_folder)
+    try:
+        with directory.transaction() as connection:
+            remember_folder(connection, settings.backup_folder)
+    except Exception as error:  # The backup is there and good, so it still counts.
+        logger.warning("Backup folder not remembered: %s", type(error).__name__)
     return made
 
 
@@ -124,7 +130,12 @@ def write_full_backup(
         manifest = Manifest(made_at, why, __version__, manifest_ids, problems)
         return _step("folder_unusable", write_archive, folder, manifest, files)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(work, onexc=_log_not_removed)
+
+
+def _log_not_removed(_function: object, _path: str, error: BaseException) -> None:
+    """Go on to the next file. The next `maintaining` tries again."""
+    logger.warning("Backup working files not removed: %s", type(error).__name__)
 
 
 def same_disk(one: Path, other: Path) -> bool:

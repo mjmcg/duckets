@@ -62,6 +62,7 @@ BACKUP_FAILED = {
     "no_space": "There isn't enough free space for a backup.",
     "copy_failed": "A file couldn't be copied. Try again.",
 }
+BACKUP_FOLDER_UNREADABLE = "Duckets can't read the backup folder."
 BACKUP_ON_THE_SAME_DISK = (
     "This backup is on the same disk as your data, so losing that disk loses both. "
     "Set DUCKETS_BACKUP_DIR to a folder somewhere else."
@@ -404,7 +405,9 @@ def _backup(settings: Settings) -> int:
     from duckets.backups.full import BackupFailed, make_full_backup, same_disk, suddenly_empty
 
     load_server_key(settings)
-    if not settings.install_db_path.exists():
+    accounts = settings.install_db_path
+    # An empty one has lost everybody, and opening it would fill it in as if it were new.
+    if not accounts.exists() or accounts.stat().st_size == 0:
         print(NOT_SET_UP, file=sys.stderr)
         return 1
     with ExitStack() as stack:
@@ -421,12 +424,15 @@ def _backup(settings: Settings) -> int:
                 with directory.read() as connection:
                     was_empty = suddenly_empty(settings, connection)
                 made = make_full_backup(registry, directory, Why.HAND)
+        except HouseholdUnavailable:
+            print(DATA_FOLDER_UNUSABLE, file=sys.stderr)
+            return 2
         except BackupFailed as failed:
             print(BACKUP_FAILED[failed.code], file=sys.stderr)
             return 1
+        print(f"Backup made: {made.name}")  # First: it's there even if the log can't be written.
         with directory.transaction() as connection:
             record_install(connection, "backup_made", maintenance=True, detail=Why.HAND.value)
-    print(f"Backup made: {made.name}")
     if same_disk(made.path.parent, settings.data_dir):
         print(BACKUP_ON_THE_SAME_DISK, file=sys.stderr)
     if was_empty:
@@ -441,8 +447,16 @@ def _backup(settings: Settings) -> int:
 def _list_backups(settings: Settings) -> int:
     from duckets.backups.archive import list_backups
 
-    backups = list_backups(settings)
-    if not backups:
+    folder = settings.backup_folder
+    try:
+        backups = list_backups(settings)
+        missing = folder != settings.default_backup_folder and not folder.exists()
+    except OSError:
+        print(BACKUP_FOLDER_UNREADABLE, file=sys.stderr)
+        return 1
+    if missing:
+        print(BACKUP_FAILED["folder_missing"], file=sys.stderr)
+    elif not backups:
         print("No backups yet. Make one with: duckets backup")
     for backup in backups:
         if backup.manifest is None:
@@ -451,7 +465,7 @@ def _list_backups(settings: Settings) -> int:
         count = len(backup.manifest.households)
         incomplete = ", incomplete" if backup.manifest.problems else ""
         print(f"{backup.name}  {count} household{'' if count == 1 else 's'}{incomplete}")
-    return 0
+    return 1 if missing else 0
 
 
 def _is_loopback(host: str) -> bool:

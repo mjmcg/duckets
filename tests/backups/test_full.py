@@ -441,6 +441,32 @@ def test_working_files_are_removed(install, monkeypatch):
     assert os.listdir(install.settings.work_dir) == []
 
 
+def test_working_files_that_cannot_be_removed_are_logged(install, monkeypatch, caplog):
+    def refuse(path, *_args, **_kwargs):
+        raise PermissionError(errno.EACCES, "synthetic", str(path))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rmdir", refuse)
+        made = _make(install)
+
+    assert read_backup(made.path) == made
+    [record] = caplog.records
+    assert record.getMessage() == "Backup working files not removed: PermissionError"
+
+
+def test_a_backup_counts_even_if_its_folder_cannot_be_remembered(install, monkeypatch, caplog):
+    def fail(_connection, folder):
+        raise OSError(errno.EIO, "synthetic", str(folder))
+
+    monkeypatch.setattr(full, "remember_folder", fail)
+
+    made = _make(install)
+
+    assert read_backup(made.path) == made
+    [record] = caplog.records
+    assert record.getMessage() == "Backup folder not remembered: OSError"
+
+
 def test_same_second_gets_the_next_name(install):
     default = install.settings.default_backup_folder
     default.mkdir()

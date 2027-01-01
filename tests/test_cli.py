@@ -22,7 +22,7 @@ from duckets.auth.directory import UserDirectory
 from duckets.auth.passkeys import Passkey
 from duckets.auth.sessions import SessionStore
 from duckets.cli import main, mask_numbers
-from duckets.households.errors import HouseholdBusy
+from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
 from duckets.households.owner import OwnerLock
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import read_settings
@@ -2443,6 +2443,106 @@ def test_backup_that_cannot_open_the_data_lets_go_of_the_folder(backup_env, monk
     assert (out.out, out.err) == ("", "The data folder can't be used.\n")
     assert os.listdir(backup_env.backup_dir) == []
     OwnerLock.acquire(backup_env).release()
+
+
+def test_an_empty_accounts_file_is_not_backed_up(backup_env, capsys):
+    """Opening it would fill it in, and the backup would look complete with nobody in it."""
+    backup_env.install_db_path.write_bytes(b"")
+    before = snapshot(backup_env.data_dir)
+
+    assert main(["backup"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        "No one has set up sign-in in this data folder. Check DUCKETS_DATA_DIR.\n",
+    )
+    assert snapshot(backup_env.data_dir) == before
+    assert os.listdir(backup_env.backup_dir) == []
+
+
+@pytest.fixture
+def linked_work(backup_env, tmp_path):
+    """Someone else's folder, which Duckets' working folder is a link to."""
+    if os.name == "nt":
+        pytest.skip("POSIX links")
+    outside = tmp_path / "outside"
+    (outside / "folder").mkdir(parents=True)
+    (outside / "folder" / "kept").write_bytes(b"kept")
+    (outside / "kept").write_bytes(b"kept")
+    backup_env.work_dir.symlink_to(outside, target_is_directory=True)
+    return outside
+
+
+def test_backup_never_empties_a_folder_through_a_link(linked_work, backup_env, capsys):
+    before = snapshot(linked_work)
+
+    code = main(["backup"])
+
+    assert snapshot(linked_work) == before
+    out = capsys.readouterr()
+    assert (code, out.out, out.err) == (2, "", "The data folder can't be used.\n")
+    assert os.listdir(backup_env.backup_dir) == []
+
+
+def test_the_app_never_empties_a_folder_through_a_link(linked_work, backup_env, tmp_path):
+    from duckets.app import create_app
+
+    before = snapshot(linked_work)
+    app = create_app(backup_env, web_dist=tmp_path / "dist")
+    with _app_client(app) as client:
+        assert client.get("/api/health").status_code == 200
+        assert snapshot(linked_work) == before
+        with pytest.raises(HouseholdUnavailable), app.state.households.maintaining():
+            pass
+
+    assert snapshot(linked_work) == before
+
+
+def test_a_backup_that_cannot_be_logged_is_still_announced(backup_env, monkeypatch, capsys):
+    def fail(*_args, **_kwargs):
+        raise OSError("synthetic")
+
+    monkeypatch.setattr("duckets.auth.directory.record_install", fail)
+
+    assert main(["backup"]) == 1
+
+    out = capsys.readouterr()
+    [made] = os.listdir(backup_env.backup_dir)
+    assert (out.out, out.err) == (f"Backup made: {made}\n", "Unexpected error: OSError\n")
+
+
+@pytest.mark.parametrize("in_default", [True, False])
+def test_backups_command_says_when_the_set_folder_is_not_there(
+    in_default, backup_env, monkeypatch, capsys
+):
+    listed = ""
+    if in_default:
+        monkeypatch.delenv("DUCKETS_BACKUP_DIR")
+        assert main(["backup"]) == 0
+        [made] = os.listdir(backup_env.default_backup_folder)
+        monkeypatch.setenv("DUCKETS_BACKUP_DIR", str(backup_env.backup_dir))
+        listed = f"{made}  1 household\n"
+    backup_env.backup_dir.rmdir()
+    capsys.readouterr()
+
+    assert main(["backups"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        listed,
+        "The backup folder isn't there. Is its drive connected?\n",
+    )
+
+
+def test_backups_command_says_when_a_folder_cannot_be_read(backup_env, capsys):
+    backup_env.backup_dir.rmdir()
+    backup_env.backup_dir.write_bytes(b"not a folder")
+
+    assert main(["backups"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "Duckets can't read the backup folder.\n")
 
 
 def test_backups_command_works_beside_a_running_server_and_without_a_key(
