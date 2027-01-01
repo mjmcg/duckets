@@ -9,7 +9,11 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from duckets.households.errors import HouseholdNameTaken, HouseholdUnavailable
+from duckets.households.errors import (
+    HouseholdNameTaken,
+    HouseholdUnavailable,
+    UpdateBackupFailed,
+)
 from duckets.households.owner import DataFolderBusy
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.store import HouseholdListError
@@ -313,7 +317,7 @@ def _run_demo() -> int:
             return 1
         print(f"Demo household seeded: {household_id}")
         return 0
-    except ServerKeyError as error:
+    except (ServerKeyError, UpdateBackupFailed) as error:
         print(str(error), file=sys.stderr)
         return 2
     except DataFolderBusy:

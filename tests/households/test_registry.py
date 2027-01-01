@@ -18,6 +18,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import NullPool
 
+from duckets.backups import databases, update
+from duckets.backups.archive import Why, list_backups
 from duckets.db import engine as engine_module
 from duckets.db import make_engine
 from duckets.db.engine import alembic_config, connect_encrypted
@@ -34,6 +36,7 @@ from duckets.households.registry import (
 from duckets.households.store import HouseholdEntry, HouseholdList, valid_id
 from duckets.keys import load_server_key
 from duckets.models import Household, Person
+from tests.backups.test_update import VERSION, ask, ask_backup, make_older
 from tests.households.test_store import HIDDEN, MARKED_NAMES, ONLY_MARKS
 
 
@@ -2584,3 +2587,152 @@ def test_close_goes_on_past_a_busy_household(settings, monkeypatch):
 def test_the_registry_gives_the_server_key(settings):
     with closing(HouseholdRegistry(settings)) as registry:
         assert registry.server_key == load_server_key(settings)
+
+
+def _older_household(settings):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create(
+            "Example household", lambda session: session.add(_filled_person())
+        )
+    return household_id, make_older(settings, household_id)
+
+
+def test_registry_backs_up_before_an_update(settings):
+    household_id, path = _older_household(settings)
+    before = path.read_bytes()
+    query = "SELECT v.version_num, p.name FROM alembic_version AS v, person AS p"
+
+    with closing(HouseholdRegistry(settings)) as registry:
+        [made] = list_backups(settings)
+        assert made.why is Why.UPDATE
+        assert ask_backup(settings, made, household_id, query) == [("0013", "Filled Person")]
+        assert path.read_bytes() == before
+
+        registry.open(household_id)
+        assert ask(settings, household_id, query) == [("0014", "Filled Person")]
+
+    assert list_backups(settings) == [made]
+    assert ask_backup(settings, made, household_id, query) == [("0013", "Filled Person")]
+
+
+NOT_BACKED_UP = (
+    "Household not updated: it has no backup from before the update. Restart Duckets to make one."
+)
+
+
+@pytest.mark.parametrize("problem", ["locked", "list-unreadable"])
+def test_a_household_missed_at_the_start_is_not_updated_later(
+    problem, settings, monkeypatch, caplog
+):
+    with closing(HouseholdRegistry(settings)) as registry:
+        other_id = registry.create("Other household")
+    household_id, path = _older_household(settings)
+    before, listed = path.read_bytes(), settings.list_path.read_bytes()
+    monkeypatch.setattr("duckets.backups.databases.WAIT_SECONDS", 0.1)
+    with closing(_connect_household(settings, household_id, path)) as blocker:
+        if problem == "locked":
+            blocker.execute("BEGIN EXCLUSIVE")
+        else:
+            settings.list_path.write_text("not a list", encoding="utf-8")
+        registry = HouseholdRegistry(settings)
+    settings.list_path.write_bytes(listed)
+
+    with closing(registry):
+        assert list_backups(settings) == []
+        for _try in range(2):
+            with pytest.raises(HouseholdUnavailable):
+                registry.open(household_id)
+        assert path.read_bytes() == before
+        lines = [record.getMessage() for record in caplog.records]
+        assert lines == [NOT_BACKED_UP, "Household unavailable: HouseholdUnavailable"] * 2
+        assert _row(registry.open(other_id)).uid == other_id
+
+    with closing(HouseholdRegistry(settings)) as registry:
+        [made] = list_backups(settings)
+        assert ask_backup(settings, made, household_id, VERSION) == [("0013",)]
+        registry.open(household_id)
+        assert ask(settings, household_id, VERSION) == [("0014",)]
+
+
+def test_a_household_that_was_gone_during_the_backup_is_not_updated(settings, monkeypatch):
+    household_id, path = _older_household(settings)
+    aside = settings.data_dir / "aside"
+    real = update.write_full_backup
+
+    def write(*args, **kwargs):
+        path.rename(aside)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            aside.rename(path)
+
+    monkeypatch.setattr(update, "write_full_backup", write)
+
+    with closing(HouseholdRegistry(settings)) as registry:
+        [made] = list_backups(settings)
+        assert made.manifest.problems[household_id] == "missing"
+        with pytest.raises(HouseholdUnavailable):
+            registry.open(household_id)
+
+    assert ask(settings, household_id, VERSION) == [("0013",)]
+
+
+def test_an_up_to_date_file_opens_even_if_the_start_missed_it(settings):
+    """What counts is the file's own version, as when a backup of it is put back meanwhile."""
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+    path = settings.households_dir / f"{household_id}.sqlite3"
+    aside = path.rename(settings.data_dir / "aside")
+
+    with closing(HouseholdRegistry(settings)) as registry:
+        aside.rename(path)
+        assert _row(registry.open(household_id)).uid == household_id
+
+
+def test_a_households_version_is_checked_only_when_it_is_first_opened(settings, monkeypatch):
+    checked = []
+    real = databases.database_version
+
+    def check(path, *args):
+        checked.append(path)
+        return real(path, *args)
+
+    monkeypatch.setattr(databases, "database_version", check)
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        assert checked == []
+        for _request in range(3):
+            registry.open(household_id)
+
+    assert checked == [settings.households_dir / f"{household_id}.sqlite3"]
+
+
+def test_a_read_only_registry_never_backs_up(settings):
+    household_id, path = _older_household(settings)
+    before = path.read_bytes()
+
+    with closing(HouseholdRegistry(settings, read_only=True)) as registry:
+        assert registry.ids() == [household_id]
+        with pytest.raises(HouseholdUnavailable):
+            registry.open(household_id)
+
+    assert path.read_bytes() == before
+    assert not settings.default_backup_folder.exists()
+
+
+def test_the_folder_is_ours_before_the_backup(settings, monkeypatch):
+    """Another Duckets could be writing to it until the lock is taken."""
+    seen = []
+
+    def look(given, key):
+        with pytest.raises(DataFolderBusy):
+            OwnerLock.acquire(given)
+        mode = stat.S_IMODE(given.data_dir.stat().st_mode)
+        seen.append((given, key, os.name == "nt" or mode == 0o700))
+
+    settings.data_dir.mkdir(mode=0o755)
+    monkeypatch.setattr("duckets.backups.update.back_up_before_update", look)
+
+    HouseholdRegistry(settings).close()
+
+    assert seen == [(settings, load_server_key(settings), True)]
