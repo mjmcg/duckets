@@ -662,7 +662,12 @@ def _restore_everything(args, settings: Settings) -> int:
     )
     if restored.left_out:
         ids = ", ".join(restored.left_out)
-        print(f"Not restored, because its copy is damaged: {ids}", file=sys.stderr)
+        print(
+            f"Not restored, because its copy is damaged: {ids}\n"
+            "Restore it from an older backup before you start Duckets: duckets restore BACKUP "
+            "--household ID --yes",
+            file=sys.stderr,
+        )
         return 1
     return 0
 

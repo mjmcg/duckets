@@ -7,7 +7,7 @@ import shutil
 import zipfile
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,7 +25,12 @@ from duckets.backups.archive import (
     write_archive,
 )
 from duckets.backups.full import BackupFailed, make_full_backup, write_full_backup
-from duckets.backups.restore import RestoredInstall, RestoreRefused, restore_everything
+from duckets.backups.restore import (
+    RestoredInstall,
+    RestoreRefused,
+    restore_everything,
+    restore_household,
+)
 from duckets.backups.state import remember_folder, save_bad
 from duckets.cli import _close_unserved_app
 from duckets.db.engine import connect_encrypted
@@ -216,7 +221,7 @@ def _damage(path, _key):
     path.write_bytes(data)
 
 
-def _changed(made, folder, changes, problems=None):
+def _changed(made, folder, changes, problems=None, made_at=MADE_AT):
     """The same backup, if these files had been changed, or left out, before it was made."""
     folder.mkdir()
     problems = problems or {}
@@ -228,7 +233,8 @@ def _changed(made, folder, changes, problems=None):
         extract(made.backup, id_, files[id_])
         if id_ in changes:
             changes[id_](files[id_], file_and_key(made.settings, id_)[1])
-    return write_archive(folder, replace(made.backup.manifest, problems=problems), files)
+    manifest = replace(made.backup.manifest, made_at=made_at, problems=problems)
+    return write_archive(folder, manifest, files)
 
 
 def _households(client):
@@ -423,6 +429,25 @@ def test_a_damaged_household_is_left_out_and_named(problem, made, new, tmp_path)
         viewer, body = _browser(app), {"email": VIEWER_EMAIL, "password": PASSWORD}
         assert viewer.post("/api/auth/sign-in", json=body).status_code == 200
         assert _households(viewer) == [SECOND_NAME]
+
+
+def test_a_household_left_out_comes_back_from_an_older_backup(made, new, tmp_path):
+    """Before Duckets starts, as the command says to."""
+    new.backup_dir = tmp_path / "nas"
+    newest = _changed(made, new.backup_dir, {}, {made.first: "damaged"})
+    older = _changed(made, tmp_path / "crafted", {}, made_at=MADE_AT - timedelta(days=1))
+    older = read_backup(older.path.rename(new.backup_dir / older.name))
+    assert _restore(new, newest).left_out == (made.first,)
+
+    with (
+        closing(HouseholdRegistry(new)) as registry,
+        closing(UserDirectory(new)) as directory,
+    ):
+        restore_household(registry, directory, older, made.first)
+
+    assert sorted(_listed(new)) == [(FIRST_NAME, FIRST_NAME), (SECOND_NAME, SECOND_NAME)]
+    query = "SELECT finnhub_api_key FROM household"
+    assert ask(new, made.first, query) == [("made-up-price-key",)]
 
 
 def _fail(error):

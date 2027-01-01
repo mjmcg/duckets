@@ -86,7 +86,9 @@ It replaces that household and nothing else, after backing up today's data. It a
 
 5. Start Duckets. Everyone signs in again.
 
-This works only where there's no data yet. People, roles and passwords are as they were when the backup was made, so check Settings, Users for anyone you've removed since.
+If the command says a household wasn't restored, restore that one from an older backup before you start Duckets, with the command for one household above. Once Duckets runs, it can delete the old backups that household is in.
+
+People, roles and passwords are as they were when the backup was made, so check Settings, Users for anyone you've removed since.
 
 If a restore stops before it says "Restored", delete the new data folder and start again. Don't start Duckets on it: part of your data could be missing.
 

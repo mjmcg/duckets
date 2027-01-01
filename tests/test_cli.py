@@ -2945,7 +2945,11 @@ def test_restoring_everything_but_a_damaged_household(backup_env, new_env, monke
 
     out = capsys.readouterr()
     assert out.out.startswith("Restored 2 households.\nEveryone needs to sign in again.\n")
-    assert out.err == f"Not restored, because its copy is damaged: {third}\n"
+    assert out.err == (
+        f"Not restored, because its copy is damaged: {third}\n"
+        "Restore it from an older backup before you start Duckets: duckets restore BACKUP "
+        "--household ID --yes\n"
+    )
     assert third not in _household_ids(new_env)
 
 
