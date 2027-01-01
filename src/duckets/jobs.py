@@ -1,15 +1,19 @@
-"""The jobs Duckets runs by itself: how each one's latest run went."""
+"""The jobs Duckets runs by itself: how each one's latest run went, and when the next is due."""
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import astuple, dataclass, replace
-from datetime import UTC, datetime
-from enum import StrEnum
+from datetime import UTC, date, datetime, timedelta
+from enum import Enum, StrEnum, auto
 
 from duckets.auth.directory import UserDirectory
 
 _WORKED = ("ok", "damage_found")  # A check that finds damage has done its work.
+_WAITS = [timedelta(minutes=minutes) for minutes in (5, 15, 60)]
+_BACKUP_TIME = timedelta(hours=3)
+_CHECK_EVERY = timedelta(days=7)
 
 logger = logging.getLogger("duckets")
 
@@ -30,6 +34,75 @@ class JobRun:
     succeeded_at: datetime | None  # The last time it worked, in this run or an earlier one.
     result: str | None  # A code, never a name or a path.
     tries: int  # Failures since its last usual time.
+
+
+class Due(Enum):
+    USUAL = auto()  # Its usual time, which starts the count of failures again.
+    AGAIN = auto()  # Another try after a failure.
+
+
+def quicken_due(run: JobRun | None, now: datetime, *, first: bool) -> Due | None:
+    """At each start. `first`, here and below: this is the first look since starting."""
+    return Due.USUAL if first else _again(run, now)
+
+
+def prices_due(
+    last_pass: datetime | None, now: datetime, interval: timedelta, market_open: bool
+) -> bool:
+    """At the start, then while the market is open. A failure waits for the next pass."""
+    if last_pass is None:
+        return True
+    return market_open and not now - interval < last_pass <= now
+
+
+def backup_due(
+    run: JobRun | None, now: datetime, local: Callable[[datetime], datetime], *, first: bool
+) -> Due | None:
+    """Once a day, from 3:00 on or at the start. `local` turns a time into the server's own."""
+    today = local(now).date()
+    worked, tried = _times(run, now)
+    if worked is not None and local(worked).date() == today:
+        return None
+    damaged = tried is not None and run.result == "household_damaged"
+    if damaged and local(tried).date() == today:  # Another copy of a damaged file doesn't help.
+        return None
+
+    def backup_day(at: datetime) -> date:
+        return (local(at) - _BACKUP_TIME).date()
+
+    if first or (
+        backup_day(now) == today and (tried is None or backup_day(tried) < backup_day(now))
+    ):
+        return Due.USUAL
+    return None if damaged else _again(run, now)
+
+
+def check_due(
+    run: JobRun | None, now: datetime, local: Callable[[datetime], datetime], *, first: bool
+) -> Due | None:
+    """A week after it last worked. After its last try fails, the next day."""
+    worked, tried = _times(run, now)
+    if worked is not None and now - worked < _CHECK_EVERY:
+        return None
+    if first or tried is None or run.tries == 0:
+        return Due.USUAL
+    if run.tries > len(_WAITS) and local(tried).date() < local(now).date():
+        return Due.USUAL
+    return _again(run, now)
+
+
+def _times(run: JobRun | None, now: datetime) -> tuple[datetime | None, datetime | None]:
+    """When it last worked and last ended. A time ahead (the clock was wrong) counts as never."""
+    times = (run.succeeded_at, run.finished_at) if run is not None else (None, None)
+    worked, tried = (at if at is not None and at <= now else None for at in times)
+    return worked, tried
+
+
+def _again(run: JobRun | None, now: datetime) -> Due | None:
+    _worked, tried = _times(run, now)
+    if tried is None or not 1 <= run.tries <= len(_WAITS):
+        return None
+    return Due.AGAIN if now - tried >= _WAITS[run.tries - 1] else None
 
 
 class JobStore:
