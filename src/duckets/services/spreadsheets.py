@@ -20,10 +20,12 @@ from duckets.models import (
     AccountOwner,
     Activity,
     ActivityLine,
+    ActivityTag,
     Category,
     Institution,
     Price,
     Security,
+    Tag,
 )
 from duckets.services.valuation import AccountValue, latest_engine_run, value_account
 
@@ -40,6 +42,9 @@ HOLDING_COLUMNS = (
 PRICE_COLUMNS = "security_id security symbol date price source currency".split()
 
 CURRENCY = "USD"  # The engine's only one.
+
+# Text that starts like this could run as a formula in a spreadsheet.
+_FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
 
 # What each type did to its account's cash, from the amount stored: 1 as it is, -1 the other
 # way round, 0 nothing. None: the engine counts no cash for it.
@@ -108,6 +113,13 @@ def _number(number: Decimal | None) -> str:
     return "" if number is None else format(number, "f")
 
 
+def _text(text: str | None) -> str:
+    """For every text column, never a number or a date: a ' keeps it from being a formula."""
+    if text is None:
+        return ""
+    return f"'{text}" if text.startswith(_FORMULA_STARTS) else text
+
+
 def _account_rows(
     session: Session, accounts: list[Account], values: dict[int, AccountValue], as_of: str
 ) -> Iterator[tuple]:
@@ -117,11 +129,11 @@ def _account_rows(
         owners = sorted(account.owners, key=lambda owner: owner.person_id)
         yield (
             account.id,
-            account.name,
-            institutions.get(account.institution_id),
-            account.kind,
-            account.plan_type,
-            "; ".join(f"{owner.person.name} {_number(owner.share)}" for owner in owners),
+            _text(account.name),
+            _text(institutions.get(account.institution_id)),
+            _text(account.kind),
+            _text(account.plan_type),
+            _text("; ".join(f"{owner.person.name} {_number(owner.share)}" for owner in owners)),
             "no" if account.is_closed else "yes",
             _number(value.total if value else None),
             _number(value.cash if value else None),
@@ -154,10 +166,39 @@ def _add_up(lines: list, total: Decimal | None) -> bool:
     return sum(Fraction(line.amount) for line in lines) == Fraction(total)
 
 
+def _category_paths(session: Session) -> dict[int, str]:
+    """Each category as `Parent:Child`."""
+    query = select(Category.id, Category.name, Category.parent_id)
+    categories = {row.id: row for row in session.execute(query)}
+    paths = {}
+    for category_id in categories:
+        names, passed, at = [], set(), category_id
+        while at in categories and at not in passed:  # An imported household can have a circle.
+            passed.add(at)
+            names.append(categories[at].name)
+            at = categories[at].parent_id
+        paths[category_id] = ":".join(reversed(names))
+    return paths
+
+
+def _transaction_tags(session: Session) -> dict[int, list[str]]:
+    query = (
+        select(ActivityTag.activity_id, Tag.name)
+        .join(Tag, Tag.id == ActivityTag.tag_id)
+        .distinct()  # Quicken and a person can both have put it there.
+        .order_by(ActivityTag.activity_id, Tag.name)
+    )
+    tags = defaultdict(list)
+    for activity_id, name in session.execute(query):
+        tags[activity_id].append(name)
+    return tags
+
+
 def _transaction_rows(session: Session, accounts: list[Account]) -> Iterator[tuple]:
     by_id = {account.id: account for account in accounts}
     securities = {security.id: security for security in session.scalars(select(Security))}
-    categories = dict(session.execute(select(Category.id, Category.name)).all())
+    paths = _category_paths(session)
+    tags = _transaction_tags(session)
     lines = defaultdict(list)
     for line in session.scalars(
         select(ActivityLine).order_by(ActivityLine.activity_id, ActivityLine.sequence)
@@ -176,24 +217,27 @@ def _transaction_rows(session: Session, accounts: list[Account]) -> Iterator[tup
             parts = [(None, total, split)]
         for position, (number, amount, its_lines) in enumerate(parts):
             first = position == 0  # So that a column of these can be added up.
-            names = (categories.get(line.category_id) for line in its_lines)
+            categories = (
+                paths.get(line.category_id, "Transfer" if line.is_transfer else None)
+                for line in its_lines
+            )
             yield (
                 activity.id,
                 number,
                 activity.date.isoformat(),
                 account.id,
-                account.name,
-                activity.activity_type,
-                activity.payee,
-                activity.memo,
-                "; ".join(name for name in names if name is not None),
-                "",
+                _text(account.name),
+                _text(activity.activity_type),
+                _text(activity.payee),
+                _text(activity.memo),
+                _text("; ".join(path for path in categories if path is not None)),
+                _text("; ".join(tags.get(activity.id, []))),
                 _number(amount),
                 _number(total),
                 CURRENCY,
                 activity.security_id,
-                security.name if security else None,
-                security.symbol if security else None,
+                _text(security.name if security else None),
+                _text(security.symbol if security else None),
                 _number(activity.quantity) if first else "",
                 _number(activity.unit_price) if first else "",
                 _number(activity.fee) if first else "",
@@ -211,16 +255,16 @@ def _holding_rows(
             security = session.get_one(Security, holding.security_id)
             yield (
                 account.id,
-                account.name,
+                _text(account.name),
                 security.id,
-                security.name,
-                security.symbol,
+                _text(security.name),
+                _text(security.symbol),
                 as_of,
                 _number(holding.units),
                 _number(holding.price),
                 _number(holding.market_value),
                 _number(holding.cost_basis),
-                security.currency,
+                _text(security.currency),
             )
 
 
@@ -240,4 +284,12 @@ def _price_rows(session: Session) -> Iterator[tuple]:
         .execution_options(yield_per=1000)  # There can be very many.
     )
     for security_id, name, symbol, day, close, provider, currency in session.execute(query):
-        yield security_id, name, symbol, day.isoformat(), _number(close), provider, currency
+        yield (
+            security_id,
+            _text(name),
+            _text(symbol),
+            day.isoformat(),
+            _number(close),
+            _text(provider),
+            _text(currency),
+        )

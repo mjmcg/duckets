@@ -10,14 +10,21 @@ import pytest
 from sqlalchemy import delete, select
 
 from duckets.dev.demo import DEMO_TODAY, DemoIds
+from duckets.households.settings import set_finnhub_api_key, set_quicken_path
 from duckets.models import (
     Account,
+    AccountOwner,
     Activity,
     ActivityLine,
+    ActivityTag,
     Category,
+    Institution,
+    Person,
     Price,
     Security,
+    Tag,
 )
+from duckets.models.access import Membership
 from duckets.models.portfolio import ACTIVITY_TYPES
 from duckets.portfolio.runner import run_engine
 from duckets.services.accounts import list_accounts
@@ -333,3 +340,234 @@ def test_split_lines(session):
         "Example Stock",
         "vti",
     )
+
+
+def _written(session, **texts):
+    """A transaction with every text a person or an import can choose, and the files."""
+    institution = _store(session, Institution(name=texts["institution"], source="manual"))
+    account = _account(session, name=texts["account"], institution_id=institution.id)
+    person = _store(
+        session, Person(household_id=1, name=texts["owner"], birth_date=date(1970, 3, 15))
+    )
+    _store(session, AccountOwner(account_id=account.id, person_id=person.id, share=D("1")))
+    security = _store(
+        session,
+        Security(
+            symbol=texts["symbol"],
+            name=texts["security"],
+            security_type="stock",
+            source="manual",
+        ),
+    )
+    _store(
+        session,
+        Price(security_id=security.id, date=FIRST, close=D("10"), provider=texts["source"]),
+    )
+    activity = _activity(
+        session,
+        account,
+        "buy",
+        security_id=security.id,
+        amount=D("100"),
+        quantity=D("10"),
+        payee=texts["payee"],
+        memo=texts["memo"],
+    )
+    _lines(session, activity, (_category(session, texts["category"]), "-100"))
+    tag = _store(session, Tag(name=texts["tag"]))
+    _store(session, ActivityTag(activity_id=activity.id, tag_id=tag.id, origin="quicken"))
+    assert run_engine(session, TODAY, ZONE).status == "ok"
+    security.currency = texts["currency"]  # The engine takes only real ones.
+    return make_spreadsheets(session, TODAY)
+
+
+# Each text column, and what's chosen for it.
+TEXTS = {
+    "accounts.csv": {"name": "account", "institution": "institution"},
+    "transactions.csv": {
+        "account": "account",
+        "payee": "payee",
+        "memo": "memo",
+        "category": "category",
+        "tags": "tag",
+        "security": "security",
+        "symbol": "symbol",
+    },
+    "holdings.csv": {
+        "account": "account",
+        "security": "security",
+        "symbol": "symbol",
+        "currency": "currency",
+    },
+    "prices.csv": {
+        "security": "security",
+        "symbol": "symbol",
+        "source": "source",
+        "currency": "currency",
+    },
+}
+CHOSEN = sorted({name for columns in TEXTS.values() for name in columns.values()} | {"owner"})
+
+
+def test_text_comes_back_as_it_was(session):
+    texts = {name: f'{name}, "quoted"\nCafé ☕ 🎉\r\nend' for name in CHOSEN}
+    texts["account"] = "Test Brokerage 000000700010"  # Whole, not masked as on screen.
+    texts["memo"] = 'Deposit 123456789, "quoted"\nCafé 🎉'
+    texts["currency"] = "USD"
+
+    made = _written(session, **texts)
+
+    for file, columns in TEXTS.items():
+        [row] = _read(made, file)
+        for column, name in columns.items():
+            assert row[column] == texts[name], f"{file} {column}"
+    [account] = _read(made, "accounts.csv")
+    assert account["owners"] == f"{texts['owner']} 1"
+
+
+@pytest.mark.parametrize("start", ["=", "+", "-", "@", "\t", "\r"])
+def test_text_that_could_be_a_formula_is_marked(session, start):
+    texts = {name: f"{start}{name}" for name in CHOSEN}
+    texts["currency"] = f"{start}x"
+
+    made = _written(session, **texts)
+
+    for file, columns in TEXTS.items():
+        [row] = _read(made, file)
+        for column, name in columns.items():
+            assert row[column] == f"'{texts[name]}", f"{file} {column}"
+    [account] = _read(made, "accounts.csv")
+    assert account["owners"] == f"'{texts['owner']} 1"
+    # Numbers and dates are never marked.
+    [transaction] = _read(made, "transactions.csv")
+    assert (transaction["amount"], transaction["total"]) == ("-100", "-100")
+    [holding] = _read(made, "holdings.csv")
+    assert (account["cash"], holding["units"]) == ("-100", "10")
+
+
+def test_a_category_is_its_whole_path(session):
+    account = _account(session)
+    parent = _category(session, "Food")
+    child = _category(session, "Groceries", parent)
+    one = _category(session, "One")
+    two = _category(session, "Two", one)
+    one.parent_id = two.id  # A circle, as an imported household could have.
+    alone = _category(session, "Home")
+    alone.parent_id = alone.id
+    for day, (category, is_transfer) in enumerate(
+        ((child, False), (one, False), (two, False), (alone, False), (None, True), (child, True)),
+        start=2,
+    ):
+        activity = _activity(session, account, "withdrawal", date(2025, 1, day), amount=D("10"))
+        _store(
+            session,
+            ActivityLine(
+                activity_id=activity.id,
+                sequence=0,
+                category_id=None if category is None else category.id,
+                amount=D("-10"),
+                is_transfer=is_transfer,
+            ),
+        )
+
+    rows = _read(make_spreadsheets(session, TODAY), "transactions.csv")
+
+    assert [row["category"] for row in rows] == [
+        "Food:Groceries",
+        "Two:One",
+        "One:Two",
+        "Home",
+        "Transfer",
+        "Food:Groceries",
+    ]
+
+
+def test_owners_tags_and_yes_or_no(session):
+    account = _account(session, is_closed=True)
+    sam = _store(session, Person(household_id=1, name="Sam", birth_date=date(1972, 8, 1)))
+    alex = _store(session, Person(household_id=1, name="Alex", birth_date=date(1970, 3, 15)))
+    session.add_all(
+        AccountOwner(account_id=account.id, person_id=person.id, share=D("0.5"))
+        for person in (alex, sam)
+    )
+    session.flush()
+    activity = _activity(session, account, "deposit", amount=D("10"), is_placeholder=True)
+    for name, origins in (("Vacation", ("quicken", "duckets")), ("Home", ("duckets",))):
+        tag = _store(session, Tag(name=name))
+        for origin in origins:
+            _store(session, ActivityTag(activity_id=activity.id, tag_id=tag.id, origin=origin))
+    _activity(session, account, "deposit", amount=D("10"))
+
+    made = make_spreadsheets(session, TODAY)
+
+    [row] = _read(made, "accounts.csv")
+    first, second = sorted((sam, alex), key=lambda person: person.id)
+    assert row["owners"] == f"{first.name} 0.5; {second.name} 0.5"
+    assert (row["open"], row["institution"], row["kind"], row["plan_type"]) == ("no", "", "", "")
+    assert [(row["tags"], row["placeholder"]) for row in _read(made, "transactions.csv")] == [
+        ("Home; Vacation", "yes"),
+        ("", "no"),
+    ]
+
+
+def test_rows_with_nothing_to_join_are_there(session):
+    account = _account(session)  # No owner and no institution.
+    security = _store(session, Security(name="Test fund", security_type="stock", source="manual"))
+    _activity(session, account, "deposit", amount=D("10"))  # No lines and no security.
+    _activity(
+        session, account, "add_shares", security_id=security.id, quantity=D("1")
+    )  # No symbol.
+    _store(session, Price(security_id=security.id, date=FIRST, close=D("10"), provider="manual"))
+    assert run_engine(session, TODAY, ZONE).status == "ok"
+
+    made = make_spreadsheets(session, TODAY)
+
+    assert [row["owners"] for row in _read(made, "accounts.csv")] == [""]
+    assert [(row["type"], row["security"]) for row in _read(made, "transactions.csv")] == [
+        ("deposit", ""),
+        ("add_shares", "Test fund"),
+    ]
+    assert [(row["security"], row["symbol"]) for row in _read(made, "holdings.csv")] == [
+        ("Test fund", "")
+    ]
+    assert [(row["security"], row["symbol"]) for row in _read(made, "prices.csv")] == [
+        ("Test fund", "")
+    ]
+
+
+def test_prices_are_in_order(session):
+    first = _security(session)
+    second = _security(session, "abc")
+    for security, day, provider in (
+        (second, date(2025, 1, 2), "manual"),
+        (first, date(2025, 1, 3), "manual"),
+        (first, date(2025, 1, 2), "quicken"),
+        (first, date(2025, 1, 2), "manual"),
+    ):
+        _store(session, Price(security_id=security.id, date=day, close=D("1"), provider=provider))
+
+    rows = _read(make_spreadsheets(session, TODAY), "prices.csv")
+
+    assert [(row["security_id"], row["date"], row["source"]) for row in rows] == [
+        (str(first.id), "2025-01-02", "manual"),
+        (str(first.id), "2025-01-02", "quicken"),
+        (str(first.id), "2025-01-03", "manual"),
+        (str(second.id), "2025-01-02", "manual"),
+    ]
+
+
+def test_nothing_secret_is_taken(session, demo: DemoIds, tmp_path):
+    set_finnhub_api_key(session, "made-up-price-key")
+    set_quicken_path(session, tmp_path / "Zanzibar" / "Absent.quicken")
+    member = "0123456789abcdef"
+    _store(
+        session, Membership(user_id=member, role="editor", created_at="2025-01-02T00:00:00+00:00")
+    )
+
+    made = make_spreadsheets(session, DEMO_TODAY)
+
+    with zipfile.ZipFile(io.BytesIO(made)) as archive:
+        files = [archive.read(name) for name in archive.namelist()]
+    assert any(b"Joint brokerage" in file for file in files)  # There is something to search.
+    for secret in ("made-up-price-key", "Zanzibar", member):
+        assert not any(secret.encode() in file for file in files), secret
