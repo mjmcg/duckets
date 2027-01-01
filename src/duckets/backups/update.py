@@ -41,18 +41,19 @@ from duckets.settings import Settings
 logger = logging.getLogger("duckets")
 
 
-def back_up_before_update(settings: Settings, key: ServerKey) -> Backup | None:
+def back_up_before_update(settings: Settings, key: ServerKey) -> set[str]:
     """Make a Full backup if opening any file here would update it, unless there's one already.
 
     The caller has the data folder to itself, and hasn't opened anything in it yet. If no backup
-    can be made, nothing may be opened: that's `UpdateBackupFailed`.
+    can be made, nothing may be opened: that's `UpdateBackupFailed`. Gives the files that are out
+    of date and in a backup, so only those may be updated.
     """
     # Here, as in `registry.py`: `auth`, `households` and this package need each other.
     from duckets.auth.directory import INSTALL_MIGRATIONS
 
     try:
         ids = [entry.id for entry in HouseholdList(settings).entries()]
-    except HouseholdListError:  # Then no household can be opened, so none can be updated.
+    except HouseholdListError:  # If it can be read later, the registry still won't update any.
         ids = []
     older = {}
     if _is_older(settings.install_db_path, key.for_accounts(), INSTALL_MIGRATIONS):
@@ -62,14 +63,14 @@ def back_up_before_update(settings: Settings, key: ServerKey) -> Backup | None:
         if _is_older(path, key.for_household(id_), MIGRATIONS):
             older[id_] = path
     if not older:  # Before any look at the backup folder: it can be a share that's asleep.
-        return None
+        return set()
     _clear_work(settings.work_dir)
     if _is_backed_up(settings, key, older):
-        return None
+        return set(older)
     made = _make_backup(settings, key, ids)
     if ACCOUNTS not in older:  # Otherwise it must stay as it is in the backup until its update.
         _remember(settings, key, made)
-    return made
+    return {id_ for id_ in older if made.good_for(id_) or _left_out(made, id_)}
 
 
 def _make_backup(settings: Settings, key: ServerKey, ids: list[str]) -> Backup:
@@ -112,7 +113,7 @@ def _remember(settings: Settings, key: ServerKey, made: Backup) -> None:
 
 
 def _is_older(path: Path, key: bytes, migrations: Path) -> bool:
-    """Whether opening this file would update it. One that can't be opened can't be updated."""
+    """Whether opening this file would update it. One that can't be read mustn't stop the start."""
     try:
         return (
             stat.S_ISREG(path.lstat().st_mode)
