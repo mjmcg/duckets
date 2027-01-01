@@ -220,7 +220,7 @@ def test_every_household_goes_in_when_one_is_out_of_date(install):
         for id_ in (ACCOUNTS, install.first, install.second)
     }
     assert versions == {
-        ACCOUNTS: [("i0007",)],
+        ACCOUNTS: [("i0008",)],
         install.first: [("0014",)],
         install.second: [("0013",)],
     }
