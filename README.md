@@ -87,6 +87,18 @@ duckets households import FILE
 
 It always makes a new household, so nothing that's there is changed. If its name is taken, give another with `--name`. Only Admins can open it until you invite people. Enter its price key and Quicken file again if it had them. The file can be up to 200 MB, and the Duckets it's going to must be the same version or newer.
 
+For a spreadsheet, export the household instead. It too needs Duckets stopped:
+
+```bash
+duckets households export ID FILE
+```
+
+`FILE` is a ZIP of four CSV files, `accounts.csv`, `transactions.csv`, `holdings.csv` and `prices.csv`, for Excel or Numbers. It isn't encrypted: anyone who gets it can read it, whole account numbers in names and memos included. Duckets can't read it back.
+
+Text that could run as a formula has a `'` in front. In Excel, don't open a file with a double-click. Import each one with Data, then From Text/CSV, and check that it's split at commas. Otherwise the `'` may not protect you.
+
+An account's amounts don't always add up to its balance: some accounts start from Quicken's tax lots, ignoring earlier transactions, and with Quicken's holdings the balance is Quicken's own. Balances and holdings count transactions up to `balance_date` and use the newest prices, but `transactions.csv` has later transactions too.
+
 ## Restoring
 
 Stop Duckets first, and use the same settings. In these commands `BACKUP` is a name from `duckets backups`, or the full path of the file. Without `--yes`, each only says what it would do.

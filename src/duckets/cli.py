@@ -571,6 +571,44 @@ def _import_household(args, registry: HouseholdRegistry) -> int:
     return 0
 
 
+def _export_household(args, registry: HouseholdRegistry) -> int:
+    household_id = _listed_id(registry, args.household_id)
+    if household_id is None:
+        return 2
+    code = _into_new_file(args.file, partial(_fill_export, registry, household_id))
+    if code == 0:
+        print(
+            f"Exported to {args.file}. It isn't encrypted: anyone with this file can read it. "
+            "Duckets can't read it back."
+        )
+    return code
+
+
+def _fill_export(registry: HouseholdRegistry, household_id: str, file: BinaryIO) -> int:
+    from duckets.backups import household
+    from duckets.backups.full import BackupFailed
+    from duckets.backups.restore import is_damaged
+    from duckets.households.settings import household_today
+    from duckets.services.spreadsheets import make_spreadsheets
+
+    try:
+        opened = household._open(registry, household_id)  # Damage gets the backup's code.
+        with opened.writing():
+            if is_damaged(*household._file_and_key(registry, household_id)):
+                raise BackupFailed("household_damaged")
+            with opened.factory() as session:
+                made = make_spreadsheets(session, household_today(session))
+                record_household(session, MAINTENANCE, "household_exported", detail="csv")
+                session.commit()
+    except BackupFailed as failed:
+        print(BACKUP_FAILED[failed.code], file=sys.stderr)
+        return 1
+    file.write(made)
+    file.flush()
+    os.fsync(file.fileno())  # A full disk may not say so before this.
+    return 0
+
+
 def _write_households(args, settings: Settings) -> int:
     registry = HouseholdRegistry(settings)
     try:
@@ -580,6 +618,8 @@ def _write_households(args, settings: Settings) -> int:
             return _back_up_household(args, registry)
         if args.household_command == "import":
             return _import_household(args, registry)
+        if args.household_command == "export":
+            return _export_household(args, registry)
         return _set_household(args, registry)
     finally:
         registry.close()
@@ -1145,6 +1185,9 @@ def main(argv: list[str] | None = None) -> int:
     household_import = household_sub.add_parser("import", allow_abbrev=False)
     household_import.add_argument("file")
     household_import.add_argument("--name")
+    household_export = household_sub.add_parser("export", allow_abbrev=False)
+    household_export.add_argument("household_id")
+    household_export.add_argument("file")
     reset = sub.add_parser(
         "reset-admin",
         help="print a link that resets an Admin's sign-in",

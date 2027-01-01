@@ -616,6 +616,7 @@ def test_commands_refuse_while_served(cli_env, capsys):
             ["households", "set", household_id, "--no-price-key"],
             ["households", "backup", household_id, "missing/holiday.sqlite3"],
             ["households", "import", "missing/holiday.sqlite3"],
+            ["households", "export", household_id, "missing/holiday.zip"],
             ["reset-admin", ADMIN_EMAIL],
             ["backup"],
             ["restore", "holiday.zip", "--household", household_id],
@@ -682,6 +683,7 @@ def test_other_commands_say_the_settings_are_invalid(cli_env, monkeypatch, capsy
         "households remove not-an-id",
         "households backup 0123456789abcdef missing/holiday.sqlite3",
         "households import missing/holiday.sqlite3",
+        "households export 0123456789abcdef missing/holiday.zip",
     ],
 )
 def test_commands_need_the_server_key(command, problem, cli_env, tmp_path, monkeypatch, capfd):
@@ -3590,6 +3592,171 @@ def test_an_import_that_fails_says_why(code, sentence, given, cli_env, monkeypat
 
 
 @pytest.fixture
+def exported(cli_env, tmp_path):
+    """A command that exports the one household, and the file it makes."""
+    file = tmp_path / "holiday.zip"
+    argv = ["households", "export", _one_household_id(cli_env), str(file)]
+    return SimpleNamespace(settings=cli_env, file=file, argv=argv)
+
+
+def test_households_export(exported, capsys, caplog):
+    import zipfile
+
+    caplog.set_level(logging.DEBUG)
+
+    assert main(exported.argv) == 0
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        f"Exported to {exported.file}. It isn't encrypted: anyone with this file can read it. "
+        "Duckets can't read it back.\n",
+        "",
+    )
+    with zipfile.ZipFile(exported.file) as made:
+        names = ["accounts.csv", "transactions.csv", "holdings.csv", "prices.csv"]
+        assert made.namelist() == names
+    if os.name != "nt":
+        assert stat.S_IMODE(exported.file.stat().st_mode) == 0o600
+    log = _household_log(exported.settings, exported.argv[2])
+    assert log == [_on_the_server("household_exported", "csv")]
+    assert str(exported.file) not in caplog.text
+    OwnerLock.acquire(exported.settings).release()
+
+
+def test_an_export_holds_the_household_until_the_log_is_saved(exported, monkeypatch):
+    from duckets import cli
+    from duckets.services import spreadsheets
+
+    opened, held = [], []
+    real_open = HouseholdRegistry.open
+
+    def open_and_keep(registry, household_id):
+        opened.append(real_open(registry, household_id))
+        return opened[-1]
+
+    def watch(module, name):
+        real = getattr(module, name)
+
+        def look(*args, **kwargs):
+            held.append((name, opened[-1].write_lock.locked()))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, look)
+
+    monkeypatch.setattr(HouseholdRegistry, "open", open_and_keep)
+    watch(spreadsheets, "make_spreadsheets")
+    watch(cli, "record_household")
+
+    assert main(exported.argv) == 0
+
+    assert held == [("make_spreadsheets", True), ("record_household", True)]
+
+
+def test_households_export_never_writes_over_a_file(exported, capsys):
+    exported.file.write_bytes(b"kept")
+
+    assert main(exported.argv) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "That file is already there. Choose another name.\n")
+    assert exported.file.read_bytes() == b"kept"
+    assert _household_log(exported.settings, exported.argv[2]) == []
+
+
+def test_an_export_that_cannot_be_written_leaves_no_file(exported, monkeypatch, capsys):
+    def fail(_descriptor):
+        raise OSError(errno.ENOSPC, "synthetic", str(exported.file))
+
+    monkeypatch.setattr(os, "fsync", fail)
+
+    assert main(exported.argv) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "Duckets can't write that file.\n")
+    assert not exported.file.exists()
+    log = _household_log(exported.settings, exported.argv[2])
+    assert log == [_on_the_server("household_exported", "csv")]  # Saved before the writing.
+
+
+@pytest.mark.parametrize("byte", [-2000, 2000], ids=["opens", "does-not-open"])
+def test_a_damaged_household_is_not_exported(byte, exported, capsys):
+    path = exported.settings.households_dir / f"{exported.argv[2]}.sqlite3"
+    data = bytearray(path.read_bytes())
+    data[byte] ^= 1
+    path.write_bytes(data)
+
+    assert main(exported.argv) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        "This household is damaged. Restore it from a Full backup first.\n",
+    )
+    assert not exported.file.exists()
+
+
+def test_households_export_of_an_unknown_household(exported, capsys):
+    assert main(["households", "export", "a" * 16, str(exported.file)]) == 2
+
+    assert capsys.readouterr().err == "No such household.\n"
+    _nothing_was_made(exported)
+
+
+def test_a_large_household_in_time(cli_env, tmp_path):
+    """16,000 transactions and 150,000 prices."""
+    import zipfile
+    from decimal import Decimal
+
+    from sqlalchemy import insert
+
+    from duckets.dev.demo import seed_demo
+    from duckets.models.portfolio import Activity, Price
+
+    day = date(1950, 1, 1)
+    with _db_write_session(cli_env) as session:
+        seed_demo(session)
+        account = session.scalar(select(func.min(Account.id)))
+        session.execute(
+            insert(Activity),
+            [
+                {
+                    "account_id": account,
+                    "security_id": 1,
+                    "date": day + timedelta(days=number),
+                    "activity_type": "buy",
+                    "quantity": Decimal("1"),
+                    "amount": Decimal("10"),
+                    "payee": "Example payee",
+                    "source": "manual",
+                }
+                for number in range(16_000)
+            ],
+        )
+        session.execute(
+            insert(Price),
+            [
+                {
+                    "security_id": 1 + number % 4,
+                    "date": day + timedelta(days=number // 4),
+                    "close": Decimal("100.25"),
+                    "provider": "example",
+                }
+                for number in range(150_000)
+            ],
+        )
+        session.commit()
+    file = tmp_path / "holiday.zip"
+
+    started = time.monotonic()
+    assert main(["households", "export", _one_household_id(cli_env), str(file)]) == 0
+
+    assert time.monotonic() - started < 30
+    with zipfile.ZipFile(file) as made:
+        for name, fewest in (("transactions.csv", 16_000), ("prices.csv", 150_000)):
+            assert made.read(name).count(b"\r\n") > fewest
+
+
+@pytest.fixture
 def older_env(cli_env, monkeypatch):
     """One household and an Admin, both in files an older Duckets made. `serve` ends at once."""
     import uvicorn
@@ -3619,6 +3786,7 @@ def _run(argv):
         ("households set ID --no-price-key", 0),
         ("households remove ID --yes", 0),
         ("households backup ID FILE", 2),  # A file with that name is already there.
+        ("households export ID FILE", 2),  # So is that.
         ("households import missing/holiday.sqlite3", 1),
         (f"reset-admin {ADMIN_EMAIL}", 0),
         ("backup", 0),
