@@ -1,0 +1,53 @@
+"""Back everything up before a new version of Duckets changes the layout of its files."""
+
+from __future__ import annotations
+
+import stat
+from contextlib import nullcontext
+from pathlib import Path
+
+from sqlcipher3 import dbapi2 as sqlcipher
+
+from duckets.backups.archive import ACCOUNTS, Backup, Why
+from duckets.backups.databases import DamagedDatabase, DatabaseVersion, database_version
+from duckets.backups.full import write_full_backup
+from duckets.db.engine import MIGRATIONS
+from duckets.households.store import HouseholdList, HouseholdListError
+from duckets.keys import ServerKey
+from duckets.settings import Settings
+
+
+def back_up_before_update(settings: Settings, key: ServerKey) -> Backup | None:
+    """Make a Full backup if opening any file here would update it.
+
+    The caller has the data folder to itself, and hasn't opened anything in it yet.
+    """
+    from duckets.auth.directory import INSTALL_MIGRATIONS  # At the top it's a circle.
+
+    try:
+        ids = [entry.id for entry in HouseholdList(settings).entries()]
+    except HouseholdListError:  # Then no household can be opened, so none can be updated.
+        ids = []
+    older = {}
+    if _is_older(settings.install_db_path, key.for_accounts(), INSTALL_MIGRATIONS):
+        older[ACCOUNTS] = settings.install_db_path
+    for id_ in ids:
+        path = settings.households_dir / f"{id_}.sqlite3"
+        if _is_older(path, key.for_household(id_), MIGRATIONS):
+            older[id_] = path
+    if not older:  # Before any look at the backup folder: it can be a share that's asleep.
+        return None
+    return write_full_backup(
+        settings, key, ids, Why.UPDATE, folder=settings.backup_folder, hold=nullcontext
+    )
+
+
+def _is_older(path: Path, key: bytes, migrations: Path) -> bool:
+    """Whether opening this file would update it. One that can't be opened can't be updated."""
+    try:
+        return (
+            stat.S_ISREG(path.lstat().st_mode)
+            and database_version(path, key, migrations) is DatabaseVersion.OLDER
+        )
+    except (OSError, sqlcipher.Error, DamagedDatabase):
+        return False

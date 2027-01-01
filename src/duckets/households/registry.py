@@ -110,10 +110,13 @@ class HouseholdRegistry:
         self._reader_retirements: WeakSet[threading.Event] = WeakSet()
         self._owner: OwnerLock | None = None
         if not read_only:
+            from duckets.backups.update import back_up_before_update
+
             owner = OwnerLock.acquire(settings)
             try:
                 self._check_households_dir()
                 self._tighten_writer_folder_modes()
+                back_up_before_update(settings, self._key)  # Every way in makes a registry first.
             except BaseException as error:
                 try:
                     owner.release()
