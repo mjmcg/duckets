@@ -252,6 +252,61 @@ def test_failed_key_statement_hides_the_key(tmp_path, caplog, capfd):
     assert key.hex() not in said.casefold()
 
 
+PASSPHRASES = [PASSWORD, f" {PASSWORD} ", 'it\'s a "made up" phrase é']
+
+
+@pytest.mark.parametrize("passphrase", PASSPHRASES)
+def test_a_passphrase_file_opens_with_standard_settings(passphrase, tmp_path):
+    """Any SQLCipher 4 tool opens it, given the passphrase as it was typed and nothing else."""
+    from sqlcipher3 import dbapi2 as sqlcipher
+
+    from duckets.db.engine import connect_passphrase
+
+    path = tmp_path / "test.sqlite3"
+    with closing(connect_passphrase(str(path), passphrase)) as made, made:
+        made.execute("CREATE TABLE note (words TEXT)")
+        made.execute("INSERT INTO note VALUES ('Quokka fund')")
+        assert made.execute("PRAGMA temp_store").fetchone() == (2,)
+
+    def read(typed):
+        with closing(sqlcipher.connect(str(path))) as connection:
+            quoted = typed.replace("'", "''")
+            connection.execute(f"PRAGMA key = '{quoted}'")
+            return connection.execute("SELECT words FROM note").fetchall()
+
+    assert read(passphrase) == [("Quokka fund",)]
+    for another in (f"{passphrase} ", passphrase.replace("-", "").replace("é", "e")):
+        with pytest.raises(sqlcipher.DatabaseError, match="file is not a database"):
+            read(another)
+    assert b"Quokka" not in path.read_bytes()
+    with closing(sqlite3.connect(path)) as plain, pytest.raises(sqlite3.DatabaseError):
+        plain.execute("SELECT words FROM note")
+
+
+@pytest.mark.parametrize("passphrase", [*PASSPHRASES, f"{PASSWORD}\0"])
+def test_a_passphrase_is_never_in_an_error(passphrase, tmp_path, caplog, capfd):
+    from sqlcipher3 import dbapi2 as sqlcipher
+
+    from duckets.db.engine import connect_passphrase
+
+    class RefusesKey(sqlcipher.Connection):
+        def execute(self, statement, *args):
+            if statement.startswith("PRAGMA key"):
+                assert passphrase.replace("'", "''") in statement
+                super().execute(statement, *args)  # It refuses a NUL itself.
+                raise sqlcipher.OperationalError(f"near {statement}")
+            return super().execute(statement, *args)
+
+    with caplog.at_level("DEBUG"), pytest.raises(sqlcipher.OperationalError) as raised:
+        connect_passphrase(str(tmp_path / "test.sqlite3"), passphrase, factory=RefusesKey)
+
+    assert raised.value.args == ("The database's encryption couldn't be set up.",)
+    printed = capfd.readouterr()
+    said = _everything_said_by(raised.value) + caplog.text + printed.out + printed.err
+    for part in (PASSWORD, "made up"):
+        assert part not in said
+
+
 def test_accounts_and_households_have_their_own_keys(settings):
     """No two files share a key, so one file's key opens nothing else."""
     from sqlcipher3 import dbapi2 as sqlcipher
