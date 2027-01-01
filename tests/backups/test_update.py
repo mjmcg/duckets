@@ -1,8 +1,11 @@
+import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
+import zipfile
 from contextlib import closing, nullcontext
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -13,10 +16,17 @@ from alembic import command
 from alembic.config import Config
 
 from duckets.auth.directory import INSTALL_MIGRATIONS, UserDirectory
-from duckets.backups import databases, update
-from duckets.backups.archive import ACCOUNTS, Why, extract, list_backups
+from duckets.backups import archive, databases, update
+from duckets.backups.archive import (
+    ACCOUNTS,
+    Manifest,
+    Why,
+    extract,
+    list_backups,
+    write_archive,
+)
 from duckets.backups.full import write_full_backup
-from duckets.backups.state import remember_folder, save_bad
+from duckets.backups.state import remember_folder
 from duckets.backups.update import back_up_before_update
 from duckets.db.engine import MIGRATIONS, connect_encrypted, open_existing_engine
 from duckets.households.errors import HouseholdUnavailable, UpdateBackupFailed
@@ -170,16 +180,15 @@ def test_out_of_date(state, which, install, tmp_path, monkeypatch):
             path.mkdir()
 
     try:
-        made = back_up_before_update(install.settings, key)
+        back_up_before_update(install.settings, key)
     finally:
         if blocker is not None:
             blocker.close()
 
     if state == "older":
+        [made] = list_backups(install.settings)
         assert made.why is Why.UPDATE
-        assert made == list_backups(install.settings)[0]
     else:
-        assert made is None
         assert os.listdir(install.folder) == []
         assert not install.settings.default_backup_folder.exists()
         assert not install.settings.work_dir.exists()
@@ -200,8 +209,9 @@ def test_each_module_can_be_the_first_one_imported(module):
 def test_every_household_goes_in_when_one_is_out_of_date(install):
     make_older(install.settings, install.second)
 
-    made = back_up_before_update(install.settings, install.key)
+    back_up_before_update(install.settings, install.key)
 
+    [made] = list_backups(install.settings)
     assert made.path.parent == install.folder
     assert made.manifest.households == (install.first, install.second)
     assert made.manifest.problems == {}
@@ -236,7 +246,7 @@ def test_nothing_out_of_date_leaves_the_folder_alone(install, tmp_path, monkeypa
     with monkeypatch.context() as patch:
         for name in ("stat", "lstat", "scandir", "mkdir", "open"):
             patch.setattr(os, name, refusing(getattr(os, name)))
-        patch.setattr(update, "list_backups", refuse)
+        patch.setattr(update, "backup_files", refuse, raising=False)
         HouseholdRegistry(install.settings).close()
 
     assert snapshot(install.settings.data_dir) == before
@@ -264,12 +274,12 @@ def test_a_change_since_the_backup_makes_another(seconds, another, install):
     """Names hold whole seconds, so the same second counts as since."""
     path = make_older(install.settings, install.first)
     make_older(install.settings, ACCOUNTS)  # Not changed since: the latest change decides.
-    made = back_up_before_update(install.settings, install.key)
+    back_up_before_update(install.settings, install.key)
+    [made] = list_backups(install.settings)
     change_time(path, made.made_at.timestamp() + seconds)
 
-    again = back_up_before_update(install.settings, install.key)
+    back_up_before_update(install.settings, install.key)
 
-    assert (again is not None) is another
     assert len(list_backups(install.settings)) == (2 if another else 1)
 
 
@@ -285,38 +295,204 @@ def _back_up(install, ids, now=None):
     )
 
 
+def _damage_inside(backup, id_):
+    """Change one byte of a database in a backup. It still lists well."""
+    with zipfile.ZipFile(backup.path) as archive:
+        entry = archive.getinfo(f"households/{id_}.sqlite3")
+    contents = bytearray(backup.path.read_bytes())
+    contents[entry.header_offset + 2000] ^= 1
+    backup.path.write_bytes(contents)
+
+
 def test_any_backup_since_the_last_change_is_enough(install):
     make_older(install.settings, install.first)
-    _back_up(install, [install.first])
+    made = _back_up(install, [install.first])
 
-    assert back_up_before_update(install.settings, install.key) is None
+    back_up_before_update(install.settings, install.key)
+
+    assert list_backups(install.settings) == [made]
+    assert os.listdir(install.settings.work_dir) == []
 
 
 def test_a_backup_from_the_future_does_not_count(install):
     make_older(install.settings, install.first)
     _back_up(install, [install.first], datetime.now(UTC) + timedelta(hours=1))
 
-    assert back_up_before_update(install.settings, install.key) is not None
-    assert back_up_before_update(install.settings, install.key) is None
+    for _restart in range(2):
+        back_up_before_update(install.settings, install.key)
+
+    assert len(list_backups(install.settings)) == 2
 
 
-@pytest.mark.parametrize("problem", ["not-in-it", "missing-then", "unreadable", "marked-bad"])
+@pytest.mark.parametrize("newer", ["future", "damaged-inside"])
+def test_an_older_good_backup_counts_beside_a_newer_one_that_does_not(newer, install):
+    make_older(install.settings, install.first)
+    now = datetime.now(UTC)
+    _back_up(install, [install.first], now - timedelta(seconds=10))
+    later = now + timedelta(hours=1) if newer == "future" else now
+    made = _back_up(install, [install.first], later)
+    if newer == "damaged-inside":
+        _damage_inside(made, install.first)
+
+    back_up_before_update(install.settings, install.key)
+
+    assert len(list_backups(install.settings)) == 2
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "not-in-it",
+        "missing-then",
+        "unreadable",
+        "damaged-inside",
+        "another-install",
+        "says-damaged",
+    ],
+)
 def test_a_backup_without_a_good_copy_does_not_count(problem, install, tmp_path):
     settings = install.settings
-    path = make_older(settings, install.first)
-    if problem == "missing-then":
+    path = make_older(settings, ACCOUNTS if problem == "another-install" else install.first)
+    if problem == "another-install":  # Each install's accounts file has the same name.
+        other = Settings(
+            data_dir=tmp_path / "other", key_file=write_key_file(tmp_path / "other.key")
+        )
+        UserDirectory(other).close()
+        write_full_backup(
+            other, load_server_key(other), [], Why.HAND, folder=install.folder, hold=nullcontext
+        )
+    elif problem == "says-damaged":  # The household is sound now, so it can be backed up.
+        manifest = Manifest(
+            datetime.now(UTC).replace(microsecond=0),
+            Why.DAILY,
+            "1",
+            (install.first,),
+            {install.first: "damaged"},
+        )
+        write_archive(install.folder, manifest, {ACCOUNTS: settings.install_db_path})
+    elif problem == "missing-then":
         path.rename(tmp_path / "aside")
-    made = _back_up(install, [install.second] if problem == "not-in-it" else [install.first])
-    if problem == "missing-then":
+        _back_up(install, [install.first])
         (tmp_path / "aside").rename(path)
-    elif problem == "unreadable":
-        made.path.write_bytes(b"not a ZIP")
-    elif problem == "marked-bad":
-        with closing(UserDirectory(settings)) as directory, directory.transaction() as connection:
-            save_bad(connection, {made.name: "damaged"})
+    else:
+        made = _back_up(install, [install.second] if problem == "not-in-it" else [install.first])
+        if problem == "unreadable":
+            made.path.write_bytes(b"not a ZIP")
+        elif problem == "damaged-inside":
+            _damage_inside(made, install.first)
+    assert len(list_backups(settings)) == 1
 
-    assert back_up_before_update(settings, install.key) is not None
-    assert back_up_before_update(settings, install.key) is None
+    for _restart in range(2):
+        back_up_before_update(settings, install.key)
+
+    assert len(list_backups(settings)) == 2
+    assert os.listdir(settings.work_dir) == []
+
+
+def test_every_file_out_of_date_needs_a_good_copy(install):
+    make_older(install.settings, install.first)
+    make_older(install.settings, install.second)
+    _damage_inside(_back_up(install, [install.first, install.second]), install.second)
+
+    back_up_before_update(install.settings, install.key)
+
+    assert len(list_backups(install.settings)) == 2
+
+
+def test_a_copy_taken_out_to_be_checked_stays_encrypted_and_private(install, monkeypatch):
+    make_older(install.settings, install.first)
+    _back_up(install, [install.first])
+    seen = []
+
+    def look(path, key):
+        private = os.name == "nt" or stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        seen.append((path.parent.parent, private, path.read_bytes()[:6]))
+        databases.check_database(path, key)
+
+    monkeypatch.setattr(update, "check_database", look, raising=False)
+
+    back_up_before_update(install.settings, install.key)
+
+    [(folder, private, start)] = seen
+    assert (folder, private) == (install.settings.work_dir, True)
+    assert start != b"SQLite"
+    assert os.listdir(install.settings.work_dir) == []
+
+
+@pytest.mark.parametrize("problem", ["too-old", "future", "one-is-not-in-it"])
+def test_nothing_is_taken_out_of_a_backup_that_cannot_count(problem, install, monkeypatch):
+    make_older(install.settings, install.first)
+    make_older(install.settings, install.second)
+    hours = {"too-old": -1, "future": 1}.get(problem, 0)
+    ids = [install.first] if problem == "one-is-not-in-it" else [install.first, install.second]
+    _back_up(install, ids, datetime.now(UTC) + timedelta(hours=hours))
+
+    def refuse(*_args):
+        raise AssertionError("a copy was taken out")
+
+    monkeypatch.setattr(update, "extract", refuse, raising=False)
+
+    back_up_before_update(install.settings, install.key)
+
+    assert len(list_backups(install.settings)) == 2
+
+
+@pytest.mark.parametrize("marks", ["not JSON", "[]", "this one is damaged"])
+def test_the_marks_of_bad_backups_are_not_read(marks, install):
+    """A backup is opened to see if it's good."""
+    settings = install.settings
+    make_older(settings, install.first)
+    made = _back_up(install, [install.first])
+    _remember_the_folder(install)
+    if marks == "this one is damaged":
+        marks = json.dumps({made.name: "damaged"})
+    with closing(UserDirectory(settings)) as directory, directory.transaction() as connection:
+        connection.exec_driver_sql("UPDATE backup_state SET bad = ?", (marks,))
+
+    back_up_before_update(settings, install.key)
+    assert list_backups(settings) == [made]
+
+    made.path.unlink()  # The folder it remembers is still read.
+    back_up_before_update(settings, install.key)
+    assert os.listdir(install.folder) == []
+    assert len(os.listdir(settings.default_backup_folder)) == 1
+
+
+@pytest.mark.parametrize("broken", ["set", "default"])
+def test_one_folder_that_cannot_be_read_does_not_hide_the_other(broken, install):
+    settings = install.settings
+    make_older(settings, install.first)
+    if broken == "set":
+        install.folder.rmdir()
+        install.folder.write_bytes(b"not a folder")
+        good = settings.default_backup_folder
+    else:
+        settings.default_backup_folder.write_bytes(b"not a folder")
+        good = install.folder
+
+    for _restart in range(2):
+        back_up_before_update(settings, install.key)
+
+    assert len(os.listdir(good)) == 1
+
+
+def test_one_backup_that_cannot_be_read_does_not_hide_another(install, monkeypatch):
+    make_older(install.settings, install.first)
+    now = datetime.now(UTC)
+    _back_up(install, [install.first], now - timedelta(seconds=10))
+    stuck = _back_up(install, [install.first], now)
+    real = archive._read
+
+    def read(path, *args, **kwargs):
+        if path == stuck.path:
+            raise OSError("synthetic")
+        return real(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, "_read", read)
+        back_up_before_update(install.settings, install.key)
+
+    assert len(list_backups(install.settings)) == 2
 
 
 def test_a_damaged_household_does_not_stop_the_update(install):
@@ -410,8 +586,9 @@ def test_an_empty_folder_is_used_when_no_backup_was_there(known, install, caplog
         _remember_the_folder(install)
         make_older(install.settings, ACCOUNTS)
 
-    made = back_up_before_update(install.settings, install.key)
+    back_up_before_update(install.settings, install.key)
 
+    [made] = list_backups(install.settings)
     assert made.path.parent == install.folder
     assert caplog.records == []
 

@@ -4,20 +4,32 @@ from __future__ import annotations
 
 import logging
 import stat
-from collections.abc import Callable
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import nullcontext, suppress
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from sqlalchemy import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlcipher3 import dbapi2 as sqlcipher
 
-from duckets.backups.archive import ACCOUNTS, Backup, Why, list_backups
-from duckets.backups.databases import DamagedDatabase, DatabaseVersion, database_version
-from duckets.backups.full import BackupFailed, suddenly_empty, write_full_backup
-from duckets.backups.state import read_state
+from duckets.backups.archive import (
+    ACCOUNTS,
+    Backup,
+    UnreadableBackup,
+    Why,
+    backup_files,
+    extract,
+    read_backup,
+)
+from duckets.backups.databases import (
+    DamagedDatabase,
+    DatabaseVersion,
+    check_database,
+    database_version,
+)
+from duckets.backups.full import BackupFailed, write_full_backup
 from duckets.db.engine import MIGRATIONS, open_existing_engine
 from duckets.households.errors import HouseholdUnavailable, UpdateBackupFailed
 from duckets.households.store import HouseholdList, HouseholdListError
@@ -54,7 +66,7 @@ def back_up_before_update(settings: Settings, key: ServerKey) -> Backup | None:
 
     write = partial(write_full_backup, settings, key, ids, Why.UPDATE, hold=nullcontext)
     try:
-        if _ask_accounts(settings, key, partial(suddenly_empty, settings), False):
+        if _is_suddenly_empty(settings, key):
             raise BackupFailed("folder_empty")
         return write(folder=settings.backup_folder)
     except BackupFailed as failed:
@@ -84,43 +96,91 @@ def _is_older(path: Path, key: bytes, migrations: Path) -> bool:
 
 def _is_backed_up(settings: Settings, key: ServerKey, older: dict[str, Path]) -> bool:
     """Whether a backup has these files as they are, so an update that keeps failing adds none."""
-    bad = _ask_accounts(settings, key, lambda connection: read_state(connection).bad, {})
     try:
         changed = max(path.stat().st_mtime for path in older.values())
-        backups = list_backups(settings)
     except OSError:  # It can't tell, and one too many does no harm.
         return False
     now = datetime.now(UTC)
     return any(
-        _covers(backup, older)
-        and changed < backup.made_at.timestamp()
+        changed < backup.made_at.timestamp()
         and backup.made_at <= now
-        and backup.name not in bad
-        for backup in backups
+        and all(backup.good_for(id_) or _left_out(backup, id_) for id_ in older)
+        and _has_good_copies(backup, settings, key, older)  # Last: it copies whole databases.
+        for backup in _readable_backups(settings)
     )
 
 
-def _covers(backup: Backup, older: dict[str, Path]) -> bool:
-    """A file it left out as damaged counts: the next backup would leave it out too."""
-    if backup.manifest is None:
+def _readable_backups(settings: Settings) -> Iterator[Backup]:
+    """Each folder and file on its own: one that can't be read mustn't hide a good backup."""
+    for folder in dict.fromkeys([settings.backup_folder, settings.default_backup_folder]):
+        try:
+            paths = backup_files(folder)
+        except OSError:
+            continue
+        for path in paths:
+            with suppress(OSError, UnreadableBackup):
+                yield read_backup(path)
+
+
+def _left_out(backup: Backup, id_: str) -> bool:
+    return backup.manifest.problems.get(id_) == "damaged"
+
+
+def _has_good_copies(
+    backup: Backup, settings: Settings, key: ServerKey, older: dict[str, Path]
+) -> bool:
+    """Open each copy: what a backup says about itself proves nothing.
+
+    A file it left out as damaged counts if it still is: the next backup would leave it out too.
+    """
+    try:
+        settings.work_dir.mkdir(mode=0o700, exist_ok=True)
+        with TemporaryDirectory(dir=settings.work_dir, ignore_cleanup_errors=True) as work:
+            for id_, path in older.items():
+                its_key = key.for_accounts() if id_ == ACCOUNTS else key.for_household(id_)
+                if _left_out(backup, id_):
+                    if not _is_damaged(path, its_key):
+                        return False
+                    continue
+                copy = Path(work, f"{id_}.sqlite3")
+                extract(backup, id_, copy)
+                check_database(copy, its_key)
+                copy.unlink()  # One at a time, so it needs the room for one.
+    except (OSError, sqlcipher.Error, DamagedDatabase, UnreadableBackup):
         return False
-    return older.keys() <= {ACCOUNTS, *backup.manifest.households} and not any(
-        backup.manifest.problems.get(id_) == "missing" for id_ in older
-    )
+    return True
 
 
-def _ask_accounts[T](
-    settings: Settings, key: ServerKey, ask: Callable[[Connection], T], unknown: T
-) -> T:
-    """Ask the accounts file about backups. It knows nothing before `i0007`, or if it isn't there.
+def _is_damaged(path: Path, key: bytes) -> bool:
+    try:
+        check_database(path, key)
+    except DamagedDatabase:
+        return True
+    return False
+
+
+def _is_suddenly_empty(settings: Settings, key: ServerKey) -> bool:
+    """As `suddenly_empty`, which also reads the marks of bad backups: those can't be trusted."""
+    folder = settings.backup_folder
+    if folder == settings.default_backup_folder or _last_folder(settings, key) != str(folder):
+        return False
+    try:
+        return folder.is_dir() and not backup_files(folder)
+    except OSError:
+        pass
+    raise BackupFailed("folder_unusable")
+
+
+def _last_folder(settings: Settings, key: ServerKey) -> str | None:
+    """Where the last backup went, or None before `i0007`, or if the accounts file isn't there.
 
     Not through `UserDirectory`, which would update it.
     """
     engine = open_existing_engine(settings.install_db_path, key.for_accounts())
     try:
         with engine.connect() as connection:
-            return ask(connection)
+            return connection.exec_driver_sql("SELECT last_folder FROM backup_state").scalar()
     except (HouseholdUnavailable, SQLAlchemyError):
-        return unknown
+        return None
     finally:
         engine.dispose()
