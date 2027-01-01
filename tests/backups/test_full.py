@@ -109,7 +109,7 @@ def _refused(install, code, why=Why.HAND, folder=None):
     assert raised.value.code == code
     assert raised.value.args == (code,)
     assert raised.value.__cause__ is raised.value.__context__ is None
-    assert os.listdir(install.settings.work_dir) == []
+    assert list(install.settings.work_dir.glob("*")) == []  # It may not have been made yet.
     folder = folder or install.folder
     assert not folder.is_dir() or os.listdir(folder) == []
 

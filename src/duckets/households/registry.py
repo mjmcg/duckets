@@ -133,7 +133,7 @@ class HouseholdRegistry:
 
     @contextmanager
     def maintaining(self, timeout: float = 30) -> Iterator[None]:
-        """Run one backup, check, restore or delete at a time, from an empty working folder.
+        """Run one backup, check, restore or delete at a time. It makes its own working folder.
 
         Never call registry.close() inside this context: it waits for it to end.
         """
@@ -143,7 +143,7 @@ class HouseholdRegistry:
         try:
             with self._state_changed:
                 self._wait_for_close()
-            self._empty_work_dir()
+            self._remove_work_dir()
             yield
         finally:
             self._maintenance_lock.release()
@@ -581,24 +581,11 @@ class HouseholdRegistry:
         except Exception as error:
             logger.warning("Household disposal failed: %s", type(error).__name__)
 
-    def _empty_work_dir(self) -> None:
+    def _remove_work_dir(self) -> None:
         """Whatever is in it was left by a crash: everyone who uses it is in `maintaining`."""
-        work_dir = self.settings.work_dir
         try:
-            work_dir.mkdir(exist_ok=True, mode=0o700)
-            info = work_dir.lstat()
-            reparse_attributes = getattr(info, "st_file_attributes", 0)
-            # Through a link, this would empty a folder that isn't Duckets'.
-            if (
-                not stat.S_ISDIR(info.st_mode)
-                or reparse_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            ):
-                raise NotADirectoryError
-            for left_over in work_dir.iterdir():
-                if left_over.is_dir() and not left_over.is_symlink():
-                    shutil.rmtree(left_over)
-                else:
-                    left_over.unlink()
+            with suppress(FileNotFoundError):
+                shutil.rmtree(self.settings.work_dir)  # It refuses a link: only our own files go.
             return
         except OSError as error:
             failure_type = type(error).__name__

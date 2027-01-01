@@ -2421,23 +2421,62 @@ def test_holding_while_the_household_is_removed(settings):
         registry.close()
 
 
-def test_maintaining_empties_the_working_folder(settings, tmp_path):
+def test_maintaining_removes_the_working_folder(settings, tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "kept").write_bytes(b"kept")
     with closing(HouseholdRegistry(settings)) as registry:
         with registry.maintaining():
-            assert list(settings.work_dir.iterdir()) == []
-            (settings.work_dir / "crashed").mkdir()
+            assert not settings.work_dir.exists()
+            (settings.work_dir / "crashed").mkdir(parents=True)
             (settings.work_dir / "crashed" / "copy.sqlite3").write_bytes(b"left over")
             (settings.work_dir / "loose.sqlite3").write_bytes(b"left over")
             if os.name != "nt":
-                assert stat.S_IMODE(settings.work_dir.stat().st_mode) == 0o700
                 (settings.work_dir / "link").symlink_to(outside, target_is_directory=True)
         with registry.maintaining():
-            assert list(settings.work_dir.iterdir()) == []
+            assert not settings.work_dir.exists()
 
     assert (outside / "kept").read_bytes() == b"kept"
+
+
+@pytest.mark.skipif(
+    not shutil.rmtree.avoids_symlink_attacks, reason="Python can't delete a folder that safely here"
+)
+def test_a_working_folder_swapped_for_a_link_after_the_first_look(settings, tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept").write_bytes(b"kept")
+    settings.work_dir.mkdir(parents=True)
+    swapped = []
+
+    def swapping(look, **without_following):
+        def look_then_swap(path, **kwargs):
+            found = look(path, **kwargs)
+            ours = (
+                str(path) == str(settings.work_dir) and without_following.items() <= kwargs.items()
+            )
+            if ours and not swapped:
+                swapped.append(path)
+                settings.work_dir.rename(tmp_path / "aside")
+                settings.work_dir.symlink_to(outside, target_is_directory=True)
+            return found
+
+        return look_then_swap
+
+    outcome = "went on"
+    with closing(HouseholdRegistry(settings)) as registry, monkeypatch.context() as patch:
+        # Which of the two is the first look depends on Python's version.
+        patch.setattr(os, "stat", swapping(os.stat, follow_symlinks=False))
+        patch.setattr(os, "lstat", swapping(os.lstat))
+        try:
+            with registry.maintaining():
+                pass
+        except HouseholdUnavailable:
+            outcome = "refused"
+
+    assert swapped
+    assert os.listdir(outside) == ["kept"]
+    assert outcome == "refused"
 
 
 @pytest.mark.parametrize("kind", ["link", "file", "cannot-empty"])
