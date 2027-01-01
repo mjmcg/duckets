@@ -453,7 +453,15 @@ def test_the_backups_of_an_old_install_stay(duckets, settings, tmp_path):
     assert len(after - before) == 1
 
 
-def test_a_store_that_cannot_save_does_not_repeat_the_job(duckets, settings, caplog):
+def test_a_store_that_cannot_save_does_not_repeat_the_job(duckets, settings, monkeypatch, caplog):
+    made = []
+
+    def count(*args):
+        made.append(daily_backup(*args))
+        return made[-1]
+
+    monkeypatch.setattr(app_module, "daily_backup", count)
+
     def setup(app):
         def fail():
             raise OSError("synthetic Marmoset")
@@ -462,6 +470,7 @@ def test_a_store_that_cannot_save_does_not_repeat_the_job(duckets, settings, cap
 
     jobs = duckets.run(1, 1, 1, setup=setup)
 
+    assert made == ["ok"]  # Not only the files: of two made in one day, the older is deleted.
     assert len(list_backups(settings)) == 1
     assert jobs.get(JobKind.BACKUP, "") is None
     assert "Job not saved: OSError" in caplog.text
