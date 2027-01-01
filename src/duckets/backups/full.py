@@ -32,7 +32,7 @@ from duckets.backups.archive import (
 from duckets.backups.databases import DamagedDatabase, copy_database
 from duckets.backups.state import read_state, remember_folder
 from duckets.households.registry import HouseholdRegistry
-from duckets.keys import _PLAIN_HEADER, ServerKey
+from duckets.keys import ServerKey
 from duckets.settings import Settings
 
 logger = logging.getLogger("duckets")
@@ -123,10 +123,10 @@ def write_full_backup(
             its_key = key.for_accounts() if id_ == ACCOUNTS else key.for_household(id_)
             with nullcontext() if id_ == ACCOUNTS else hold(id_):
                 problem = _step("copy_failed", _copy, source, target, its_key)
-            if problem is not None:
-                problems[id_] = problem
-            if problem != "missing":
+            if problem is None:
                 files[id_] = target
+            else:
+                problems[id_] = problem
         manifest = Manifest(made_at, why, __version__, manifest_ids, problems)
         return _step("folder_unusable", write_archive, folder, manifest, files)
     finally:
@@ -203,14 +203,5 @@ def _copy(source: Path, target: Path, key: bytes) -> str | None:
     try:
         copy_database(source, target, key)
         return None
-    except DamagedDatabase:
-        pass
-    # The raw bytes are the best there is, unless anyone could read them: then it isn't Duckets'
-    # own file. Only here: closing a database that's in use this way drops SQLite's locks on it.
-    with source.open("rb") as file:
-        plain = file.read(len(_PLAIN_HEADER)) == _PLAIN_HEADER
-    if plain:
-        target.unlink()  # It's still empty.
-        return "missing"
-    shutil.copyfile(source, target)
-    return "damaged"
+    except DamagedDatabase:  # Left out: it may not even be encrypted.
+        return "damaged"

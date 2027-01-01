@@ -63,7 +63,7 @@ class Manifest:
     why: Why
     duckets: str
     households: tuple[str, ...]
-    problems: dict[str, str]  # A household's id, or ACCOUNTS, to "damaged" or "missing".
+    problems: dict[str, str]  # What's left out: an id, or ACCOUNTS, to "damaged" or "missing".
 
 
 @dataclass(frozen=True)
@@ -267,7 +267,7 @@ def _opened(path: Path, name: str) -> Iterator[tuple[zipfile.ZipFile, Manifest]]
             _check_entries(archive, size)
             manifest = _parse_manifest(archive.read(_MANIFEST), *parts)
             ids = {ACCOUNTS, *manifest.households}
-            present = {id_ for id_ in ids if manifest.problems.get(id_) != "missing"}
+            present = ids - manifest.problems.keys()
             if set(archive.namelist()) != {_MANIFEST, *map(_entry_name, present)}:
                 raise UnreadableBackup
             yield archive, manifest

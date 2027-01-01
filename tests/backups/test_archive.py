@@ -104,7 +104,7 @@ def test_write_then_read(make, folder, tmp_path):
 
 
 def test_manifest_has_only_these_keys(make, folder):
-    make(_manifest(problems={FIRST: "damaged", SECOND: "missing"}), ids=(ACCOUNTS, FIRST))
+    make(_manifest(problems={FIRST: "damaged", SECOND: "missing"}), ids=(ACCOUNTS,))
 
     with zipfile.ZipFile(folder / NAME) as written:
         assert json.loads(written.read("manifest.json")) == {
@@ -115,11 +115,7 @@ def test_manifest_has_only_these_keys(make, folder):
             "households": [FIRST, SECOND],
             "problems": {FIRST: "damaged", SECOND: "missing"},
         }
-        assert sorted(written.namelist()) == [
-            f"households/{FIRST}.sqlite3",
-            "install.sqlite3",
-            "manifest.json",
-        ]
+        assert sorted(written.namelist()) == ["install.sqlite3", "manifest.json"]
 
 
 def test_a_backup_past_two_gigabytes_reads_back(make, folder, tmp_path, monkeypatch):
@@ -275,6 +271,9 @@ def _claim_a_far_record(data):
         ),
         pytest.param(
             _with_manifest(_raw_manifest(problems={ACCOUNTS: "missing"})), id="missing-but-there"
+        ),
+        pytest.param(
+            _with_manifest(_raw_manifest(problems={FIRST: "damaged"})), id="damaged-but-there"
         ),
     ],
 )

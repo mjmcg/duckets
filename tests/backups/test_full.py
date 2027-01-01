@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 import stat
 import time
+import zipfile
 from collections import namedtuple
 from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, date, datetime, timedelta
@@ -148,42 +149,25 @@ def test_no_name_or_path_in_the_file(install, caplog):
         assert private not in caplog.text
 
 
-@pytest.mark.parametrize("damaged", ["household", ACCOUNTS])
-def test_a_damaged_household_goes_in_raw_and_is_marked(damaged, install, tmp_path):
-    id_ = install.first if damaged == "household" else ACCOUNTS
-    source = install.settings.install_db_path
-    if damaged == "household":
-        source = _household_file(install, id_)
-    raw = _change_a_byte(source)
-
-    made = write_full_backup(
-        install.settings,
-        install.registry.server_key,
-        [install.first, install.second],
-        Why.DAILY,
-        folder=install.folder,
-        hold=install.registry.holding,
-    )
-
-    assert made.manifest.problems == {id_: "damaged"}
-    assert not made.good_for(id_)
-    assert made.good_for(install.second)
-    extract(made, id_, tmp_path / "raw")
-    assert (tmp_path / "raw").read_bytes() == raw
-    assert source.read_bytes() == raw
-
-
-@pytest.mark.parametrize("plain", ["household", ACCOUNTS])
-def test_a_file_that_is_not_encrypted_stays_out(plain, install, monkeypatch):
-    """One from before Duckets encrypted them, put back by mistake: anyone could read a raw copy."""
+@pytest.mark.parametrize("which", ["household", ACCOUNTS])
+@pytest.mark.parametrize("kind", ["changed", "not-encrypted", "not-encrypted-and-changed"])
+def test_a_damaged_file_stays_out_and_is_marked(which, kind, install, tmp_path, monkeypatch):
+    """One that isn't encrypted could be read by anyone, and damage can hide that it isn't."""
     id_, file = ACCOUNTS, install.settings.install_db_path
-    if plain == "household":
+    if which == "household":
         id_, file = install.first, _household_file(install, install.first)
-    file.unlink()
-    with closing(sqlite3.connect(file)) as connection, connection:
-        connection.execute("CREATE TABLE note (words TEXT)")
-        connection.execute("INSERT INTO note VALUES ('Marmoset savings')")
-    assert b"Marmoset savings" in file.read_bytes()
+    if kind == "changed":
+        text = _change_a_byte(file)[-100:]
+    else:
+        text = b"Marmoset savings"
+        file.unlink()
+        with closing(sqlite3.connect(file)) as connection, connection:
+            connection.execute("CREATE TABLE note (words TEXT)")
+            connection.execute("INSERT INTO note VALUES ('Marmoset savings')")
+        if kind == "not-encrypted-and-changed":
+            file.write_bytes(b"X" + file.read_bytes()[1:])
+    contents = file.read_bytes()
+    assert text in contents
     working = {}
     real = full.write_archive
 
@@ -202,11 +186,19 @@ def test_a_file_that_is_not_encrypted_stays_out(plain, install, monkeypatch):
         hold=install.registry.holding,
     )
 
-    assert b"Marmoset savings" not in made.path.read_bytes()
-    assert not any(b"Marmoset savings" in contents for contents in working.values())
-    assert set(working) == {install.first, install.second, ACCOUNTS} - {id_}
-    assert made.manifest.problems == {id_: "missing"}
+    assert text not in made.path.read_bytes()
+    assert working[install.second]
+    assert not any(text in copy for copy in working.values())
+    assert made.manifest.problems == {id_: "damaged"}
     assert read_backup(made.path) == made
+    with zipfile.ZipFile(made.path) as written:
+        assert len(written.namelist()) == 3  # The manifest and the two that are fine.
+    with pytest.raises(UnreadableBackup):
+        extract(made, id_, tmp_path / "damaged")
+    key = install.registry.server_key.for_household(install.second)
+    query = "SELECT name FROM household"
+    assert _rows(made, install.second, key, query, tmp_path / "2") == [("Second household",)]
+    assert file.read_bytes() == contents
 
 
 @pytest.mark.parametrize("kind", ["gone", "link", "pipe"])

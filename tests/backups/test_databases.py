@@ -208,7 +208,7 @@ def test_a_damaged_source_never_gives_a_good_copy(tmp_path, key):
 
 
 def test_a_bad_copy_of_a_good_source_is_not_called_damaged(tmp_path, key, monkeypatch):
-    """`DamagedDatabase` means the source, whose raw bytes are then the best there is."""
+    """`DamagedDatabase` means the source, which a backup then leaves out."""
     source = _make_notes(tmp_path / "source.sqlite3", key)
     target = tmp_path / "copy.sqlite3"
     real = databases.check_database
