@@ -274,13 +274,15 @@ def _opened(path: Path, name: str) -> Iterator[tuple[zipfile.ZipFile, Manifest]]
 
 
 def _open_regular_file(path: Path) -> BinaryIO:
-    """Open once, then look at what was opened: the path could hold something else by then."""
+    """Look before opening it, and again after: the path could hold something else by then."""
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise UnreadableBackup
     # A link isn't followed, and a named pipe would otherwise wait forever.
     extra = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         file = open(path, "rb", opener=lambda name, flags: os.open(name, flags | extra))
     except OSError as error:
-        if error.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):  # A link, a folder, a socket.
+        if error.errno == errno.ELOOP:  # A link.
             raise UnreadableBackup from None
         raise
     if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):

@@ -348,13 +348,15 @@ def test_a_file_swapped_after_it_was_looked_at_is_refused(make, folder, tmp_path
 
 
 @posix
-@pytest.mark.parametrize("kind", ["missing", "link", "folder", "pipe"])
-def test_only_a_regular_file_is_read(make, tmp_path, folder, kind):
+@pytest.mark.parametrize("kind", ["missing", "link", "link-without-the-flag", "folder", "pipe"])
+def test_only_a_regular_file_is_read(make, tmp_path, folder, monkeypatch, kind):
     path = folder / NAME
-    if kind == "link":
+    if kind.startswith("link"):
         make()
         path.rename(tmp_path / NAME)
         path.symlink_to(tmp_path / NAME)
+        if kind == "link-without-the-flag":  # As on Windows.
+            monkeypatch.delattr(os, "O_NOFOLLOW")
     elif kind == "folder":
         path.mkdir()
     elif kind == "pipe":
@@ -362,6 +364,18 @@ def test_only_a_regular_file_is_read(make, tmp_path, folder, kind):
 
     with pytest.raises(UnreadableBackup):
         read_backup(path)
+
+
+def test_a_disk_error_on_opening_is_not_a_bad_backup(make, monkeypatch):
+    made = make()
+
+    def drop_out(path, *_args):
+        raise OSError(errno.ENXIO, "synthetic", str(path))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", drop_out)
+        with pytest.raises(OSError, match="synthetic"):
+            read_backup(made.path)
 
 
 def test_a_changed_byte_in_a_database_is_found_on_the_way_out(make, folder, tmp_path):
