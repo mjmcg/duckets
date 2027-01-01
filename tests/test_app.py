@@ -64,6 +64,7 @@ def _install(monkeypatch, recorder, *, open_market=False, interval=0.01):
     monkeypatch.setattr(app_module, "refresh_prices_now", recorder.refresh)
     monkeypatch.setattr(app_module, "market_open", lambda now: open_market)
     monkeypatch.setattr(app_module, "PRICE_INTERVAL_SECONDS", interval)
+    monkeypatch.setattr(app_module, "TICK_SECONDS", interval)
 
 
 def _admin(app):
@@ -551,7 +552,7 @@ def test_app_backs_up_the_accounts_file_before_an_update(settings, tmp_path):
     [made] = list_backups(settings)
     assert made.why is Why.UPDATE
     assert ask_backup(settings, made, ACCOUNTS, query) == [("i0006", "admin@example.test")]
-    assert ask(settings, ACCOUNTS, query, path) == [("i0007", "admin@example.test")]
+    assert ask(settings, ACCOUNTS, query, path) == [("i0008", "admin@example.test")]
 
 
 def test_data_dir_inside_repo_refused():
