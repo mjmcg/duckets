@@ -1,8 +1,8 @@
 """The one place Duckets opens its databases, in three ways.
 
 `connect_encrypted` opens Duckets' own files, each with its key. `connect_passphrase` opens a
-Household backup that has a passphrase. `engine_on` takes a connection that's already open: one of
-those, or Python's own `sqlite3` in memory for a Household backup that isn't encrypted. All three
+Household export that has a passphrase. `engine_on` takes a connection that's already open: one of
+those, or Python's own `sqlite3` in memory for a Household export that isn't encrypted. All three
 give the same SQLite settings, and nothing else opens a database of Duckets'.
 """
 

@@ -1,4 +1,4 @@
-"""Bring a Household backup into Duckets, always as a new household.
+"""Bring a Household export into Duckets, always as a new household.
 
 The file is hostile: anyone may have made it. Duckets makes a new, empty household of the file's
 version, and copies values into it. Nothing of the file's is ever run, or attached to a database of
@@ -65,7 +65,7 @@ def import_household(
     name: str | None = None,
     passphrase: str | None = None,
 ) -> HouseholdEntry:
-    """Make a new household from a Household backup. Only Admins can open it.
+    """Make a new household from a Household export. Only Admins can open it.
 
     `name` is used instead of the one in the file. A passphrase for a plain file is ignored.
     It raises `ImportRefused`, or `BackupFailed` with `no_space` or `copy_failed`: then nothing of

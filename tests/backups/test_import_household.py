@@ -1,4 +1,4 @@
-"""Bring a Household backup into another install. Every hostile file here is a good one, changed."""
+"""Bring a Household export into another install. Every hostile file here is a good one, changed."""
 
 import errno
 import hashlib
@@ -22,7 +22,7 @@ from sqlcipher3 import dbapi2 as sqlcipher
 from duckets.auth.directory import UserDirectory
 from duckets.backups import importing
 from duckets.backups.full import BackupFailed
-from duckets.backups.household import copy_rows, make_household_backup
+from duckets.backups.household import copy_rows, make_household_export
 from duckets.backups.importing import ImportRefused, import_household, needs_passphrase
 from duckets.db.engine import alembic_config, connect_encrypted, engine_on, migrate
 from duckets.dev.demo import DEMO_TODAY
@@ -50,11 +50,11 @@ made_once, large_once, large = scene.made_once, scene.large_once, scene.large
 
 @pytest.fixture(scope="module")
 def taken_out(made_once):
-    """The full household as a Household backup, plain and encrypted, and what's in it."""
+    """The full household as a Household export, plain and encrypted, and what's in it."""
     settings, id_ = made_once
     with closing(HouseholdRegistry(settings)) as registry:
         files = {
-            phrase: make_household_backup(registry, id_, phrase)
+            phrase: make_household_export(registry, id_, phrase)
             for phrase in (None, PASSPHRASE, ODD_PASSPHRASE)
         }
         with closing(scene._source(registry, id_)) as source:
@@ -125,7 +125,7 @@ LOGGED = "SELECT action, actor_kind, detail FROM security_event"
 
 @BOTH
 def test_a_large_household_in_time(passphrase, large, there):
-    data = make_household_backup(large.registry, large.id, passphrase)
+    data = make_household_export(large.registry, large.id, passphrase)
     started = time.monotonic()
 
     made = import_household(there.registry, data, name="New household", passphrase=passphrase)
@@ -490,7 +490,7 @@ def test_no_passphrase(taken_out, there):
     _refused(there, "passphrase_needed", taken_out.files[PASSPHRASE])
 
 
-def test_a_zip_is_not_a_household_backup(there):
+def test_a_zip_is_not_a_household_export(there):
     made = io.BytesIO()
     with zipfile.ZipFile(made, "w") as archive:
         archive.writestr("manifest.json", "{}")
