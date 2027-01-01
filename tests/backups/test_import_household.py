@@ -4,8 +4,10 @@ import errno
 import hashlib
 import io
 import logging
+import os
 import shutil
 import sqlite3
+import stat
 import time
 import zipfile
 from contextlib import closing, suppress
@@ -158,6 +160,27 @@ def test_a_household_comes_back_whole(passphrase, taken_out, there, caplog):
         assert private not in caplog.text
 
 
+@BOTH
+def test_nothing_plain_is_on_the_disk_meanwhile(passphrase, taken_out, there, monkeypatch):
+    """The working folder is gone afterward, so this looks just before it goes."""
+    real, found = importing.check_database, {}
+
+    def look(*args):
+        for file in there.settings.work_dir.rglob("*.sqlite3"):
+            found[file.name] = (file.read_bytes(), stat.S_IMODE(file.stat().st_mode))
+        real(*args)
+
+    monkeypatch.setattr(importing, "check_database", look)
+
+    import_household(there.registry, taken_out.files[passphrase], passphrase=passphrase)
+
+    given = set() if passphrase is None else {"given.sqlite3"}
+    assert set(found) == {"prepared.sqlite3", *given}
+    for data, mode in found.values():
+        assert needs_passphrase(data) and NAME.encode() not in data
+        assert os.name == "nt" or mode == 0o600
+
+
 def test_a_passphrase_for_a_plain_file_is_ignored(taken_out, there):
     made = import_household(there.registry, taken_out.files[None], passphrase=PASSPHRASE)
 
@@ -233,6 +256,16 @@ def test_an_older_file_is_brought_up_to_date(taken_out, there):
     versions = _ask(there, made.id, "SELECT version_num FROM alembic_version")
     assert versions == _ask(there, there.first, "SELECT version_num FROM alembic_version")
     assert versions != [("0013",)]
+
+
+def test_an_older_file_with_fewer_columns(taken_out, there):
+    """0013 added columns to two tables, so this file must be compared with its own version."""
+    older = _at_version("0012", taken_out.files[None])
+
+    made = import_household(there.registry, older)
+
+    with there.registry.open(made.id).factory() as session:
+        assert where_you_stand(session, DEMO_TODAY).net_worth == taken_out.standing.net_worth
 
 
 # Good files that look different
