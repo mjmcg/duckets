@@ -187,6 +187,7 @@ def _seed_demo_run_for_zone(settings, time_zone):
 
 
 def test_households_create_list_remove(cli_env_empty, capsys):
+    _create_admin(cli_env_empty)
     assert main(["households", "create", "First 123456"]) == 0
     first = capsys.readouterr().out.strip()
     assert main(["households", "create", "Second"]) == 0
@@ -201,16 +202,23 @@ def test_households_create_list_remove(cli_env_empty, capsys):
     first_file = cli_env_empty.data_dir / "households" / f"{first}.sqlite3"
     assert main(["households", "remove", first]) == 2
     out = capsys.readouterr()
-    assert out.err == (
-        "This removes the household from the list. Its file is kept. A Full backup that has it "
-        "can bring it back (duckets restore). Run again with --yes.\n"
+    assert (out.out, out.err) == (
+        "",
+        f"This deletes household {first} from this Duckets. Your backups aren't changed. Duckets "
+        "makes one more now and keeps it for 30 days, so make a Household backup if you may want "
+        "it later. Run again with --yes.\n",
     )
     assert first_file.is_file()
     assert _household_ids(cli_env_empty) == [first, second]
+    assert list_backups(cli_env_empty) == []
 
     assert main(["households", "remove", first, "--yes"]) == 0
-    assert capsys.readouterr().out == "Removed from the list; the file is kept.\n"
-    assert first_file.is_file()
+    out = capsys.readouterr()
+    [made] = list_backups(cli_env_empty)
+    assert (out.out, out.err) == (f"Deleted. The backup made first: {made.name}\n", "")
+    assert made.why is Why.DELETE
+    assert made.good_for(first)
+    assert not first_file.exists()
     assert _household_ids(cli_env_empty) == [second]
 
 
@@ -288,10 +296,12 @@ def test_household_option_write_targets_second_of_two(cli_env_empty, capsys):
     ],
 )
 def test_household_writes_reject_unlisted_valid_id(cli_env_empty, capsys, command):
+    _create_admin(cli_env_empty)
     household_id = _create_household(cli_env_empty, "Removed")
     registry = HouseholdRegistry(cli_env_empty)
     try:
-        registry.remove(household_id)
+        with registry.holding(household_id):
+            registry.remove(household_id)
     finally:
         registry.close()
 
@@ -663,6 +673,7 @@ def test_other_commands_say_the_settings_are_invalid(cli_env, monkeypatch, capsy
     [
         *("serve", "households", "households create", f"reset-admin {ADMIN_EMAIL}", "backup"),
         *("restore holiday.zip --household 0123456789abcdef --yes", "backups holiday.zip", "demo"),
+        "households remove not-an-id",
     ],
 )
 def test_commands_need_the_server_key(command, problem, cli_env, tmp_path, monkeypatch, capfd):
@@ -2312,7 +2323,7 @@ def test_removing_a_household_is_logged(cli_env, monkeypatch):
 
     assert main([*remove, "--yes"]) == 0
     assert _household_ids(cli_env) == []
-    assert _accounts_log(cli_env) == [_on_the_accounts_file("household_removed", household_id)]
+    assert _accounts_log(cli_env) == [_on_the_accounts_file("household_deleted", household_id)]
 
 
 BACKUP_NAME = r"duckets-full-\d{8}T\d{6}Z-hand\.zip"
@@ -3182,10 +3193,131 @@ def test_no_command_updates_what_it_cannot_back_up(command, older_env, capsys):
     OwnerLock.acquire(older_env).release()
 
 
-def test_removing_a_household_without_an_accounts_file_creates_none(cli_env):
+@pytest.mark.parametrize("accounts", ["missing", "empty"])
+def test_removing_a_household_without_an_accounts_file_creates_none(accounts, cli_env, capsys):
     household_id = _one_household_id(cli_env)
+    if accounts == "empty":
+        cli_env.install_db_path.write_bytes(b"")
+    before = snapshot(cli_env.data_dir)
+
+    for more in ([], ["--yes"]):
+        assert main(["households", "remove", household_id, *more]) == 1
+        out = capsys.readouterr()
+        assert (out.out, out.err) == (
+            "",
+            "No one has set up sign-in in this data folder. Check DUCKETS_DATA_DIR.\n",
+        )
+
+    assert snapshot(cli_env.data_dir) == before
+
+
+@pytest.mark.parametrize("more", [[], ["--yes"]])
+@pytest.mark.parametrize("asked", ["../x", "0123456789abcdef"])
+def test_removing_a_household_that_is_not_there(asked, more, backup_env, capsys):
+    """An id that could be one is looked for; either way, nothing is made or said first."""
+    assert main(["households", "remove", asked, *more]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "No such household.\n")
+    assert os.listdir(backup_env.backup_dir) == []
+    assert _accounts_log(backup_env) == []
+
+
+def test_removing_a_damaged_household(backup_env, capsys):
+    household_id = _one_household_id(backup_env)
+    file = backup_env.households_dir / f"{household_id}.sqlite3"
+    file.write_bytes(file.read_bytes()[:5000])
+
+    assert main(["households", "remove", household_id]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        f"This deletes household {household_id} from this Duckets. It's damaged, so it can't be "
+        "backed up, and what's in it will be gone for good. Run again with --yes.\n",
+    )
+    assert file.exists()
+    assert os.listdir(backup_env.backup_dir) == []
 
     assert main(["households", "remove", household_id, "--yes"]) == 0
 
-    assert _household_ids(cli_env) == []
-    assert not cli_env.install_db_path.exists()
+    out = capsys.readouterr()
+    [made] = os.listdir(backup_env.backup_dir)
+    assert (out.out, out.err) == (
+        f"Deleted. The backup made first: {made}\n",
+        f"Damaged or missing, so not in this backup: {household_id}\n",
+    )
+    assert not file.exists()
+    assert _household_ids(backup_env) == []
+
+
+def test_removing_a_household_whose_file_stays(backup_env, monkeypatch, capsys):
+    household_id = _one_household_id(backup_env)
+    file, unlink = backup_env.households_dir / f"{household_id}.sqlite3", Path.unlink
+
+    def refuse(path, **kwargs):
+        if path == file:
+            raise PermissionError(13, "synthetic", str(path))
+        unlink(path, **kwargs)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(Path, "unlink", refuse)
+        assert main(["households", "remove", household_id, "--yes"]) == 1
+
+    out = capsys.readouterr()
+    [made] = os.listdir(backup_env.backup_dir)
+    assert (out.out, out.err) == (
+        f"Deleted. The backup made first: {made}\n",
+        "Deleted, but its file couldn't be removed. Run this again.\n",
+    )
+    assert _household_ids(backup_env) == []
+    assert file.exists()
+
+    assert main(["households", "remove", household_id, "--yes"]) == 0  # As it says.
+    assert not file.exists()
+    OwnerLock.acquire(backup_env).release()
+
+
+@pytest.mark.parametrize(
+    ("code", "sentence"),
+    [
+        ("folder_missing", "The backup folder isn't there. Is its drive connected?"),
+        ("no_space", "There isn't enough free space for a backup."),
+    ],
+)
+def test_removing_a_household_that_cannot_be_backed_up(
+    code, sentence, backup_env, monkeypatch, capsys
+):
+    from duckets.backups.full import BackupFailed
+
+    household_id = _one_household_id(backup_env)
+    if code == "folder_missing":
+        backup_env.backup_dir.rmdir()
+    else:
+
+        def fail(*_args, **_kwargs):
+            raise BackupFailed(code)
+
+        monkeypatch.setattr("duckets.backups.full.write_full_backup", fail)
+
+    assert main(["households", "remove", household_id, "--yes"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{sentence}\n")
+    assert _household_ids(backup_env) == [household_id]
+    assert (backup_env.households_dir / f"{household_id}.sqlite3").is_file()
+    assert _accounts_log(backup_env) == []
+    OwnerLock.acquire(backup_env).release()
+
+
+def test_removing_a_household_never_empties_a_folder_through_a_link(
+    linked_work, backup_env, capsys
+):
+    household_id, before = _one_household_id(backup_env), snapshot(linked_work)
+
+    assert main(["households", "remove", household_id, "--yes"]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "The data folder can't be used.\n")
+    assert snapshot(linked_work) == before
+    assert _household_ids(backup_env) == [household_id]

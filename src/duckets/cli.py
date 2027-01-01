@@ -289,27 +289,69 @@ def _create_household(args, registry: HouseholdRegistry) -> int:
     return 0
 
 
-def _remove_household(args, settings: Settings, registry: HouseholdRegistry) -> int:
-    from duckets.auth.directory import UserDirectory, record_install
+def _remove_household(args, settings: Settings) -> int:
+    from duckets.auth.directory import UserDirectory
+    from duckets.backups.delete import delete_household, is_there
+    from duckets.backups.full import BackupFailed
+    from duckets.backups.restore import is_damaged
 
-    household_id = _listed_id(registry, args.household_id)
-    if household_id is None:
+    household_id = args.household_id
+    key = load_server_key(settings)
+    if not valid_id(household_id):
+        print(NO_HOUSEHOLD, file=sys.stderr)
         return 2
-    if not args.yes:
-        print(
-            "This removes the household from the list. Its file is kept. A Full backup that has it "
-            "can bring it back (duckets restore). Run again with --yes.",
-            file=sys.stderr,
-        )
-        return 2
-    if settings.install_db_path.exists():
-        with closing(UserDirectory(settings)) as directory, directory.transaction() as connection:
-            record_install(connection, "household_removed", maintenance=True, detail=household_id)
-            registry.remove(household_id)
-    else:
-        registry.remove(household_id)
-    print("Removed from the list; the file is kept.")
+    accounts = settings.install_db_path
+    # As in _backup: opening an empty one, or none, would fill it in as if it were new.
+    if not accounts.exists() or accounts.stat().st_size == 0:
+        print(NOT_SET_UP, file=sys.stderr)
+        return 1
+    with ExitStack() as stack:
+        try:
+            registry = HouseholdRegistry(settings)
+            stack.callback(registry.close)
+            if not is_there(registry, household_id):
+                print(NO_HOUSEHOLD, file=sys.stderr)
+                return 2
+            if not args.yes:
+                file = settings.households_dir / f"{household_id}.sqlite3"
+                then = (
+                    "It's damaged, so it can't be backed up, and what's in it will be gone for "
+                    "good."
+                    if is_damaged(file, key.for_household(household_id))
+                    else "Your backups aren't changed. Duckets makes one more now and keeps it for "
+                    "30 days, so make a Household backup if you may want it later."
+                )
+                print(
+                    f"This deletes household {household_id} from this Duckets. {then} Run again "
+                    "with --yes.",
+                    file=sys.stderr,
+                )
+                return 2
+            directory = UserDirectory(settings)
+        except (HouseholdUnavailable, OSError):
+            print(DATA_FOLDER_UNUSABLE, file=sys.stderr)
+            return 2
+        stack.callback(directory.close)
+        try:
+            deleted = delete_household(registry, directory, household_id)
+        except HouseholdUnavailable:
+            print(DATA_FOLDER_UNUSABLE, file=sys.stderr)
+            return 2
+        except BackupFailed as failed:
+            print(BACKUP_FAILED[failed.code], file=sys.stderr)
+            return 1
+    print(f"Deleted. The backup made first: {deleted.backup.name}")
+    _say_what_was_left_out(deleted.backup)
+    if deleted.file_left:
+        print("Deleted, but its file couldn't be removed. Run this again.", file=sys.stderr)
+        return 1
     return 0
+
+
+def _say_what_was_left_out(backup: Backup) -> None:
+    if backup.manifest.problems:
+        ids = ", ".join(backup.manifest.problems)
+        print(f"Damaged or missing, so not in this backup: {ids}", file=sys.stderr)
 
 
 def _read_price_key() -> str | None:
@@ -389,8 +431,6 @@ def _write_households(args, settings: Settings) -> int:
     try:
         if args.household_command == "create":
             return _create_household(args, registry)
-        if args.household_command == "remove":
-            return _remove_household(args, settings, registry)
         return _set_household(args, registry)
     finally:
         registry.close()
@@ -463,9 +503,7 @@ def _backup(settings: Settings) -> int:
             return 1
         # These before the log, which can fail, and the look at the disks after it: so can that.
         print(f"Backup made: {made.name}")
-        if made.manifest.problems:
-            ids = ", ".join(made.manifest.problems)
-            print(f"Damaged or missing, so not in this backup: {ids}", file=sys.stderr)
+        _say_what_was_left_out(made)
         with directory.transaction() as connection:
             record_install(connection, "backup_made", maintenance=True, detail=Why.HAND.value)
         if same_disk(made.path.parent, settings.data_dir):
@@ -981,6 +1019,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "households":
             if args.household_command is None:
                 return _list_households(settings)
+            if args.household_command == "remove":
+                return _remove_household(args, settings)
             return _write_households(args, settings)
         if args.command == "reset-admin":
             return _reset_admin(args, settings)

@@ -393,47 +393,32 @@ class HouseholdRegistry:
             self._open[household_id] = opened
             return opened
 
-    def remove(self, household_id: str) -> None:
-        """Remove an id from the list; this is unavailable once shutdown starts."""
+    def remove(self, household_id: str) -> bool:
+        """Take a household off the list and delete its file. Gives whether the file is gone.
+
+        The caller is in `holding`. An error means nothing has changed: once it's off the list, a
+        failure is only logged. One that isn't listed, or has no file, isn't an error.
+        """
         with self._state_changed:
             self._wait_for_close()
             self._require_writable()
             if not valid_id(household_id):
                 raise UnknownHousehold("Unknown household.")
+            self._households.remove(household_id)
+            self._gone.add(household_id)  # Opened or not, `create` mustn't use its id again.
+            self._write_locks.pop(household_id, None)
             opened = self._open.get(household_id)
-            if (
-                self._households.get(household_id) is None
-                and opened is None
-                and household_id not in self._write_locks
-                and household_id not in self._gone
-            ):
-                return
-            write_lock = self._write_locks.setdefault(household_id, threading.Lock())
-
-        if not write_lock.acquire(timeout=30):
-            raise HouseholdBusy("Household is busy.")
-        try:
-            with self._state_changed:
-                self._wait_for_close()
-                # Another removal got here first, and a restore may have brought it back since.
-                if self._write_locks.get(household_id) is not write_lock:
-                    return
-                opened = self._open.get(household_id)
-                self._households.remove(household_id)
-                if opened is not None:
-                    self._open.pop(household_id, None)
-                    opened._retire()
-                self._write_locks.pop(household_id)
-                if opened is not None:
-                    try:
-                        opened.engine.dispose()
-                    except Exception as error:
-                        logger.warning(
-                            "Household disposal failed: %s",
-                            type(error).__name__,
-                        )
-        finally:
-            write_lock.release()
+            if opened is not None:
+                self._retire_cached(household_id, opened)
+            path = self.settings.households_dir / f"{household_id}.sqlite3"
+            try:
+                self._check_households_dir()  # So nothing is deleted through a link.
+                path.with_name(f"{path.name}-journal").unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
+                return True
+            except Exception as error:
+                logger.warning("Household file not deleted: %s", type(error).__name__)
+                return False
 
     def replace_file(self, household_id: str, prepared: Path, name: str) -> None:
         """Swap a household's file for `prepared`, and list it as `name` if it isn't listed.

@@ -742,7 +742,8 @@ def test_removed_household_link_does_not_block_reset_or_deletion(
     target_id = api_app.state.directory.create_user("removed-link@example.test", "Removed Link")
     for current_id in (household_id, removed_id):
         api_app.state.directory.add_household(target_id, current_id)
-    api_app.state.households.remove(removed_id)
+    with api_app.state.households.holding(removed_id):
+        api_app.state.households.remove(removed_id)
 
     reset = api_client.post(f"/api/admin/users/{target_id}/reset")
     deleted = api_client.delete(f"/api/admin/users/{target_id}")
@@ -1187,7 +1188,8 @@ def test_delete_ignores_stale_link_added_after_wait(
     monkeypatch,
 ):
     stale_id = api_app.state.households.create("Removed deletion-scope household")
-    api_app.state.households.remove(stale_id)
+    with api_app.state.households.holding(stale_id):
+        api_app.state.households.remove(stale_id)
     target = client_as("editor")
     household = api_app.state.households.open(household_id)
     original_writing = household.writing
