@@ -2521,6 +2521,27 @@ def test_a_backup_that_cannot_be_logged_is_still_announced(
     assert out.err == f"{warning}Unexpected error: OSError\n"
 
 
+def test_a_backup_is_logged_even_if_its_disk_cannot_be_looked_at(backup_env, monkeypatch, capsys):
+    def drop_out(_one, other):
+        if other == backup_env.data_dir:  # The look after the backup, not the one for free space.
+            raise OSError("synthetic")
+        return False
+
+    monkeypatch.setattr("duckets.backups.full.same_disk", drop_out)
+    household_id = _one_household_id(backup_env)
+    (backup_env.households_dir / f"{household_id}.sqlite3").unlink()
+
+    assert main(["backup"]) == 1
+
+    out = capsys.readouterr()
+    [made] = os.listdir(backup_env.backup_dir)
+    assert out.out == f"Backup made: {made}\n"
+    assert _accounts_log(backup_env) == [_on_the_accounts_file("backup_made", "hand")]
+    assert out.err == (
+        f"Some of it couldn't be copied cleanly: {household_id}\nUnexpected error: OSError\n"
+    )
+
+
 @pytest.mark.parametrize("in_default", [True, False])
 def test_backups_command_says_when_the_set_folder_is_not_there(
     in_default, backup_env, monkeypatch, capsys
