@@ -2440,6 +2440,85 @@ def test_maintaining_empties_the_working_folder(settings, tmp_path):
     assert (outside / "kept").read_bytes() == b"kept"
 
 
+@pytest.mark.parametrize("kind", ["link", "file", "cannot-empty"])
+def test_a_working_folder_that_cannot_be_used_is_refused(
+    settings, tmp_path, monkeypatch, caplog, kind
+):
+    """Emptying it through a link would delete someone else's files."""
+    outside = tmp_path / "outside"
+    (outside / "folder").mkdir(parents=True)
+    (outside / "folder" / "kept").write_bytes(b"kept")
+    (outside / "kept").write_bytes(b"kept")
+    with closing(HouseholdRegistry(settings)) as registry:
+        if kind == "link":
+            try:
+                settings.work_dir.symlink_to(outside, target_is_directory=True)
+            except OSError:
+                pytest.skip("symlinks aren't available")
+        elif kind == "file":
+            settings.work_dir.write_bytes(b"kept")
+        else:
+            (settings.work_dir / "crashed").mkdir(parents=True)
+
+            def refuse(path, *_args, **_kwargs):
+                raise PermissionError(errno.EACCES, "synthetic", str(path))
+
+            monkeypatch.setattr(registry_module.shutil, "rmtree", refuse)
+
+        with pytest.raises(HouseholdUnavailable) as raised, registry.maintaining():
+            pass
+
+        monkeypatch.undo()
+        assert raised.value.__cause__ is raised.value.__context__ is None
+        assert str(settings.data_dir) not in caplog.text
+        if kind == "file":
+            assert settings.work_dir.read_bytes() == b"kept"
+            settings.work_dir.unlink()
+            with registry.maintaining(timeout=0.1):  # The lock was let go.
+                pass
+
+    assert (outside / "folder" / "kept").read_bytes() == b"kept"
+    assert (outside / "kept").read_bytes() == b"kept"
+
+
+def test_a_late_remove_leaves_a_newer_lock_alone(settings):
+    """Two removals of one household: the second mustn't drop a lock made after the first."""
+    registry = HouseholdRegistry(settings)
+    household_id = registry.create("Example household")
+    waiting, removed = threading.Event(), threading.Event()
+
+    class LateLock:
+        """Hands the waiting thread the lock only once the household has been removed."""
+
+        def __init__(self):
+            self._lock = threading.Lock()
+
+        def acquire(self, *args, **kwargs):
+            if threading.current_thread() is not threading.main_thread():
+                waiting.set()
+                assert removed.wait(2)
+            return self._lock.acquire(*args, **kwargs)
+
+        def release(self):
+            self._lock.release()
+
+    registry._write_locks[household_id] = LateLock()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            late = executor.submit(registry.remove, household_id)
+            assert waiting.wait(2)
+            registry.remove(household_id)
+            with registry.holding(household_id):
+                removed.set()
+                late.result(timeout=2)
+                with pytest.raises(HouseholdBusy):
+                    with registry.holding(household_id, timeout=0.1):
+                        pass
+    finally:
+        removed.set()
+        registry.close()
+
+
 def test_close_goes_on_past_a_busy_household(settings, monkeypatch):
     """A handle whose file was swapped says it's busy for good, so trying it again never ends."""
     registry = HouseholdRegistry(settings)

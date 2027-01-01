@@ -411,7 +411,9 @@ class HouseholdRegistry:
                 if opened is not None:
                     self._open.pop(household_id, None)
                     opened._retire()
-                self._write_locks.pop(household_id, None)
+                # Another removal may have dropped it already, and someone may hold a newer one.
+                if self._write_locks.get(household_id) is write_lock:
+                    self._write_locks.pop(household_id)
                 if opened is not None:
                     try:
                         opened.engine.dispose()
@@ -581,12 +583,27 @@ class HouseholdRegistry:
 
     def _empty_work_dir(self) -> None:
         """Whatever is in it was left by a crash: everyone who uses it is in `maintaining`."""
-        self.settings.work_dir.mkdir(exist_ok=True, mode=0o700)
-        for left_over in self.settings.work_dir.iterdir():
-            if left_over.is_dir() and not left_over.is_symlink():
-                shutil.rmtree(left_over)
-            else:
-                left_over.unlink()
+        work_dir = self.settings.work_dir
+        try:
+            work_dir.mkdir(exist_ok=True, mode=0o700)
+            info = work_dir.lstat()
+            reparse_attributes = getattr(info, "st_file_attributes", 0)
+            # Through a link, this would empty a folder that isn't Duckets'.
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or reparse_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise NotADirectoryError
+            for left_over in work_dir.iterdir():
+                if left_over.is_dir() and not left_over.is_symlink():
+                    shutil.rmtree(left_over)
+                else:
+                    left_over.unlink()
+            return
+        except OSError as error:
+            failure_type = type(error).__name__
+        logger.warning("Working folder unavailable: %s", failure_type)
+        raise HouseholdUnavailable("Household is unavailable.")
 
     def _check_households_dir(self) -> None:
         try:
