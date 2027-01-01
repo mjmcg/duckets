@@ -79,6 +79,14 @@ duckets households backup ID FILE --no-encryption
 
 It holds all the household's data: people, accounts, transactions, holdings, prices, and everything you've typed, notes included. It leaves out who can sign in, invites, the household's security log, the saved price key and where the Quicken file is. It isn't a Full backup, and `duckets restore` can't read it.
 
+For a spreadsheet, export the household instead. It too needs Duckets stopped:
+
+```bash
+duckets households export ID FILE
+```
+
+`FILE` is a ZIP of four CSV files, `accounts.csv`, `transactions.csv`, `holdings.csv` and `prices.csv`, that Excel or Numbers opens. It isn't encrypted: anyone who gets it can read it, whole account numbers in names and memos included. Duckets can't read it back. Text that could run as a formula has a `'` in front. An account's amounts don't always add up to its balance: some accounts start from Quicken's tax lots, ignoring earlier transactions, and with Quicken's holdings the balance is Quicken's own.
+
 ## Restoring
 
 Stop Duckets first, and use the same settings. In these commands `BACKUP` is a name from `duckets backups`, or the full path of the file. Without `--yes`, each only says what it would do.
