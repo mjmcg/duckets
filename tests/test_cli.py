@@ -29,6 +29,7 @@ from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
 from duckets.households.owner import OwnerLock
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import read_settings
+from duckets.households.store import HouseholdList
 from duckets.importers import pipeline
 from duckets.importers.snapshot import parse_snapshot
 from duckets.models.household import Account
@@ -296,14 +297,14 @@ def test_household_option_write_targets_second_of_two(cli_env_empty, capsys):
     ],
 )
 def test_household_writes_reject_unlisted_valid_id(cli_env_empty, capsys, command):
-    _create_admin(cli_env_empty)
     household_id = _create_household(cli_env_empty, "Removed")
-    registry = HouseholdRegistry(cli_env_empty)
-    try:
-        with registry.holding(household_id):
-            registry.remove(household_id)
-    finally:
-        registry.close()
+    if "remove" in command:  # With its file still there, this would delete it.
+        _create_admin(cli_env_empty)
+        with closing(HouseholdRegistry(cli_env_empty)) as registry:
+            with registry.holding(household_id):
+                registry.remove(household_id)
+    else:
+        HouseholdList(cli_env_empty).remove(household_id)
 
     argv = [part.format(id=household_id) for part in command]
     assert main(argv) == 2

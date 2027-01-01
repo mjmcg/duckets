@@ -2454,7 +2454,7 @@ def test_holding_blocks_writers_and_works_on_a_broken_household(settings, state)
             with pytest.raises(HouseholdUnavailable):
                 registry.open(household_id)
         if state == "unlisted":
-            _remove(registry, household_id)
+            HouseholdList(settings).remove(household_id)
 
         with _in_another_thread(lambda: registry.holding(household_id)):
             with pytest.raises(HouseholdBusy), registry.holding(household_id, timeout=0.1):
@@ -2799,7 +2799,7 @@ def test_replace_that_cannot_be_listed_has_still_happened(settings, monkeypatch,
     with closing(HouseholdRegistry(settings)) as registry:
         household_id = registry.create("Example household")
         prepared = _prepared_copy(settings, household_id, "Restored household")
-        _remove(registry, household_id)
+        HouseholdList(settings).remove(household_id)
 
         def fail(_list, _entry):
             raise OSError(errno.EIO, "synthetic", str(settings.data_dir))
