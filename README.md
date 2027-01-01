@@ -84,15 +84,14 @@ It replaces that household and nothing else, after backing up today's data. It a
    duckets restore BACKUP --yes
    ```
 
-5. Start Duckets. Everyone signs in again.
-
-If the command says a household wasn't restored, restore that one from an older backup before you start Duckets, with the command for one household above. Once Duckets runs, it can delete the old backups that household is in.
+5. If it says a household wasn't restored, bring that one back now, from an older backup, with the command for one household above. The restore itself worked, so don't run it again. Don't start Duckets before this: once it runs, it can delete the old backups that household is in. Only Admins can open that household until you invite people to it again.
+6. Start Duckets. Everyone signs in again.
 
 People, roles and passwords are as they were when the backup was made, so check Settings, Users for anyone you've removed since.
 
-If the command gives an error, there's nothing to delete. Fix what it says, then run it again. If it says the data folder already has data in it, keep that folder: it holds your data. Rename it, or set `DUCKETS_DATA_DIR` to a new folder.
+If the command stops with an error before it says "Restored", there's nothing to delete. Fix what it says, then run it again. If it says the data folder already has data in it, keep that folder: it holds your data. Rename it, or set `DUCKETS_DATA_DIR` to a new folder.
 
-If the computer stops during a restore, don't start Duckets: part of your data could be missing. Delete the new data folder, then run the command again.
+If the computer stops during a restore, don't start Duckets: part of your data could be missing. If there's a backup in the new data folder, move it out. Then delete that folder and run the command again.
 
 ## Going back after an update
 
@@ -108,10 +107,11 @@ Before an update changes your data, Duckets makes sure there's a backup of it. A
    duckets restore /full/path/to/BACKUP --yes
    ```
 
-   If Duckets says a newer Duckets made it, use the backup before it, and so on until one is accepted. That's the last one from before the update.
-6. Start Duckets.
+   If Duckets says a newer Duckets made it, use the backup before it, and so on until one is accepted. That's the newest one the older version can open. It can be from after the update, if the update didn't change how your data is stored.
+6. If it says a household wasn't restored, do step 5 under "Restoring" now, with the full path of an older backup.
+7. Start Duckets.
 
-Anything done since that backup is only in the folder you renamed. Keep that folder until you're sure. If the computer stops during the restore, delete the new data folder, never the one you renamed, and run the command again.
+Anything done since that backup is only in the folder you renamed. Keep that folder until you're sure. If the computer stops during the restore, do what "Restoring" says, and never delete the folder you renamed.
 
 ## If an Admin is locked out
 
