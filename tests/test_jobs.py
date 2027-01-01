@@ -16,7 +16,7 @@ from duckets import jobs as jobs_module
 from duckets.app import create_app
 from duckets.auth.directory import UserDirectory
 from duckets.backups.archive import ACCOUNTS, Manifest, Why, list_backups, write_archive
-from duckets.backups.full import BackupFailed
+from duckets.backups.full import BackupFailed, make_full_backup
 from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import set_quicken_path
@@ -33,6 +33,8 @@ from duckets.jobs import (
     quicken_due,
 )
 from duckets.prices.service import PriceRefresh
+from duckets.settings import Settings
+from tests.conftest import write_key_file
 
 NOW = datetime(2027, 1, 4, 3, 0, 0, 5, tzinfo=UTC)
 MINUTE = timedelta(minutes=1)
@@ -413,6 +415,7 @@ def test_daily_backup_job(duckets, settings, caplog):
     assert (run.result, run.tries) == ("ok", 0)
     assert run.succeeded_at == run.finished_at
     assert jobs.get(JobKind.CHECK, "").result == "ok"
+    # The check goes first, but on the first look there was no backup to check.
     messages = [record.getMessage() for record in caplog.records if "ob " in record.getMessage()]
     assert messages == ["Job backup: ok", "Job check: ok"]
 
@@ -421,6 +424,33 @@ def test_daily_backup_job(duckets, settings, caplog):
     assert jobs.get(JobKind.BACKUP, "").succeeded_at == duckets.clock[0] - MINUTE
     [kept] = list_backups(settings)  # Both were made on one real day, and the newest is kept.
     assert kept.path != made.path
+
+
+def test_the_backups_of_an_old_install_stay(duckets, settings, tmp_path):
+    """A new install with a new key, given the folder an old one backed up to."""
+    folder = settings.backup_dir = tmp_path / "nas"
+    folder.mkdir()
+    old = Settings(
+        data_dir=tmp_path / "old",
+        key_file=write_key_file(tmp_path / "old.key"),
+        backup_dir=folder,
+    )
+    with (
+        closing(HouseholdRegistry(old)) as registry,
+        closing(UserDirectory(old)) as directory,
+        registry.maintaining(),
+    ):
+        registry.create("Marmoset Family")
+        for days, why in ((1, Why.DAILY), (40, Why.UPDATE)):
+            made_at = datetime.now(UTC) - timedelta(days=days)
+            make_full_backup(registry, directory, why, now=made_at)
+    before = set(os.listdir(folder))
+
+    assert duckets.run(1).get(JobKind.BACKUP, "").result == "ok"
+
+    after = set(os.listdir(folder))
+    assert before - after == set()
+    assert len(after - before) == 1
 
 
 def test_a_store_that_cannot_save_does_not_repeat_the_job(duckets, settings, caplog):
@@ -511,7 +541,7 @@ def test_one_failing_job_does_not_stop_the_others(duckets, settings, tmp_path, m
     def fail(*_args, **_kwargs):
         raise RuntimeError("synthetic Marmoset")
 
-    for job in ("read_quicken_now", "refresh_prices_now", "daily_backup", "check_backups"):
+    for job in ("read_quicken_now", "refresh_prices_now", "check_backups", "daily_backup"):
         monkeypatch.setattr(app_module, job, fail)
     _old_backups(settings, 1)
     ids = []
@@ -521,8 +551,8 @@ def test_one_failing_job_does_not_stop_the_others(duckets, settings, tmp_path, m
     runs = [
         jobs.get(JobKind.QUICKEN, ids[0]),
         jobs.get(JobKind.PRICES, ids[0]),
-        jobs.get(JobKind.BACKUP, ""),
         jobs.get(JobKind.CHECK, ""),
+        jobs.get(JobKind.BACKUP, ""),
     ]
     assert [(run.result, run.tries) for run in runs] == [
         ("failed", 2),

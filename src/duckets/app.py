@@ -344,19 +344,20 @@ async def _background(
         if state.stop.is_set():
             return
 
-        run = jobs.get(JobKind.BACKUP, "")
-        due = backup_due(run, datetime.now(UTC), server_time, first=first)
-        if due is not None:
-            work = partial(daily_backup, households, directory)
-            await _run_install_job(state, jobs, JobKind.BACKUP, due, work)
-        if state.stop.is_set():
-            return
-
+        # Before the backup, which deletes old ones but never one this has marked.
         run = jobs.get(JobKind.CHECK, "")
         due = check_due(run, datetime.now(UTC), server_time, first=first)
         if due is not None and await _step(state, _has_backups, settings):
             work = partial(check_backups, households, directory, state.stop)
             await _run_install_job(state, jobs, JobKind.CHECK, due, work)
+        if state.stop.is_set():
+            return
+
+        run = jobs.get(JobKind.BACKUP, "")
+        due = backup_due(run, datetime.now(UTC), server_time, first=first)
+        if due is not None:
+            work = partial(daily_backup, households, directory)
+            await _run_install_job(state, jobs, JobKind.BACKUP, due, work)
 
         first = False
         await asyncio.sleep(TICK_SECONDS)
