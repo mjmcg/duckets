@@ -228,6 +228,23 @@ def test_a_key_in_the_backup_folder_is_refused(tmp_path, monkeypatch, place):
     assert_refused(Settings(data_dir=tmp_path / "data"), INSIDE)
 
 
+@posix
+def test_a_key_path_that_goes_up_from_a_link_still_opens(settings, tmp_path):
+    """`..` after a link means the folder above where it points, not above the link."""
+    from duckets.keys import load_server_key
+
+    (tmp_path / "real" / "sub").mkdir(parents=True)
+    (tmp_path / "links").mkdir()
+    (tmp_path / "links" / "sub").symlink_to(tmp_path / "real" / "sub", target_is_directory=True)
+    settings.key_file = write_key_file(tmp_path / "real" / "server.key")
+    expected = load_server_key(settings)
+    write_key_file(tmp_path / "links" / "server.key")  # Another key, where the tidied text points.
+
+    settings.key_file = tmp_path / "links" / "sub" / ".." / "server.key"
+
+    assert load_server_key(settings) == expected
+
+
 @pytest.mark.parametrize("problem", ["folder", "link", "busy"])
 def test_accounts_file_that_cannot_be_opened_is_refused(settings, monkeypatch, problem):
     from duckets import keys

@@ -83,8 +83,9 @@ def _read_secret(key_file: Path, data_dir: Path, backup_folder: Path) -> bytes:
     contents = None
     inside = False
     with suppress(OSError, RuntimeError, ValueError):
-        given = Path(os.path.abspath(key_file.expanduser()))
-        path = given.resolve(strict=True)
+        key_file = key_file.expanduser()
+        path = key_file.resolve(strict=True)
+        given = Path(os.path.abspath(key_file))  # To compare only: tidied, it can lead elsewhere.
         # O_NONBLOCK: opening a named pipe would otherwise wait forever.
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
         try:
