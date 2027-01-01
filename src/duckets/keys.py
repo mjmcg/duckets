@@ -30,8 +30,8 @@ _NOT_SET = (
 _UNREADABLE = "The server key file can't be read (DUCKETS_KEY_FILE)."
 _INVALID = "The server key file doesn't hold a valid key."
 _INSIDE = (
-    "The server key file is inside the data folder or Duckets' own source folder. Keep it "
-    "somewhere else, so a copy of either never includes the key."
+    "The server key file is inside the data folder, the backup folder or Duckets' own source "
+    "folder. Keep it somewhere else, so a copy of any of them never includes the key."
 )
 _PLAIN = (
     "This data folder was made before Duckets encrypted its files. Start with a new data folder."
@@ -72,23 +72,31 @@ def load_server_key(settings: Settings) -> ServerKey:
     """
     if settings.key_file is None:
         raise ServerKeyError(_NOT_SET)
-    key = ServerKey(_read_secret(settings.key_file, settings.data_dir))
+    key = ServerKey(_read_secret(settings.key_file, settings.data_dir, settings.backup_folder))
     problem = _accounts_file_problem(settings.install_db_path, key)
     if problem is not None:
         raise ServerKeyError(problem)
     return key
 
 
-def _read_secret(key_file: Path, data_dir: Path) -> bytes:
+def _read_secret(key_file: Path, data_dir: Path, backup_folder: Path) -> bytes:
     contents = None
     inside = False
     with suppress(OSError, RuntimeError, ValueError):
-        path = key_file.expanduser().resolve(strict=True)
+        key_file = key_file.expanduser()
+        path = key_file.resolve(strict=True)
+        given = Path(os.path.abspath(key_file))  # To compare only: tidied, it can lead elsewhere.
         # O_NONBLOCK: opening a named pipe would otherwise wait forever.
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
         try:
             if stat.S_ISREG(os.fstat(descriptor).st_mode):
-                inside = _is_inside(path, data_dir) or _is_inside(path, _work_tree_root())
+                inside = (
+                    _is_inside(path, data_dir)
+                    or _is_inside(path, _work_tree_root())
+                    # As text: starting must never wait for a backup folder that's asleep.
+                    or given.is_relative_to(backup_folder)
+                    or path.is_relative_to(backup_folder)
+                )
                 contents = os.read(descriptor, _MAX_FILE_BYTES + 1)  # One more shows it's too long.
         finally:
             os.close(descriptor)

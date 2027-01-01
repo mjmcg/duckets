@@ -45,6 +45,7 @@ TLS_FILES_UNREADABLE = "The TLS certificate or key file can't be read."
 NETWORK_NAMES_WARNING = (
     "No approved names are set (DUCKETS_HOSTS), so requests from other computers will be refused."
 )
+SETTINGS_INVALID = "The settings are invalid; check the DUCKETS_ variables."
 DATA_FOLDER_BUSY = "Duckets is already running on this data folder. Stop it, then try again."
 HOUSEHOLD_NEEDED = "Name a household with --household (see: duckets households)."
 NO_HOUSEHOLD = "No such household."
@@ -54,6 +55,22 @@ HOUSEHOLD_CREATE_FAILED = "The household couldn't be created."
 DATA_FOLDER_UNUSABLE = "The data folder can't be used."
 NOT_SET_UP = "No one has set up sign-in in this data folder. Check DUCKETS_DATA_DIR."
 NO_SUCH_ADMIN = "No Admin has that email address."
+BACKUP_FAILED = {
+    "folder_missing": "The backup folder isn't there. Is its drive connected?",
+    "folder_empty": "The backup folder is empty, and it wasn't before. Is its drive connected?",
+    "folder_unusable": "Duckets can't write to the backup folder.",
+    "no_space": "There isn't enough free space for a backup.",
+    "copy_failed": "A file couldn't be copied. Try again.",
+}
+BACKUP_FOLDER_UNREADABLE = "Duckets can't read the backup folder."
+BACKUP_ON_THE_SAME_DISK = (
+    "This backup is on the same disk as your data, so losing that disk loses both. "
+    "Set DUCKETS_BACKUP_DIR to a folder somewhere else."
+)
+BACKUP_FOLDER_WAS_EMPTY = (
+    "The backup folder was empty, and it wasn't before. "
+    "If its drive isn't connected, connect it and run this again."
+)
 _MAX_ACCOUNT_ID = 2**63 - 1
 _ARGUMENT_HEAD = re.compile(r"argument (?:-{1,2})?[A-Za-z][\w-]*(?=: )")
 _KNOWN_USAGE_MESSAGE = re.compile(
@@ -382,6 +399,75 @@ def _reset_admin(args, settings: Settings) -> int:
     return 0
 
 
+def _backup(settings: Settings) -> int:
+    from duckets.auth.directory import UserDirectory, record_install
+    from duckets.backups.archive import Why
+    from duckets.backups.full import BackupFailed, make_full_backup, same_disk, suddenly_empty
+
+    load_server_key(settings)
+    accounts = settings.install_db_path
+    # An empty one has lost everybody, and opening it would fill it in as if it were new.
+    if not accounts.exists() or accounts.stat().st_size == 0:
+        print(NOT_SET_UP, file=sys.stderr)
+        return 1
+    with ExitStack() as stack:
+        try:
+            registry = HouseholdRegistry(settings)
+            stack.callback(registry.close)
+            directory = UserDirectory(settings)
+        except (HouseholdUnavailable, OSError):
+            print(DATA_FOLDER_UNUSABLE, file=sys.stderr)
+            return 2
+        stack.callback(directory.close)
+        try:
+            with registry.maintaining():
+                with directory.read() as connection:
+                    was_empty = suddenly_empty(settings, connection)
+                made = make_full_backup(registry, directory, Why.HAND)
+        except HouseholdUnavailable:
+            print(DATA_FOLDER_UNUSABLE, file=sys.stderr)
+            return 2
+        except BackupFailed as failed:
+            print(BACKUP_FAILED[failed.code], file=sys.stderr)
+            return 1
+        # These before the log, which can fail, and the look at the disks after it: so can that.
+        print(f"Backup made: {made.name}")
+        if made.manifest.problems:
+            ids = ", ".join(made.manifest.problems)
+            print(f"Some of it couldn't be copied cleanly: {ids}", file=sys.stderr)
+        with directory.transaction() as connection:
+            record_install(connection, "backup_made", maintenance=True, detail=Why.HAND.value)
+        if same_disk(made.path.parent, settings.data_dir):
+            print(BACKUP_ON_THE_SAME_DISK, file=sys.stderr)
+        if was_empty:
+            print(BACKUP_FOLDER_WAS_EMPTY, file=sys.stderr)
+    return 1 if made.manifest.problems else 0
+
+
+def _list_backups(settings: Settings) -> int:
+    from duckets.backups.archive import list_backups
+
+    folder = settings.backup_folder
+    try:
+        backups = list_backups(settings)
+        missing = folder != settings.default_backup_folder and not folder.exists()
+    except OSError:
+        print(BACKUP_FOLDER_UNREADABLE, file=sys.stderr)
+        return 1
+    if missing:
+        print(BACKUP_FAILED["folder_missing"], file=sys.stderr)
+    elif not backups:
+        print("No backups yet. Make one with: duckets backup")
+    for backup in backups:
+        if backup.manifest is None:
+            print(f"{backup.name}  can't be read")
+            continue
+        count = len(backup.manifest.households)
+        incomplete = ", incomplete" if backup.manifest.problems else ""
+        print(f"{backup.name}  {count} household{'' if count == 1 else 's'}{incomplete}")
+    return 1 if missing else 0
+
+
 def _is_loopback(host: str) -> bool:
     if host == "localhost":
         return True
@@ -541,10 +627,10 @@ def _serve(args) -> int:
     try:
         settings = Settings(**overrides)
     except (SettingsError, ValidationError):
-        print("The settings are invalid; check the DUCKETS_ variables.", file=sys.stderr)
+        print(SETTINGS_INVALID, file=sys.stderr)
         return 2
     if not 1 <= settings.port <= 65535:
-        print("The settings are invalid; check the DUCKETS_ variables.", file=sys.stderr)
+        print(SETTINGS_INVALID, file=sys.stderr)
         return 2
     try:
         import uvicorn
@@ -667,6 +753,8 @@ def main(argv: list[str] | None = None) -> int:
         allow_abbrev=False,
     )
     reset.add_argument("email")
+    sub.add_parser("backup", help="back up everything to one encrypted file", allow_abbrev=False)
+    sub.add_parser("backups", help="list the backups", allow_abbrev=False)
     args = parser.parse_args(argv)
     _validate_set_options(args, household_set)
 
@@ -680,7 +768,14 @@ def main(argv: list[str] | None = None) -> int:
             return _write_households(args, settings)
         if args.command == "reset-admin":
             return _reset_admin(args, settings)
+        if args.command == "backup":
+            return _backup(settings)
+        if args.command == "backups":
+            return _list_backups(settings)
         return _run_command(args, settings)
+    except (SettingsError, ValidationError):
+        print(SETTINGS_INVALID, file=sys.stderr)
+        return 2
     except ServerKeyError as error:
         print(str(error), file=sys.stderr)
         return 2

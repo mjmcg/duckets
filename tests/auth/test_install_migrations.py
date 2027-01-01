@@ -14,6 +14,51 @@ from tests.auth.software_authenticator import SoftwareAuthenticator
 from tests.conftest import connect_accounts
 
 
+def test_i0007_keeps_accounts(settings):
+    user_id, time = "0123456789abcdef", "2026-12-20T12:00:00.000000+00:00"
+    settings.install_db_path.parent.mkdir(parents=True)
+    engine = create_engine(
+        "sqlite+pysqlite://",
+        module=sqlcipher,
+        creator=lambda: connect_accounts(settings),
+        poolclass=NullPool,
+    )
+    config = Config()
+    config.set_main_option("script_location", str(INSTALL_MIGRATIONS))
+
+    def accounts(connection):
+        tables = set(inspect(connection).get_table_names()) - {"alembic_version"}
+        return {
+            name: connection.exec_driver_sql(f'SELECT * FROM "{name}"').all() for name in tables
+        }
+
+    try:
+        with engine.connect() as connection:
+            connection.connection.driver_connection.execute("PRAGMA foreign_keys=ON")
+            with connection.begin():
+                config.attributes["connection"] = connection
+                command.upgrade(config, "i0006")
+                connection.exec_driver_sql(
+                    "INSERT INTO user VALUES (?, 'kept@example.test', 'Kept', 'hash', 1, ?, ?, 2)",
+                    (user_id, time, time),
+                )
+                connection.exec_driver_sql(
+                    "INSERT INTO session VALUES (?, ?, ?, 'browser', 'Kept browser', ?, ?, NULL)",
+                    ("a" * 16, "b" * 64, user_id, time, time),
+                )
+                before = accounts(connection)
+                added = {"backup_state": [(1, 7, 3, None, "{}")]}
+
+                command.upgrade(config, "i0007")
+                assert accounts(connection) == {**before, **added}
+                command.downgrade(config, "i0006")
+                assert accounts(connection) == before
+                command.upgrade(config, "i0007")
+                assert accounts(connection) == {**before, **added}
+    finally:
+        engine.dispose()
+
+
 def test_i0006_keeps_accounts(settings):
     user_id, time = "0123456789abcdef", "2026-12-20T12:00:00.000000+00:00"
     settings.install_db_path.parent.mkdir(parents=True)
