@@ -642,6 +642,78 @@ def test_an_empty_folder_is_used_when_no_backup_was_there(known, install, caplog
     assert caplog.records == []
 
 
+def _last_folder(install):
+    [(folder,)] = ask(install.settings, ACCOUNTS, "SELECT last_folder FROM backup_state")
+    return folder
+
+
+def _logged(install):
+    query = "SELECT actor_kind, action, outcome, detail FROM security_event"
+    return ask(install.settings, ACCOUNTS, query)
+
+
+MADE = ("maintenance", "backup_made", "ok", "update")
+
+
+def test_a_later_start_notices_that_the_folder_is_suddenly_empty(install, caplog):
+    make_older(install.settings, install.first)
+    HouseholdRegistry(install.settings).close()
+    assert (_last_folder(install), _logged(install)) == (str(install.folder), [MADE])
+    assert caplog.records == []
+
+    [made] = list_backups(install.settings)
+    made.path.unlink()  # As if its drive is away.
+    HouseholdRegistry(install.settings).close()
+
+    assert os.listdir(install.folder) == []
+    assert len(os.listdir(install.settings.default_backup_folder)) == 1
+    assert (_last_folder(install), _logged(install)) == (str(install.folder), [MADE, MADE])
+
+
+@pytest.mark.parametrize("folder", ["away", "none-set"])
+def test_the_default_folder_is_never_remembered(folder, install):
+    """If it were, a set folder that's suddenly empty wouldn't be noticed any more."""
+    _remember_the_folder(install)
+    make_older(install.settings, install.first)
+    install.folder.rmdir()
+    if folder == "none-set":
+        install.settings.backup_dir = None
+
+    HouseholdRegistry(install.settings).close()
+
+    assert len(os.listdir(install.settings.default_backup_folder)) == 1
+    assert (_last_folder(install), _logged(install)) == (str(install.folder), [MADE])
+
+
+def test_nothing_is_written_to_an_accounts_file_that_is_out_of_date(install, caplog):
+    path = make_older(install.settings, ACCOUNTS)
+    before = (path.read_bytes(), path.stat().st_mtime_ns)
+
+    HouseholdRegistry(install.settings).close()
+
+    assert len(list_backups(install.settings)) == 1
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+    assert caplog.records == []
+
+
+def test_a_backup_that_cannot_be_logged_still_counts(install, monkeypatch, caplog):
+    make_older(install.settings, install.first)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("synthetic")
+
+    monkeypatch.setattr("duckets.auth.directory.record_install", fail)
+
+    for _restart in range(2):
+        HouseholdRegistry(install.settings).close()
+
+    assert len(list_backups(install.settings)) == 1
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("WARNING", "Backup before an update not logged: OSError")
+    ]
+    assert (_last_folder(install), _logged(install)) == (None, [])  # Both, or neither.
+
+
 @pytest.mark.parametrize("folder", ["set", "default"])
 def test_no_backup_no_update(folder, install):
     settings = install.settings

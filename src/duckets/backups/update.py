@@ -31,6 +31,7 @@ from duckets.backups.databases import (
     database_version,
 )
 from duckets.backups.full import BackupFailed, write_full_backup
+from duckets.backups.state import remember_folder
 from duckets.db.engine import MIGRATIONS, open_existing_engine
 from duckets.households.errors import HouseholdUnavailable, UpdateBackupFailed
 from duckets.households.store import HouseholdList, HouseholdListError
@@ -65,7 +66,13 @@ def back_up_before_update(settings: Settings, key: ServerKey) -> Backup | None:
     _clear_work(settings.work_dir)
     if _is_backed_up(settings, key, older):
         return None
+    made = _make_backup(settings, key, ids)
+    if ACCOUNTS not in older:  # Otherwise it must stay as it is in the backup until its update.
+        _remember(settings, key, made)
+    return made
 
+
+def _make_backup(settings: Settings, key: ServerKey, ids: list[str]) -> Backup:
     write = partial(write_full_backup, settings, key, ids, Why.UPDATE, hold=nullcontext)
     try:
         if _is_suddenly_empty(settings, key):
@@ -83,6 +90,25 @@ def back_up_before_update(settings: Settings, key: ServerKey) -> Backup | None:
         except BackupFailed as failed:
             code = failed.code
     raise UpdateBackupFailed(code)
+
+
+def _remember(settings: Settings, key: ServerKey, made: Backup) -> None:
+    """Save where it went, and log it.
+
+    Never the default folder: then a set one that's suddenly empty wouldn't be noticed any more.
+    """
+    from duckets.auth.directory import record_install
+
+    engine = open_existing_engine(settings.install_db_path, key.for_accounts())
+    try:
+        with engine.begin() as connection:
+            if made.path.parent != settings.default_backup_folder:
+                remember_folder(connection, settings.backup_folder)
+            record_install(connection, "backup_made", maintenance=True, detail=Why.UPDATE.value)
+    except Exception as error:  # The backup is there and good, so it still counts.
+        logger.warning("Backup before an update not logged: %s", type(error).__name__)
+    finally:
+        engine.dispose()
 
 
 def _is_older(path: Path, key: bytes, migrations: Path) -> bool:
