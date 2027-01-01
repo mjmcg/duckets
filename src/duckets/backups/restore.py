@@ -10,7 +10,6 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -371,7 +370,9 @@ def _linked(directory: UserDirectory, household_id: str) -> set[str]:
         return {row[0] for row in connection.exec_driver_sql(query, (household_id,))}
 
 
-def _unlink(directory: UserDirectory, household_id: str, user_ids: Iterable[str]) -> None:
+def _unlink(directory: UserDirectory, household_id: str, user_ids: set[str]) -> None:
+    if not user_ids:  # Don't wait for the accounts file, or fail, over nothing.
+        return
     with directory.transaction() as connection:
         for user_id in user_ids:
             connection.exec_driver_sql(

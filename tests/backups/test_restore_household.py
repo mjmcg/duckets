@@ -625,6 +625,15 @@ def test_a_damaged_household_keeps_its_links_when_the_restore_fails(install, mon
     assert _links(install) == links == {install.editor, install.viewer}
 
 
+def test_a_busy_accounts_file_does_not_matter_with_nobody_to_unlink(install, monkeypatch, caplog):
+    backup = _back_up(install)
+    monkeypatch.setattr(install.directory, "transaction", _fail(DatabaseBusy()))
+
+    assert _restore(install, backup).kept_out == []
+
+    assert "Links not removed" not in caplog.text
+
+
 def test_a_household_in_gone_keeps_todays_log(install, tmp_path):
     backup = _back_up(install)
     install.registry.open(install.first)
