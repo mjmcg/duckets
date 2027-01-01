@@ -12,9 +12,10 @@ import logging
 import os
 import shutil
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import date, datetime
+from itertools import count
 from pathlib import Path
 
 from sqlalchemy import delete, insert, select
@@ -33,6 +34,7 @@ from duckets.backups.archive import (
     Backup,
     UnreadableBackup,
     Why,
+    _sync_folder,
     extract,
     read_backup,
 )
@@ -262,16 +264,36 @@ def _restore_everything(registry: HouseholdRegistry, backup: Backup) -> Restored
                 backup, ACCOUNTS, accounts, key.for_accounts(), INSTALL_MIGRATIONS
             ):
                 raise RestoreRefused("accounts_damaged")
-            names = {}
+            inside, left_out = {}, []
             for id_ in backup.manifest.households:
-                names[id_] = take_out(backup, id_, work / f"{id_}.sqlite3", key)
+                target = work / f"{id_}.sqlite3"
+                try:
+                    inside[id_] = take_out(backup, id_, target, key)
+                except RestoreRefused as refused:
+                    if refused.code != "damaged":
+                        raise
+                    target.unlink(missing_ok=True)
+                    left_out.append(id_)
+            names = _names(inside)
             for id_, name in names.items():
                 prepare_household(work / f"{id_}.sqlite3", id_, key, backup.made_at, name=name)
             _prepare_accounts(accounts, key, list(names), backup.made_at)
             _put_in_place(settings, work, names)
-            return RestoredInstall(len(names), ())
+            return RestoredInstall(len(names), tuple(left_out))
         finally:
             shutil.rmtree(work, onexc=_log_not_removed)
+
+
+def _names(inside: dict[str, str]) -> dict[str, str]:
+    """Each household's own name, or a new one if it can't be listed or another one has it."""
+    names, used = {}, set()
+    for id_, name in inside.items():
+        if valid_listed_name(name) and household_name_key(name) not in used:
+            names[id_] = name
+            used.add(household_name_key(name))
+    numbered = (f"Household {number}" for number in count(1))
+    free = (name for name in numbered if household_name_key(name) not in used)
+    return {id_: names.get(id_) or next(free) for id_ in inside}
 
 
 def _prepare_accounts(
@@ -301,13 +323,23 @@ def _prepare_accounts(
 
 
 def _put_in_place(settings: Settings, work: Path, names: dict[str, str]) -> None:
+    """All of it or none: the accounts file goes last, and after a failure nothing is left."""
     ensure_private_dirs(settings)
-    for id_ in names:
-        os.replace(work / f"{id_}.sqlite3", settings.households_dir / f"{id_}.sqlite3")
-    households = HouseholdList(settings)
-    for id_, name in names.items():
-        households.add(HouseholdEntry(id_, f"households/{id_}.sqlite3", name))
-    os.replace(work / "install.sqlite3", settings.install_db_path)
+    files = [settings.households_dir / f"{id_}.sqlite3" for id_ in names]
+    try:
+        for file in files:
+            os.replace(work / file.name, file)
+        _sync_folder(settings.households_dir)
+        households = HouseholdList(settings)
+        for id_, name in names.items():
+            households.add(HouseholdEntry(id_, f"households/{id_}.sqlite3", name))
+        os.replace(work / "install.sqlite3", settings.install_db_path)
+        _sync_folder(settings.data_dir)
+    except BaseException:  # A Ctrl-C too, which can come just after the accounts file is in place.
+        for file in (settings.install_db_path, settings.list_path, *files):
+            with suppress(OSError):
+                file.unlink()
+        raise
 
 
 def prepare_household(

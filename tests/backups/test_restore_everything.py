@@ -1,9 +1,11 @@
 """Put everything back into a new data folder, from a backup and the server key."""
 
+import errno
+import logging
 import os
 import shutil
 import zipfile
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -12,8 +14,16 @@ import pytest
 
 from duckets.app import create_app
 from duckets.auth.directory import UserDirectory, email_key
-from duckets.backups.archive import ACCOUNTS, Why, extract, read_backup, write_archive
-from duckets.backups.full import make_full_backup
+from duckets.backups import restore
+from duckets.backups.archive import (
+    ACCOUNTS,
+    Why,
+    extract,
+    list_backups,
+    read_backup,
+    write_archive,
+)
+from duckets.backups.full import BackupFailed, make_full_backup, write_full_backup
 from duckets.backups.restore import RestoredInstall, RestoreRefused, restore_everything
 from duckets.backups.state import remember_folder, save_bad
 from duckets.cli import _close_unserved_app
@@ -21,8 +31,10 @@ from duckets.db.engine import connect_encrypted
 from duckets.dev.demo import seed_demo
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import set_finnhub_api_key, set_quicken_path
-from duckets.households.store import HouseholdList
+from duckets.households.store import HouseholdList, valid_listed_name, valid_name
 from duckets.jobs import JobKind, JobStore
+from duckets.keys import load_server_key
+from duckets.models.household import Household
 from duckets.settings import Settings
 from tests.api.test_security_log_api import (
     ADMIN_EMAIL,
@@ -37,7 +49,7 @@ from tests.api.test_security_log_api import (
     _turn_on_code,
     _use_passkey,
 )
-from tests.backups.test_update import ask, file_and_key
+from tests.backups.test_update import VERSION, ask, ask_backup, file_and_key, make_older
 from tests.conftest import write_key_file
 
 MADE_AT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
@@ -387,3 +399,201 @@ def test_a_backup_in_the_working_folder_is_refused_and_kept(made, new):
 
     assert _refused(new, read_backup(path)) == "unreadable"
     assert path.exists()
+
+
+# Partly damaged, and interrupted
+
+
+@pytest.mark.parametrize("problem", ["damaged", "missing", "page", "another-id"])
+def test_a_damaged_household_is_left_out_and_named(problem, made, new, tmp_path):
+    if problem in ("damaged", "missing"):
+        backup = _changed(made, tmp_path / "crafted", {}, {made.first: problem})
+    else:
+        change = _damage if problem == "page" else _sql(f"UPDATE household SET uid = '{'b' * 16}'")
+        backup = _changed(made, tmp_path / "crafted", {made.first: change})
+
+    assert _restore(new, backup) == RestoredInstall(households=1, left_out=(made.first,))
+
+    assert os.listdir(new.households_dir) == [f"{made.second}.sqlite3"]
+    assert os.listdir(new.work_dir) == []
+    query = "SELECT user_id, household_id FROM user_household"
+    assert ask(new, ACCOUNTS, query) == [(made.viewer, made.second)]
+    with _running(new) as app:
+        viewer, body = _browser(app), {"email": VIEWER_EMAIL, "password": PASSWORD}
+        assert viewer.post("/api/auth/sign-in", json=body).status_code == 200
+        assert _households(viewer) == [SECOND_NAME]
+
+
+def _fail(error):
+    def fail(*_args, **_kwargs):
+        raise error
+
+    return fail
+
+
+def _on_call(number, real, failing):
+    """Work as usual until the call that should fail."""
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(args)
+        return (failing if len(calls) == number else real)(*args, **kwargs)
+
+    return run
+
+
+FULL_DISK = OSError(errno.ENOSPC, "synthetic", "/private/path")
+
+
+@pytest.mark.parametrize(
+    ("step", "error"),
+    [
+        ("take-out", FULL_DISK),
+        ("prepare-household", RuntimeError("synthetic")),
+        ("prepare-accounts", RuntimeError("synthetic")),
+        ("first-household", FULL_DISK),
+        ("second-household", FULL_DISK),
+        ("list", FULL_DISK),
+        ("second-in-list", FULL_DISK),
+        ("accounts", FULL_DISK),
+        ("accounts", KeyboardInterrupt()),
+        ("after-accounts", KeyboardInterrupt()),
+    ],
+)
+def test_a_failure_at_each_step_leaves_an_empty_folder(step, error, made, new, monkeypatch):
+    fail = _fail(error)
+    expected = BackupFailed if error is FULL_DISK else type(error)
+    with monkeypatch.context() as patch:
+        if step == "take-out":  # After the accounts file, which is taken out twice.
+            patch.setattr(restore, "extract", _on_call(4, restore.extract, fail))
+        elif step == "prepare-household":
+            patch.setattr(restore, "migrate", _on_call(2, restore.migrate, fail))
+        elif step == "prepare-accounts":
+            patch.setattr(restore, "record_install", fail)
+        else:
+            # Each household, the list once for each of them, then the accounts file.
+            steps = ["first-household", "second-household", "list", "second-in-list", "accounts"]
+            if step == "after-accounts":  # A Ctrl-C can come right after the file is in place.
+                steps.append(step)
+                real = os.replace
+
+                def fail_after(*args):
+                    real(*args)
+                    raise error
+
+                patch.setattr(os, "replace", _on_call(5, os.replace, fail_after))
+            else:
+                patch.setattr(os, "replace", _on_call(steps.index(step) + 1, os.replace, fail))
+
+        with pytest.raises(expected) as raised:
+            _restore(new, made.backup)
+
+    if expected is BackupFailed:
+        assert raised.value.code == "no_space"
+        assert raised.value.__cause__ is raised.value.__context__ is None
+    assert _files(new) == {}
+    assert _restore(new, made.backup).households == 2
+
+
+def _listed(settings):
+    """Each household's name in the list, and in its own file."""
+    return [
+        (entry.name, ask(settings, entry.id, "SELECT name FROM household")[0][0])
+        for entry in HouseholdList(settings).entries()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        (FIRST_NAME, FIRST_NAME.upper(), [FIRST_NAME, "Household 1"]),
+        ("\u200b", SECOND_NAME, ["Household 1", SECOND_NAME]),
+        ("\u200b", " ", ["Household 1", "Household 2"]),
+        # A name that's fine stays, even if it's read after one that needs a new name.
+        ("", "household 1", ["Household 2", "household 1"]),
+    ],
+)
+def test_names_that_clash(first, second, expected, made, new, tmp_path):
+    changes = {
+        id_: _sql(f"UPDATE household SET name = '{name}'")
+        for id_, name in ((made.first, first), (made.second, second))
+    }
+
+    assert _restore(new, _changed(made, tmp_path / "crafted", changes)).households == 2
+
+    assert _listed(new) == [(name, name) for name in expected]
+
+
+def test_an_old_name_is_kept(made, new, tmp_path):
+    """One that a new household couldn't have any more."""
+    old = "Sam\u3164ple"
+    assert valid_listed_name(old) and not valid_name(old)
+    change = _sql(f"UPDATE household SET name = '{old}'")
+
+    _restore(new, _changed(made, tmp_path / "crafted", {made.first: change}))
+
+    assert _listed(new) == [(old, old), (SECOND_NAME, SECOND_NAME)]
+
+
+def _copy_of(made, folder):
+    """The install itself, for a test that changes it."""
+    shutil.copytree(made.settings.data_dir, folder / "data")
+    return Settings(data_dir=folder / "data", key_file=made.settings.key_file)
+
+
+def test_an_older_backup_is_brought_up_to_date(made, new, tmp_path):
+    """And the sign-ins it holds are as dead as in any other."""
+    older = _copy_of(made, tmp_path / "older")
+    for id_ in (ACCOUNTS, made.first):
+        make_older(older, id_)
+    key = load_server_key(older)
+    backup = write_full_backup(
+        older, key, [made.first, made.second], Why.HAND, folder=tmp_path, hold=nullcontext
+    )
+    assert ask_backup(older, backup, ACCOUNTS, VERSION) == [("i0006",)]
+
+    assert _restore(new, backup).households == 2
+
+    assert ask(new, ACCOUNTS, VERSION) == [("i0008",)]
+    assert ask(new, made.first, VERSION) == ask(new, made.second, VERSION) == [("0014",)]
+    assert ask(new, ACCOUNTS, "SELECT * FROM session") == []
+    with _running(new) as app:
+        admin = _browser(app)
+        body = {"ticket": _need_code(admin, ADMIN_EMAIL), "code": _code(made.secret, later=30)}
+        assert admin.post("/api/auth/sign-in/code", json=body).status_code == 200
+        assert _households(admin) == [FIRST_NAME, SECOND_NAME]
+
+
+# Going back after an update
+
+
+def test_going_back_uses_the_update_backup(made, new, tmp_path, monkeypatch):
+    """The newer version makes that backup before it changes anything, so the older one reads it."""
+    updated = _copy_of(made, tmp_path / "updated")
+    for id_ in (ACCOUNTS, made.first):
+        make_older(updated, id_)
+    monkeypatch.setattr("duckets.backups.full.__version__", "9999")
+    with closing(HouseholdRegistry(updated)) as registry:
+        UserDirectory(updated).close()
+        household = registry.open(made.first)
+        with household.writing(), household.factory() as session:
+            session.get(Household, 1).name = "Changed since"
+            session.commit()
+    assert ask(updated, ACCOUNTS, VERSION) == [("i0008",)]
+    [backup] = list_backups(updated)
+    assert (backup.why, backup.manifest.duckets) == (Why.UPDATE, "9999")
+    assert ask_backup(updated, backup, ACCOUNTS, VERSION) == [("i0006",)]
+    assert ask_backup(updated, backup, made.first, VERSION) == [("0013",)]
+
+    assert _restore(new, backup) == RestoredInstall(households=2, left_out=())
+
+    assert _listed(new) == [(FIRST_NAME, FIRST_NAME), (SECOND_NAME, SECOND_NAME)]
+
+
+def test_nothing_private_is_logged(made, new, caplog):
+    caplog.set_level(logging.DEBUG)
+
+    _restore(new, made.backup)
+
+    for private in (FIRST_NAME, "example.test", "made-up-price-key", str(new.data_dir)):
+        assert private not in caplog.text
