@@ -1,22 +1,27 @@
 """Put everything back into a new data folder, from a backup and the server key."""
 
+import os
+import shutil
+import zipfile
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 
 from duckets.app import create_app
-from duckets.auth.directory import email_key
-from duckets.backups.archive import ACCOUNTS, Why
+from duckets.auth.directory import UserDirectory, email_key
+from duckets.backups.archive import ACCOUNTS, Why, extract, read_backup, write_archive
 from duckets.backups.full import make_full_backup
-from duckets.backups.restore import RestoredInstall, restore_everything
+from duckets.backups.restore import RestoredInstall, RestoreRefused, restore_everything
 from duckets.backups.state import remember_folder, save_bad
 from duckets.cli import _close_unserved_app
 from duckets.db.engine import connect_encrypted
 from duckets.dev.demo import seed_demo
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import set_finnhub_api_key, set_quicken_path
+from duckets.households.store import HouseholdList
 from duckets.jobs import JobKind, JobStore
 from duckets.settings import Settings
 from tests.api.test_security_log_api import (
@@ -164,6 +169,55 @@ def _restore(settings, backup):
         return restore_everything(registry, backup)
 
 
+def _refused(settings, backup):
+    """The code a restore is refused with. It may leave its lock and working folder, no more."""
+    before = _files(settings)
+    with pytest.raises(RestoreRefused) as raised:
+        _restore(settings, backup)
+    assert raised.value.__cause__ is raised.value.__context__ is None
+    assert _files(settings) == before
+    return raised.value.code
+
+
+def _files(settings):
+    """Every file in the data folder but its lock, and what's in it."""
+    return {
+        path: path.read_bytes()
+        for path in settings.data_dir.rglob("*")
+        if path.is_file() and path.name != "duckets.lock"
+    }
+
+
+def _sql(statement):
+    def change(path, key):
+        with closing(connect_encrypted(str(path), key)) as connection, connection:
+            connection.execute(statement)
+
+    return change
+
+
+def _damage(path, _key):
+    """Change a byte of the last page: it opens, but it isn't sound."""
+    data = bytearray(path.read_bytes())
+    data[-2000] ^= 1
+    path.write_bytes(data)
+
+
+def _changed(made, folder, changes, problems=None):
+    """The same backup, if these files had been changed, or left out, before it was made."""
+    folder.mkdir()
+    problems = problems or {}
+    files = {}
+    for id_ in (ACCOUNTS, made.first, made.second):
+        if id_ in problems:
+            continue
+        files[id_] = folder / id_
+        extract(made.backup, id_, files[id_])
+        if id_ in changes:
+            changes[id_](files[id_], file_and_key(made.settings, id_)[1])
+    return write_archive(folder, replace(made.backup.manifest, problems=problems), files)
+
+
 def _households(client):
     return [household["name"] for household in client.get("/api/households").json()["households"]]
 
@@ -235,3 +289,101 @@ def test_old_sign_ins_do_not_work(made, new):
             assert _browser(app).post(link, json=body).status_code == 404, kind
     assert ask(new, made.first, "SELECT email_key FROM invite") == [(EDITOR_EMAIL,)]
     assert len(ask(new, ACCOUNTS, "SELECT id FROM user")) == 3
+
+
+# Refusing
+
+
+@pytest.mark.parametrize(
+    "there",
+    ["accounts", "empty-accounts", "accounts-journal", "list", "household", "household-journal"],
+)
+def test_restore_never_overwrites(there, made, new):
+    new.households_dir.mkdir(parents=True)
+    if there == "accounts":
+        UserDirectory(new).close()
+    elif there == "list":
+        HouseholdList(new)._write([])
+    else:
+        file = {
+            "empty-accounts": new.install_db_path,
+            "accounts-journal": new.data_dir / "install.sqlite3-journal",
+            "household": new.households_dir / f"{made.first}.sqlite3",
+            "household-journal": new.households_dir / f"{made.first}.sqlite3-journal",
+        }[there]
+        file.write_bytes(b"" if there == "empty-accounts" else b"kept")
+    assert len(_files(new)) == 1
+
+    assert _refused(new, made.backup) == "not_empty"
+
+
+def test_backups_and_working_files_may_be_there(made, new):
+    for folder in (new.default_backup_folder, new.work_dir, new.households_dir):
+        folder.mkdir(parents=True)
+    kept = new.default_backup_folder / "kept"
+    kept.write_bytes(b"kept")
+    (new.work_dir / "left").write_bytes(b"left by a crash")
+
+    assert _restore(new, made.backup).households == 2
+
+    assert kept.read_bytes() == b"kept"
+    assert os.listdir(new.work_dir) == []
+
+
+def test_the_wrong_key(made, new, tmp_path):
+    new.key_file = write_key_file(tmp_path / "other.key")
+
+    assert _refused(new, made.backup) == "other_key"
+    assert _files(new) == {}
+
+    new.key_file = made.settings.key_file  # The folder is still empty, so this is all it takes.
+    assert _restore(new, made.backup).households == 2
+
+
+@pytest.mark.parametrize("problem", ["damaged", "missing", "page", "byte", "no-version"])
+def test_a_damaged_accounts_file(problem, made, new, tmp_path):
+    if problem in ("damaged", "missing"):
+        backup = _changed(made, tmp_path / "crafted", {}, {ACCOUNTS: problem})
+    elif problem == "page":
+        backup = _changed(made, tmp_path / "crafted", {ACCOUNTS: _damage})
+    elif problem == "no-version":
+        change = _sql("DELETE FROM alembic_version")
+        backup = _changed(made, tmp_path / "crafted", {ACCOUNTS: change})
+    else:  # In the ZIP, whose checksum then doesn't match.
+        backup = _changed(made, tmp_path / "crafted", {})
+        with zipfile.ZipFile(backup.path) as written:
+            start = written.getinfo("install.sqlite3").header_offset
+        data = bytearray(backup.path.read_bytes())
+        data[start + 200] ^= 1  # On its first page: with that changed, no key opens it.
+        backup.path.write_bytes(data)
+
+    assert _refused(new, backup) == "accounts_damaged"
+    assert _files(new) == {}
+
+
+@pytest.mark.parametrize("which", [ACCOUNTS, "second"])
+def test_a_newer_backup(which, made, new, tmp_path):
+    id_ = made.second if which == "second" else ACCOUNTS
+    change = _sql("UPDATE alembic_version SET version_num = '9999'")
+    backup = _changed(made, tmp_path / "crafted", {id_: change})
+
+    assert _refused(new, backup) == "newer"
+    assert _files(new) == {}
+
+
+def test_a_backup_that_cannot_be_read(made, new, tmp_path):
+    """It's read again: what was listed a while ago may be another file by now."""
+    backup = _changed(made, tmp_path / "crafted", {})
+    backup.path.write_bytes(b"half a backup")
+
+    assert _refused(new, backup) == "unreadable"
+
+
+def test_a_backup_in_the_working_folder_is_refused_and_kept(made, new):
+    """A restore empties that folder first."""
+    new.work_dir.mkdir(parents=True)
+    path = new.work_dir / made.backup.name
+    shutil.copyfile(made.backup.path, path)
+
+    assert _refused(new, read_backup(path)) == "unreadable"
+    assert path.exists()

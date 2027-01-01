@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -20,7 +21,12 @@ from sqlalchemy import delete, insert, select
 from sqlalchemy.exc import DBAPIError
 from sqlcipher3 import dbapi2 as sqlcipher
 
-from duckets.auth.directory import UserDirectory, _install_engine, record_install
+from duckets.auth.directory import (
+    INSTALL_MIGRATIONS,
+    UserDirectory,
+    _install_engine,
+    record_install,
+)
 from duckets.backups.archive import (
     _TIME,
     ACCOUNTS,
@@ -71,8 +77,9 @@ logger = logging.getLogger("duckets")
 class RestoreRefused(Exception):
     """Nothing was changed.
 
-    `code` is `unreadable`, `not_in_backup`, `damaged`, `other_key`, `newer`, `name_invalid`,
-    `name_taken` or `name_not_needed`.
+    `code` is `unreadable`, `other_key` or `newer`; for one household `not_in_backup`, `damaged`,
+    `name_invalid`, `name_taken` or `name_not_needed`; for everything `not_empty` or
+    `accounts_damaged`.
     """
 
     def __init__(self, code: str) -> None:
@@ -126,11 +133,20 @@ def restore_household(
     `name` is only for a household that isn't listed. Any error but `RestoredNotOpened` means the
     household's file is as it was.
     """
+    return _run(
+        registry,
+        backup,
+        lambda: _restore(registry, directory, backup, household_id, name, now),
+    )
+
+
+def _run[T](registry: HouseholdRegistry, backup: Backup, restore: Callable[[], T]) -> T:
+    """Run either kind of restore, and give a full disk its code."""
     # `maintaining` empties that folder, and the backup would go with it.
     if backup.path.resolve().is_relative_to(registry.settings.work_dir.resolve()):
         raise RestoreRefused("unreadable")
     try:
-        return _restore(registry, directory, backup, household_id, name, now)
+        return restore()
     except (OSError, sqlcipher.Error, DBAPIError) as error:
         if not _is_full(getattr(error, "orig", error)):
             raise
@@ -216,13 +232,36 @@ def _restore(
 
 def restore_everything(registry: HouseholdRegistry, backup: Backup) -> RestoredInstall:
     """Put a whole backup into a data folder that has no data in it yet."""
+    return _run(registry, backup, lambda: _restore_everything(registry, backup))
+
+
+def has_data(settings: Settings) -> bool:
+    """Whether a data folder has anything in it that restoring everything could write over."""
+    accounts = settings.install_db_path
+    # SQLite would play a journal left there into the restored file.
+    files = accounts, accounts.with_name(f"{accounts.name}-journal"), settings.list_path
+    if any(os.path.lexists(file) for file in files):
+        return True
+    try:
+        return bool(os.listdir(settings.households_dir))
+    except FileNotFoundError:
+        return False
+
+
+def _restore_everything(registry: HouseholdRegistry, backup: Backup) -> RestoredInstall:
     settings, key = registry.settings, registry.server_key
     with registry.maintaining():
+        if has_data(settings):
+            raise RestoreRefused("not_empty")
         work = _new_work_folder(settings.work_dir)
         try:
             backup = _read_again(backup)
             accounts = work / "install.sqlite3"
-            extract(backup, ACCOUNTS, accounts)
+            _refuse_another_key(backup, key, work)
+            if not _extract_sound(
+                backup, ACCOUNTS, accounts, key.for_accounts(), INSTALL_MIGRATIONS
+            ):
+                raise RestoreRefused("accounts_damaged")
             names = {}
             for id_ in backup.manifest.households:
                 names[id_] = take_out(backup, id_, work / f"{id_}.sqlite3", key)
@@ -379,23 +418,28 @@ def take_out(backup: Backup, household_id: str, target: Path, key: ServerKey) ->
 
     It's refused unless it's sound and the right one. The caller removes the file, even then.
     """
-    its_key = key.for_household(household_id)
-    version, inside = DatabaseVersion.NONE, None
-    if backup.good_for(household_id):
-        try:
-            extract(backup, household_id, target)
-            check_database(target, its_key)
-            version = database_version(target, its_key, MIGRATIONS)
-        except (UnreadableBackup, DamagedDatabase):
-            pass
-    if version is DatabaseVersion.NEWER:
-        raise RestoreRefused("newer")
-    if version is not DatabaseVersion.NONE:
+    its_key, inside = key.for_household(household_id), None
+    if _extract_sound(backup, household_id, target, its_key, MIGRATIONS):
         with closing(_connect(target, its_key, "ro")) as connection:
             inside = connection.execute("SELECT uid, name FROM household WHERE id = 1").fetchone()
     if inside is None or inside[0] != household_id:
         raise RestoreRefused("damaged")
     return inside[1]
+
+
+def _extract_sound(backup: Backup, id_: str, target: Path, key: bytes, migrations: Path) -> bool:
+    """Copy a database out, and say whether it's sound. A newer Duckets' one is refused."""
+    version = DatabaseVersion.NONE
+    if backup.good_for(id_):
+        try:
+            extract(backup, id_, target)
+            check_database(target, key)
+            version = database_version(target, key, migrations)
+        except (UnreadableBackup, DamagedDatabase):
+            pass
+    if version is DatabaseVersion.NEWER:
+        raise RestoreRefused("newer")
+    return version is not DatabaseVersion.NONE
 
 
 def _name_to_use(listed: dict[str, str], household_id: str, asked: str | None, inside: str) -> str:
