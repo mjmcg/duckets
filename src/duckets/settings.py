@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 from pathlib import Path
 
 import platformdirs
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +27,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="DUCKETS_")
 
     data_dir: Path = Field(default_factory=lambda: Path(platformdirs.user_data_dir("duckets")))
+    backup_dir: Path | None = None  # After data_dir, which its check needs.
     key_file: Path | None = None
     host: str = "127.0.0.1"
     hosts: list[str] = Field(default_factory=list)
@@ -54,6 +56,34 @@ class Settings(BaseSettings):
                 "household data must live outside the repository"
             )
         return value
+
+    @field_validator("backup_dir", mode="before")
+    @classmethod
+    def _blank_is_not_set(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @field_validator("backup_dir")
+    @classmethod
+    def _usable_backup_folder(cls, value: Path | None, info: ValidationInfo) -> Path | None:
+        """Check the path as text only: it can be a sleeping share, so nothing here may touch it."""
+        if value is None:
+            return None
+        tidy = os.path.normpath(os.path.expanduser(value))
+        if tidy.startswith("//"):  # normpath keeps two slashes, and the checks below would miss it.
+            tidy = tidy[1:]
+        folder = Path(tidy)
+        root, data_dir = _work_tree_root(), info.data.get("data_dir")
+        if not folder.is_absolute():
+            raise ValueError("backup_dir must be a full path")
+        if root is not None and folder.is_relative_to(root):
+            raise ValueError("backup_dir must be outside the source tree")
+        if (
+            data_dir is not None
+            and folder.is_relative_to(data_dir)
+            and folder != data_dir / "backups"
+        ):
+            raise ValueError("backup_dir can't be in the data folder, except as its backups folder")
+        return folder
 
     @field_validator("hosts")
     @classmethod
@@ -107,3 +137,15 @@ class Settings(BaseSettings):
     @property
     def install_db_path(self) -> Path:
         return self.data_dir / "install.sqlite3"
+
+    @property
+    def default_backup_folder(self) -> Path:
+        return self.data_dir / "backups"
+
+    @property
+    def backup_folder(self) -> Path:
+        return self.backup_dir or self.default_backup_folder
+
+    @property
+    def work_dir(self) -> Path:
+        return self.data_dir / "work"

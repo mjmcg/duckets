@@ -1,10 +1,13 @@
 import io
 import logging
 import os
+import re
 import ssl
 import sys
+import time
 import warnings
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,8 +23,9 @@ from sqlalchemy import func, select, text
 from duckets.auth.directory import UserDirectory
 from duckets.auth.passkeys import Passkey
 from duckets.auth.sessions import SessionStore
-from duckets.cli import main, mask_numbers
-from duckets.households.errors import HouseholdBusy
+from duckets.backups.archive import ACCOUNTS, Why, list_backups
+from duckets.cli import _close_unserved_app, main, mask_numbers
+from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
 from duckets.households.owner import OwnerLock
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import read_settings
@@ -29,6 +33,7 @@ from duckets.importers import pipeline
 from duckets.importers.snapshot import parse_snapshot
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, ImportRun
+from tests.backups.test_update import NOT_BACKED_UP, VERSION, ask_backup, make_older
 from tests.conftest import connect_accounts, write_key_file
 from tests.quicken.synth import (
     SAccount,
@@ -197,8 +202,8 @@ def test_households_create_list_remove(cli_env_empty, capsys):
     assert main(["households", "remove", first]) == 2
     out = capsys.readouterr()
     assert out.err == (
-        "This removes the household from the list. Its file is kept, but Duckets can't "
-        "add it back until restore arrives (Plan 8). Run again with --yes.\n"
+        "This removes the household from the list. Its file is kept. A Full backup that has it "
+        "can bring it back (duckets restore). Run again with --yes.\n"
     )
     assert first_file.is_file()
     assert _household_ids(cli_env_empty) == [first, second]
@@ -596,6 +601,11 @@ def test_commands_refuse_while_served(cli_env, capsys):
             ["households", "remove", household_id, "--yes"],
             ["households", "set", household_id, "--no-price-key"],
             ["reset-admin", ADMIN_EMAIL],
+            ["backup"],
+            ["restore", "holiday.zip", "--household", household_id],
+            ["restore", "holiday.zip", "--household", household_id, "--yes"],
+            ["restore", "holiday.zip"],
+            ["restore", "holiday.zip", "--yes"],
             ["serve"],
         ]
         for argv in commands:
@@ -637,10 +647,23 @@ def test_serve_invalid_settings_print_a_fixed_message(cli_env, monkeypatch, caps
     assert capsys.readouterr().err == ("The settings are invalid; check the DUCKETS_ variables.\n")
 
 
+@pytest.mark.parametrize("command", [["households"], ["accounts"], ["reset-admin", ADMIN_EMAIL]])
+def test_other_commands_say_the_settings_are_invalid(cli_env, monkeypatch, capsys, command):
+    monkeypatch.setenv("DUCKETS_BACKUP_DIR", "Marmoset/backups")
+
+    assert main(command) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == "The settings are invalid; check the DUCKETS_ variables.\n"
+
+
 @pytest.mark.parametrize("problem", ["no-key", "wrong-key"])
 @pytest.mark.parametrize(
     "command",
-    ["serve", "households", "households create", f"reset-admin {ADMIN_EMAIL}", "demo"],
+    [
+        *("serve", "households", "households create", f"reset-admin {ADMIN_EMAIL}", "backup"),
+        *("restore holiday.zip --household 0123456789abcdef --yes", "backups holiday.zip", "demo"),
+    ],
 )
 def test_commands_need_the_server_key(command, problem, cli_env, tmp_path, monkeypatch, capfd):
     import uvicorn
@@ -2290,6 +2313,873 @@ def test_removing_a_household_is_logged(cli_env, monkeypatch):
     assert main([*remove, "--yes"]) == 0
     assert _household_ids(cli_env) == []
     assert _accounts_log(cli_env) == [_on_the_accounts_file("household_removed", household_id)]
+
+
+BACKUP_NAME = r"duckets-full-\d{8}T\d{6}Z-hand\.zip"
+
+
+@pytest.fixture
+def backup_env(cli_env, tmp_path, monkeypatch):
+    """One household, an Admin, and a backup folder that says it's on another disk."""
+    _create_admin(cli_env)
+    cli_env.backup_dir = tmp_path / "nas"
+    cli_env.backup_dir.mkdir()
+    monkeypatch.setenv("DUCKETS_BACKUP_DIR", str(cli_env.backup_dir))
+    monkeypatch.setattr("duckets.backups.full.same_disk", lambda *_folders: False)
+    return cli_env
+
+
+def test_backup_command(backup_env, capsys, caplog):
+    caplog.set_level(logging.DEBUG)
+
+    assert main(["backup"]) == 0
+
+    out = capsys.readouterr()
+    [made] = os.listdir(backup_env.backup_dir)
+    assert re.fullmatch(BACKUP_NAME, made)
+    assert (out.out, out.err) == (f"Backup made: {made}\n", "")
+    assert _accounts_log(backup_env) == [_on_the_accounts_file("backup_made", "hand")]
+    assert str(backup_env.backup_dir) not in caplog.text
+    OwnerLock.acquire(backup_env).release()
+
+
+@pytest.mark.parametrize("folder", ["missing", "without-accounts"])
+def test_backup_without_an_accounts_file_creates_nothing(folder, cli_env_empty, capsys):
+    if folder == "without-accounts":
+        _create_household(cli_env_empty, "Existing household")
+        before = snapshot(cli_env_empty.data_dir)
+
+    assert main(["backup"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        "No one has set up sign-in in this data folder. Check DUCKETS_DATA_DIR.\n",
+    )
+    if folder == "missing":
+        assert not cli_env_empty.data_dir.exists()
+    else:
+        assert snapshot(cli_env_empty.data_dir) == before
+
+
+def test_backup_on_the_same_disk_says_so(cli_env, capsys):
+    _create_admin(cli_env)
+
+    assert main(["backup"]) == 0
+
+    out = capsys.readouterr()
+    [made] = os.listdir(cli_env.default_backup_folder)
+    assert out.out == f"Backup made: {made}\n"
+    assert out.err == (
+        "This backup is on the same disk as your data, so losing that disk loses both. "
+        "Set DUCKETS_BACKUP_DIR to a folder somewhere else.\n"
+    )
+
+
+def test_backup_into_a_folder_that_is_suddenly_empty(backup_env, capsys):
+    assert main(["backup"]) == 0
+    [made] = backup_env.backup_dir.iterdir()
+    made.unlink()
+    capsys.readouterr()
+
+    assert main(["backup"]) == 0
+
+    out = capsys.readouterr()
+    assert out.out.startswith("Backup made: ")
+    assert out.err == (
+        "The backup folder was empty, and it wasn't before. "
+        "If its drive isn't connected, connect it and run this again.\n"
+    )
+    assert main(["backup"]) == 0  # Now it has one, so there's nothing to say.
+    assert capsys.readouterr().err == ""
+
+
+def test_an_incomplete_backup_exits_1(backup_env, capsys):
+    household_id = _one_household_id(backup_env)
+    (backup_env.households_dir / f"{household_id}.sqlite3").unlink()
+
+    assert main(["backup"]) == 1
+
+    out = capsys.readouterr()
+    [made] = os.listdir(backup_env.backup_dir)
+    assert out.out == f"Backup made: {made}\n"
+    assert out.err == f"Damaged or missing, so not in this backup: {household_id}\n"
+    assert _accounts_log(backup_env) == [_on_the_accounts_file("backup_made", "hand")]
+    assert main(["backups"]) == 0
+    assert capsys.readouterr().out == f"{made}  1 household, incomplete\n"
+
+
+@pytest.mark.parametrize(
+    ("code", "sentence"),
+    [
+        ("folder_missing", "The backup folder isn't there. Is its drive connected?"),
+        (
+            "folder_empty",
+            "The backup folder is empty, and it wasn't before. Is its drive connected?",
+        ),
+        ("folder_unusable", "Duckets can't write to the backup folder."),
+        ("no_space", "There isn't enough free space for a backup."),
+        ("copy_failed", "A file couldn't be copied. Try again."),
+    ],
+)
+def test_a_failed_backup_says_why(code, sentence, backup_env, monkeypatch, capsys):
+    from duckets.backups.full import BackupFailed
+
+    if code == "folder_missing":
+        backup_env.backup_dir.rmdir()
+    else:
+
+        def fail(*_args, **_kwargs):
+            raise BackupFailed(code)
+
+        monkeypatch.setattr("duckets.backups.full.write_full_backup", fail)
+
+    assert main(["backup"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{sentence}\n")
+    assert _accounts_log(backup_env) == []
+    OwnerLock.acquire(backup_env).release()
+
+
+def test_backup_that_cannot_open_the_data_lets_go_of_the_folder(backup_env, monkeypatch, capsys):
+    def refuse(_settings):
+        raise PermissionError(13, "synthetic", "/private/synthetic")
+
+    with monkeypatch.context() as failing:
+        failing.setattr("duckets.auth.directory.UserDirectory", refuse)
+        assert main(["backup"]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "The data folder can't be used.\n")
+    assert os.listdir(backup_env.backup_dir) == []
+    OwnerLock.acquire(backup_env).release()
+
+
+def test_an_empty_accounts_file_is_not_backed_up(backup_env, capsys):
+    """Opening it would fill it in, and the backup would look complete with nobody in it."""
+    backup_env.install_db_path.write_bytes(b"")
+    before = snapshot(backup_env.data_dir)
+
+    assert main(["backup"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        "No one has set up sign-in in this data folder. Check DUCKETS_DATA_DIR.\n",
+    )
+    assert snapshot(backup_env.data_dir) == before
+    assert os.listdir(backup_env.backup_dir) == []
+
+
+@pytest.fixture
+def linked_work(backup_env, tmp_path):
+    """Someone else's folder, which Duckets' working folder is a link to."""
+    if os.name == "nt":
+        pytest.skip("POSIX links")
+    outside = tmp_path / "outside"
+    (outside / "folder").mkdir(parents=True)
+    (outside / "folder" / "kept").write_bytes(b"kept")
+    (outside / "kept").write_bytes(b"kept")
+    backup_env.work_dir.symlink_to(outside, target_is_directory=True)
+    return outside
+
+
+def test_backup_never_empties_a_folder_through_a_link(linked_work, backup_env, capsys):
+    before = snapshot(linked_work)
+
+    code = main(["backup"])
+
+    assert snapshot(linked_work) == before
+    out = capsys.readouterr()
+    assert (code, out.out, out.err) == (2, "", "The data folder can't be used.\n")
+    assert os.listdir(backup_env.backup_dir) == []
+
+
+def test_the_app_never_empties_a_folder_through_a_link(linked_work, backup_env, tmp_path):
+    from duckets.app import create_app
+
+    before = snapshot(linked_work)
+    app = create_app(backup_env, web_dist=tmp_path / "dist")
+    with _app_client(app) as client:
+        assert client.get("/api/health").status_code == 200
+        assert snapshot(linked_work) == before
+        with pytest.raises(HouseholdUnavailable), app.state.households.maintaining():
+            pass
+
+    assert snapshot(linked_work) == before
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_a_backup_that_cannot_be_logged_is_still_announced(
+    complete, backup_env, monkeypatch, capsys
+):
+    def fail(*_args, **_kwargs):
+        raise OSError("synthetic")
+
+    monkeypatch.setattr("duckets.auth.directory.record_install", fail)
+    warning = ""
+    if not complete:
+        household_id = _one_household_id(backup_env)
+        (backup_env.households_dir / f"{household_id}.sqlite3").unlink()
+        warning = f"Damaged or missing, so not in this backup: {household_id}\n"
+
+    assert main(["backup"]) == 1
+
+    out = capsys.readouterr()
+    [made] = os.listdir(backup_env.backup_dir)
+    assert out.out == f"Backup made: {made}\n"
+    assert out.err == f"{warning}Unexpected error: OSError\n"
+
+
+def test_a_backup_is_logged_even_if_its_disk_cannot_be_looked_at(backup_env, monkeypatch, capsys):
+    def drop_out(_one, other):
+        if other == backup_env.data_dir:  # The look after the backup, not the one for free space.
+            raise OSError("synthetic")
+        return False
+
+    monkeypatch.setattr("duckets.backups.full.same_disk", drop_out)
+    household_id = _one_household_id(backup_env)
+    (backup_env.households_dir / f"{household_id}.sqlite3").unlink()
+
+    assert main(["backup"]) == 1
+
+    out = capsys.readouterr()
+    [made] = os.listdir(backup_env.backup_dir)
+    assert out.out == f"Backup made: {made}\n"
+    assert _accounts_log(backup_env) == [_on_the_accounts_file("backup_made", "hand")]
+    assert out.err == (
+        f"Damaged or missing, so not in this backup: {household_id}\nUnexpected error: OSError\n"
+    )
+
+
+@pytest.mark.parametrize("in_default", [True, False])
+def test_backups_command_says_when_the_set_folder_is_not_there(
+    in_default, backup_env, monkeypatch, capsys
+):
+    listed = ""
+    if in_default:
+        monkeypatch.delenv("DUCKETS_BACKUP_DIR")
+        assert main(["backup"]) == 0
+        [made] = os.listdir(backup_env.default_backup_folder)
+        monkeypatch.setenv("DUCKETS_BACKUP_DIR", str(backup_env.backup_dir))
+        listed = f"{made}  1 household\n"
+    backup_env.backup_dir.rmdir()
+    capsys.readouterr()
+
+    assert main(["backups"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        listed,
+        "The backup folder isn't there. Is its drive connected?\n",
+    )
+
+
+def test_backups_command_says_when_a_folder_cannot_be_read(backup_env, capsys):
+    backup_env.backup_dir.rmdir()
+    backup_env.backup_dir.write_bytes(b"not a folder")
+
+    assert main(["backups"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "Duckets can't read the backup folder.\n")
+
+
+def test_backups_command_works_beside_a_running_server_and_without_a_key(
+    backup_env, monkeypatch, capsys
+):
+    assert main(["backup"]) == 0
+    [made] = os.listdir(backup_env.backup_dir)
+    unreadable = "duckets-full-20200101T000000Z-daily.zip"
+    (backup_env.backup_dir / unreadable).write_bytes(b"not a ZIP")
+    capsys.readouterr()
+
+    with closing(HouseholdRegistry(backup_env)):
+        monkeypatch.delenv("DUCKETS_KEY_FILE")
+        assert main(["backups"]) == 0
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (f"{made}  1 household\n{unreadable}  can't be read\n", "")
+
+
+def test_backups_command_before_the_first_one(cli_env_empty, capsys):
+    assert main(["backups"]) == 0
+
+    assert capsys.readouterr().out == "No backups yet. Make one with: duckets backup\n"
+    assert not cli_env_empty.data_dir.exists()
+
+
+def _back_up(settings, capsys):
+    """Make a backup by command, and give its path."""
+    before = set(os.listdir(settings.backup_dir))
+    assert main(["backup"]) == 0
+    capsys.readouterr()
+    [made] = set(os.listdir(settings.backup_dir)) - before
+    return settings.backup_dir / made
+
+
+def _restore_argv(settings, backup, *more):
+    return ["restore", str(backup), "--household", _one_household_id(settings), *more]
+
+
+def _join(settings, email, name, role="editor", viewer_until=None):
+    """Invite someone to the one household, and have them accept."""
+    from duckets.models.access import Principal
+    from duckets.services.people_access import accept_household_invite, create_invite
+
+    with (
+        closing(HouseholdRegistry(settings)) as registry,
+        closing(UserDirectory(settings)) as directory,
+    ):
+        [household_id] = registry.ids()
+        household = registry.open(household_id)
+        admin = Principal(directory.find(ADMIN_EMAIL).id, "0" * 16, True, None)
+        with household.writing(), household.factory() as session:
+            invite = create_invite(
+                session, directory, household_id, admin, email, role, viewer_until
+            )
+            session.commit()
+        accept_household_invite(
+            registry,
+            directory,
+            invite.token,
+            signed_user_id=None,
+            session_id=None,
+            device="Test browser",
+            display_name=name,
+            password_hash="synthetic-hash",
+        )
+
+
+def _names(settings):
+    """The accounts in the one household, by name."""
+    with _db_session(settings) as session:
+        return session.scalars(select(Account.name).order_by(Account.id)).all()
+
+
+def _add_account(settings):
+    with _db_write_session(settings) as session:
+        account = {"account_type": "CASH", "tracking_mode": "transactions", "source": "manual"}
+        session.add(Account(name="Test Cash", **account))
+        session.commit()
+
+
+def test_restore_command(backup_env, capsys, caplog):
+    caplog.set_level(logging.DEBUG)
+    _join(backup_env, "invited@example.test", "Invited Person 123456")
+    _join(backup_env, "viewer@example.test", "Past Viewer", "viewer", date(2999, 1, 1))
+    _join(backup_env, "other@example.test", "Other", "viewer")
+    backup = _back_up(backup_env, capsys)
+    _join(backup_env, "new@example.test", "New 123456")
+    _add_account(backup_env)
+
+    assert main(_restore_argv(backup_env, backup.name, "--yes")) == 0
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "Restored.\n"
+        "Who can open it:\n"
+        "  Invited Person …3456, Editor\n"
+        "  Other, Viewer\n"
+        "  Past Viewer, Viewer until 2999-01-01\n"
+        "  and any Admin\n"
+        "Can't open it now. Invite them again, or change their last day, if they should:\n"
+        "  New …3456\n",
+        "",
+    )
+    assert _names(backup_env) == []
+    assert str(backup_env.backup_dir) not in caplog.text
+    OwnerLock.acquire(backup_env).release()
+
+
+def test_restore_when_only_an_admin_can_open_it(backup_env, capsys):
+    backup = _back_up(backup_env, capsys)
+
+    assert main(_restore_argv(backup_env, backup, "--yes")) == 0  # By its path this time.
+
+    assert capsys.readouterr().out == "Restored.\nWho can open it:\n  any Admin\n"
+
+
+@pytest.fixture
+def new_york(monkeypatch):
+    """A server whose own time isn't UTC."""
+    if os.name == "nt":
+        pytest.skip("POSIX time zones")
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", "America/New_York")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+def _crafted_time(settings, capsys):
+    """A backup made at a time that isn't now."""
+    from duckets.backups.archive import read_backup, write_archive
+
+    made = read_backup(_back_up(settings, capsys)).manifest
+    made_at = datetime(2027, 1, 2, 3, 4, 5, tzinfo=UTC)
+    household_id = _one_household_id(settings)
+    files = {
+        "accounts": settings.install_db_path,
+        household_id: settings.households_dir / f"{household_id}.sqlite3",
+    }
+    return write_archive(settings.backup_dir, replace(made, made_at=made_at), files).path
+
+
+def test_restore_without_yes_says_what_it_would_do(new_york, backup_env, capsys):
+    backup = _crafted_time(backup_env, capsys)
+    _add_account(backup_env)
+    before = snapshot(backup_env.data_dir), os.listdir(backup_env.backup_dir)
+
+    assert main(_restore_argv(backup_env, backup.name)) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        f"This replaces household {_one_household_id(backup_env)} with the one in the backup from "
+        "2027-01-01 22:04. Everything done in it since is lost. Duckets backs up today's data "
+        "first. Run again with --yes.\n",
+    )
+    assert (snapshot(backup_env.data_dir), os.listdir(backup_env.backup_dir)) == before
+
+
+def test_the_warning_for_a_damaged_household(new_york, backup_env, capsys):
+    backup = _crafted_time(backup_env, capsys)
+    household_id = _one_household_id(backup_env)
+    file = backup_env.households_dir / f"{household_id}.sqlite3"
+    file.write_bytes(file.read_bytes()[:5000])
+    before = snapshot(backup_env.data_dir), os.listdir(backup_env.backup_dir)
+
+    assert main(_restore_argv(backup_env, backup.name)) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        f"This replaces household {household_id} with the one in the backup from "
+        "2027-01-01 22:04. Everything done in it since is lost. Today's copy is damaged, so it "
+        "can't be backed up, and what's in it will be gone for good. Run again with --yes.\n",
+    )
+    assert (snapshot(backup_env.data_dir), os.listdir(backup_env.backup_dir)) == before
+
+
+def test_restore_of_a_household_that_was_removed(backup_env, capsys):
+    backup = _back_up(backup_env, capsys)
+    household_id = _one_household_id(backup_env)
+    argv = ["restore", backup.name, "--household", household_id, "--yes"]
+    assert main(["households", "remove", household_id, "--yes"]) == 0
+    _create_household(backup_env, "EXISTING household")
+    capsys.readouterr()
+
+    assert main(argv) == 1
+    assert capsys.readouterr().err == (
+        "Another household has that name. Give a different one with --name.\n"
+    )
+    assert main([*argv, "--name", "New household"]) == 0
+
+    assert capsys.readouterr().out.startswith("Restored.\n")
+    assert household_id in _household_ids(backup_env)
+
+
+@pytest.mark.parametrize(
+    ("code", "sentence"),
+    [
+        ("unreadable", "That backup can't be read."),
+        ("not_in_backup", "That backup doesn't have this household."),
+        ("damaged", "This household's copy in that backup is damaged. Use another backup."),
+        ("other_key", "This backup was made with a different server key."),
+        (
+            "newer",
+            "This backup was made by a newer Duckets. Update Duckets, then try again.",
+        ),
+        ("name_invalid", "That name can't be used. Give a different one with --name."),
+        ("name_taken", "Another household has that name. Give a different one with --name."),
+        ("name_not_needed", "This household keeps the name it has now."),
+        ("no_space", "There isn't enough free space for a backup."),
+        ("not-opened", "Restored, but it can't be opened yet. Start Duckets and look at it."),
+    ],
+)
+def test_a_restore_that_fails_says_why(code, sentence, backup_env, monkeypatch, capsys):
+    from duckets.backups.full import BackupFailed
+    from duckets.backups.restore import RestoredNotOpened, RestoreRefused
+
+    backup = _back_up(backup_env, capsys)
+    errors = {"no_space": BackupFailed(code), "not-opened": RestoredNotOpened()}
+
+    def fail(*_args, **_kwargs):
+        raise errors.get(code) or RestoreRefused(code)
+
+    monkeypatch.setattr("duckets.backups.restore.restore_household", fail)
+
+    assert main(_restore_argv(backup_env, backup.name, "--yes")) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{sentence}\n")
+    OwnerLock.acquire(backup_env).release()
+
+
+@pytest.mark.parametrize("command", ["restore", "backups"])
+def test_a_backup_that_is_not_one(command, backup_env, tmp_path, capsys):
+    """Found by its name or its path, it's always read as a file anyone could have put there."""
+    unreadable = "duckets-full-20200101T000000Z-daily.zip"
+    (backup_env.backup_dir / unreadable).write_bytes(b"not a ZIP")
+    (tmp_path / "holiday.zip").write_bytes(_back_up(backup_env, capsys).read_bytes())
+    before = snapshot(backup_env.data_dir)
+
+    for asked in (unreadable, backup_env.backup_dir / unreadable, tmp_path / "holiday.zip", "x\0"):
+        argv = ["backups", str(asked)]
+        if command == "restore":
+            argv = _restore_argv(backup_env, asked, "--yes")
+        assert main(argv) == 1
+        out = capsys.readouterr()
+        assert (out.out, out.err) == ("", "That backup can't be read.\n")
+
+    backup_env.backup_dir.rename(tmp_path / "elsewhere")
+    backup_env.backup_dir.write_bytes(b"not a folder")
+    argv[1] = unreadable
+    assert main(argv) == 1
+    assert capsys.readouterr().err == "Duckets can't read the backup folder.\n"
+    assert {path: row[2] for path, row in snapshot(backup_env.data_dir).items()} == {
+        path: row[2] for path, row in before.items()
+    }
+
+
+@pytest.mark.parametrize("folder", ["missing", "without-accounts", "empty-accounts"])
+def test_restore_without_an_accounts_file_makes_nothing(folder, cli_env_empty, capsys):
+    if folder != "missing":
+        _create_household(cli_env_empty, "Existing household")
+        if folder == "empty-accounts":
+            cli_env_empty.install_db_path.write_bytes(b"")
+        before = snapshot(cli_env_empty.data_dir)
+
+    for more in ([], ["--yes"]):
+        argv = ["restore", "holiday.zip", "--household", "0123456789abcdef", *more]
+        assert main(argv) == 1
+        out = capsys.readouterr()
+        assert (out.out, out.err) == (
+            "",
+            "No one has set up sign-in in this data folder. Check DUCKETS_DATA_DIR.\n",
+        )
+
+    if folder == "missing":
+        assert not cli_env_empty.data_dir.exists()
+    else:
+        assert snapshot(cli_env_empty.data_dir) == before
+
+
+def test_restore_needs_a_household_that_could_be_one(backup_env, capsys):
+    assert main(["restore", "holiday.zip", "--yes", "--household", "../x"]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "No such household.\n")
+
+
+@pytest.fixture
+def new_env(backup_env, tmp_path, monkeypatch):
+    """A new computer: the same key and backup folder, and no data folder yet."""
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(tmp_path / "new"))
+    return backup_env.model_copy(update={"data_dir": tmp_path / "new"})
+
+
+RESTORED_ON_2027_01_01 = (
+    "Everyone needs to sign in again.\n"
+    "People, roles and passwords are as they were on 2027-01-01. Anyone removed since is back, "
+    "Admins included: check Settings, Users.\n"
+    "Passkeys work only at the address they were made for. If the address has changed, sign in "
+    "with a password, or run: duckets reset-admin EMAIL\n"
+)
+
+
+def _on_the_first(settings, monkeypatch, run):
+    """Run something on the first computer, whose data this is."""
+    with monkeypatch.context() as patch:
+        patch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+        return run()
+
+
+def test_restoring_everything(new_york, backup_env, new_env, monkeypatch, capsys, caplog):
+    backup = _on_the_first(backup_env, monkeypatch, lambda: _crafted_time(backup_env, capsys))
+    caplog.set_level(logging.DEBUG)
+
+    assert main(["restore", backup.name]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        "This restores everything from the backup made 2027-01-01 22:04: people, roles, saved "
+        "keys and 1 household. Run again with --yes.\n",
+    )
+    assert not new_env.data_dir.exists()
+
+    assert main(["restore", backup.name, "--yes"]) == 0
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (f"Restored 1 household.\n{RESTORED_ON_2027_01_01}", "")
+    assert _household_ids(new_env) == _household_ids(backup_env)
+    assert _accounts_log(new_env) == [
+        _on_the_accounts_file("backup_made", "hand"),  # From before the restore: the log is kept.
+        _on_the_accounts_file("install_restored", "20270102T030405Z"),
+    ]
+    for private in (new_env.data_dir, new_env.backup_dir, ADMIN_EMAIL, "Existing household"):
+        assert str(private) not in caplog.text
+    OwnerLock.acquire(new_env).release()
+
+
+def test_restoring_everything_but_a_damaged_household(backup_env, new_env, monkeypatch, capsys):
+    """The one that was damaged when the backup was made isn't counted before either."""
+
+    def prepare():
+        _create_household(backup_env, "Second household")
+        third = _create_household(backup_env, "Broken household")
+        (backup_env.households_dir / f"{third}.sqlite3").write_bytes(b"broken")
+        assert main(["backup"]) == 1
+        return third
+
+    third = _on_the_first(backup_env, monkeypatch, prepare)
+    [made] = os.listdir(backup_env.backup_dir)
+    capsys.readouterr()
+
+    assert main(["restore", made]) == 2
+    assert "saved keys and 2 households. Run again" in capsys.readouterr().err
+    assert main(["restore", made, "--yes"]) == 1
+
+    out = capsys.readouterr()
+    assert out.out.startswith("Restored 2 households.\nEveryone needs to sign in again.\n")
+    assert out.err == (
+        f"Not restored, because its copy is damaged: {third}\n"
+        "Restore it from an older backup before you start Duckets: duckets restore BACKUP "
+        "--household ID --yes\n"
+    )
+    assert third not in _household_ids(new_env)
+
+
+NOT_EMPTY = (
+    "This data folder already has data in it. Rename it, or set DUCKETS_DATA_DIR to a new folder, "
+    "then try again.\n"
+)
+
+
+@pytest.mark.parametrize("more", [[], ["--yes"]])
+@pytest.mark.parametrize("key", ["same", "another"])
+def test_restoring_everything_over_data_is_refused(
+    key, more, older_env, tmp_path, monkeypatch, capsys
+):
+    """Before anything else: with another key too, and without a backup before an update."""
+    if key == "another":
+        monkeypatch.setenv("DUCKETS_KEY_FILE", str(write_key_file(tmp_path / "other.key")))
+    before = snapshot(older_env.data_dir)
+
+    assert main(["restore", "holiday.zip", *more]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", NOT_EMPTY)
+    assert snapshot(older_env.data_dir) == before
+
+
+@pytest.mark.parametrize("more", [[], ["--yes"]])
+def test_restoring_everything_needs_the_server_key(more, new_env, monkeypatch, capsys):
+    monkeypatch.delenv("DUCKETS_KEY_FILE")
+
+    assert main(["restore", "holiday.zip", *more]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{NOT_SET}\n")
+    assert not new_env.data_dir.exists()
+
+
+def test_restoring_everything_with_another_key(backup_env, new_env, tmp_path, monkeypatch, capsys):
+    backup = _on_the_first(backup_env, monkeypatch, lambda: _back_up(backup_env, capsys))
+    with monkeypatch.context() as patch:
+        patch.setenv("DUCKETS_KEY_FILE", str(write_key_file(tmp_path / "other.key")))
+
+        assert main(["restore", backup.name, "--yes"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        "This backup was made with a different server key. Set DUCKETS_KEY_FILE to that key, "
+        "then try again.\n",
+    )
+    assert main(["restore", backup.name, "--yes"]) == 0  # As it says: nothing is in the way.
+
+
+@pytest.mark.parametrize(
+    ("code", "sentence"),
+    [
+        ("unreadable", "That backup can't be read.\n"),
+        (
+            "accounts_damaged",
+            "This backup's accounts file is damaged. Use another backup. Or start Duckets, set it "
+            "up, then restore each household from this one.\n",
+        ),
+        (
+            "newer",
+            "This backup was made by a newer Duckets. Update Duckets, then try again.\n",
+        ),
+        ("not_empty", NOT_EMPTY),
+        ("no_space", "There isn't enough free space for a backup.\n"),
+    ],
+)
+def test_restoring_everything_that_fails_says_why(
+    code, sentence, backup_env, new_env, monkeypatch, capsys
+):
+    from duckets.backups.full import BackupFailed
+    from duckets.backups.restore import RestoreRefused
+
+    backup = _on_the_first(backup_env, monkeypatch, lambda: _back_up(backup_env, capsys))
+
+    def fail(*_args):
+        raise BackupFailed(code) if code == "no_space" else RestoreRefused(code)
+
+    monkeypatch.setattr("duckets.backups.restore.restore_everything", fail)
+
+    assert main(["restore", backup.name, "--yes"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", sentence)
+    OwnerLock.acquire(new_env).release()
+
+
+def test_restoring_everything_where_no_folder_can_be_made(backup_env, new_env, monkeypatch, capsys):
+    backup = _on_the_first(backup_env, monkeypatch, lambda: _back_up(backup_env, capsys))
+
+    def fail(_settings):
+        raise PermissionError("synthetic")
+
+    monkeypatch.setattr(OwnerLock, "acquire", fail)
+
+    assert main(["restore", backup.name, "--yes"]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "The data folder can't be used.\n")
+
+
+def test_restoring_everything_from_what_is_not_a_backup(new_env, capsys):
+    assert main(["restore", "holiday.zip", "--yes"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "That backup can't be read.\n")
+    assert not new_env.data_dir.exists()
+
+
+def test_going_back_after_an_update(older_env, tmp_path, capsys):
+    """As the README says to, with the backup inside the folder that was renamed."""
+    household_id = _one_household_id(older_env)
+    assert main(["accounts"]) == 0  # The newer version's first start.
+    _add_account(older_env)
+    renamed = older_env.data_dir.rename(tmp_path / "renamed")
+    [backup] = (renamed / older_env.default_backup_folder.name).iterdir()
+    assert backup.name.endswith("-update.zip")
+    before = snapshot(renamed)
+    capsys.readouterr()
+
+    assert main(["restore", str(backup), "--yes"]) == 0
+
+    assert capsys.readouterr().out.startswith("Restored 1 household.\n")
+    assert _household_ids(older_env) == [household_id]
+    assert _names(older_env) == []
+    assert snapshot(renamed) == before
+
+
+def test_backups_command_lists_the_households_in_one(backup_env, tmp_path, monkeypatch, capsys):
+    """Beside a running server, which empties its own working folder when it likes."""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "temporary"))
+    (tmp_path / "temporary").mkdir()
+    first = _one_household_id(backup_env)
+    second = _create_household(backup_env, "Second 123456")
+    third = _create_household(backup_env, "Broken household")
+    (backup_env.households_dir / f"{third}.sqlite3").write_bytes(b"broken")
+    assert main(["backup"]) == 1
+    [made] = os.listdir(backup_env.backup_dir)
+    capsys.readouterr()
+
+    with closing(HouseholdRegistry(backup_env)) as registry, registry.maintaining():
+        assert main(["backups", made]) == 0
+        assert not backup_env.work_dir.exists()
+
+    out = capsys.readouterr()
+    assert out.err == ""
+    assert out.out.splitlines() == [
+        f"{first}  Existing household",
+        f"{second}  Second …3456",
+        f"{third}  can't be read",
+    ]
+    assert os.listdir(tmp_path / "temporary") == []
+
+
+def test_backups_command_says_once_that_the_key_is_another(
+    backup_env, tmp_path, monkeypatch, capsys
+):
+    backup = _back_up(backup_env, capsys)
+    monkeypatch.setenv("DUCKETS_KEY_FILE", str(write_key_file(tmp_path / "other.key")))
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(tmp_path / "other"))
+
+    assert main(["backups", str(backup)]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "This backup was made with a different server key.\n")
+    assert not (tmp_path / "other").exists()
+
+
+@pytest.fixture
+def older_env(cli_env, monkeypatch):
+    """One household and an Admin, both in files an older Duckets made. `serve` ends at once."""
+    import uvicorn
+
+    _create_admin(cli_env)
+    make_older(cli_env, _one_household_id(cli_env))
+    make_older(cli_env, ACCOUNTS)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **_options: _close_unserved_app(app))
+    return cli_env
+
+
+def _run(argv):
+    from duckets.dev.demo import _main as demo_main
+
+    return demo_main() if argv == ["demo"] else main(argv)
+
+
+@pytest.mark.parametrize(
+    ("command", "code"),
+    [
+        ("serve", 0),
+        ("read-quicken", 2),  # It opens the household, then finds no Quicken file is set.
+        ("import-snapshot FILE", 0),
+        ("refresh-prices", 0),
+        ("accounts", 0),
+        ("households create New", 0),
+        ("households set ID --no-price-key", 0),
+        ("households remove ID --yes", 0),
+        (f"reset-admin {ADMIN_EMAIL}", 0),
+        ("backup", 0),
+        ("demo", 0),
+    ],
+)
+def test_every_command_backs_up_first(command, code, older_env):
+    household_id = _one_household_id(older_env)
+    words = {"ID": household_id, "FILE": str(FIXTURES / "snapshot-basic.csv")}
+
+    assert _run([words.get(word, word) for word in command.split()]) == code
+
+    [made] = [backup for backup in list_backups(older_env) if backup.why is Why.UPDATE]
+    assert (made.manifest.households, made.manifest.problems) == ((household_id,), {})
+    versions = [ask_backup(older_env, made, id_, VERSION) for id_ in (household_id, ACCOUNTS)]
+    assert versions == [[("0013",)], [("i0006",)]]
+
+
+@pytest.mark.parametrize("command", ["serve", "accounts", f"reset-admin {ADMIN_EMAIL}", "backup"])
+def test_no_command_updates_what_it_cannot_back_up(command, older_env, capsys):
+    older_env.default_backup_folder.write_bytes(b"not a folder")
+    files = [older_env.install_db_path, *older_env.households_dir.iterdir()]
+    before = [path.read_bytes() for path in files]
+    capsys.readouterr()
+
+    assert main(command.split()) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{NOT_BACKED_UP}\n")
+    assert [path.read_bytes() for path in files] == before
+    OwnerLock.acquire(older_env).release()
 
 
 def test_removing_a_household_without_an_accounts_file_creates_none(cli_env):

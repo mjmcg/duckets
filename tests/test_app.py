@@ -4,6 +4,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,8 @@ from sqlalchemy import func, select, text
 
 from duckets import app as app_module
 from duckets.app import create_app
+from duckets.auth.directory import UserDirectory
+from duckets.backups.archive import ACCOUNTS, Why, list_backups
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import set_quicken_path
 from duckets.importers import pipeline
@@ -19,6 +22,7 @@ from duckets.importers.pipeline import ReadResult
 from duckets.models.portfolio import ImportRun
 from duckets.prices.service import PriceRefresh
 from duckets.settings import Settings
+from tests.backups.test_update import ask, ask_backup, make_older
 
 
 class Recorder:
@@ -60,6 +64,7 @@ def _install(monkeypatch, recorder, *, open_market=False, interval=0.01):
     monkeypatch.setattr(app_module, "refresh_prices_now", recorder.refresh)
     monkeypatch.setattr(app_module, "market_open", lambda now: open_market)
     monkeypatch.setattr(app_module, "PRICE_INTERVAL_SECONDS", interval)
+    monkeypatch.setattr(app_module, "TICK_SECONDS", interval)
 
 
 def _admin(app):
@@ -531,6 +536,23 @@ def test_create_app_failure_releases_data_folder(settings, tmp_path, monkeypatch
 
     recovered = HouseholdRegistry(settings)
     recovered.close()
+
+
+def test_app_backs_up_the_accounts_file_before_an_update(settings, tmp_path):
+    with closing(UserDirectory(settings)) as directory:
+        directory.create_user("admin@example.test", "Admin")
+    path = make_older(settings, ACCOUNTS)
+    query = "SELECT v.version_num, u.email FROM alembic_version AS v, user AS u"
+    assert ask(settings, ACCOUNTS, query) == [("i0006", "admin@example.test")]
+
+    app = create_app(settings, web_dist=tmp_path / "dist")
+    app.state.directory.close()
+    app.state.households.close()
+
+    [made] = list_backups(settings)
+    assert made.why is Why.UPDATE
+    assert ask_backup(settings, made, ACCOUNTS, query) == [("i0006", "admin@example.test")]
+    assert ask(settings, ACCOUNTS, query, path) == [("i0008", "admin@example.test")]
 
 
 def test_data_dir_inside_repo_refused():

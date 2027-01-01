@@ -6,10 +6,12 @@ import errno
 import logging
 import os
 import secrets
+import shutil
 import stat
 import threading
+import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from weakref import WeakSet
@@ -19,6 +21,7 @@ from sqlalchemy import Engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
 from duckets.db.engine import (
+    MIGRATIONS,
     alembic_config,
     make_engine,
     migrate,
@@ -42,7 +45,7 @@ from duckets.households.store import (
     valid_id,
     valid_name,
 )
-from duckets.keys import load_server_key
+from duckets.keys import ServerKey, load_server_key
 from duckets.models import Household
 from duckets.settings import Settings
 
@@ -58,6 +61,7 @@ class OpenHousehold:
     write_lock: threading.Lock
     _retirement: threading.Event = field(repr=False)
     _read_only: bool = field(default=False, repr=False)
+    _replaced: bool = field(default=False, repr=False)  # By a restore: opening it again works.
 
     @contextmanager
     def writing(self, timeout: float | None = None) -> Iterator[None]:
@@ -72,6 +76,8 @@ class OpenHousehold:
         if not acquired:
             raise HouseholdBusy("Household is busy.")
         try:
+            if self._replaced:
+                raise HouseholdBusy("Household is busy.")
             if self._retirement.is_set():
                 raise HouseholdUnavailable("Household is unavailable.")
             yield
@@ -83,10 +89,19 @@ class OpenHousehold:
 
 
 class HouseholdRegistry:
+    """Every household's database, and the locks around them.
+
+    Locks are always taken in this order: `maintaining`, `changing_admins`, a household's own
+    (`holding` or `writing`), then the registry's.
+    """
+
+    # `duckets.backups` imports this package, so import from it inside functions only.
+
     def __init__(self, settings: Settings, *, read_only: bool = False):
         self._key = load_server_key(settings)  # First: a refused key must change nothing.
         self.settings = settings
         self._households = HouseholdList(settings)
+        self._maintenance_lock = threading.Lock()
         self._lock = threading.Lock()
         self._admin_changes_lock = threading.Lock()
         self._state_changed = threading.Condition(self._lock)
@@ -99,10 +114,14 @@ class HouseholdRegistry:
         self._reader_retirements: WeakSet[threading.Event] = WeakSet()
         self._owner: OwnerLock | None = None
         if not read_only:
+            from duckets.backups.update import back_up_before_update
+
             owner = OwnerLock.acquire(settings)
             try:
                 self._check_households_dir()
                 self._tighten_writer_folder_modes()
+                # Every way in makes a registry first.
+                self._backed_up = back_up_before_update(settings, self._key)
             except BaseException as error:
                 try:
                     owner.release()
@@ -115,6 +134,51 @@ class HouseholdRegistry:
                     raise _clean_os_error(error) from None
                 raise
             self._owner = owner
+
+    @property
+    def server_key(self) -> ServerKey:
+        return self._key
+
+    @contextmanager
+    def maintaining(self, timeout: float = 30) -> Iterator[None]:
+        """Run one backup, check, restore or delete at a time. It makes its own working folder.
+
+        Never call registry.close() inside this context: it waits for it to end.
+        """
+        self._require_writable()
+        if not self._maintenance_lock.acquire(timeout=timeout):
+            raise HouseholdBusy("Household is busy.")
+        try:
+            with self._state_changed:
+                self._wait_for_close()
+            self._remove_work_dir()
+            yield
+        finally:
+            self._maintenance_lock.release()
+
+    @contextmanager
+    def holding(self, household_id: str, timeout: float = 30) -> Iterator[None]:
+        """Keep every writer out of a household, open or not, even one that can't be opened."""
+        self._require_writable()
+        if not valid_id(household_id):
+            raise UnknownHousehold("Unknown household.")
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._state_changed:
+                self._wait_for_close()
+                write_lock = self._write_locks.setdefault(household_id, threading.Lock())
+            if not write_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                raise HouseholdBusy("Household is busy.")
+            try:
+                with self._state_changed:
+                    self._wait_for_close()
+                    # remove() drops a household's lock, and the next caller then makes a new one.
+                    current = self._write_locks.get(household_id) is write_lock
+                if current:
+                    yield
+                    return
+            finally:
+                write_lock.release()
 
     @contextmanager
     def changing_admins(self, timeout: float) -> Iterator[None]:
@@ -293,6 +357,7 @@ class HouseholdRegistry:
                     file_identity,
                     retirement,
                 )
+                self._check_backed_up(path, household_id)
                 migrate(engine)
                 factory = session_factory(engine)
                 with factory() as session:
@@ -350,12 +415,15 @@ class HouseholdRegistry:
         try:
             with self._state_changed:
                 self._wait_for_close()
+                # Another removal got here first, and a restore may have brought it back since.
+                if self._write_locks.get(household_id) is not write_lock:
+                    return
                 opened = self._open.get(household_id)
                 self._households.remove(household_id)
                 if opened is not None:
                     self._open.pop(household_id, None)
                     opened._retire()
-                self._write_locks.pop(household_id, None)
+                self._write_locks.pop(household_id)
                 if opened is not None:
                     try:
                         opened.engine.dispose()
@@ -366,6 +434,58 @@ class HouseholdRegistry:
                         )
         finally:
             write_lock.release()
+
+    def replace_file(self, household_id: str, prepared: Path, name: str) -> None:
+        """Swap a household's file for `prepared`, and list it as `name` if it isn't listed.
+
+        The caller is in `holding`, and opens the household after. An error means the old file is
+        still in place: once it's replaced, a failure is only logged, and `open` shows it.
+        """
+        with self._state_changed:
+            self._wait_for_close()
+            self._require_writable()
+            entry = HouseholdEntry(household_id, f"households/{household_id}.sqlite3", name)
+            entries = self._households.entries()
+            listed = any(existing.id == household_id for existing in entries)
+            if not listed:
+                self._households._check_entry(entry)
+                key = household_name_key(name)
+                if any(household_name_key(existing.name) == key for existing in entries):
+                    raise HouseholdNameTaken()
+            self._check_households_dir()
+            ensure_private_dirs(self.settings)
+            path = self.settings.data_dir / entry.file
+            self._check_database_path(path, allow_missing=True)
+            with prepared.open("rb+") as file:  # All of it is on the disk before it's in place.
+                os.fsync(file.fileno())
+
+            opened = self._open.pop(household_id, None)
+            if opened is not None:
+                opened._replaced = True
+                opened._retire()
+                try:
+                    opened.engine.dispose()
+                except Exception as error:
+                    logger.warning("Household disposal failed: %s", type(error).__name__)
+            # SQLite would play the old file's journal into the new one.
+            path.with_name(f"{path.name}-journal").unlink(missing_ok=True)
+            os.replace(prepared, path)
+
+            self._gone.discard(household_id)
+            if os.name != "nt":
+                try:
+                    folder = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(folder)
+                    finally:
+                        os.close(folder)
+                except OSError as error:
+                    logger.warning("Household folder sync failed: %s", type(error).__name__)
+            if not listed:
+                try:
+                    self._households.add(entry)
+                except Exception as error:
+                    logger.warning("Restored household not listed: %s", type(error).__name__)
 
     def ids(self) -> list[str]:
         with self._state_changed:
@@ -378,7 +498,15 @@ class HouseholdRegistry:
             return self._households.entries()
 
     def close(self) -> None:
-        """Drain handles, then finish the registry; never call this from writing()."""
+        """Drain handles, then finish the registry.
+
+        Never call this from writing(), holding() or maintaining().
+        """
+        # First, so a backup under way can still open and hold households until it's done.
+        with nullcontext() if self._read_only else self._maintenance_lock:
+            self._close()
+
+    def _close(self) -> None:
         with self._state_changed:
             while self._closing:
                 self._state_changed.wait()
@@ -401,7 +529,7 @@ class HouseholdRegistry:
                             entered = True
                             household._retire()
                             household.engine.dispose()
-                    except HouseholdUnavailable as caught:
+                    except (HouseholdBusy, HouseholdUnavailable) as caught:
                         if error is None:
                             error = caught
                         break
@@ -514,6 +642,31 @@ class HouseholdRegistry:
             opened.engine.dispose()
         except Exception as error:
             logger.warning("Household disposal failed: %s", type(error).__name__)
+
+    def _remove_work_dir(self) -> None:
+        """Whatever is in it was left by a crash: everyone who uses it is in `maintaining`."""
+        try:
+            with suppress(FileNotFoundError):
+                shutil.rmtree(self.settings.work_dir)  # It refuses a link: only our own files go.
+            return
+        except OSError as error:
+            failure_type = type(error).__name__
+        logger.warning("Working folder unavailable: %s", failure_type)
+        raise HouseholdUnavailable("Household is unavailable.")
+
+    def _check_backed_up(self, path: Path, household_id: str) -> None:
+        """Refuse to update a household that couldn't be read at the start, so has no backup."""
+        from duckets.backups.databases import DatabaseVersion, database_version
+
+        if household_id in self._backed_up:
+            return
+        version = database_version(path, self._key.for_household(household_id), MIGRATIONS)
+        if version is DatabaseVersion.OLDER:
+            logger.warning(
+                "Household not updated: it has no backup from before the update. "
+                "Restart Duckets to make one."
+            )
+            raise HouseholdUnavailable("Household is unavailable.")
 
     def _check_households_dir(self) -> None:
         try:
