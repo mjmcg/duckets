@@ -112,6 +112,9 @@ def restore_household(
     `name` is only for a household that isn't listed. Any error but `RestoredNotOpened` means the
     household's file is as it was.
     """
+    # `maintaining` empties that folder, and the backup would go with it.
+    if backup.path.resolve().is_relative_to(registry.settings.work_dir.resolve()):
+        raise RestoreRefused("unreadable")
     try:
         return _restore(registry, directory, backup, household_id, name, now)
     except (OSError, sqlcipher.Error, DBAPIError) as error:

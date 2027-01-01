@@ -871,6 +871,21 @@ def test_what_was_checked_is_what_is_restored(install, tmp_path, monkeypatch):
     assert _read(install, select(Person.name)) == []
 
 
+def test_a_backup_in_the_working_folder_is_refused_and_kept(install):
+    """A restore empties that folder first."""
+    settings = install.settings
+    backup = _back_up(install)
+    settings.work_dir.mkdir(exist_ok=True)
+    path = settings.households_dir / ".." / settings.work_dir.name / backup.path.name
+    backup.path.rename(path)
+
+    with pytest.raises(RestoreRefused) as raised:
+        _restore(install, read_backup(path))
+
+    assert raised.value.code == "unreadable"
+    assert path.exists()
+
+
 def test_nothing_private_is_logged(install, caplog):
     caplog.set_level(logging.DEBUG)
     backup = _back_up(install)
