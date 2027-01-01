@@ -125,7 +125,7 @@ def test_every_column_goes_or_stays():
             f"{table}.{column[1]}"
             for (table,) in tables
             if table != "alembic_version"
-            for column in new.execute(f"PRAGMA table_info({table})")
+            for column in new.execute(f"PRAGMA table_xinfo({table})")  # Generated ones too.
         }
     goes, stays = _names(GOES), _names(STAYS_BEHIND)
 
