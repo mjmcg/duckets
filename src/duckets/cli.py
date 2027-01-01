@@ -26,7 +26,7 @@ from duckets.households.errors import (
     UnknownHousehold,
     UpdateBackupFailed,
 )
-from duckets.households.owner import DataFolderBusy
+from duckets.households.owner import DataFolderBusy, OwnerLock
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import read_settings, set_finnhub_api_key, set_quicken_path
 from duckets.households.store import HouseholdListError, valid_id
@@ -87,9 +87,20 @@ RESTORE_REFUSED = {
     "name_taken": "Another household has that name. Give a different one with --name.",
     "name_not_needed": "This household keeps the name it has now.",
 }
-RESTORE_NEEDS_A_HOUSEHOLD = (
-    "Restoring everything isn't built yet. Name a household with --household."
-)
+RESTORE_EVERYTHING_REFUSED = RESTORE_REFUSED | {
+    "other_key": (
+        "This backup was made with a different server key. Set DUCKETS_KEY_FILE to that key, then "
+        "try again."
+    ),
+    "accounts_damaged": (
+        "This backup's accounts file is damaged. Use another backup. Or start Duckets, set it up, "
+        "then restore each household from this one."
+    ),
+    "not_empty": (
+        "This data folder already has data in it. Rename it, or set DUCKETS_DATA_DIR to a new "
+        "folder, then try again."
+    ),
+}
 RESTORED_NOT_OPENED = "Restored, but it can't be opened yet. Start Duckets and look at it."
 _MAX_ACCOUNT_ID = 2**63 - 1
 _ARGUMENT_HEAD = re.compile(r"argument (?:-{1,2})?[A-Za-z][\w-]*(?=: )")
@@ -534,11 +545,10 @@ def _restore(args, settings: Settings) -> int:
         restore_household,
     )
 
-    key = load_server_key(settings)
     household_id = args.household
     if household_id is None:
-        print(RESTORE_NEEDS_A_HOUSEHOLD, file=sys.stderr)
-        return 2
+        return _restore_everything(args, settings)
+    key = load_server_key(settings)
     if not valid_id(household_id):
         print(NO_HOUSEHOLD, file=sys.stderr)
         return 2
@@ -597,6 +607,68 @@ def _restore(args, settings: Settings) -> int:
         print("Can't open it now. Invite them again, or change their last day, if they should:")
         for name in restored.kept_out:
             print(f"  {mask_numbers(name)}")
+    return 0
+
+
+def _restore_everything(args, settings: Settings) -> int:
+    from duckets.backups.full import BackupFailed
+    from duckets.backups.restore import RestoreRefused, has_data, restore_everything
+
+    # Before the key and the registry: data made with another key would say so instead, and the
+    # registry would back up an older folder first.
+    if has_data(settings):
+        OwnerLock.acquire(settings).release()  # Don't ask for a folder in use to be renamed.
+        print(RESTORE_EVERYTHING_REFUSED["not_empty"], file=sys.stderr)
+        return 1
+    load_server_key(settings)
+    backup = _find_backup(settings, args.backup)
+    if backup is None:
+        return 1
+    made_at = backup.made_at.astimezone()
+    if not args.yes:
+        count = sum(map(backup.good_for, backup.manifest.households))
+        print(
+            f"This restores everything from the backup made {made_at:%Y-%m-%d %H:%M}: people, "
+            f"roles, saved keys and {count} household{'' if count == 1 else 's'}. Run again with "
+            "--yes.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        registry = HouseholdRegistry(settings)
+    except (HouseholdUnavailable, OSError):
+        print(DATA_FOLDER_UNUSABLE, file=sys.stderr)
+        return 2
+    try:
+        with closing(registry):
+            restored = restore_everything(registry, backup)
+    except HouseholdUnavailable:
+        print(DATA_FOLDER_UNUSABLE, file=sys.stderr)
+        return 2
+    except RestoreRefused as refused:
+        print(RESTORE_EVERYTHING_REFUSED[refused.code], file=sys.stderr)
+        return 1
+    except BackupFailed as failed:
+        print(BACKUP_FAILED[failed.code], file=sys.stderr)
+        return 1
+    count = restored.households
+    print(
+        f"Restored {count} household{'' if count == 1 else 's'}.\n"
+        "Everyone needs to sign in again.\n"
+        f"People, roles and passwords are as they were on {made_at:%Y-%m-%d}. Anyone removed "
+        "since is back, Admins included: check Settings, Users.\n"
+        "Passkeys work only at the address they were made for. If the address has changed, sign "
+        "in with a password, or run: duckets reset-admin EMAIL"
+    )
+    if restored.left_out:
+        ids = ", ".join(restored.left_out)
+        print(
+            f"Not restored, because its copy is damaged: {ids}\n"
+            "Restore it from an older backup before you start Duckets: duckets restore BACKUP "
+            "--household ID --yes",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -891,7 +963,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     backups.add_argument("backup", nargs="?")
     restore = sub.add_parser(
-        "restore", help="put a household back from a backup", allow_abbrev=False
+        "restore",
+        help="put back a household from a backup, or everything into a new data folder",
+        allow_abbrev=False,
     )
     restore.add_argument("backup")
     restore.add_argument("--household")

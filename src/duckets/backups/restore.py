@@ -1,8 +1,9 @@
-"""Put one household back from a Full backup, while Duckets runs.
+"""Put one household back from a Full backup, while Duckets runs, or everything into a new folder.
 
 Who can open a household is in two files: a `membership` in the household, and a link
-(`user_household`) in the accounts file. Only the household comes back here, so people who can't
-open it today must not get in again with what the backup says.
+(`user_household`) in the accounts file. When only the household comes back, people who can't
+open it today must not get in again with what the backup says. When everything does, people are
+as they were in the backup, but nobody is signed in and no unused link works.
 """
 
 from __future__ import annotations
@@ -10,22 +11,30 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-from contextlib import closing
+from collections.abc import Callable
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import date, datetime
+from itertools import count
 from pathlib import Path
 
 from sqlalchemy import delete, insert, select
 from sqlalchemy.exc import DBAPIError
 from sqlcipher3 import dbapi2 as sqlcipher
 
-from duckets.auth.directory import UserDirectory
+from duckets.auth.directory import (
+    INSTALL_MIGRATIONS,
+    UserDirectory,
+    _install_engine,
+    record_install,
+)
 from duckets.backups.archive import (
     _TIME,
     ACCOUNTS,
     Backup,
     UnreadableBackup,
     Why,
+    _sync_folder,
     extract,
     read_backup,
 )
@@ -50,11 +59,19 @@ from duckets.db.engine import MIGRATIONS, migrate, open_existing_engine, session
 from duckets.households.errors import HouseholdNameTaken
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import household_today_in_zone
-from duckets.households.store import household_name_key, valid_listed_name, valid_name
+from duckets.households.store import (
+    HouseholdEntry,
+    HouseholdList,
+    ensure_private_dirs,
+    household_name_key,
+    valid_listed_name,
+    valid_name,
+)
 from duckets.keys import ServerKey
 from duckets.models import Household, SecurityEvent
 from duckets.models.access import Invite, Membership
 from duckets.services.security_log import MAINTENANCE, record_household
+from duckets.settings import Settings
 
 logger = logging.getLogger("duckets")
 
@@ -62,8 +79,9 @@ logger = logging.getLogger("duckets")
 class RestoreRefused(Exception):
     """Nothing was changed.
 
-    `code` is `unreadable`, `not_in_backup`, `damaged`, `other_key`, `newer`, `name_invalid`,
-    `name_taken` or `name_not_needed`.
+    `code` is `unreadable`, `other_key` or `newer`; for one household `not_in_backup`, `damaged`,
+    `name_invalid`, `name_taken` or `name_not_needed`; for everything `not_empty` or
+    `accounts_damaged`.
     """
 
     def __init__(self, code: str) -> None:
@@ -91,6 +109,12 @@ class Restored:
 
 
 @dataclass(frozen=True)
+class RestoredInstall:
+    households: int  # How many were restored.
+    left_out: tuple[str, ...]  # The ids of those whose copy is damaged or missing.
+
+
+@dataclass(frozen=True)
 class _Member:
     role: str
     viewer_until: date | None
@@ -111,11 +135,20 @@ def restore_household(
     `name` is only for a household that isn't listed. Any error but `RestoredNotOpened` means the
     household's file is as it was.
     """
+    return _run(
+        registry,
+        backup,
+        lambda: _restore(registry, directory, backup, household_id, name, now),
+    )
+
+
+def _run[T](registry: HouseholdRegistry, backup: Backup, restore: Callable[[], T]) -> T:
+    """Run either kind of restore, and give a full disk its code."""
     # `maintaining` empties that folder, and the backup would go with it.
     if backup.path.resolve().is_relative_to(registry.settings.work_dir.resolve()):
         raise RestoreRefused("unreadable")
     try:
-        return _restore(registry, directory, backup, household_id, name, now)
+        return restore()
     except (OSError, sqlcipher.Error, DBAPIError) as error:
         if not _is_full(getattr(error, "orig", error)):
             raise
@@ -197,6 +230,116 @@ def _restore(
         except Exception as error:
             logger.warning("Restored household not opened: %s", type(error).__name__)
         raise RestoredNotOpened
+
+
+def restore_everything(registry: HouseholdRegistry, backup: Backup) -> RestoredInstall:
+    """Put a whole backup into a data folder that has no data in it yet."""
+    return _run(registry, backup, lambda: _restore_everything(registry, backup))
+
+
+def has_data(settings: Settings) -> bool:
+    """Whether a data folder has anything in it that restoring everything could write over."""
+    accounts = settings.install_db_path
+    # SQLite would play a journal left there into the restored file.
+    files = accounts, accounts.with_name(f"{accounts.name}-journal"), settings.list_path
+    if any(os.path.lexists(file) for file in files):
+        return True
+    try:
+        return bool(os.listdir(settings.households_dir))
+    except FileNotFoundError:
+        return False
+
+
+def _restore_everything(registry: HouseholdRegistry, backup: Backup) -> RestoredInstall:
+    settings, key = registry.settings, registry.server_key
+    with registry.maintaining():
+        if has_data(settings):
+            raise RestoreRefused("not_empty")
+        work = _new_work_folder(settings.work_dir)
+        try:
+            backup = _read_again(backup)
+            accounts = work / "install.sqlite3"
+            _refuse_another_key(backup, key, work)
+            if not _extract_sound(
+                backup, ACCOUNTS, accounts, key.for_accounts(), INSTALL_MIGRATIONS
+            ):
+                raise RestoreRefused("accounts_damaged")
+            inside, left_out = {}, []
+            for id_ in backup.manifest.households:
+                target = work / f"{id_}.sqlite3"
+                try:
+                    inside[id_] = take_out(backup, id_, target, key)
+                except RestoreRefused as refused:
+                    if refused.code != "damaged":
+                        raise
+                    target.unlink(missing_ok=True)
+                    left_out.append(id_)
+            names = _names(inside)
+            for id_, name in names.items():
+                prepare_household(work / f"{id_}.sqlite3", id_, key, backup.made_at, name=name)
+            _prepare_accounts(accounts, key, list(names), backup.made_at)
+            _put_in_place(settings, work, names)
+            return RestoredInstall(len(names), tuple(left_out))
+        finally:
+            shutil.rmtree(work, onexc=_log_not_removed)
+
+
+def _names(inside: dict[str, str]) -> dict[str, str]:
+    """Each household's own name, or a new one if it can't be listed or another one has it."""
+    names, used = {}, set()
+    for id_, name in inside.items():
+        if valid_listed_name(name) and household_name_key(name) not in used:
+            names[id_] = name
+            used.add(household_name_key(name))
+    numbered = (f"Household {number}" for number in count(1))
+    free = (name for name in numbered if household_name_key(name) not in used)
+    return {id_: names.get(id_) or next(free) for id_ in inside}
+
+
+def _prepare_accounts(
+    target: Path, key: ServerKey, household_ids: list[str], made_at: datetime
+) -> None:
+    """Bring it up to date, and forget every way in that may have ended since the backup."""
+    engine = _install_engine(target, key.for_accounts())
+    try:
+        UserDirectory._migrate(engine)
+        with engine.connect() as connection:
+            connection.info["duckets_write"] = True  # Else this engine begins no transaction.
+            with connection.begin():
+                for table in ("session", "totp_pending", "job"):
+                    connection.exec_driver_sql(f"DELETE FROM {table}")
+                for table in ("reset_token", "admin_invite"):
+                    connection.exec_driver_sql(f"DELETE FROM {table} WHERE used_at IS NULL")
+                marks = ", ".join("?" for _id in household_ids)
+                connection.exec_driver_sql(
+                    f"DELETE FROM user_household WHERE household_id NOT IN ({marks})",
+                    tuple(household_ids),
+                )
+                connection.exec_driver_sql("UPDATE backup_state SET last_folder = NULL")
+                detail = made_at.strftime(_TIME)
+                record_install(connection, "install_restored", maintenance=True, detail=detail)
+    finally:
+        engine.dispose()
+
+
+def _put_in_place(settings: Settings, work: Path, names: dict[str, str]) -> None:
+    """All of it or none: the accounts file goes last, and after a failure nothing is left."""
+    ensure_private_dirs(settings)
+    files = [settings.households_dir / f"{id_}.sqlite3" for id_ in names]
+    try:
+        for file in files:
+            os.replace(work / file.name, file)
+        _sync_folder(settings.households_dir)
+        households = HouseholdList(settings)
+        for id_, name in names.items():
+            households.add(HouseholdEntry(id_, f"households/{id_}.sqlite3", name))
+        os.replace(work / "install.sqlite3", settings.install_db_path)
+        _sync_folder(settings.data_dir)
+    except BaseException:  # A Ctrl-C too, which can come just after the accounts file is in place.
+        for file in (settings.install_db_path, settings.list_path, *files):
+            with suppress(OSError):
+                file.unlink()
+        raise
 
 
 def prepare_household(
@@ -307,23 +450,28 @@ def take_out(backup: Backup, household_id: str, target: Path, key: ServerKey) ->
 
     It's refused unless it's sound and the right one. The caller removes the file, even then.
     """
-    its_key = key.for_household(household_id)
-    version, inside = DatabaseVersion.NONE, None
-    if backup.good_for(household_id):
-        try:
-            extract(backup, household_id, target)
-            check_database(target, its_key)
-            version = database_version(target, its_key, MIGRATIONS)
-        except (UnreadableBackup, DamagedDatabase):
-            pass
-    if version is DatabaseVersion.NEWER:
-        raise RestoreRefused("newer")
-    if version is not DatabaseVersion.NONE:
+    its_key, inside = key.for_household(household_id), None
+    if _extract_sound(backup, household_id, target, its_key, MIGRATIONS):
         with closing(_connect(target, its_key, "ro")) as connection:
             inside = connection.execute("SELECT uid, name FROM household WHERE id = 1").fetchone()
     if inside is None or inside[0] != household_id:
         raise RestoreRefused("damaged")
     return inside[1]
+
+
+def _extract_sound(backup: Backup, id_: str, target: Path, key: bytes, migrations: Path) -> bool:
+    """Copy a database out, and say whether it's sound. A newer Duckets' one is refused."""
+    version = DatabaseVersion.NONE
+    if backup.good_for(id_):
+        try:
+            extract(backup, id_, target)
+            check_database(target, key)
+            version = database_version(target, key, migrations)
+        except (UnreadableBackup, DamagedDatabase):
+            pass
+    if version is DatabaseVersion.NEWER:
+        raise RestoreRefused("newer")
+    return version is not DatabaseVersion.NONE
 
 
 def _name_to_use(listed: dict[str, str], household_id: str, asked: str | None, inside: str) -> str:
