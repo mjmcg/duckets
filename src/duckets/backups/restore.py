@@ -33,6 +33,7 @@ from duckets.backups.archive import (
 from duckets.backups.databases import (
     DamagedDatabase,
     DatabaseVersion,
+    _check,
     _connect,
     _refusing_damage,
     _versions,
@@ -252,6 +253,19 @@ def household_names(backup: Backup, key: ServerKey, folder: Path) -> dict[str, s
         except RestoreRefused:
             names[id_] = None
     return names
+
+
+def is_damaged(file: Path, key: bytes) -> bool:
+    """Whether today's household would be left out of the safety backup, and so lost."""
+    if file.is_symlink() or not file.is_file():  # Missing, as a backup sees it.
+        return False
+    try:
+        # As a backup opens it: read-only can't recover the file after a crash.
+        with closing(_connect(file, key, "rw")) as connection:
+            _refusing_damage(_check, connection)
+        return False
+    except DamagedDatabase:
+        return True
 
 
 def _read_again(backup: Backup) -> Backup:
