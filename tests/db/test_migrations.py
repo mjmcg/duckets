@@ -1,9 +1,11 @@
 import os
+import sqlite3
 
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import inspect, select
+from sqlalchemy.exc import IntegrityError
 
 from duckets.db import migrate, session_factory
 from duckets.db.base import Base
@@ -114,6 +116,40 @@ def test_upgrade_with_rows_present(settings):
         assert conn.exec_driver_sql("SELECT count(*) FROM account_owner").scalar() == 1
         assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
     eng.dispose()
+
+
+@pytest.mark.parametrize("kind", ["plain-in-memory", "passphrase"])
+def test_migrate_in_memory_and_to_an_older_version(kind, tmp_path):
+    from alembic.script import ScriptDirectory
+
+    from duckets.db.engine import alembic_config, connect_passphrase, engine_on
+
+    connection = (
+        sqlite3.connect(":memory:")
+        if kind == "plain-in-memory"
+        else connect_passphrase(str(tmp_path / "test.sqlite3"), "A-very-uncommon-secret-57391!")
+    )
+    engine = engine_on(connection)
+
+    def ask(query):
+        return connection.execute(query).fetchone()[0]
+
+    for revision, version in (
+        (("0013",), "0013"),
+        ((), ScriptDirectory.from_config(alembic_config()).get_current_head()),
+    ):
+        migrate(engine, *revision)
+        assert ask("SELECT version_num FROM alembic_version") == version
+        assert ask("SELECT count(*) FROM bucket") == len(EXPECTED_ORDER)
+    assert ask("PRAGMA temp_store") == 2  # In memory: what's plain must never reach the disk.
+    assert ask("PRAGMA foreign_keys") == 1
+
+    with pytest.raises(IntegrityError):  # Errors from either module reach SQLAlchemy's classes.
+        with engine.begin() as conn:
+            conn.exec_driver_sql("INSERT INTO household (id, name) VALUES (2, 'Example')")
+    engine.dispose()
+    with pytest.raises(Exception, match="closed"):
+        connection.execute("SELECT 1")
 
 
 def test_migration_0004_upgrades_and_downgrades(engine):
