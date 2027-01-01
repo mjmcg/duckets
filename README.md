@@ -90,7 +90,9 @@ If the command says a household wasn't restored, restore that one from an older 
 
 People, roles and passwords are as they were when the backup was made, so check Settings, Users for anyone you've removed since.
 
-If a restore stops before it says "Restored", delete the new data folder and start again. Don't start Duckets on it: part of your data could be missing.
+If the command gives an error, there's nothing to delete. Fix what it says, then run it again. If it says the data folder already has data in it, keep that folder: the data is real. Rename it, or set `DUCKETS_DATA_DIR` to a new folder.
+
+If the computer stops during a restore, don't start Duckets: part of your data could be missing. Delete the new data folder, then run the command again.
 
 ## Going back after an update
 
@@ -108,7 +110,7 @@ Duckets makes a backup before an update changes your data, and an older version 
    If your backups are in the data folder, this one is inside the folder you renamed, so give its full path. If Duckets says it was made by a newer one, use the `update` backup before it.
 5. Start Duckets.
 
-Anything done since the update is only in the folder you renamed. Keep that folder until you're sure. If the restore stops before it says "Restored", delete the new data folder, not the one you renamed, and start again.
+Anything done since the update is only in the folder you renamed. Keep that folder until you're sure. If the computer stops during the restore, delete the new data folder, never the one you renamed, and run the command again.
 
 ## If an Admin is locked out
 
