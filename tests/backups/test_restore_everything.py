@@ -8,6 +8,7 @@ import zipfile
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -493,6 +494,22 @@ def test_a_failure_at_each_step_leaves_an_empty_folder(step, error, made, new, m
         assert raised.value.__cause__ is raised.value.__context__ is None
     assert _files(new) == {}
     assert _restore(new, made.backup).households == 2
+
+
+def test_the_accounts_file_goes_in_last(made, new, monkeypatch):
+    """If the computer stops part-way, nobody can sign in to what would look whole."""
+    placed, real = [], os.replace
+
+    def place(source, target):
+        real(source, target)
+        placed.append(Path(target))
+
+    monkeypatch.setattr(os, "replace", place)
+
+    _restore(new, made.backup)
+
+    households = [new.households_dir / f"{id_}.sqlite3" for id_ in made.backup.manifest.households]
+    assert placed == [*households, new.list_path, new.list_path, new.install_db_path]
 
 
 def _listed(settings):
