@@ -260,7 +260,7 @@ def test_what_each_type_does_to_the_cash(session, kind):
         ("interest", {"account_type": "CREDITCARD"}, "5", "5"),  # Not Quicken's word.
         ("buy", {}, "0.00", "0.00"),  # Never "-0.00".
         ("buy", {}, "1234567.890", "-1234567.890"),  # Never rounded.
-        ("deposit", {}, "1E+3", "1000"),  # Never an exponent.
+        ("deposit", {}, "0.00000001", "0.00000001"),  # Never an exponent.
     ],
 )
 def test_the_amount_of_a_stored_one(session, kind, account, stored, shown):
