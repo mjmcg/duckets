@@ -37,13 +37,17 @@ Never change or replace the file once Duckets has data. If you back up the whole
 
 ## Backups
 
-Stop Duckets, then run this with the same settings to back up everything:
+Duckets backs everything up once a day while it runs: from 3:00 at night, or when it starts if that day has no backup yet. 3:00 is the server's own time, which in a container is UTC unless you set `TZ`.
+
+To make one yourself, stop Duckets, then run this with the same settings:
 
 ```bash
 duckets backup
 ```
 
-It makes one ZIP file with everyone's sign-ins and every household, encrypted as they are on disk. Without the key it shows only when and why it was made, Duckets' version, and each household's id and whether it was copied cleanly. `duckets backups` lists the backups you have, whether Duckets is running or not.
+A backup is one ZIP file with everyone's sign-ins and every household, encrypted as they are on disk. Without the key it shows only when and why it was made, Duckets' version, and each household's id and whether it was copied cleanly. A damaged household is left out, and the backup says so. `duckets backups` lists the backups you have, whether Duckets is running or not.
+
+After each daily backup, Duckets deletes the old ones. It keeps the last 7 daily ones and 3 weekly ones from before those, and the newest good copy of every household however old it is. Backups made before an update or a restore are deleted after 30 days. Duckets never deletes one you made yourself. Once a week it checks that every backup still opens.
 
 Backups go in the data folder unless you choose another place, and there a failed disk takes them too. Set `DUCKETS_BACKUP_DIR` to a folder on another disk or a NAS:
 
@@ -55,7 +59,7 @@ For a Docker install, put it in the `.env` file, as the path Duckets sees inside
 
 The server key is never in a backup, and no backup opens without it. Keep a copy somewhere else, such as a password manager, and never in the backup folder.
 
-Duckets can't restore a backup yet; that comes next. Until then it doesn't make backups by itself or delete old ones either.
+Duckets can't restore a backup yet; that comes next. It doesn't tell you yet when a backup fails either: look for `Job backup:` in its log.
 
 ## If an Admin is locked out
 
