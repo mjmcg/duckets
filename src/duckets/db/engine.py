@@ -1,11 +1,15 @@
-"""The one place Duckets opens its databases, all encrypted with SQLCipher.
+"""The one place Duckets opens its databases, in three ways.
 
-`connect_encrypted` makes every connection; nothing else does.
+`connect_encrypted` opens Duckets' own files, each with its key. `connect_passphrase` opens a
+Household backup that has a passphrase. `engine_on` takes a connection that's already open: one of
+those, or Python's own `sqlite3` in memory for a Household backup that isn't encrypted. All three
+give the same SQLite settings, and nothing else opens a database of Duckets'.
 """
 
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 from pathlib import Path
 
@@ -13,7 +17,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import URL, Engine, create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, StaticPool
 from sqlcipher3 import dbapi2 as sqlcipher
 
 MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
@@ -21,12 +25,22 @@ MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
 
 def connect_encrypted(database: str, key: bytes, **kwargs) -> sqlcipher.Connection:
     """Connect and set the key before any other statement can reach the database."""
+    return _connect(database, f"\"x'{key.hex()}'\"", kwargs)
+
+
+def connect_passphrase(database: str, passphrase: str, **kwargs) -> sqlcipher.Connection:
+    """Connect with a passphrase exactly as typed, and the settings any SQLCipher 4 tool uses."""
+    quoted = passphrase.replace("'", "''")
+    return _connect(database, f"'{quoted}'", kwargs)
+
+
+def _connect(database: str, key: str, kwargs: dict) -> sqlcipher.Connection:
     connection = sqlcipher.connect(database, **kwargs)
     ready = False
     try:
         # SQLCipher otherwise prints its own errors to standard error on Linux.
         connection.execute("PRAGMA cipher_log = off")
-        connection.execute(f"PRAGMA key = \"x'{key.hex()}'\"")
+        connection.execute(f"PRAGMA key = {key}")
         connection.execute("PRAGMA cipher_compatibility = 4")
         connection.execute("PRAGMA temp_store = MEMORY")
         ready = True
@@ -91,6 +105,23 @@ def open_readonly_engine(path: Path, key: bytes) -> Engine:
     )
 
 
+def engine_on(connection: sqlcipher.Connection | sqlite3.Connection) -> Engine:
+    """Use one connection that's already open, so `migrate` works on it.
+
+    Disposing of the engine closes the connection, and a database in memory goes with it.
+    """
+    connection.execute("PRAGMA temp_store = MEMORY")
+    return _configured_engine(
+        create_engine(
+            "sqlite+pysqlite://",
+            module=sqlcipher if isinstance(connection, sqlcipher.Connection) else sqlite3,
+            creator=lambda: connection,
+            poolclass=StaticPool,
+            hide_parameters=True,
+        )
+    )
+
+
 def _connect_existing(
     uri: str, key: bytes, *, timeout: float | None = None
 ) -> sqlcipher.Connection:
@@ -140,7 +171,7 @@ def alembic_config() -> Config:
     return cfg
 
 
-def migrate(engine: Engine) -> None:
+def migrate(engine: Engine, revision: str = "head") -> None:
     """Upgrade the schema, disabling foreign keys on the driver outside the transaction.
 
     SQLite batch migrations rebuild tables that other rows still point at. Check foreign keys
@@ -153,7 +184,7 @@ def migrate(engine: Engine) -> None:
         try:
             with conn.begin():
                 cfg.attributes["connection"] = conn
-                command.upgrade(cfg, "head")
+                command.upgrade(cfg, revision)
                 broken = conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
                 if broken:
                     raise RuntimeError(
