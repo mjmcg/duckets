@@ -5,6 +5,7 @@ Reading trusts nothing in the file: anyone who can write to the backup folder ca
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -127,7 +128,8 @@ def list_backups(settings: Settings) -> list[Backup]:
     """Every backup in the set folder and the default one, newest first by the time in its name."""
     folders = [settings.backup_folder, settings.default_backup_folder]
     with suppress(FileNotFoundError):
-        if folders[0].samefile(folders[1]):
+        # The same path first: `samefile` can't tell before the folder is made.
+        if folders[0] == folders[1] or folders[0].samefile(folders[1]):
             folders.pop()
     backups = []
     for path in (path for folder in folders for path in backup_files(folder)):
@@ -141,8 +143,14 @@ def list_backups(settings: Settings) -> list[Backup]:
 
 def extract(backup: Backup, id_: str, target: Path) -> None:
     """Copy one database out to a new file. The backup is checked again: it may have changed."""
-    with _new_file(target) as stream:
-        _distrusting(_extract, backup.path, id_, stream)
+    new_file = _new_file(target)
+    try:
+        with new_file as stream:
+            _distrusting(_extract, backup.path, id_, stream)
+    except BaseException:
+        with suppress(OSError):  # Part of a database must never pass for a whole one.
+            target.unlink()
+        raise
 
 
 def backup_files(folder: Path) -> list[Path]:
@@ -251,9 +259,9 @@ def _extract(path: Path, id_: str, stream: BinaryIO) -> None:
 def _opened(path: Path, name: str) -> Iterator[tuple[zipfile.ZipFile, Manifest]]:
     """Open a file as the backup `name`, once everything but the databases has been checked."""
     parts = _name_parts(name)
-    if parts is None or not stat.S_ISREG(path.lstat().st_mode):
+    if parts is None:
         raise UnreadableBackup
-    with path.open("rb") as file:
+    with _open_regular_file(path) as file:
         size = _check_end(file)
         with zipfile.ZipFile(file) as archive:
             _check_entries(archive, size)
@@ -263,6 +271,22 @@ def _opened(path: Path, name: str) -> Iterator[tuple[zipfile.ZipFile, Manifest]]
             if set(archive.namelist()) != {_MANIFEST, *map(_entry_name, present)}:
                 raise UnreadableBackup
             yield archive, manifest
+
+
+def _open_regular_file(path: Path) -> BinaryIO:
+    """Open once, then look at what was opened: the path could hold something else by then."""
+    # A link isn't followed, and a named pipe would otherwise wait forever.
+    extra = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        file = open(path, "rb", opener=lambda name, flags: os.open(name, flags | extra))
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):  # A link, a folder, a socket.
+            raise UnreadableBackup from None
+        raise
+    if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+        file.close()
+        raise UnreadableBackup
+    return file
 
 
 def _check_end(file: BinaryIO) -> int:

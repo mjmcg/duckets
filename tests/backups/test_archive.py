@@ -3,6 +3,7 @@ import json
 import os
 import stat
 import struct
+import threading
 import zipfile
 from datetime import UTC, datetime, timedelta
 
@@ -189,6 +190,11 @@ def _encrypted_flag(data):
     data[data.index(b"PK\x01\x02") + 8] |= 1
 
 
+def _double_an_entry(path):
+    with pytest.warns(UserWarning, match="Duplicate name"):
+        return _craft(path, [*_entries(), _entries()[-1]])
+
+
 def _claim_a_far_record(data):
     """A locator that points at another ZIP64 record than the one checked."""
     record = struct.pack("<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, 4, 4, 1, 1)
@@ -221,6 +227,7 @@ def _claim_a_far_record(data):
         pytest.param(_crafted(_entries()[1:]), id="no-manifest"),
         pytest.param(_crafted([_entries()[0], *_entries()[2:]]), id="no-accounts-file"),
         pytest.param(_crafted([*_entries(), ("extra.txt", b"extra")]), id="extra-entry"),
+        pytest.param(_double_an_entry, id="entry-twice"),
         pytest.param(_crafted([*_entries(), ("../../evil", b"evil")]), id="path-outside"),
         pytest.param(_crafted([*_entries(), ("households/", b"")]), id="folder-entry"),
         pytest.param(
@@ -292,19 +299,52 @@ def test_a_crafted_file_of_the_right_shape_is_read(folder):
     assert read_backup(path) == Backup(path, MADE_AT, Why.DAILY, _manifest())
 
 
-def test_many_entries_are_refused_before_zipfile_opens_it(folder, monkeypatch):
-    path = _craft(folder / NAME, [(str(number), b"") for number in range(1001)])
+@pytest.mark.parametrize("limit", ["count", "size"])
+def test_many_entries_are_refused_before_zipfile_opens_it(folder, monkeypatch, limit):
+    width = 1 if limit == "count" else 100
+    path = _craft(folder / NAME, [(f"{number:0{width}}", b"") for number in range(1001)])
+    if limit == "size":
+        _end_record(count=4)(path)  # A false count, so only the directory's size gives it away.
+    opened = []
+    monkeypatch.setattr(zipfile, "ZipFile", lambda *args, **_kwargs: opened.append(args))
 
-    def fail(*_args, **_kwargs):
-        raise AssertionError("zipfile read the whole directory")
-
-    monkeypatch.setattr(zipfile, "ZipFile", fail)
     with pytest.raises(UnreadableBackup):
         read_backup(path)
 
-    _end_record(count=4)(path)  # The directory's own size gives it away.
-    with pytest.raises(UnreadableBackup):
-        read_backup(path)
+    assert opened == []
+
+
+@posix
+@pytest.mark.parametrize("kind", ["link", "pipe"])
+def test_a_file_swapped_after_it_was_looked_at_is_refused(make, folder, tmp_path, kind):
+    """What counts is the file that's opened, whatever the path held a moment before."""
+    path = make().path
+    looked_at = path.lstat()
+    elsewhere = path.rename(tmp_path / NAME)
+    if kind == "link":
+        path.symlink_to(elsewhere)
+    else:
+        os.mkfifo(path)
+    outcome = []
+
+    def read():
+        try:
+            outcome.append(read_backup(path))
+        except Exception as error:
+            outcome.append(type(error))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(archive.Path, "lstat", lambda _self: looked_at)
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(2)
+        waiting = reader.is_alive()
+        if waiting:  # Opening a pipe waits for a writer: be one, so that the thread ends.
+            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+            reader.join(2)
+
+    assert not waiting
+    assert outcome == [UnreadableBackup]
 
 
 @posix
@@ -333,7 +373,22 @@ def test_a_changed_byte_in_a_database_is_found_on_the_way_out(make, folder, tmp_
     assert read_backup(made.path) == made  # Listing reads the manifest only.
     with pytest.raises(UnreadableBackup):
         extract(made, FIRST, tmp_path / "back")
+    assert not (tmp_path / "back").exists()  # Part of a database must never look like a whole one.
     extract(made, SECOND, tmp_path / "second")
+
+
+def test_a_disk_that_fills_up_on_the_way_out_keeps_nothing(make, tmp_path, monkeypatch):
+    made = make()
+
+    def fill_up(_source, target, _length):
+        target.write(b"half")
+        raise OSError(errno.ENOSPC, "synthetic")
+
+    monkeypatch.setattr(archive.shutil, "copyfileobj", fill_up)
+    with pytest.raises(OSError, match="synthetic"):
+        extract(made, FIRST, tmp_path / "back")
+
+    assert not (tmp_path / "back").exists()
 
 
 def test_extract_never_writes_over_a_file(make, tmp_path):
@@ -491,6 +546,19 @@ def test_one_folder_is_listed_once(make, folder, settings, tmp_path, same):
             settings.backup_dir.symlink_to(default, target_is_directory=True)
 
     make(into=default)
+
+    assert [backup.name for backup in list_backups(settings)] == [NAME]
+
+
+def test_a_folder_made_while_listing_is_listed_once(make, settings, monkeypatch):
+    """The first backup makes the default folder, perhaps just after the list looked for it."""
+    settings.default_backup_folder.mkdir(parents=True)
+    make(into=settings.default_backup_folder)
+
+    def not_there_yet(_self, _other):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(archive.Path, "samefile", not_there_yet)
 
     assert [backup.name for backup in list_backups(settings)] == [NAME]
 
