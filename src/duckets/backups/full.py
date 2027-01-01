@@ -31,7 +31,7 @@ from duckets.backups.archive import (
 from duckets.backups.databases import DamagedDatabase, copy_database
 from duckets.backups.state import read_state, remember_folder
 from duckets.households.registry import HouseholdRegistry
-from duckets.keys import ServerKey
+from duckets.keys import _PLAIN_HEADER, ServerKey
 from duckets.settings import Settings
 
 
@@ -194,7 +194,12 @@ def _copy(source: Path, target: Path, key: bytes) -> str | None:
         return None
     except DamagedDatabase:
         pass
-    # The raw bytes are the best there is. Only here: closing a database that's in use this way
-    # drops SQLite's locks on it.
+    # The raw bytes are the best there is, unless anyone could read them: then it isn't Duckets'
+    # own file. Only here: closing a database that's in use this way drops SQLite's locks on it.
+    with source.open("rb") as file:
+        plain = file.read(len(_PLAIN_HEADER)) == _PLAIN_HEADER
+    if plain:
+        target.unlink()  # It's still empty.
+        return "missing"
     shutil.copyfile(source, target)
     return "damaged"

@@ -2,6 +2,7 @@ import errno
 import logging
 import os
 import shutil
+import sqlite3
 import stat
 import time
 from collections import namedtuple
@@ -170,6 +171,42 @@ def test_a_damaged_household_goes_in_raw_and_is_marked(damaged, install, tmp_pat
     extract(made, id_, tmp_path / "raw")
     assert (tmp_path / "raw").read_bytes() == raw
     assert source.read_bytes() == raw
+
+
+@pytest.mark.parametrize("plain", ["household", ACCOUNTS])
+def test_a_file_that_is_not_encrypted_stays_out(plain, install, monkeypatch):
+    """One from before Duckets encrypted them, put back by mistake: anyone could read a raw copy."""
+    id_, file = ACCOUNTS, install.settings.install_db_path
+    if plain == "household":
+        id_, file = install.first, _household_file(install, install.first)
+    file.unlink()
+    with closing(sqlite3.connect(file)) as connection, connection:
+        connection.execute("CREATE TABLE note (words TEXT)")
+        connection.execute("INSERT INTO note VALUES ('Marmoset savings')")
+    assert b"Marmoset savings" in file.read_bytes()
+    working = {}
+    real = full.write_archive
+
+    def look_then_write(folder, manifest, files):
+        for path in install.settings.work_dir.rglob("*.sqlite3"):
+            working[path.stem] = path.read_bytes()
+        return real(folder, manifest, files)
+
+    monkeypatch.setattr(full, "write_archive", look_then_write)
+    made = write_full_backup(
+        install.settings,
+        install.registry.server_key,
+        [install.first, install.second],
+        Why.DAILY,
+        folder=install.folder,
+        hold=install.registry.holding,
+    )
+
+    assert b"Marmoset savings" not in made.path.read_bytes()
+    assert not any(b"Marmoset savings" in contents for contents in working.values())
+    assert set(working) == {install.first, install.second, ACCOUNTS} - {id_}
+    assert made.manifest.problems == {id_: "missing"}
+    assert read_backup(made.path) == made
 
 
 @pytest.mark.parametrize("kind", ["gone", "link", "pipe"])
