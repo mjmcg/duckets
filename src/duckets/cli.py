@@ -5,15 +5,17 @@ from __future__ import annotations
 import argparse
 import getpass
 import ipaddress
+import os
 import re
 import ssl
 import sys
 import tempfile
 import warnings
+from collections.abc import Callable
 from contextlib import ExitStack, closing
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
@@ -67,7 +69,15 @@ BACKUP_FAILED = {
     "folder_unusable": "Duckets can't write to the backup folder.",
     "no_space": "There isn't enough free space for a backup.",
     "copy_failed": "A file couldn't be copied. Try again.",
+    "household_damaged": "This household is damaged. Restore it from a Full backup first.",
 }
+PASSPHRASE_REFUSED = {
+    "too_short": "Use at least 12 characters.",
+    "too_long": "Use at most 1,024 characters.",
+    "too_common": "Choose a less common passphrase.",
+    "invalid": "That passphrase can't be used.",
+}
+FILE_NOT_WRITTEN = "Duckets can't write that file."
 BACKUP_FOLDER_UNREADABLE = "Duckets can't read the backup folder."
 BACKUP_ON_THE_SAME_DISK = (
     "This backup is on the same disk as your data, so losing that disk loses both. "
@@ -384,11 +394,94 @@ def _set_household(args, registry: HouseholdRegistry) -> int:
     return 0
 
 
+def _read_passphrase(*, twice: bool) -> str | None:
+    """A passphrase exactly as typed, or None once it has said why there isn't one."""
+    if not sys.stdin.isatty():
+        return sys.stdin.readline().removesuffix("\n").removesuffix("\r")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            passphrase = getpass.getpass("Passphrase: ")
+            if not twice or getpass.getpass("Passphrase again: ") == passphrase:
+                return passphrase
+        print("The two passphrases don't match.", file=sys.stderr)
+    except getpass.GetPassWarning:
+        print(
+            "The passphrase can't be typed here without showing it. Pipe it in instead.",
+            file=sys.stderr,
+        )
+    return None
+
+
+def _into_new_file(requested: str, fill: Callable[[BinaryIO], int]) -> int:
+    """Make a file only its owner can read, then fill it. Unless `fill` gives 0, it's removed."""
+    try:
+        path = Path(requested).expanduser()
+        file = open(path, "xb", opener=partial(os.open, mode=0o600))
+    except FileExistsError:
+        print("That file is already there. Choose another name.", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError):  # RuntimeError: there's no such home folder.
+        print(FILE_NOT_WRITTEN, file=sys.stderr)
+        return 2
+    code = 1
+    try:
+        with file:
+            code = fill(file)
+    except OSError:  # Closing it can fail too: that writes what an earlier failure left.
+        print(FILE_NOT_WRITTEN, file=sys.stderr)
+        code = 2
+    finally:
+        if code != 0:
+            path.unlink(missing_ok=True)
+    return code
+
+
+def _back_up_household(args, registry: HouseholdRegistry) -> int:
+    household_id = _listed_id(registry, args.household_id)
+    if household_id is None:
+        return 2
+    return _into_new_file(args.file, partial(_fill_household_backup, args, registry))
+
+
+def _fill_household_backup(args, registry: HouseholdRegistry, file: BinaryIO) -> int:
+    from duckets.auth.passwords import WeakPassword
+    from duckets.backups import household
+    from duckets.backups.full import BackupFailed
+
+    passphrase = None
+    if not args.no_encryption:
+        passphrase = _read_passphrase(twice=True)
+        if passphrase is None:
+            return 2
+    try:
+        made = household.make_household_backup(registry, args.household_id, passphrase)
+    except WeakPassword as weak:
+        print(PASSPHRASE_REFUSED[weak.code], file=sys.stderr)
+        return 2
+    except BackupFailed as failed:
+        print(BACKUP_FAILED[failed.code], file=sys.stderr)
+        return 1
+    file.write(made)
+    file.flush()
+    os.fsync(file.fileno())  # A full disk may not say so before this.
+    print(f"Backup made: {args.file}")
+    if passphrase is None:
+        print("It isn't encrypted: anyone with this file can read everything in it.")
+    else:
+        print("Only its passphrase opens it. Duckets doesn't keep the passphrase.")
+    if len(made) > household.MAX_IMPORT_BYTES:
+        print("It's over 200 MB, so Duckets can't import it back.")
+    return 0
+
+
 def _write_households(args, settings: Settings) -> int:
     registry = HouseholdRegistry(settings)
     try:
         if args.household_command == "create":
             return _create_household(args, registry)
+        if args.household_command == "backup":
+            return _back_up_household(args, registry)
         if args.household_command == "remove":
             return _remove_household(args, settings, registry)
         return _set_household(args, registry)
@@ -951,6 +1044,10 @@ def main(argv: list[str] | None = None) -> int:
     household_set.add_argument("--no-quicken-file", action="store_true")
     household_set.add_argument("--price-key-stdin", action="store_true")
     household_set.add_argument("--no-price-key", action="store_true")
+    household_backup = household_sub.add_parser("backup", allow_abbrev=False)
+    household_backup.add_argument("household_id")
+    household_backup.add_argument("file")
+    household_backup.add_argument("--no-encryption", action="store_true")
     reset = sub.add_parser(
         "reset-admin",
         help="print a link that resets an Admin's sign-in",
