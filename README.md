@@ -63,7 +63,7 @@ Duckets doesn't tell you yet when a backup fails: look for `Job backup:` in its 
 
 ## Taking a household with you
 
-A Household backup is one household in one file, to open in another program or keep for yourself. Stop Duckets, find the household's id with `duckets households`, then run this with the same settings:
+A Household backup is one household in one file, to move to another Duckets, open in another program or keep for yourself. Stop Duckets, find the household's id with `duckets households`, then run this with the same settings:
 
 ```bash
 duckets households backup ID FILE
@@ -78,6 +78,14 @@ duckets households backup ID FILE --no-encryption
 ```
 
 It holds all the household's data: people, accounts, transactions, holdings, prices, and everything you've typed, notes included. It leaves out who can sign in, invites, the household's security log, the saved price key and where the Quicken file is. It isn't a Full backup, and `duckets restore` can't read it.
+
+To bring one in, stop the Duckets it's going to, then run this there. It asks for the passphrase if the file has one:
+
+```bash
+duckets households import FILE
+```
+
+It always makes a new household, so nothing that's there is changed. If its name is taken, give another with `--name`. Only Admins can open it until you invite people. Enter its price key and Quicken file again if it had them. The file can be up to 200 MB, and the Duckets it's going to must be the same version or newer.
 
 ## Restoring
 
@@ -121,9 +129,9 @@ duckets households remove ID --yes
 
 Duckets backs everything up, then deletes the household's file and everyone's access to it. If the backup fails, nothing is deleted. A damaged household can't be backed up, so what's in it is gone for good: the command says so if you run it without `--yes` first.
 
-People keep their sign-ins, other households aren't touched, and your backups stay. The one made first is deleted after 30 days, and the daily and weekly ones go as they always do. After that the household is only in a backup you made yourself. If you may want it later, first make a Household backup (see "Taking a household with you") or run `duckets backup`, the only one of the two that `duckets restore` can bring it back from.
+People keep their sign-ins, other households aren't touched, and your backups stay. The one made first is deleted after 30 days, and the daily and weekly ones go as they always do. After that the household is only in a backup you made yourself. If you may want it later, first make a Household backup (see "Taking a household with you") or run `duckets backup`.
 
-To bring it back, restore that one household from a backup that has it, as above. Only Admins can open it until you invite people again.
+To bring it back, import the Household backup, or restore that one household from a Full backup that has it, as above. Only Admins can open it until you invite people again.
 
 If Duckets says the household's file couldn't be removed, run the command again.
 
