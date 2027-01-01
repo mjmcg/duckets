@@ -24,6 +24,7 @@ from duckets.households.errors import (
     HouseholdNameTaken,
     HouseholdUnavailable,
     UnknownHousehold,
+    UpdateBackupFailed,
 )
 from duckets.households.owner import DataFolderBusy
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
@@ -770,7 +771,7 @@ def _serve(args) -> int:
         from duckets.auth.passkeys import usable_network_rp_ids
 
         app = create_app(settings)
-    except ServerKeyError as error:
+    except (ServerKeyError, UpdateBackupFailed) as error:
         print(str(error), file=sys.stderr)
         return 2
     except DataFolderBusy:
@@ -919,7 +920,7 @@ def main(argv: list[str] | None = None) -> int:
     except (SettingsError, ValidationError):
         print(SETTINGS_INVALID, file=sys.stderr)
         return 2
-    except ServerKeyError as error:
+    except (ServerKeyError, UpdateBackupFailed) as error:
         print(str(error), file=sys.stderr)
         return 2
     except DataFolderBusy:

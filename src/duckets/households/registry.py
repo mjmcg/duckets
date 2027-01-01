@@ -21,6 +21,7 @@ from sqlalchemy import Engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
 from duckets.db.engine import (
+    MIGRATIONS,
     alembic_config,
     make_engine,
     migrate,
@@ -113,10 +114,14 @@ class HouseholdRegistry:
         self._reader_retirements: WeakSet[threading.Event] = WeakSet()
         self._owner: OwnerLock | None = None
         if not read_only:
+            from duckets.backups.update import back_up_before_update
+
             owner = OwnerLock.acquire(settings)
             try:
                 self._check_households_dir()
                 self._tighten_writer_folder_modes()
+                # Every way in makes a registry first.
+                self._backed_up = back_up_before_update(settings, self._key)
             except BaseException as error:
                 try:
                     owner.release()
@@ -352,6 +357,7 @@ class HouseholdRegistry:
                     file_identity,
                     retirement,
                 )
+                self._check_backed_up(path, household_id)
                 migrate(engine)
                 factory = session_factory(engine)
                 with factory() as session:
@@ -647,6 +653,20 @@ class HouseholdRegistry:
             failure_type = type(error).__name__
         logger.warning("Working folder unavailable: %s", failure_type)
         raise HouseholdUnavailable("Household is unavailable.")
+
+    def _check_backed_up(self, path: Path, household_id: str) -> None:
+        """Refuse to update a household that couldn't be read at the start, so has no backup."""
+        from duckets.backups.databases import DatabaseVersion, database_version
+
+        if household_id in self._backed_up:
+            return
+        version = database_version(path, self._key.for_household(household_id), MIGRATIONS)
+        if version is DatabaseVersion.OLDER:
+            logger.warning(
+                "Household not updated: it has no backup from before the update. "
+                "Restart Duckets to make one."
+            )
+            raise HouseholdUnavailable("Household is unavailable.")
 
     def _check_households_dir(self) -> None:
         try:

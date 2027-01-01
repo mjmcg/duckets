@@ -23,7 +23,8 @@ from sqlalchemy import func, select, text
 from duckets.auth.directory import UserDirectory
 from duckets.auth.passkeys import Passkey
 from duckets.auth.sessions import SessionStore
-from duckets.cli import main, mask_numbers
+from duckets.backups.archive import ACCOUNTS, Why, list_backups
+from duckets.cli import _close_unserved_app, main, mask_numbers
 from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
 from duckets.households.owner import OwnerLock
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
@@ -32,6 +33,7 @@ from duckets.importers import pipeline
 from duckets.importers.snapshot import parse_snapshot
 from duckets.models.household import Account
 from duckets.models.portfolio import HoldingSnapshot, ImportRun
+from tests.backups.test_update import NOT_BACKED_UP, VERSION, ask_backup, make_older
 from tests.conftest import connect_accounts, write_key_file
 from tests.quicken.synth import (
     SAccount,
@@ -2917,6 +2919,67 @@ def test_backups_command_says_once_that_the_key_is_another(
     out = capsys.readouterr()
     assert (out.out, out.err) == ("", "This backup was made with a different server key.\n")
     assert not (tmp_path / "other").exists()
+
+
+@pytest.fixture
+def older_env(cli_env, monkeypatch):
+    """One household and an Admin, both in files an older Duckets made. `serve` ends at once."""
+    import uvicorn
+
+    _create_admin(cli_env)
+    make_older(cli_env, _one_household_id(cli_env))
+    make_older(cli_env, ACCOUNTS)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **_options: _close_unserved_app(app))
+    return cli_env
+
+
+def _run(argv):
+    from duckets.dev.demo import _main as demo_main
+
+    return demo_main() if argv == ["demo"] else main(argv)
+
+
+@pytest.mark.parametrize(
+    ("command", "code"),
+    [
+        ("serve", 0),
+        ("read-quicken", 2),  # It opens the household, then finds no Quicken file is set.
+        ("import-snapshot FILE", 0),
+        ("refresh-prices", 0),
+        ("accounts", 0),
+        ("households create New", 0),
+        ("households set ID --no-price-key", 0),
+        ("households remove ID --yes", 0),
+        (f"reset-admin {ADMIN_EMAIL}", 0),
+        ("backup", 0),
+        ("demo", 0),
+    ],
+)
+def test_every_command_backs_up_first(command, code, older_env):
+    household_id = _one_household_id(older_env)
+    words = {"ID": household_id, "FILE": str(FIXTURES / "snapshot-basic.csv")}
+
+    assert _run([words.get(word, word) for word in command.split()]) == code
+
+    [made] = [backup for backup in list_backups(older_env) if backup.why is Why.UPDATE]
+    assert (made.manifest.households, made.manifest.problems) == ((household_id,), {})
+    versions = [ask_backup(older_env, made, id_, VERSION) for id_ in (household_id, ACCOUNTS)]
+    assert versions == [[("0013",)], [("i0006",)]]
+
+
+@pytest.mark.parametrize("command", ["serve", "accounts", f"reset-admin {ADMIN_EMAIL}", "backup"])
+def test_no_command_updates_what_it_cannot_back_up(command, older_env, capsys):
+    older_env.default_backup_folder.write_bytes(b"not a folder")
+    files = [older_env.install_db_path, *older_env.households_dir.iterdir()]
+    before = [path.read_bytes() for path in files]
+    capsys.readouterr()
+
+    assert main(command.split()) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{NOT_BACKED_UP}\n")
+    assert [path.read_bytes() for path in files] == before
+    OwnerLock.acquire(older_env).release()
 
 
 def test_removing_a_household_without_an_accounts_file_creates_none(cli_env):
