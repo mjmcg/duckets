@@ -111,6 +111,15 @@ RESTORE_EVERYTHING_REFUSED = RESTORE_REFUSED | {
         "folder, then try again."
     ),
 }
+IMPORT_REFUSED = RESTORE_REFUSED | {
+    "too_large": "That file is too big. Duckets imports up to 200 MB.",
+    "wrong_passphrase": "That passphrase doesn't open this file, or it isn't a Household backup.",
+    "unreadable": "That file isn't a Household backup, or it's damaged.",
+}
+IMPORT_FAILED = {
+    "no_space": "There isn't enough free space to import it.",
+    "copy_failed": "It couldn't be imported. Nothing was changed. Try again.",
+}
 RESTORED_NOT_OPENED = "Restored, but it can't be opened yet. Start Duckets and look at it."
 _MAX_ACCOUNT_ID = 2**63 - 1
 _ARGUMENT_HEAD = re.compile(r"argument (?:-{1,2})?[A-Za-z][\w-]*(?=: )")
@@ -529,6 +538,39 @@ def _fill_household_backup(
     return 0
 
 
+def _import_household(args, registry: HouseholdRegistry) -> int:
+    from duckets.backups import importing
+    from duckets.backups.full import BackupFailed
+
+    try:
+        path = Path(args.file).expanduser()
+        if path.stat().st_size > importing.MAX_IMPORT_BYTES:  # Before it's all in memory.
+            print(IMPORT_REFUSED["too_large"], file=sys.stderr)
+            return 1
+        data = path.read_bytes()
+    except (OSError, RuntimeError):  # RuntimeError: there's no such home folder.
+        print("That file can't be read.", file=sys.stderr)
+        return 1
+    passphrase = None
+    if data and importing.needs_passphrase(data):
+        passphrase = _read_passphrase(twice=False)
+        if passphrase is None:
+            return 2
+    try:
+        made = importing.import_household(registry, data, name=args.name, passphrase=passphrase)
+    except importing.ImportRefused as refused:
+        print(IMPORT_REFUSED[refused.code], file=sys.stderr)
+        return 1
+    except BackupFailed as failed:
+        print(IMPORT_FAILED[failed.code], file=sys.stderr)
+        return 1
+    print(
+        f"Imported as {mask_numbers(made.name)} ({made.id}). Only Admins can open it. Invite "
+        "people to it, and enter its price key and Quicken file again if it had them."
+    )
+    return 0
+
+
 def _write_households(args, settings: Settings) -> int:
     registry = HouseholdRegistry(settings)
     try:
@@ -536,6 +578,8 @@ def _write_households(args, settings: Settings) -> int:
             return _create_household(args, registry)
         if args.household_command == "backup":
             return _back_up_household(args, registry)
+        if args.household_command == "import":
+            return _import_household(args, registry)
         return _set_household(args, registry)
     finally:
         registry.close()
@@ -1098,6 +1142,9 @@ def main(argv: list[str] | None = None) -> int:
     household_backup.add_argument("household_id")
     household_backup.add_argument("file")
     household_backup.add_argument("--no-encryption", action="store_true")
+    household_import = household_sub.add_parser("import", allow_abbrev=False)
+    household_import.add_argument("file")
+    household_import.add_argument("--name")
     reset = sub.add_parser(
         "reset-admin",
         help="print a link that resets an Admin's sign-in",

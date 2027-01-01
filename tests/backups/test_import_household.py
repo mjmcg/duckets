@@ -6,6 +6,7 @@ import io
 import logging
 import shutil
 import sqlite3
+import time
 import zipfile
 from contextlib import closing, suppress
 from decimal import InvalidOperation
@@ -42,7 +43,7 @@ from tests.conftest import write_key_file
 NAME = "Marmoset Family"
 ODD_PASSPHRASE = "  it's a 'made up' phrase e\u0301 "
 FAILS = "abs(-9223372036854775808)"  # SQLite can't work it out, so it fails whenever it's run.
-made_once = scene.made_once
+made_once, large_once, large = scene.made_once, scene.large_once, scene.large
 
 
 @pytest.fixture(scope="module")
@@ -118,6 +119,18 @@ def _is_whole(there, made, taken_out):
 
 
 LOGGED = "SELECT action, actor_kind, detail FROM security_event"
+
+
+@BOTH
+def test_a_large_household_in_time(passphrase, large, there):
+    data = make_household_backup(large.registry, large.id, passphrase)
+    started = time.monotonic()
+
+    made = import_household(there.registry, data, name="New household", passphrase=passphrase)
+
+    assert time.monotonic() - started < 30
+    for table, count in (("activity", 16_000), ("price", 150_004)):
+        assert _ask(there, made.id, f"SELECT count(*) FROM {table}") == [(count,)]
 
 
 # There and back

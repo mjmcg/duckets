@@ -615,6 +615,7 @@ def test_commands_refuse_while_served(cli_env, capsys):
             ["households", "remove", household_id, "--yes"],
             ["households", "set", household_id, "--no-price-key"],
             ["households", "backup", household_id, "missing/holiday.sqlite3"],
+            ["households", "import", "missing/holiday.sqlite3"],
             ["reset-admin", ADMIN_EMAIL],
             ["backup"],
             ["restore", "holiday.zip", "--household", household_id],
@@ -680,6 +681,7 @@ def test_other_commands_say_the_settings_are_invalid(cli_env, monkeypatch, capsy
         *("restore holiday.zip --household 0123456789abcdef --yes", "backups holiday.zip", "demo"),
         "households remove not-an-id",
         "households backup 0123456789abcdef missing/holiday.sqlite3",
+        "households import missing/holiday.sqlite3",
     ],
 )
 def test_commands_need_the_server_key(command, problem, cli_env, tmp_path, monkeypatch, capfd):
@@ -3427,6 +3429,167 @@ def test_household_backup_of_an_unknown_household(taken_out, capsys):
 
 
 @pytest.fixture
+def given(taken_out, monkeypatch, capsys):
+    """Make the household's backup, encrypted or not. Gives the command that imports it."""
+
+    def make(passphrase=None):
+        if passphrase is None:
+            assert main([*taken_out.argv, "--no-encryption"]) == 0
+        else:
+            _type(monkeypatch, taken_out.file, passphrase, passphrase)
+            assert main(taken_out.argv) == 0
+        capsys.readouterr()
+        return ["households", "import", str(taken_out.file)]
+
+    return make
+
+
+def _household_names(settings):
+    with closing(HouseholdRegistry(settings, read_only=True)) as registry:
+        return [entry.name for entry in registry.households()]
+
+
+def _imported_as(name, settings):
+    """What the command says, with the id of the newest household."""
+    return (
+        f"Imported as {name} ({_household_ids(settings)[-1]}). Only Admins can open it. Invite "
+        "people to it, and enter its price key and Quicken file again if it had them.\n"
+    )
+
+
+def _not_imported(settings, capsys, sentence):
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{sentence}\n")
+    assert _household_names(settings) == ["Existing household"]
+    OwnerLock.acquire(settings).release()
+
+
+def test_importing_a_household(given, cli_env, monkeypatch, capsys, caplog):
+    caplog.set_level(logging.DEBUG)
+    argv = given(PASSPHRASE)
+    asked = _type(monkeypatch, Path(argv[-1]), PASSPHRASE)
+
+    assert main([*argv, "--name", "Marmoset 000000987654"]) == 0
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (_imported_as("Marmoset …7654", cli_env), "")
+    assert [prompt for prompt, _mode in asked] == ["Passphrase: "]
+    assert _household_names(cli_env) == ["Existing household", "Marmoset 000000987654"]
+    log = _household_log(cli_env, _household_ids(cli_env)[-1])
+    assert log == [_on_the_server("household_imported", "encrypted")]
+    for private in (OLD_PASSWORD, "Marmoset", argv[-1]):
+        assert private not in caplog.text
+
+
+def test_importing_a_plain_household_asks_for_nothing(given, cli_env, monkeypatch, capsys):
+    argv = given()
+    asked = _type(monkeypatch, Path(argv[-1]))
+
+    assert main([*argv, "--name", "New household"]) == 0
+
+    assert capsys.readouterr().out == _imported_as("New household", cli_env)
+    assert asked == []
+
+
+def test_importing_into_a_new_data_folder(given, tmp_path, monkeypatch, capsys):
+    argv = given()
+    settings = SimpleNamespace(data_dir=tmp_path / "new")
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+
+    assert main(argv) == 0
+
+    assert capsys.readouterr().out.startswith("Imported as Existing household (")
+
+
+@pytest.mark.parametrize(
+    ("typed", "sentence", "code"),
+    [
+        (
+            f"{OLD_PASSWORD} ",
+            "That passphrase doesn't open this file, or it isn't a Household backup.",
+            1,
+        ),
+        (
+            getpass.GetPassWarning("synthetic"),
+            "The passphrase can't be typed here without showing it. Pipe it in instead.",
+            2,
+        ),
+    ],
+    ids=["wrong", "would-show"],
+)
+def test_importing_with_the_wrong_passphrase(
+    typed, sentence, code, given, cli_env, monkeypatch, capsys
+):
+    argv = given(PASSPHRASE)
+    _type(monkeypatch, Path(argv[-1]), typed)
+
+    assert main(argv) == code
+
+    _not_imported(cli_env, capsys, sentence)
+
+
+@pytest.mark.parametrize(
+    ("kind", "sentence"),
+    [
+        ("empty", "That file isn't a Household backup, or it's damaged."),
+        ("cut-short", "That file isn't a Household backup, or it's damaged."),
+        # So big that it couldn't be read: it's refused by its size.
+        ("too-large", "That file is too big. Duckets imports up to 200 MB."),
+        ("missing", "That file can't be read."),
+        ("folder", "That file can't be read."),
+        ("no-such-home", "That file can't be read."),
+    ],
+)
+def test_importing_what_is_not_a_backup(
+    kind, sentence, given, cli_env, tmp_path, monkeypatch, capsys
+):
+    argv = given()
+    file = Path(argv[-1])
+    asked = _type(monkeypatch, file)
+    if kind == "empty":
+        file.write_bytes(b"")
+    elif kind == "cut-short":
+        os.truncate(file, file.stat().st_size // 2)
+    elif kind == "too-large":
+        os.truncate(file, 1 << 40)
+    else:
+        places = {"missing": tmp_path / "missing", "folder": tmp_path}
+        argv[-1] = str(places.get(kind, "~nosuchuser/holiday.sqlite3"))
+
+    assert main(argv) == 1
+
+    _not_imported(cli_env, capsys, sentence)
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    ("code", "sentence"),
+    [
+        ("newer", "This backup was made by a newer Duckets. Update Duckets, then try again."),
+        ("name_invalid", "That name can't be used. Give a different one with --name."),
+        ("name_taken", "Another household has that name. Give a different one with --name."),
+        ("no_space", "There isn't enough free space to import it."),
+        ("copy_failed", "It couldn't be imported. Nothing was changed. Try again."),
+    ],
+)
+def test_an_import_that_fails_says_why(code, sentence, given, cli_env, monkeypatch, capsys):
+    from duckets.backups.full import BackupFailed
+    from duckets.backups.importing import ImportRefused
+
+    argv = given()
+
+    def fail(*_args, **_kwargs):
+        raise (BackupFailed if code in ("no_space", "copy_failed") else ImportRefused)(code)
+
+    if code != "name_taken":  # It is: the household it was made from is still there.
+        monkeypatch.setattr("duckets.backups.importing.import_household", fail)
+
+    assert main(argv) == 1
+
+    _not_imported(cli_env, capsys, sentence)
+
+
+@pytest.fixture
 def older_env(cli_env, monkeypatch):
     """One household and an Admin, both in files an older Duckets made. `serve` ends at once."""
     import uvicorn
@@ -3456,6 +3619,7 @@ def _run(argv):
         ("households set ID --no-price-key", 0),
         ("households remove ID --yes", 0),
         ("households backup ID FILE", 2),  # A file with that name is already there.
+        ("households import missing/holiday.sqlite3", 1),
         (f"reset-admin {ADMIN_EMAIL}", 0),
         ("backup", 0),
         ("demo", 0),
