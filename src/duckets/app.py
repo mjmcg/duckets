@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -38,16 +39,31 @@ from duckets.auth.directory import DatabaseBusy, SignedOut, UserDirectory
 from duckets.auth.limits import SIGN_IN_CONCURRENCY, SignInLimiter
 from duckets.auth.sessions import SessionStore
 from duckets.auth.setup import SetupCode
-from duckets.households.errors import HouseholdBusy
+from duckets.backups.archive import backup_files
+from duckets.backups.check import check_backups
+from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
 from duckets.households.owner import synced_folder
-from duckets.households.registry import HouseholdRegistry
+from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import read_settings
-from duckets.importers.pipeline import read_quicken_now, refresh_prices_now
+from duckets.importers.pipeline import ReadResult, read_quicken_now, refresh_prices_now
+from duckets.jobs import (
+    Due,
+    JobKind,
+    JobStore,
+    backup_due,
+    check_due,
+    daily_backup,
+    prices_due,
+    quicken_due,
+    server_time,
+)
 from duckets.models.access import Need, NotAllowed
 from duckets.prices.calendar import market_open
+from duckets.prices.service import PriceRefresh
 from duckets.services.security_log import MAINTENANCE, record_household
 from duckets.settings import Settings
 
+TICK_SECONDS = 60
 PRICE_INTERVAL_SECONDS = 900
 BACKGROUND_WAIT_SECONDS = 30
 
@@ -140,14 +156,71 @@ def _quicken_configured(household) -> bool:
         return read_settings(session).quicken_path is not None
 
 
-async def _open_household(state: _BackgroundState, households: HouseholdRegistry, household_id):
+def _run_job[T](
+    jobs: JobStore | None,
+    kind: JobKind,
+    household_id: str,
+    work: Callable[[], T],
+    result_of: Callable[[T], str],
+    *,
+    retry: bool = False,
+) -> T:
+    """Run a job and save how it went, in one call: closing cancels whatever would come after."""
+    if jobs is None:
+        return work()
+    jobs.started(kind, household_id, datetime.now(UTC), retry=retry)
+    result = "failed"
+    try:
+        answer = work()
+        result = result_of(answer)
+        return answer
+    except HouseholdBusy:
+        result = "busy"
+        raise
+    except HouseholdUnavailable:
+        result = "unavailable"
+        raise
+    finally:
+        jobs.finished(kind, household_id, datetime.now(UTC), result)
+
+
+def _open_for_job(
+    households: HouseholdRegistry,
+    household_id: str,
+    jobs: JobStore | None,
+    kind: JobKind,
+    retry: bool,
+) -> OpenHousehold:
+    """Open a household. If it can't be, that's how its job went."""
+    try:
+        return households.open(household_id)
+    except HouseholdUnavailable:
+        if jobs is not None:
+            jobs.started(kind, household_id, datetime.now(UTC), retry=retry)
+            jobs.finished(kind, household_id, datetime.now(UTC), "unavailable")
+        raise
+
+
+async def _open_household(
+    state: _BackgroundState,
+    households: HouseholdRegistry,
+    household_id: str,
+    jobs: JobStore | None,
+    kind: JobKind,
+    *,
+    retry: bool = False,
+):
     if state.stop.is_set():
         return None
-    return await _step(state, households.open, household_id)
+    return await _step(state, _open_for_job, households, household_id, jobs, kind, retry)
 
 
 def _record_automatic_sync(session: Session) -> None:
     record_household(session, MAINTENANCE, "quicken_sync_started", detail="automatic")
+
+
+def _read_result(read: ReadResult) -> str:
+    return "ok" if read.ok else read.reason or "failed"
 
 
 async def _read_households(
@@ -155,20 +228,27 @@ async def _read_households(
     settings: Settings,
     households: HouseholdRegistry,
     household_ids: list[str],
+    jobs: JobStore | None = None,
+    *,
+    retry: bool = False,
 ) -> None:
     for household_id in household_ids:
-        household = await _open_household(state, households, household_id)
+        household = await _open_household(
+            state, households, household_id, jobs, JobKind.QUICKEN, retry=retry
+        )
         if household is None or state.stop.is_set():
             if state.stop.is_set():
                 return
             continue
         configured = await _step(state, _quicken_configured, household)
-        if not configured or state.stop.is_set():
-            if state.stop.is_set():
-                return
+        if state.stop.is_set():
+            return
+        run = partial(_run_job, jobs, JobKind.QUICKEN, household_id, retry=retry)
+        if configured is False:
+            if retry:  # Its file was taken away since, so there's nothing left to try.
+                await _step(state, run, lambda: "ok", str)
             continue
-        result = await _step(
-            state,
+        read = partial(
             read_quicken_now,
             household,
             settings,
@@ -176,8 +256,13 @@ async def _read_households(
             stop=state.stop,
             record=_record_automatic_sync,
         )
+        result = await _step(state, run, read, _read_result)
         if result is not None:
             logger.info(result.message)
+
+
+def _price_result(refresh: PriceRefresh) -> str:
+    return "failed" if refresh.failed and not refresh.fetched else "ok"
 
 
 async def _refresh_households(
@@ -185,21 +270,24 @@ async def _refresh_households(
     settings: Settings,
     households: HouseholdRegistry,
     household_ids: list[str],
+    jobs: JobStore | None = None,
 ) -> None:
     for household_id in household_ids:
-        household = await _open_household(state, households, household_id)
+        household = await _open_household(state, households, household_id, jobs, JobKind.PRICES)
         if state.stop.is_set():
             return
         if household is None:
             continue
+        refresh = partial(
+            refresh_prices_now,
+            household,
+            settings,
+            wait=BACKGROUND_WAIT_SECONDS,
+            stop=state.stop,
+        )
         try:
             result = await _step(
-                state,
-                refresh_prices_now,
-                household,
-                settings,
-                wait=BACKGROUND_WAIT_SECONDS,
-                stop=state.stop,
+                state, _run_job, jobs, JobKind.PRICES, household_id, refresh, _price_result
             )
         except HouseholdBusy:
             logger.info("Prices: a household was busy; it's tried on the next pass.")
@@ -208,29 +296,71 @@ async def _refresh_households(
             logger.info("Prices: %d fetched, %d failed.", result.fetched, len(result.failed))
 
 
+def _has_backups(settings: Settings) -> bool:
+    try:
+        return any(
+            backup_files(folder)
+            for folder in (settings.backup_folder, settings.default_backup_folder)
+        )
+    except OSError:  # The check then says what's wrong with the folder.
+        return True
+
+
+async def _run_install_job(
+    state: _BackgroundState, jobs: JobStore, kind: JobKind, due: Due, work: Callable[[], str]
+) -> None:
+    result = await _step(state, _run_job, jobs, kind, "", work, str, retry=due is Due.AGAIN)
+    if result is not None:
+        level = logging.INFO if result == "ok" else logging.WARNING
+        logger.log(level, "Job %s: %s", kind, result)
+
+
 async def _background(
     settings: Settings,
     households: HouseholdRegistry,
+    directory: UserDirectory,
+    jobs: JobStore,
     state: _BackgroundState,
 ) -> None:
-    household_ids = await _step(state, households.ids)
-    if household_ids is not None:
-        await _read_households(state, settings, households, household_ids)
-        if not state.stop.is_set():
-            household_ids = await _step(state, households.ids)
-            if household_ids is not None and not state.stop.is_set():
-                await _refresh_households(state, settings, households, household_ids)
-
+    """Look at the clock once a minute, and run what's due, one job at a time."""
+    first, last_prices = True, None
+    interval = timedelta(seconds=PRICE_INTERVAL_SECONDS)
     while not state.stop.is_set():
-        while not state.stop.is_set():
-            await asyncio.sleep(PRICE_INTERVAL_SECONDS)
-            if market_open(datetime.now(UTC)):
-                break
+        household_ids = await _step(state, households.ids) or []
+        now = datetime.now(UTC)
+        due_ids = [
+            household_id
+            for household_id in household_ids
+            if quicken_due(jobs.get(JobKind.QUICKEN, household_id), now, first=first)
+        ]
+        await _read_households(state, settings, households, due_ids, jobs, retry=not first)
         if state.stop.is_set():
             return
-        household_ids = await _step(state, households.ids)
-        if household_ids is not None:
-            await _refresh_households(state, settings, households, household_ids)
+
+        now = datetime.now(UTC)
+        if prices_due(last_prices, now, interval, market_open(now)):
+            household_ids = await _step(state, households.ids) or []
+            await _refresh_households(state, settings, households, household_ids, jobs)
+            last_prices = datetime.now(UTC)
+        if state.stop.is_set():
+            return
+
+        run = jobs.get(JobKind.BACKUP, "")
+        due = backup_due(run, datetime.now(UTC), server_time, first=first)
+        if due is not None:
+            work = partial(daily_backup, households, directory)
+            await _run_install_job(state, jobs, JobKind.BACKUP, due, work)
+        if state.stop.is_set():
+            return
+
+        run = jobs.get(JobKind.CHECK, "")
+        due = check_due(run, datetime.now(UTC), server_time, first=first)
+        if due is not None and await _step(state, _has_backups, settings):
+            work = partial(check_backups, households, directory, state.stop)
+            await _run_install_job(state, jobs, JobKind.CHECK, due, work)
+
+        first = False
+        await asyncio.sleep(TICK_SECONDS)
 
 
 async def _shutdown_background(
@@ -333,6 +463,7 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
         directory = UserDirectory(settings)
         sessions = SessionStore(directory)
         sessions.purge_expired(datetime.now(UTC))
+        jobs = JobStore(directory)
         limiter = SignInLimiter()
         setup_code = SetupCode() if not directory.has_users() else None
         sync_kind = synced_folder(settings.data_dir, Path.home())
@@ -347,7 +478,7 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
             state = _BackgroundState(threading.Event())
             if setup_code is not None and setup_code.active:
                 setup_code.print()
-            task = asyncio.create_task(_background(settings, households, state))
+            task = asyncio.create_task(_background(settings, households, directory, jobs, state))
             try:
                 yield
             finally:

@@ -1,10 +1,26 @@
+import asyncio
+import logging
+import os
+import threading
+import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from duckets import app as app_module
+from duckets import jobs as jobs_module
+from duckets.app import create_app
 from duckets.auth.directory import UserDirectory
+from duckets.backups.archive import ACCOUNTS, Manifest, Why, list_backups, write_archive
+from duckets.backups.full import BackupFailed
+from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
+from duckets.households.registry import HouseholdRegistry
+from duckets.households.settings import set_quicken_path
+from duckets.importers.pipeline import ReadResult
 from duckets.jobs import (
     Due,
     JobKind,
@@ -12,9 +28,11 @@ from duckets.jobs import (
     JobStore,
     backup_due,
     check_due,
+    daily_backup,
     prices_due,
     quicken_due,
 )
+from duckets.prices.service import PriceRefresh
 
 NOW = datetime(2027, 1, 4, 3, 0, 0, 5, tzinfo=UTC)
 MINUTE = timedelta(minutes=1)
@@ -256,3 +274,394 @@ def test_a_result_that_cannot_be_saved_is_remembered(directory, monkeypatch, cap
     assert jobs.get(JobKind.BACKUP, "").succeeded_at == NOW + MINUTE
     assert JobStore(directory).get(JobKind.BACKUP, "") is None
     assert [record.getMessage() for record in caplog.records] == ["Job not saved: OSError"] * 2
+
+
+@pytest.fixture
+def registry(settings):
+    with closing(HouseholdRegistry(settings)) as registry:
+        yield registry
+
+
+def _old_backups(settings, count=12):
+    """A daily backup a day up to yesterday, with nothing in them. More than are kept."""
+    folder = settings.backup_folder
+    folder.mkdir(parents=True, exist_ok=True)
+    yesterday = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
+    for days in range(count):
+        made_at = yesterday - timedelta(days=days)
+        write_archive(folder, Manifest(made_at, Why.DAILY, "0.1.0", (), {ACCOUNTS: "missing"}), {})
+    return sorted(os.listdir(folder))
+
+
+def test_old_backups_go_after_a_new_one(registry, directory, settings):
+    with directory.transaction() as connection:
+        connection.exec_driver_sql("UPDATE backup_state SET keep_daily = 3, keep_weekly = 0")
+    old = _old_backups(settings)
+
+    assert daily_backup(registry, directory) == "ok"
+
+    left = sorted(os.listdir(settings.backup_folder))
+    assert left[:2] == old[-2:]
+    assert len(left) == 3
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["folder_missing", "folder_empty", "folder_unusable", "no_space", "copy_failed", "busy", None],
+)
+def test_nothing_is_deleted_when_the_backup_fails(code, registry, directory, settings, monkeypatch):
+    old = _old_backups(settings)
+    error = {"busy": HouseholdBusy(), None: RuntimeError()}.get(code, BackupFailed(code))
+
+    def fail(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(jobs_module, "make_full_backup", fail)
+
+    if code is None:
+        with pytest.raises(RuntimeError):
+            daily_backup(registry, directory)
+    else:
+        assert daily_backup(registry, directory) == code
+    assert sorted(os.listdir(settings.backup_folder)) == old
+
+
+@pytest.mark.parametrize("problem", ["one-file", "marks"])
+def test_a_failed_deletion_still_counts_as_a_backup(
+    problem, registry, directory, settings, monkeypatch, caplog
+):
+    with directory.transaction() as connection:
+        connection.exec_driver_sql("UPDATE backup_state SET keep_daily = 1, keep_weekly = 0")
+    old = _old_backups(settings)
+    unlink = Path.unlink
+
+    def fail(path, *args, **kwargs):
+        if path.name == old[5]:
+            raise PermissionError("synthetic Marmoset")
+        unlink(path, *args, **kwargs)
+
+    if problem == "one-file":
+        monkeypatch.setattr(Path, "unlink", fail)
+    else:
+        with directory.transaction() as connection:
+            connection.exec_driver_sql("UPDATE backup_state SET bad = 'not JSON'")
+
+    assert daily_backup(registry, directory) == "ok"
+
+    left = sorted(os.listdir(settings.backup_folder))
+    assert left[:-1] == ([old[5]] if problem == "one-file" else old)
+    [record] = caplog.records
+    kind = "PermissionError" if problem == "one-file" else "JSONDecodeError"
+    assert record.getMessage() == f"Old backup not deleted: {kind}"
+
+
+@pytest.fixture
+def duckets(settings, tmp_path, monkeypatch):
+    """Runs Duckets' loop with a fast tick and a clock that only moves when it's told to."""
+    clock = [datetime(2027, 1, 5, 12).astimezone(UTC)]  # Noon for this computer.
+    looks, steps = [], []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, _tz=None):
+            return clock[0]
+
+    real = app_module.backup_due
+
+    def look(*args, **kwargs):
+        if looks and steps:
+            clock[0] += steps.pop(0)
+        looks.append(clock[0])
+        run, _now, *rest = args
+        return real(run, clock[0], *rest, **kwargs)
+
+    monkeypatch.setattr(app_module, "datetime", Clock)
+    monkeypatch.setattr(app_module, "TICK_SECONDS", 0.01)
+    monkeypatch.setattr(app_module, "backup_due", look)
+
+    def run(*minutes, setup=None):
+        """Start it, look once and then again after each of these waits, and stop it."""
+        app = create_app(settings, web_dist=tmp_path / "dist")
+        if setup is not None:
+            setup(app)
+        looks.clear()
+        steps[:] = [minute * MINUTE for minute in minutes]
+
+        async def live():
+            async with app.router.lifespan_context(app):
+                deadline = time.monotonic() + 10
+                while len(looks) < len(minutes) + 3:
+                    assert time.monotonic() < deadline
+                    await asyncio.sleep(0.01)
+
+        asyncio.run(live())
+        with closing(UserDirectory(settings)) as directory:
+            return JobStore(directory)
+
+    return SimpleNamespace(run=run, clock=clock)
+
+
+def test_daily_backup_job(duckets, settings, caplog):
+    caplog.set_level(logging.INFO, logger="duckets")
+
+    jobs = duckets.run(1, 1, 60, 200)
+
+    [made] = list_backups(settings)
+    assert made.why is Why.DAILY
+    assert made.manifest.problems == {}
+    run = jobs.get(JobKind.BACKUP, "")
+    assert (run.result, run.tries) == ("ok", 0)
+    assert run.succeeded_at == run.finished_at
+    assert jobs.get(JobKind.CHECK, "").result == "ok"
+    messages = [record.getMessage() for record in caplog.records if "ob " in record.getMessage()]
+    assert messages == ["Job backup: ok", "Job check: ok"]
+
+    duckets.clock[0] += timedelta(days=1)
+    jobs = duckets.run(1)
+    assert jobs.get(JobKind.BACKUP, "").succeeded_at == duckets.clock[0] - MINUTE
+    [kept] = list_backups(settings)  # Both were made on one real day, and the newest is kept.
+    assert kept.path != made.path
+
+
+def test_a_store_that_cannot_save_does_not_repeat_the_job(duckets, settings, caplog):
+    def setup(app):
+        def fail():
+            raise OSError("synthetic Marmoset")
+
+        app.state.directory.transaction = fail
+
+    jobs = duckets.run(1, 1, 1, setup=setup)
+
+    assert len(list_backups(settings)) == 1
+    assert jobs.get(JobKind.BACKUP, "") is None
+    assert "Job not saved: OSError" in caplog.text
+    assert "Marmoset" not in caplog.text
+
+
+def test_a_damaged_household_gives_household_damaged_and_no_retry(duckets, settings):
+    def damage(app):
+        path = settings.households_dir / f"{app.state.households.create('Marmoset Family')}.sqlite3"
+        contents = bytearray(path.read_bytes())
+        contents[5000] ^= 1
+        path.write_bytes(contents)
+
+    jobs = duckets.run(5, 15, 60, 60, setup=damage)
+
+    [made] = list_backups(settings)
+    assert list(made.manifest.problems.values()) == ["damaged"]
+    run = jobs.get(JobKind.BACKUP, "")
+    assert (run.result, run.succeeded_at, run.tries) == ("household_damaged", None, 1)
+    assert jobs.get(JobKind.CHECK, "").result == "ok"
+
+    duckets.run(5)
+    assert len(list_backups(settings)) == 1
+
+
+def test_a_failed_backup_is_tried_again_and_the_reason_is_saved(
+    duckets, settings, tmp_path, caplog
+):
+    settings.backup_dir = tmp_path / "Marmoset nas"
+    jobs = duckets.run(4, 1, 15)
+    run = jobs.get(JobKind.BACKUP, "")
+    assert (run.result, run.tries) == ("folder_missing", 3)
+    assert "Job backup: folder_missing" in caplog.text
+    assert "Marmoset" not in caplog.text
+    assert not settings.backup_dir.exists()
+
+    settings.backup_dir.mkdir()
+    assert duckets.run().get(JobKind.BACKUP, "").result == "ok"
+
+
+def test_closing_waits_for_a_backup_under_way(duckets, settings, tmp_path, monkeypatch):
+    real = jobs_module.make_full_backup
+    under_way, closing_down = threading.Event(), threading.Event()
+    real_shutdown = app_module._shutdown_background
+
+    def slow(*args):
+        under_way.set()
+        assert closing_down.wait(5)
+        time.sleep(0.1)  # Long enough for closing to cancel the loop first.
+        return real(*args)
+
+    async def shut_down(*args):
+        closing_down.set()
+        await real_shutdown(*args)
+
+    monkeypatch.setattr(jobs_module, "make_full_backup", slow)
+    monkeypatch.setattr(app_module, "_shutdown_background", shut_down)
+    app = create_app(settings, web_dist=tmp_path / "dist")
+
+    async def live():
+        async with app.router.lifespan_context(app):
+            assert await asyncio.to_thread(under_way.wait, 5)
+
+    asyncio.run(live())
+
+    made = list_backups(settings)
+    assert len(made) == 1
+    with closing(UserDirectory(settings)) as directory:
+        assert JobStore(directory).get(JobKind.BACKUP, "").result == "ok"
+
+    monkeypatch.setattr(jobs_module, "make_full_backup", real)
+    duckets.run(1)
+    assert list_backups(settings) == made
+
+
+def test_one_failing_job_does_not_stop_the_others(duckets, settings, tmp_path, monkeypatch, caplog):
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("synthetic Marmoset")
+
+    for job in ("read_quicken_now", "refresh_prices_now", "daily_backup", "check_backups"):
+        monkeypatch.setattr(app_module, job, fail)
+    _old_backups(settings, 1)
+    ids = []
+
+    jobs = duckets.run(5, setup=_with_quicken(ids, tmp_path))
+
+    runs = [
+        jobs.get(JobKind.QUICKEN, ids[0]),
+        jobs.get(JobKind.PRICES, ids[0]),
+        jobs.get(JobKind.BACKUP, ""),
+        jobs.get(JobKind.CHECK, ""),
+    ]
+    assert [(run.result, run.tries) for run in runs] == [
+        ("failed", 2),
+        ("failed", 1),
+        ("failed", 2),
+        ("failed", 2),
+    ]
+    assert "Unexpected error: RuntimeError" in caplog.text
+    assert "Marmoset" not in caplog.text
+
+
+def test_no_check_without_a_backup(duckets, settings, tmp_path):
+    settings.backup_dir = tmp_path / "nas"
+
+    assert duckets.run(1, 1).get(JobKind.CHECK, "") is None
+
+
+def _with_quicken(ids, tmp_path):
+    def setup(app):
+        ids.append(app.state.households.create("Marmoset Family"))
+        household = app.state.households.open(ids[0])
+        with household.writing(), household.factory() as session:
+            set_quicken_path(session, tmp_path / "Absent.quicken")
+            session.commit()
+
+    return setup
+
+
+@pytest.mark.parametrize(
+    ("answer", "result"),
+    [
+        (ReadResult(1, 1, 0, "", True), "ok"),
+        (ReadResult(1, None, 0, "", False, "locked"), "locked"),
+        (ReadResult(None, None, 0, "", False, "busy"), "busy"),
+        (ReadResult(1, 1, 0, "", False, "not_recalculated"), "not_recalculated"),
+        (RuntimeError("synthetic"), "failed"),
+        (HouseholdUnavailable("synthetic"), "unavailable"),
+    ],
+)
+def test_a_quicken_read_is_tried_three_more_times(answer, result, duckets, tmp_path, monkeypatch):
+    ids, reads = [], []
+
+    def read(*_args, **_kwargs):
+        reads.append(duckets.clock[0])
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(app_module, "read_quicken_now", read)
+    start = duckets.clock[0]
+
+    jobs = duckets.run(4, 1, 15, 60, 600, setup=_with_quicken(ids, tmp_path))
+
+    run = jobs.get(JobKind.QUICKEN, ids[0])
+    minutes = [(at - start) / MINUTE for at in reads]
+    assert run.result == result
+    assert minutes == ([0] if result == "ok" else [0, 5, 20, 80])
+    assert run.tries == (0 if result == "ok" else 4)
+
+
+def test_a_household_that_cannot_be_opened(duckets, tmp_path, monkeypatch):
+    """Nobody can tell if it has a Quicken file, so it's asked again. Then it has none."""
+    ids = []
+
+    def setup(app):
+        ids.append(app.state.households.create("Marmoset Family"))
+        real, tries = app.state.households.open, []
+
+        def fail(household_id):
+            tries.append(household_id)
+            if len(tries) <= 2:  # The look for Quicken, then the one for prices.
+                raise HouseholdUnavailable("synthetic")
+            return real(household_id)
+
+        monkeypatch.setattr(app.state.households, "open", fail)
+
+    jobs = duckets.run(1, setup=setup)
+    assert jobs.get(JobKind.QUICKEN, ids[0]).result == "unavailable"
+    assert jobs.get(JobKind.QUICKEN, ids[0]).tries == 1
+    assert jobs.get(JobKind.PRICES, ids[0]).result == "unavailable"
+
+
+def test_a_household_whose_quicken_file_was_taken_away_is_left_alone(
+    duckets, tmp_path, monkeypatch
+):
+    ids, reads = [], []
+
+    def read(household, *_args, **_kwargs):
+        reads.append(household.id)
+        with household.factory() as session:
+            set_quicken_path(session, None)
+            session.commit()
+        return ReadResult(1, None, 0, "", False, "locked")
+
+    monkeypatch.setattr(app_module, "read_quicken_now", read)
+
+    jobs = duckets.run(5, 15, 60, setup=_with_quicken(ids, tmp_path))
+
+    assert reads == ids
+    run = jobs.get(JobKind.QUICKEN, ids[0])
+    assert (run.result, run.tries) == ("ok", 0)
+
+
+@pytest.mark.parametrize(
+    ("answer", "result"),
+    [
+        (PriceRefresh(3, [], False, 3), "ok"),
+        (PriceRefresh(0, [], False, 3), "ok"),
+        (PriceRefresh(2, ["abc"], False, 3), "ok"),
+        (PriceRefresh(0, ["abc"], False, 1), "failed"),
+        (HouseholdBusy("synthetic"), "busy"),
+        (RuntimeError("synthetic"), "failed"),
+    ],
+)
+def test_prices_wait_for_the_next_pass(answer, result, duckets, monkeypatch):
+    ids, passes = [], []
+    is_open = [True]
+
+    def refresh(*_args, **_kwargs):
+        passes.append(duckets.clock[0])
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(app_module, "refresh_prices_now", refresh)
+    monkeypatch.setattr(app_module, "market_open", lambda _now: is_open[0])
+    start = duckets.clock[0]
+
+    jobs = duckets.run(
+        5,
+        9,
+        1,
+        setup=lambda app: ids.append(app.state.households.create("Marmoset Family")),
+    )
+
+    assert jobs.get(JobKind.PRICES, ids[0]).result == result
+    assert [(at - start) / MINUTE for at in passes] == [0, 15]
+
+    passes.clear()
+    is_open[0] = False
+    duckets.run(15, 15)
+    assert len(passes) == 1

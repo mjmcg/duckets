@@ -64,6 +64,7 @@ def _install(monkeypatch, recorder, *, open_market=False, interval=0.01):
     monkeypatch.setattr(app_module, "refresh_prices_now", recorder.refresh)
     monkeypatch.setattr(app_module, "market_open", lambda now: open_market)
     monkeypatch.setattr(app_module, "PRICE_INTERVAL_SECONDS", interval)
+    monkeypatch.setattr(app_module, "TICK_SECONDS", interval)
 
 
 def _admin(app):

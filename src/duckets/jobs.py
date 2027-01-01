@@ -9,6 +9,12 @@ from datetime import UTC, date, datetime, timedelta
 from enum import Enum, StrEnum, auto
 
 from duckets.auth.directory import UserDirectory
+from duckets.backups.archive import Why, list_backups
+from duckets.backups.full import BackupFailed, make_full_backup
+from duckets.backups.keep import to_delete
+from duckets.backups.state import read_state
+from duckets.households.errors import HouseholdBusy
+from duckets.households.registry import HouseholdRegistry
 
 _WORKED = ("ok", "damage_found")  # A check that finds damage has done its work.
 _WAITS = [timedelta(minutes=minutes) for minutes in (5, 15, 60)]
@@ -103,6 +109,46 @@ def _again(run: JobRun | None, now: datetime) -> Due | None:
     if tried is None or not 1 <= run.tries <= len(_WAITS):
         return None
     return Due.AGAIN if now - tried >= _WAITS[run.tries - 1] else None
+
+
+def server_time(at: datetime) -> datetime:
+    """A time as this computer's own clock shows it."""
+    return at.astimezone()
+
+
+def daily_backup(registry: HouseholdRegistry, directory: UserDirectory) -> str:
+    """Make a Full backup, then delete the old ones. Gives the job's result."""
+    try:
+        with registry.maintaining():
+            made = make_full_backup(registry, directory, Why.DAILY)
+            _delete_old(registry, directory)
+    except BackupFailed as failed:
+        return failed.code
+    except HouseholdBusy:
+        return "busy"
+    return "household_damaged" if made.manifest.problems else "ok"
+
+
+def _delete_old(registry: HouseholdRegistry, directory: UserDirectory) -> None:
+    """Whatever goes wrong here, the new backup is there and good, so it still counts."""
+    try:
+        with directory.read() as connection:
+            state = read_state(connection)
+        old = to_delete(
+            list_backups(registry.settings),
+            state,
+            registry.ids(),
+            datetime.now(UTC),
+            lambda at: server_time(at).date(),
+        )
+    except Exception as error:
+        logger.warning("Old backup not deleted: %s", type(error).__name__)
+        return
+    for backup in old:
+        try:
+            backup.path.unlink()
+        except OSError as error:
+            logger.warning("Old backup not deleted: %s", type(error).__name__)
 
 
 class JobStore:
