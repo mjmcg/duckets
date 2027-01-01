@@ -57,7 +57,7 @@ export DUCKETS_BACKUP_DIR=/mnt/nas/duckets-backups
 
 For a Docker install, put it in the `.env` file, as the path Duckets sees inside the container. The folder must exist: Duckets doesn't make it, because a missing folder usually means its drive isn't connected. If you run more than one Duckets, give each a backup folder of its own: sharing one, they can overwrite or delete each other's backups. Never keep a backup in the data folder's `work` folder: Duckets empties it.
 
-The server key is never in a backup, and no backup opens without it. Keep a copy somewhere else, such as a password manager, and never in the backup folder.
+The server key is never in a backup, and no Full backup opens without it. Keep a copy somewhere else, such as a password manager, and never in the backup folder.
 
 Duckets doesn't tell you yet when a backup fails: look for `Job backup:` in its log.
 
