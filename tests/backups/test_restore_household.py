@@ -36,6 +36,7 @@ from duckets.backups.restore import (
     RestoreRefused,
     prepare_household,
     restore_household,
+    take_out,
 )
 from duckets.db.engine import alembic_config, connect_encrypted, open_existing_engine
 from duckets.households import registry as registry_module
@@ -401,9 +402,10 @@ def test_prepare_leaves_people_and_the_log_when_not_given_any(install, tmp_path)
     """Restoring everything uses it so: the accounts file comes from the same backup."""
     backup = _back_up(install)
     today = _log(install)
-    target = tmp_path / "copy.sqlite3"
+    target, key = tmp_path / "copy.sqlite3", install.registry.server_key
 
-    dropped = prepare_household(backup, install.first, target, install.registry.server_key)
+    assert take_out(backup, install.first, target, key) == FIRST_NAME
+    dropped = prepare_household(target, install.first, key, backup.made_at)
 
     assert dropped == []
     members = _by_hand(install, target, "SELECT user_id FROM membership")
@@ -766,11 +768,11 @@ def test_a_failure_at_each_step_changes_nothing(step, install, monkeypatch):
     with monkeypatch.context() as patch:
         if step == "safety-backup":
             patch.setattr(full, "write_archive", full_disk)
-        elif step == "extract":  # After the two that decide whether to refuse.
-            patch.setattr(restore, "extract", _on_call(3, restore.extract, full_disk))
+        elif step == "extract":  # After the accounts file, which shows whether the key fits.
+            patch.setattr(restore, "extract", _on_call(2, restore.extract, full_disk))
         elif step == "check":  # The last one, of the file that's ready.
             damaged = _fail(restore.DamagedDatabase())
-            patch.setattr(restore, "check_database", _on_call(3, restore.check_database, damaged))
+            patch.setattr(restore, "check_database", _on_call(2, restore.check_database, damaged))
         elif step == "update":
             patch.setattr(restore, "migrate", _fail(RuntimeError("synthetic")))
             expected = RuntimeError
@@ -844,6 +846,29 @@ def test_the_backup_is_read_again(install):
 
     assert _restore(install, listed).kept_out == []
     assert read_backup(backup.path) == backup
+
+
+def test_what_was_checked_is_what_is_restored(install, tmp_path, monkeypatch):
+    """Another good backup may take its place meanwhile."""
+    backup = _back_up(install)
+    checked, other = tmp_path / "checked.zip", tmp_path / "other.zip"
+    backup.path.rename(checked)
+    _write(install, _add_person())
+    assert _back_up(install).path == backup.path
+    backup.path.rename(other)
+    checked.rename(backup.path)
+    real = restore.make_full_backup
+
+    def change_places(*args, **kwargs):
+        other.replace(backup.path)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(restore, "make_full_backup", change_places)
+
+    _restore(install, backup)
+
+    assert not other.exists()
+    assert _read(install, select(Person.name)) == []
 
 
 def test_nothing_private_is_logged(install, caplog):

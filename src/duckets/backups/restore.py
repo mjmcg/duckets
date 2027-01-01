@@ -136,7 +136,8 @@ def _restore(
             if household_id not in backup.manifest.households:
                 raise RestoreRefused("not_in_backup")
             _refuse_another_key(backup, key, work)
-            name_inside = _look_inside(backup, household_id, key, work)
+            prepared = work / "prepared.sqlite3"
+            name_inside = take_out(backup, household_id, prepared, key)
             listed = {entry.id: entry.name for entry in registry.households()}
             name = _name_to_use(listed, household_id, name, name_inside)
 
@@ -162,9 +163,8 @@ def _restore(
             accounts = directory.list_users()
             may_open = linked & stay & {user.id for user in accounts}
 
-            prepared = work / "prepared.sqlite3"
             dropped = prepare_household(
-                backup, household_id, prepared, key, name=name, may_open=may_open, log=log
+                prepared, household_id, key, backup.made_at, name=name, may_open=may_open, log=log
             )
             with closing(_connect(prepared, key.for_household(household_id), "ro")) as new:
                 members = _members(new, now)
@@ -198,21 +198,20 @@ def _restore(
 
 
 def prepare_household(
-    backup: Backup,
-    household_id: str,
     target: Path,
+    household_id: str,
     key: ServerKey,
+    made_at: datetime,
     *,
     name: str | None = None,
     may_open: set[str] | None = None,
     log: list[dict] | None = None,
 ) -> list[str]:
-    """Make the file that will replace a household's, at `target`, in a folder of its own.
+    """Get a file from `take_out` ready to replace a household's. `made_at` is the backup's time.
 
     Only people in `may_open` keep their membership: give the ids of the rest. `log` replaces its
     security log. None leaves the name, the people or the log as the backup has them.
     """
-    _take_out(backup, household_id, target, key)
     its_key = key.for_household(household_id)
     engine = open_existing_engine(target, its_key)
     try:
@@ -228,8 +227,8 @@ def prepare_household(
                 session.execute(delete(SecurityEvent))
                 if log:
                     session.execute(insert(SecurityEvent), log)
-            made_at = backup.made_at.strftime(_TIME)
-            record_household(session, MAINTENANCE, "household_restored", detail=made_at)
+            detail = made_at.strftime(_TIME)
+            record_household(session, MAINTENANCE, "household_restored", detail=detail)
             if name is not None:
                 session.get_one(Household, 1).name = name
             session.commit()
@@ -249,10 +248,13 @@ def household_names(backup: Backup, key: ServerKey, folder: Path) -> dict[str, s
     _refuse_another_key(backup, key, folder)
     names = {}
     for id_ in backup.manifest.households:
+        target = folder / f"{id_}.sqlite3"
         try:
-            names[id_] = _look_inside(backup, id_, key, folder)
+            names[id_] = take_out(backup, id_, target, key)
         except RestoreRefused:
             names[id_] = None
+        finally:
+            target.unlink(missing_ok=True)
     return names
 
 
@@ -298,17 +300,11 @@ def _refuse_another_key(backup: Backup, key: ServerKey, folder: Path) -> None:
         raise RestoreRefused("other_key")
 
 
-def _look_inside(backup: Backup, household_id: str, key: ServerKey, folder: Path) -> str:
-    """Give the household's own name, once its copy has passed every check."""
-    target = folder / f"{household_id}.sqlite3"
-    try:
-        return _take_out(backup, household_id, target, key)
-    finally:
-        target.unlink(missing_ok=True)
+def take_out(backup: Backup, household_id: str, target: Path, key: ServerKey) -> str:
+    """Copy a household out to `target`, in a folder of the caller's own, and give its name.
 
-
-def _take_out(backup: Backup, household_id: str, target: Path, key: ServerKey) -> str:
-    """Extract a household, and refuse it unless it's sound and the right one. Give its name."""
+    It's refused unless it's sound and the right one. The caller removes the file, even then.
+    """
     its_key = key.for_household(household_id)
     version, inside = DatabaseVersion.NONE, None
     if backup.good_for(household_id):
