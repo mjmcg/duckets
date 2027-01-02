@@ -25,7 +25,7 @@ from duckets.services.security_log import MAINTENANCE, record_household
 
 MAX_IMPORT_BYTES = 200_000_000
 
-# What a Household backup leaves behind: tables, and columns as `table.column`. Everything else
+# What a Household export leaves behind: tables, and columns as `table.column`. Everything else
 # goes. Keys, paths and who signs in must be here; a test lists every column there is.
 STAYS = frozenset(
     {
@@ -41,7 +41,7 @@ STAYS = frozenset(
 _Connection = sqlcipher.Connection | sqlite3.Connection
 
 
-def make_household_backup(
+def make_household_export(
     registry: HouseholdRegistry, household_id: str, passphrase: str | None
 ) -> bytes:
     """Give the whole file: encrypted with the passphrase, or plain SQLite when it's None.
@@ -125,7 +125,7 @@ def _make(registry: HouseholdRegistry, household: OpenHousehold, passphrase: str
             made = _encrypted(source, passphrase, registry.settings.work_dir)
     with household.factory() as session:
         detail = "not_encrypted" if passphrase is None else "encrypted"
-        record_household(session, MAINTENANCE, "household_backup_made", detail=detail)
+        record_household(session, MAINTENANCE, "household_exported", detail=detail)
         session.commit()
     return made
 

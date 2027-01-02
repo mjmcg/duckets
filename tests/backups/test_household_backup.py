@@ -18,10 +18,10 @@ from sqlalchemy.exc import DatabaseError
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from duckets.auth.passwords import WeakPassword
-from duckets.backups import household as household_backup
+from duckets.backups import household as household_export
 from duckets.backups.databases import DamagedDatabase
 from duckets.backups.full import BackupFailed
-from duckets.backups.household import STAYS, copy_rows, make_household_backup
+from duckets.backups.household import STAYS, copy_rows, make_household_export
 from duckets.db.engine import connect_encrypted, engine_on, migrate
 from duckets.dev.demo import seed_demo
 from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
@@ -55,7 +55,7 @@ PAGE = 4096
 BOTH = pytest.mark.parametrize("passphrase", [None, PASSPHRASE], ids=["plain", "encrypted"])
 posix = pytest.mark.skipif(os.name == "nt", reason="POSIX files and permissions")
 
-# Every table and column a household has: what goes in a Household backup, and what stays behind.
+# Every table and column a household has: what goes in a Household export, and what stays behind.
 GOES = {
     "account": "id institution_id name account_type cost_basis_method is_closed is_included "
     "tracking_mode notes source source_ref source_note as_of last_checked created_at updated_at "
@@ -130,7 +130,7 @@ def test_every_column_goes_or_stays():
     goes, stays = _names(GOES), _names(STAYS_BEHIND)
 
     assert there == goes | stays, (
-        "New column: does it go in a Household backup? A key, a path or anything about who signs "
+        "New column: does it go in a Household export? A key, a path or anything about who signs "
         f"in must not. {sorted(there ^ (goes | stays))}"
     )
     assert goes & stays == set()
@@ -271,11 +271,11 @@ def _ask(install, query):
 
 
 def _make(install, passphrase=None):
-    return make_household_backup(install.registry, install.id, passphrase)
+    return make_household_export(install.registry, install.id, passphrase)
 
 
 def _opened(made, passphrase, folder):
-    """Open a backup as another tool would."""
+    """Open an export as another tool would."""
     path = folder / "made.sqlite3"
     path.write_bytes(made)
     if passphrase is None:
@@ -318,22 +318,22 @@ def test_every_row_goes(passphrase, install, tmp_path):
     made = _make(install, passphrase)
 
     assert made.startswith(SQLITE_HEADER) is (passphrase is None)
-    with closing(_opened(made, passphrase, tmp_path)) as backup:
-        assert backup.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-        assert backup.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert backup.execute("SELECT version_num FROM alembic_version").fetchall() == [(version,)]
-        assert _stored(backup) == before
+    with closing(_opened(made, passphrase, tmp_path)) as export:
+        assert export.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert export.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert export.execute("SELECT version_num FROM alembic_version").fetchall() == [(version,)]
+        assert _stored(export) == before
         kept = {
-            table: backup.execute(f"SELECT * FROM {table}").fetchall() for table in STAYS_BEHIND
+            table: export.execute(f"SELECT * FROM {table}").fetchall() for table in STAYS_BEHIND
         }
         assert kept.pop("household") != []
         assert kept == {"invite": [], "membership": [], "security_event": []}
         query = "SELECT uid, quicken_path, finnhub_api_key FROM household"
-        assert backup.execute(query).fetchall() == [("", None, None)]
+        assert export.execute(query).fetchall() == [("", None, None)]
     with closing(_source(install.registry, install.id)) as source:
         assert _stored(source) == before
     detail = "not_encrypted" if passphrase is None else "encrypted"
-    assert _ask(install, LOGGED) == [("household_backup_made", "maintenance", detail)]
+    assert _ask(install, LOGGED) == [("household_exported", "maintenance", detail)]
 
 
 def test_nothing_that_stays_is_in_the_file(install):
@@ -388,13 +388,13 @@ def test_plain_never_touches_the_disk(install, tmp_path, monkeypatch):
         return {folder: folder.stat().st_mtime_ns for folder in folders}
 
     before, at_the_end = times(), []
-    real = household_backup.record_household
+    real = household_export.record_household
 
     def look_then_log(*args, **kwargs):  # Saving the log is the first thing that writes.
         at_the_end.append(times())
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(household_backup, "record_household", look_then_log)
+    monkeypatch.setattr(household_export, "record_household", look_then_log)
 
     _make(install)
 
@@ -404,8 +404,8 @@ def test_plain_never_touches_the_disk(install, tmp_path, monkeypatch):
 
 
 def _fail(monkeypatch, name, error, call=1):
-    """Make one step of a backup fail, the first or a later time it's run."""
-    real, calls = getattr(household_backup, name), []
+    """Make one step of an export fail, the first or a later time it's run."""
+    real, calls = getattr(household_export, name), []
 
     def run(*args, **kwargs):
         calls.append(name)
@@ -413,12 +413,12 @@ def _fail(monkeypatch, name, error, call=1):
             raise error
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(household_backup, name, run)
+    monkeypatch.setattr(household_export, name, run)
     return calls
 
 
 def test_encrypted_leaves_no_working_file(install, monkeypatch):
-    real, seen = household_backup._check, []
+    real, seen = household_export._check, []
 
     def look_then_check(connection):
         for path in install.settings.work_dir.rglob("*.sqlite3"):
@@ -429,7 +429,7 @@ def test_encrypted_leaves_no_working_file(install, monkeypatch):
                 assert stat.S_IMODE(path.stat().st_mode) == 0o600
         real(connection)
 
-    monkeypatch.setattr(household_backup, "_check", look_then_check)
+    monkeypatch.setattr(household_export, "_check", look_then_check)
 
     _make(install, PASSPHRASE)
 
@@ -497,14 +497,14 @@ def test_every_kind_of_error_gets_a_code(name, error, code, install, monkeypatch
 
 def test_the_disk_fills_up(install, monkeypatch):
     """A file that may not grow gets SQLite's own error for a full disk."""
-    real = household_backup.connect_passphrase
+    real = household_export.connect_passphrase
 
     def small(*args, **kwargs):
         connection = real(*args, **kwargs)
         connection.execute("PRAGMA max_page_count = 20")
         return connection
 
-    monkeypatch.setattr(household_backup, "connect_passphrase", small)
+    monkeypatch.setattr(household_export, "connect_passphrase", small)
 
     _refused(install, "no_space", PASSPHRASE)
 
@@ -516,7 +516,7 @@ def _overwrite_a_page(path, page):
 
 
 @BOTH
-def test_a_damaged_household_gives_no_backup(passphrase, large):
+def test_a_damaged_household_gives_no_export(passphrase, large):
     with closing(_source(large.registry, large.id)) as connection:
         pages = connection.execute("SELECT max(rowid) FROM price").fetchone()
         assert pages[0] >= 150_000
@@ -550,12 +550,12 @@ def test_a_sound_household_that_does_not_open_is_not_called_damaged(problem, ins
         if problem == "cannot-be-read":
             _file(install).chmod(0)
         with pytest.raises(HouseholdUnavailable):
-            make_household_backup(registry, install.id, None)
+            make_household_export(registry, install.id, None)
 
 
 def test_a_household_that_is_not_listed(install):
     with pytest.raises(UnknownHousehold):
-        make_household_backup(install.registry, "a" * 16, None)
+        make_household_export(install.registry, "a" * 16, None)
 
 
 @BOTH
@@ -578,7 +578,7 @@ def test_a_save_waits_and_is_whole(passphrase, install, tmp_path, monkeypatch):
         except Exception as error:
             failures.append(error)
 
-    real = household_backup.copy_rows
+    real = household_export.copy_rows
 
     def look_then_copy(source, target):
         assert install.registry._maintenance_lock.locked()
@@ -588,7 +588,7 @@ def test_a_save_waits_and_is_whole(passphrase, install, tmp_path, monkeypatch):
         real(source, target)
         assert target.execute(count).fetchone() == before
 
-    monkeypatch.setattr(household_backup, "copy_rows", look_then_copy)
+    monkeypatch.setattr(household_export, "copy_rows", look_then_copy)
     saver = threading.Thread(target=save)
     saver.start()
     try:
@@ -601,9 +601,9 @@ def test_a_save_waits_and_is_whole(passphrase, install, tmp_path, monkeypatch):
     assert failures == []
     counts = []
     for each in made:
-        with closing(_opened(each, passphrase, tmp_path)) as backup:
+        with closing(_opened(each, passphrase, tmp_path)) as export:
             query = "SELECT name FROM tag WHERE name LIKE 'pair %'"
-            pairs = [name.rpartition(" ")[0] for (name,) in backup.execute(query)]
+            pairs = [name.rpartition(" ")[0] for (name,) in export.execute(query)]
         assert all(pairs.count(pair) == 2 for pair in pairs)
         counts.append(len(pairs))
     assert counts[0] > 0
@@ -615,9 +615,9 @@ def test_a_large_household_in_time(passphrase, large, tmp_path):
     made = _make(large, passphrase)
 
     assert time.monotonic() - started < 30
-    with closing(_opened(made, passphrase, tmp_path)) as backup:
+    with closing(_opened(made, passphrase, tmp_path)) as export:
         for table, count in (("activity", 16_000), ("price", 150_004)):
-            assert backup.execute(f"SELECT count(*) FROM {table}").fetchone() == (count,)
+            assert export.execute(f"SELECT count(*) FROM {table}").fetchone() == (count,)
 
 
 def test_a_row_that_points_at_nothing_is_an_error():
@@ -657,7 +657,7 @@ def test_a_row_that_points_at_nothing_is_an_error():
 )
 def test_a_passphrase_that_cannot_be_used(passphrase, code):
     with pytest.raises(WeakPassword) as raised:
-        make_household_backup(None, "a" * 16, passphrase)  # Before the household is even opened.
+        make_household_export(None, "a" * 16, passphrase)  # Before the household is even opened.
 
     assert raised.value.code == code
     assert raised.value.args == ()
@@ -669,13 +669,13 @@ def test_the_passphrase_is_used_as_it_was_typed(passphrase, install, tmp_path, c
 
     made = _make(install, passphrase)
 
-    with closing(_opened(made, passphrase.replace("'", "''"), tmp_path)) as backup:
-        assert backup.execute("SELECT name FROM household").fetchall() == [("Marmoset Family",)]
+    with closing(_opened(made, passphrase.replace("'", "''"), tmp_path)) as export:
+        assert export.execute("SELECT name FROM household").fetchall() == [("Marmoset Family",)]
     assert passphrase.strip() not in caplog.text
 
 
 @BOTH
-def test_no_backup_without_its_log_row(passphrase, install):
+def test_no_export_without_its_log_row(passphrase, install):
     _ask(
         install,
         "CREATE TRIGGER refuse BEFORE INSERT ON security_event "
