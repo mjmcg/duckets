@@ -97,6 +97,28 @@ describe("under the person's name", () => {
 });
 
 describe("switching from the name", () => {
+  test("starts the page at its top", async () => {
+    serve({ households: two });
+    await open("/h/maple/settings/appearance");
+    document.documentElement.scrollTop = 500;
+
+    await userEvent.click(person());
+    await userEvent.click(within(list()!).getByRole("link", { name: "Cedar Lane" }));
+
+    expect(document.documentElement.scrollTop).toBe(0);
+  });
+
+  test("leaves the page where it is for the open one", async () => {
+    serve({ households: two });
+    await open("/h/maple/settings/appearance");
+    document.documentElement.scrollTop = 500;
+
+    await userEvent.click(person());
+    await userEvent.click(within(list()!).getByRole("link", { name: "Maple Street" }));
+
+    expect(document.documentElement.scrollTop).toBe(500);
+  });
+
   test("keeps the page, and the cursor on the name", async () => {
     serve({ households: two });
     await open("/h/maple/settings/appearance");

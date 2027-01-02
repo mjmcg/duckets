@@ -75,6 +75,7 @@ function stubServer() {
     authState: undefined as Answer | undefined,
     look: look(7, 2, 1) as Answer,
     put: done(7, 2, 1) as Answer,
+    sync: undefined as Answer | undefined,
   };
   const sent: { path: string; body: string; headers: unknown }[] = [];
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -102,6 +103,7 @@ function stubServer() {
     }
     if (id === "cedar" && rest === "/imports") return Response.json({ imports: [] });
     if (id === "cedar" && rest === "/accounts") return Response.json({ accounts: [] });
+    if (rest === "/imports/quicken" && server.sync) return server.sync();
     if (rest === "/imports") return server.readRuns?.() ?? Response.json({ imports: server.runs });
     if (rest === "/accounts") {
       return server.readAccounts?.() ?? Response.json({ accounts: server.accounts });
@@ -877,5 +879,89 @@ describe("importing", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: "Try again" })).toBeNull());
     await press("Import");
     expect(cardWords()).toContain("Imported: 7 holdings added, 2 changed, 1 old tax lot removed.");
+  });
+});
+
+describe("switching household", () => {
+  const person = () => screen.getByRole("button", { name: /your menu$/ });
+
+  async function switchTo(name: string) {
+    await userEvent.click(person());
+    const list = screen.getByRole("group", { name: "Household" });
+    await userEvent.click(within(list).getByRole("link", { name }));
+    await settle();
+  }
+
+  async function goBack() {
+    await act(async () => {
+      const popped = new Promise((resolve) =>
+        window.addEventListener("popstate", resolve, { once: true }),
+      );
+      window.history.back();
+      await popped;
+    });
+    await settle();
+  }
+
+  test("lets go of a chosen file, and Back returns to the household before without it", async () => {
+    const { puts, asked } = stubServer();
+    await open();
+    await choose();
+
+    await switchTo("cedar");
+
+    expect(window.location.pathname).toBe("/h/cedar/imports");
+    expect(buttons()).toEqual(["Choose a file"]);
+    expect(document.body.textContent).not.toContain("holdings.csv");
+
+    await goBack();
+
+    expect(window.location.pathname).toBe("/h/maple/imports");
+    expect(buttons()).toEqual(["Choose a file"]);
+    expect(document.querySelector("[aria-live=polite]")!.textContent).toBe("");
+    expect(puts()).toBe(0);
+    expect(asked("/households/cedar/imports/snapshot")).toBe(0);
+  });
+
+  test("an import under way finishes in its own, and says nothing in the other", async () => {
+    const { server, puts, asked } = stubServer();
+    const answer = held<Response>();
+    server.put = () => answer.promise;
+    await open();
+    await choose();
+    await press("Import");
+
+    await switchTo("cedar");
+    await act(async () => answer.release(done(7, 2, 1)()));
+    await settle();
+
+    expect(puts()).toBe(1);
+    expect(asked("/households/maple/imports/snapshot?commit=true")).toBe(1);
+    expect(buttons()).toEqual(["Choose a file"]);
+    expect(cardWords()).not.toContain("Imported");
+    expect(document.body.textContent).not.toContain("holdings.csv");
+  });
+
+  test("a sync under way finishes in its own, and says nothing in the other", async () => {
+    const { server, asked } = stubServer();
+    const answer = held<Response>();
+    server.sync = () => answer.promise;
+    await open();
+    await userEvent.click(screen.getByRole("button", { name: "Sync" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Sync now, Quicken" }));
+    expect(screen.getByRole("button", { name: "Sync, syncing" })).not.toBeNull();
+
+    await switchTo("cedar");
+    await act(async () =>
+      answer.release(Response.json({ ok: false, message: "made-up reason", reason: null })),
+    );
+    await settle();
+
+    expect(asked("/households/maple/imports/quicken")).toBe(1);
+    expect(asked("/households/cedar/imports/quicken")).toBe(0);
+    await userEvent.click(screen.getByRole("button", { name: "Sync" }));
+    await settle();
+    expect(document.body.textContent).not.toContain("made-up reason");
+    expect(document.body.textContent).not.toContain("Syncing…");
   });
 });

@@ -50,11 +50,9 @@ export function AppShell() {
   const how = useNavigationType();
   const householdId = useOptionalHouseholdId();
   const households = useHouseholds().data?.households;
+  const switched = how === "PUSH" && Boolean(state?.switched);
   // Said when they switch household, not when they come back to a page later.
-  const switchedTo =
-    how === "PUSH" && state?.switched
-      ? households?.find(({ id }) => id === householdId)?.name
-      : undefined;
+  const switchedTo = switched ? households?.find(({ id }) => id === householdId)?.name : undefined;
   const phone = useMedia("(width < 45rem)"); // the theme's tablet: and desktop:
   const wide = useMedia("(width >= 62.5rem)");
   const [choice, setChoice] = useState(storedMenu);
@@ -83,6 +81,11 @@ export function AppShell() {
 
   // The key changes with every page chosen, a redirect and Back, and for the page that's open too.
   useLayoutEffect(() => slide(false), [key, phone]);
+
+  // The page of a household just chosen starts at its top.
+  useLayoutEffect(() => {
+    if (switched) document.documentElement.scrollTop = 0;
+  }, [key]);
 
   useLayoutEffect(() => {
     if (sliding) menuRef.current?.querySelector("a")?.focus();
