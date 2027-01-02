@@ -251,6 +251,7 @@ _ADMIN_ROUTES = {
     ("DELETE", "/access/sessions/{session_id}"): (None, 204),
     ("GET", "/security-log"): (None, 200),
     ("PUT", "/settings/household"): ({"time_zone": "Europe/London"}, 200),
+    ("PATCH", ""): ({"name": "Renamed household"}, 200),
 }
 _ADMIN_WRITES = [route for route in _ADMIN_ROUTES if route[0] != "GET"]
 
@@ -279,7 +280,11 @@ def test_every_people_and_settings_route_is_admin_only(api_app):
         for method in route.methods
         if route.path.startswith(f"{start}/access/")
         or (method, route.path)
-        in {("GET", f"{start}/security-log"), ("PUT", f"{start}/settings/household")}
+        in {
+            ("GET", f"{start}/security-log"),
+            ("PUT", f"{start}/settings/household"),
+            ("PATCH", start),
+        }
     }
     assert declared == {route: ["admin"] for route in _ADMIN_ROUTES}
 
