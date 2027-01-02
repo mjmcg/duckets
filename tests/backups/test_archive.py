@@ -16,7 +16,6 @@ from duckets.backups.archive import (
     Manifest,
     UnreadableBackup,
     Why,
-    backup_paths,
     delete_leftovers,
     extract,
     find_backup,
@@ -335,7 +334,6 @@ def test_find_backup(both, folder):
     assert find_backup(both, by_hand) == folder / by_hand
     assert find_backup(both, update) == default / update
     assert find_backup(both, NAME) == folder / NAME
-    assert backup_paths(both, NAME) == [folder / NAME, default / NAME]
     both.backup_dir = folder / "missing"
     assert find_backup(both, NAME) == default / NAME
     assert find_backup(both, by_hand) is None

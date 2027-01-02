@@ -28,7 +28,7 @@ from duckets.backups.archive import (
     _open_regular_file,
     backup_files,
     backup_name,
-    backup_paths,
+    find_backup,
 )
 from duckets.backups.check import _folder_is_missing
 from duckets.backups.full import BackupFailed, _step, make_full_backup, same_disk
@@ -135,9 +135,9 @@ def back_up_now(request: Request) -> JSONResponse:
 @router.get("/{name}/file", dependencies=[needs(Need.ADMIN)])
 def download(request: Request, name: str) -> Response:
     app = request.app.state
-    paths = _paths(app.settings, name)
+    path = _find(app.settings, name)
     try:
-        file = _open_regular_file(paths[0]) if paths else None
+        file = _open_regular_file(path) if path is not None else None
     except (UnreadableBackup, FileNotFoundError):  # A link by now, or gone.
         file = None
     except OSError:
@@ -169,13 +169,13 @@ def delete(request: Request, name: str) -> Response:
     settings = app.settings
     with app.households.maintaining():
         check_again(request)  # Before anything is said about the folder.
-        paths = _paths(settings, name)
-        if not paths:
+        path = _find(settings, name)
+        if path is None:
             return _unknown_backup()
         _made_at, why = _name_parts(name)
         # Before the delete: if the folder drops out after it, nothing could undo that.
         in_set_folder = _step("folder_unusable", backup_files, settings.backup_folder)
-        is_last = [path.name for path in in_set_folder] == [name]
+        is_last = in_set_folder == [path]
         with app.directory.transaction() as connection:
             check_again(request)
             bad = read_state(connection).bad
@@ -184,9 +184,7 @@ def delete(request: Request, name: str) -> Response:
             _log(request, connection, "backup_deleted", _time_in(name))
             save_bad(connection, {each: mark for each, mark in bad.items() if each != name})
             try:
-                # The set folder's goes last: if it fails, the next press still sees it there.
-                for path in reversed(paths):
-                    path.unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
             except OSError:
                 raise BackupFailed("folder_unusable") from None
             if is_last:
@@ -254,12 +252,12 @@ def _server_date(at: datetime) -> date:
     return server_time(at).date()
 
 
-def _paths(settings: Settings, name: str) -> list[Path]:
-    """Every backup of this name. A folder that's away is its own answer: nobody can tell then."""
+def _find(settings: Settings, name: str) -> Path | None:
+    """The backup of this name. A folder that's away is its own answer: nobody can tell then."""
     try:
         if _folder_is_missing(settings):
             raise BackupFailed("folder_missing")
-        return backup_paths(settings, name)
+        return find_backup(settings, name)
     except OSError:
         raise BackupFailed("folder_unusable") from None
 

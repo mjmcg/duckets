@@ -158,14 +158,11 @@ def backup_files(folder: Path) -> list[Path]:
     return _files_named(folder, "")
 
 
-def backup_paths(settings: Settings, name: str) -> list[Path]:
-    """Every backup of this name, the set folder's first. The name never becomes a path."""
-    folders = (settings.backup_folder, settings.default_backup_folder)
-    return [path for folder in folders for path in backup_files(folder) if path.name == name]
-
-
 def find_backup(settings: Settings, name: str) -> Path | None:
-    return next(iter(backup_paths(settings, name)), None)
+    """The file a name stands for, the set folder's first. The name never becomes a path."""
+    folders = (settings.backup_folder, settings.default_backup_folder)
+    paths = (path for folder in folders for path in backup_files(folder))
+    return next((path for path in paths if path.name == name), None)
 
 
 def delete_leftovers(folder: Path) -> None:

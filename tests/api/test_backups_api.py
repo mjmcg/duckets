@@ -4,8 +4,10 @@ import logging
 import os
 import shutil
 import threading
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -25,6 +27,7 @@ from duckets.jobs import JobKind, daily_backup
 from tests.api.conftest import _signed_client
 from tests.api.test_admin_api import _break_household, _dump, _HeldLock
 from tests.api.test_security_log_api import REFUSE_ROWS
+from tests.backups.test_check import _change_byte, _rebuild
 
 NOW = datetime(2027, 1, 4, 3, tzinfo=UTC)
 DAY = timedelta(days=1)
@@ -664,7 +667,7 @@ def test_a_file_that_changes_before_it_is_opened(
         if becomes == "a-link":
             made.path.symlink_to(tmp_path / "private")
 
-    _after(monkeypatch, backups_api, "backup_paths", swap)
+    _after(monkeypatch, backups_api, "find_backup", swap)
 
     answer = api_client.get(f"/api/backups/{made.name}/file")
 
@@ -770,38 +773,110 @@ def test_a_manual_one_with_another_key_stays(api_app, api_client, make, monkeypa
     assert _events(api_app) == []
 
 
-def test_one_name_in_both_folders_is_deleted_in_both(api_app, api_client, make):
+def test_one_made_by_hand_that_is_in_both_folders_takes_two_presses(
+    api_app, api_client, admin_user_id, make
+):
     default = api_app.state.settings.default_backup_folder
-    copies = [make(why=Why.HAND), make(why=Why.HAND, into=default)]
+    first, second = make(why=Why.HAND), make(why=Why.HAND, into=default)
+    row = _by(admin_user_id, "backup_deleted", "20270104T030000Z")
 
-    assert api_client.delete(f"/api/backups/{copies[0].name}").status_code == 204
+    assert api_client.delete(f"/api/backups/{first.name}").status_code == 204
+    assert (first.path.exists(), second.path.exists()) == (False, True)
+    assert _events(api_app) == [row]
 
-    assert not any(copy.path.exists() for copy in copies)
-    assert len(_events(api_app)) == 1
+    assert api_client.delete(f"/api/backups/{first.name}").status_code == 204
+    assert not second.path.exists()
+    assert _events(api_app) == [row, row]
+
+    assert _error(api_client.delete(f"/api/backups/{first.name}")) == (404, "unknown_backup")
+    assert _events(api_app) == [row, row]
 
 
-@pytest.mark.parametrize("bad_in", ["set", "default"])
-def test_one_damaged_copy_does_not_make_a_good_one_deletable(bad_in, api_app, api_client, make):
+@pytest.fixture
+def daily_copies(api_app, make):
+    """A real daily backup, in the set folder and in the default one."""
     settings = api_app.state.settings
     earlier = make()  # With none there, it would look like a drive that's away.
     assert _daily(api_app) == "ok"
     earlier.path.unlink()
     [made] = list_backups(settings)
     settings.default_backup_folder.mkdir()
-    copies = [made.path, settings.default_backup_folder / made.name]
-    shutil.copy2(*copies)
-    copies[bad_in == "default"].write_bytes(b"not a ZIP")
-    check_backups(api_app.state.households, api_app.state.directory, threading.Event())
+    copy = replace(made, path=settings.default_backup_folder / made.name)
+    shutil.copy2(made.path, copy.path)
+    return made, copy
 
-    answer = api_client.delete(f"/api/backups/{made.name}")
 
-    assert _error(answer) == (409, "not_deletable")
-    assert all(copy.exists() for copy in copies)
+def _check(app):
+    check_backups(app.state.households, app.state.directory, threading.Event())
+
+
+def _listed(client):
+    return [
+        (backup["name"], backup["state"], backup["can_delete"])
+        for backup in client.get("/api/backups").json()["backups"]
+    ]
+
+
+def test_a_damaged_copy_in_the_set_folder(api_app, api_client, daily_copies):
+    """What's listed is what's sent and deleted, so the good copy is still there after it."""
+    damaged, good = daily_copies
+    # Its manifest still reads, so only the check can tell.
+    with zipfile.ZipFile(damaged.path) as written:
+        offset = written.getinfo("install.sqlite3").header_offset
+    _change_byte(damaged.path, offset + 1000)
+    contents = damaged.path.read_bytes()
+    _check(api_app)
+
+    assert _listed(api_client) == [(good.name, "damaged", True)]
+    assert api_client.get(f"/api/backups/{good.name}/file").content == contents
+    assert api_client.delete(f"/api/backups/{good.name}").status_code == 204
+
+    assert (damaged.path.exists(), good.path.exists()) == (False, True)
+    assert _listed(api_client) == [(good.name, "good", False)]
+    assert _state(api_app).bad == {}
+    sent = api_client.get(f"/api/backups/{good.name}/file")
+    assert sent.content == good.path.read_bytes() != contents
+    assert _error(api_client.delete(f"/api/backups/{good.name}")) == (409, "not_deletable")
+
+
+def test_a_damaged_copy_in_the_default_folder(api_app, api_client, daily_copies):
+    good, damaged = daily_copies
+    damaged.path.write_bytes(b"not a ZIP")
+    _check(api_app)
+
+    assert _listed(api_client) == [(good.name, "good", False)]
+    sent = api_client.get(f"/api/backups/{good.name}/file")
+    assert sent.content == good.path.read_bytes()
+    assert _error(api_client.delete(f"/api/backups/{good.name}")) == (409, "not_deletable")
+    assert good.path.exists() and damaged.path.exists()
+
+
+def test_a_copy_with_another_key_in_the_set_folder(api_app, api_client, daily_copies, tmp_path):
+    other_key, good = daily_copies
+    _rebuild(other_key, ACCOUNTS, lambda path: _change_byte(path, 1000), tmp_path)
+    _check(api_app)
+
+    assert _listed(api_client) == [(good.name, "other_key", False)]
+    assert _error(api_client.delete(f"/api/backups/{good.name}")) == (409, "not_deletable")
+    assert other_key.path.exists() and good.path.exists()
+
+
+def test_one_folder_by_two_paths_takes_one_press(api_app, api_client, make, tmp_path):
+    settings = api_app.state.settings
+    made = make(why=Why.HAND, into=settings.default_backup_folder)
+    settings.backup_dir = tmp_path / "link"
+    settings.backup_dir.symlink_to(settings.default_backup_folder)
+    assert _listed(api_client) == [(made.name, "good", True)]
+
+    assert api_client.delete(f"/api/backups/{made.name}").status_code == 204
+
+    assert not made.path.exists()
+    assert _error(api_client.delete(f"/api/backups/{made.name}")) == (404, "unknown_backup")
 
 
 def test_one_already_gone_counts_as_deleted(api_app, api_client, make, monkeypatch):
     made = make(why=Why.HAND)
-    _after(monkeypatch, backups_api, "backup_paths", made.path.unlink)
+    _after(monkeypatch, backups_api, "find_backup", made.path.unlink)
 
     assert api_client.delete(f"/api/backups/{made.name}").status_code == 204
     assert len(_events(api_app)) == 1
@@ -885,19 +960,23 @@ def test_deleting_elsewhere_does_not_hide_a_drive_that_is_away(api_app, api_clie
     assert _daily(api_app) == "folder_empty"
 
 
-def test_a_delete_finished_by_a_second_press(api_app, api_client, make, monkeypatch):
-    """The copy in the set folder goes last, so the press that empties it is the one that counts."""
+def test_the_last_one_of_the_set_folder_may_be_elsewhere_too(
+    api_app, api_client, make, monkeypatch
+):
+    """Its copy in the default folder stays, and the set folder is still empty on purpose."""
     default = api_app.state.settings.default_backup_folder
     made, copy = make(why=Why.HAND), make(why=Why.HAND, into=default)
     with monkeypatch.context() as patch:
         _fail_to_delete(patch, made.path)
         answer = api_client.delete(f"/api/backups/{made.name}")
         assert _error(answer) == (409, "folder_unusable")
-    assert (made.path.exists(), copy.path.exists()) == (True, False)
+    assert made.path.exists() and copy.path.exists()
     assert _events(api_app) == []
 
     assert api_client.delete(f"/api/backups/{made.name}").status_code == 204
 
+    assert (made.path.exists(), copy.path.exists()) == (False, True)
+    assert _state(api_app).last_folder is None
     assert _daily(api_app) == "ok"
 
 

@@ -166,34 +166,60 @@ def test_another_key_is_not_damage(install):
     assert good.path.exists()
 
 
-@pytest.mark.parametrize("first_in", ["set", "default"])
 @pytest.mark.parametrize(
-    ("first", "second", "mark"),
+    ("in_set", "in_default"),
     [
-        ("good", "damaged", None),
-        ("good", "other_key", None),
-        ("other_key", "damaged", "other_key"),
-        ("damaged", "damaged", "damaged"),
+        ("good", "damaged"),
+        ("good", "other_key"),
+        ("other_key", "good"),
+        ("other_key", "damaged"),
+        ("damaged", "good"),
+        ("damaged", "other_key"),
+        ("damaged", "damaged"),
     ],
 )
-def test_a_name_takes_the_mark_of_its_best_copy(first, second, mark, first_in, install, tmp_path):
-    """A mark makes a backup deletable, in both folders, so one bad copy mustn't give it one."""
+def test_a_name_in_both_folders_has_the_set_ones_mark(in_set, in_default, install, tmp_path):
+    """That's the file the name stands for: the one that's listed, sent, restored and deleted."""
     made = _make(install)
     folders = [install.folder, install.settings.default_backup_folder]
     folders[1].mkdir()
     shutil.copy2(made.path, folders[1])
-    if first_in == "default":
-        folders.reverse()
-    for folder, state in zip(folders, (first, second), strict=True):
+    for folder, state in zip(folders, (in_set, in_default), strict=True):
         copy = replace(made, path=folder / made.name)
         if state == "damaged":
             copy.path.write_bytes(b"not a ZIP")
         elif state == "other_key":  # In the first page, so the accounts file opens with no key.
             _rebuild(copy, ACCOUNTS, lambda path: _change_byte(path, 1000), tmp_path)
 
-    assert _check(install) == ("damage_found" if mark == "damaged" else "ok")
+    assert _check(install) == ("damage_found" if in_set == "damaged" else "ok")
 
-    assert _marks(install) == ({} if mark is None else {made.name: mark})
+    assert _marks(install) == ({} if in_set == "good" else {made.name: in_set})
+
+
+@pytest.mark.parametrize("set_one", ["comes", "goes"])
+def test_the_mark_is_of_the_file_that_is_there_at_the_end(set_one, install, monkeypatch):
+    """A good file in the set folder, and a damaged one of its name in the default folder."""
+    made = _make(install)
+    _make(install, 1)
+    default = install.settings.default_backup_folder
+    default.mkdir()
+    (default / made.name).write_bytes(b"not a ZIP")
+    aside = made.path.with_name("aside")
+    if set_one == "comes":  # Too late to be checked, so nothing is known about it.
+        made.path.rename(aside)
+    real = check._problem
+
+    def problem(backup, *args):
+        found = real(backup, *args)
+        if backup.path.parent == default:  # The last one of this name.
+            made.path.unlink() if set_one == "goes" else aside.rename(made.path)
+        return found
+
+    monkeypatch.setattr(check, "_problem", problem)
+
+    assert _check(install) == ("ok" if set_one == "comes" else "damage_found")
+
+    assert _marks(install) == ({} if set_one == "comes" else {made.name: "damaged"})
 
 
 def test_one_folder_reached_by_two_paths(install, tmp_path):

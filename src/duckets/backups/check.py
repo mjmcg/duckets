@@ -38,7 +38,7 @@ def check_backups(
     the check ends there and the old marks stay.
     """
     settings = registry.settings
-    found: dict[str, set[str | None]] = {}  # Each name's copies: both folders can have one.
+    found = {}  # By path: a name can be in both folders.
     try:
         if _folder_is_missing(settings):
             return "folder_missing"
@@ -48,24 +48,19 @@ def check_backups(
                 return "stopped"
             with registry.maintaining():
                 problem = _problem(backup, registry)
-            if problem is None or not _is_gone(backup.path):
-                found.setdefault(backup.name, set()).add(problem)
-        # The best copy's: a mark can let someone delete them all.
-        bad = {
-            name: "other_key" if "other_key" in problems else "damaged"
-            for name, problems in found.items()
-            if None not in problems
-        }
+            if problem is not None and not _is_gone(backup.path):
+                found[backup.path] = problem
         with registry.maintaining():  # So nobody deletes one between this look and the save.
-            folders = {settings.backup_folder, settings.default_backup_folder}
-            there = {path.name for folder in folders for path in backup_files(folder)}
+            # The set folder's last, so its file wins a name, as in `find_backup`.
+            folders = (settings.default_backup_folder, settings.backup_folder)
+            there = {path.name: path for folder in folders for path in backup_files(folder)}
             # After that look: if its drive went away by then, its backups only looked deleted.
             if _folder_is_missing(settings):
                 return "folder_missing"
             with directory.read() as connection:
                 if suddenly_empty(settings, connection):
                     return "folder_empty"
-            bad = {name: mark for name, mark in bad.items() if name in there}
+            bad = {name: found[path] for name, path in there.items() if path in found}
             with directory.transaction() as connection:
                 save_bad(connection, bad)
     except HouseholdBusy:
