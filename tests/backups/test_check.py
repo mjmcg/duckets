@@ -203,6 +203,42 @@ def test_a_backup_deleted_meanwhile_is_skipped(install, monkeypatch):
     assert _marks(install) == {third.name: "damaged"}
 
 
+def test_the_check_forgets_one_deleted_meanwhile(install, monkeypatch):
+    """Found damaged, then deleted by hand while the next one is checked: its mark is gone too."""
+    deleted = _make(install)
+    other = _make(install, 1)
+    for backup in (deleted, other):
+        backup.path.write_bytes(b"not a ZIP")
+    real, checked = check._problem, []
+
+    def delete_the_first(backup, *args):
+        checked.append(backup.name)
+        if backup.name == other.name:
+            deleted.path.unlink()
+        return real(backup, *args)
+
+    monkeypatch.setattr(check, "_problem", delete_the_first)
+
+    assert _check(install) == "damage_found"
+    assert checked == [deleted.name, other.name]
+    assert _marks(install) == {other.name: "damaged"}
+
+
+def test_the_marks_are_saved_while_nobody_can_delete(install, monkeypatch):
+    """A delete between the last look and the save would bring its mark back."""
+    _make(install).path.write_bytes(b"not a ZIP")
+    real, held = check.save_bad, []
+
+    def save(*args):
+        held.append(install.registry._maintenance_lock.locked())
+        real(*args)
+
+    monkeypatch.setattr(check, "save_bad", save)
+
+    assert _check(install) == "damage_found"
+    assert held == [True]
+
+
 @pytest.mark.parametrize("when", ["before", "part-way"])
 def test_missing_folder_keeps_the_marks(when, install, monkeypatch):
     install.settings.backup_dir = None
@@ -311,7 +347,7 @@ def test_check_leaves_no_files(install, monkeypatch):
     assert _check(install) == "ok"
 
     assert len(folders) == 6 and len(set(folders)) == 2
-    assert os.listdir(work_dir) == []
+    assert not work_dir.exists()
     assert sorted(os.listdir(install.folder)) == before
 
 

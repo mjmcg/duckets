@@ -16,8 +16,10 @@ from duckets.backups.archive import (
     Manifest,
     UnreadableBackup,
     Why,
+    backup_paths,
     delete_leftovers,
     extract,
+    find_backup,
     list_backups,
     read_backup,
     write_archive,
@@ -311,6 +313,58 @@ def test_many_entries_are_refused_before_zipfile_opens_it(folder, monkeypatch, l
         read_backup(path)
 
     assert opened == []
+
+
+@pytest.fixture
+def both(settings, folder, make):
+    """A set folder and the default one, with a backup of their own and one name in both."""
+    settings.backup_dir = folder
+    settings.data_dir.mkdir()
+    settings.default_backup_folder.mkdir()
+    for into in (folder, settings.default_backup_folder):
+        make(into=into)
+    make(_manifest(why=Why.HAND))
+    make(_manifest(why=Why.UPDATE), into=settings.default_backup_folder)
+    return settings
+
+
+def test_find_backup(both, folder):
+    default = both.default_backup_folder
+    update, by_hand = (NAME.replace("daily", why) for why in ("update", "hand"))
+
+    assert find_backup(both, by_hand) == folder / by_hand
+    assert find_backup(both, update) == default / update
+    assert find_backup(both, NAME) == folder / NAME
+    assert backup_paths(both, NAME) == [folder / NAME, default / NAME]
+    both.backup_dir = folder / "missing"
+    assert find_backup(both, NAME) == default / NAME
+    assert find_backup(both, by_hand) is None
+
+
+@posix
+def test_find_backup_never_takes_a_name_as_a_path(both, folder, tmp_path):
+    (folder / "notes.txt").write_bytes(b"not a backup")
+    (folder / f"{NAME}.part").write_bytes(b"half a backup")
+    linked = NAME.replace("daily", "delete")
+    (folder / linked).symlink_to(folder / NAME)
+    (folder / "inside").mkdir()
+    inside = NAME.replace("daily", "restore")
+    (folder / NAME).rename(folder / "inside" / inside)
+
+    for name in (
+        *("../x", f"../{folder.name}/{NAME}", str(both.default_backup_folder / NAME)),
+        *("notes.txt", f"{NAME}.part", linked, inside, f"inside/{inside}", "", ".", f"./{NAME}"),
+        *(NAME.upper(), f"{NAME}\n", f"{NAME}\0"),
+    ):
+        assert find_backup(both, name) is None
+
+
+def test_find_backup_in_a_folder_that_cannot_be_listed(both, tmp_path):
+    both.backup_dir = tmp_path / "file"
+    both.backup_dir.write_bytes(b"a file")
+
+    with pytest.raises(OSError):
+        find_backup(both, NAME)
 
 
 @posix

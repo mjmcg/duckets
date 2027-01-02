@@ -6,6 +6,7 @@ from duckets.api import (
     accounts,
     admin,
     auth,
+    backups,
     details,
     hand_entry,
     households,
@@ -22,6 +23,7 @@ def build_router() -> APIRouter:
     router.include_router(auth.router)
     router.include_router(admin.router)
     router.include_router(security_log.admin_router)
+    router.include_router(backups.router)
     router.include_router(households.router)
 
     household_router = APIRouter(prefix="/households/{household_id}")

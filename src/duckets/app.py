@@ -41,6 +41,8 @@ from duckets.auth.sessions import SessionStore
 from duckets.auth.setup import SetupCode
 from duckets.backups.archive import backup_files
 from duckets.backups.check import check_backups
+from duckets.backups.handwork import HandWork
+from duckets.backups.status import BackupWarning
 from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
 from duckets.households.owner import synced_folder
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
@@ -307,11 +309,17 @@ def _has_backups(settings: Settings) -> bool:
 
 
 async def _run_install_job(
-    state: _BackgroundState, jobs: JobStore, kind: JobKind, due: Due, work: Callable[[], str]
+    state: _BackgroundState,
+    jobs: JobStore,
+    warning: BackupWarning,
+    kind: JobKind,
+    due: Due,
+    work: Callable[[], str],
 ) -> None:
     retry = due is Due.AGAIN
     result = await _step(state, _run_job, jobs, kind, "", work, str, retry=retry) or "failed"
     logger.log(logging.INFO if result == "ok" else logging.WARNING, "Job %s: %s", kind, result)
+    await _step(state, warning.refresh)
 
 
 async def _background(
@@ -319,9 +327,11 @@ async def _background(
     households: HouseholdRegistry,
     directory: UserDirectory,
     jobs: JobStore,
+    warning: BackupWarning,
     state: _BackgroundState,
 ) -> None:
     """Look at the clock once a minute, and run what's due, one job at a time."""
+    await _step(state, warning.refresh)
     first, last_prices = True, None
     interval = timedelta(seconds=PRICE_INTERVAL_SECONDS)
     while not state.stop.is_set():
@@ -349,7 +359,7 @@ async def _background(
         due = check_due(run, datetime.now(UTC), server_time, first=first)
         if due is not None and await _step(state, _has_backups, settings):
             work = partial(check_backups, households, directory, state.stop)
-            await _run_install_job(state, jobs, JobKind.CHECK, due, work)
+            await _run_install_job(state, jobs, warning, JobKind.CHECK, due, work)
         if state.stop.is_set():
             return
 
@@ -357,7 +367,7 @@ async def _background(
         due = backup_due(run, datetime.now(UTC), server_time, first=first)
         if due is not None:
             work = partial(daily_backup, households, directory)
-            await _run_install_job(state, jobs, JobKind.BACKUP, due, work)
+            await _run_install_job(state, jobs, warning, JobKind.BACKUP, due, work)
 
         first = False
         await asyncio.sleep(TICK_SECONDS)
@@ -464,6 +474,7 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
         sessions = SessionStore(directory)
         sessions.purge_expired(datetime.now(UTC))
         jobs = JobStore(directory)
+        warning = BackupWarning(settings, directory, jobs)
         limiter = SignInLimiter()
         setup_code = SetupCode() if not directory.has_users() else None
         sync_kind = synced_folder(settings.data_dir, Path.home())
@@ -478,7 +489,9 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
             state = _BackgroundState(threading.Event())
             if setup_code is not None and setup_code.active:
                 setup_code.print()
-            task = asyncio.create_task(_background(settings, households, directory, jobs, state))
+            task = asyncio.create_task(
+                _background(settings, households, directory, jobs, warning, state)
+            )
             try:
                 yield
             finally:
@@ -497,6 +510,9 @@ def create_app(settings: Settings | None = None, web_dist: Path | None = None) -
         app.state.households = households
         app.state.directory = directory
         app.state.sessions = sessions
+        app.state.jobs = jobs
+        app.state.hand_work = HandWork()
+        app.state.backup_warning = warning
         app.state.sign_in_limiter = limiter
         app.state.confirm_limiter = SignInLimiter()
         app.state.sign_in_semaphore = asyncio.Semaphore(SIGN_IN_CONCURRENCY)

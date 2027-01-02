@@ -10,7 +10,14 @@ from tempfile import TemporaryDirectory
 from sqlcipher3 import dbapi2 as sqlcipher
 
 from duckets.auth.directory import UserDirectory
-from duckets.backups.archive import ACCOUNTS, Backup, UnreadableBackup, extract, list_backups
+from duckets.backups.archive import (
+    ACCOUNTS,
+    Backup,
+    UnreadableBackup,
+    extract,
+    find_backup,
+    list_backups,
+)
 from duckets.backups.databases import DamagedDatabase, check_database
 from duckets.backups.full import _is_full
 from duckets.backups.state import save_bad
@@ -43,14 +50,16 @@ def check_backups(
                 problem = _problem(backup, registry)
             if problem is not None and not _is_gone(backup.path):
                 bad[backup.name] = problem
-        if _folder_is_missing(settings):  # Then its backups only looked deleted.
-            return "folder_missing"
+        with registry.maintaining():  # So nobody deletes one between this look and the save.
+            bad = {name: bad[name] for name in bad if find_backup(settings, name) is not None}
+            if _folder_is_missing(settings):  # Then its backups only looked deleted.
+                return "folder_missing"
+            with directory.transaction() as connection:
+                save_bad(connection, bad)
     except HouseholdBusy:
         return "busy"
     except (OSError, sqlcipher.OperationalError) as error:
         return "no_space" if _is_full(error) else "folder_unusable"
-    with directory.transaction() as connection:
-        save_bad(connection, bad)
     return "damage_found" if "damaged" in bad.values() else "ok"
 
 

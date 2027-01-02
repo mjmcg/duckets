@@ -472,6 +472,80 @@ def test_daily_backup_job(duckets, settings, caplog):
     assert kept.path != made.path
 
 
+@pytest.fixture
+def backups_by_the_clock(duckets, monkeypatch):
+    """Date backups by the fixture's clock. By the real one they'd soon be days ahead of it."""
+    real = jobs_module.make_full_backup
+
+    def make(*args):
+        return real(*args, now=duckets.clock[0])
+
+    monkeypatch.setattr(jobs_module, "make_full_backup", make)
+    return make
+
+
+def test_the_warning_follows_each_job(
+    duckets, backups_by_the_clock, settings, tmp_path, monkeypatch
+):
+    apps = []
+
+    def warning():
+        return apps[-1].state.backup_warning.current(duckets.clock[0])
+
+    folder = settings.backup_dir = tmp_path / "nas"
+    duckets.run(setup=apps.append)
+    assert warning() == "none_yet"  # Not known at the first look: only the backup's end says so.
+
+    folder.mkdir()
+    duckets.run(setup=apps.append)
+    assert warning() is None
+    assert [backup.why for backup in apps[-1].state.backup_warning.seen.backups] == [Why.DAILY]
+
+    def make_a_bad_one(*args):
+        made = backups_by_the_clock(*args)
+        made.path.write_bytes(b"not a ZIP")
+        return made
+
+    monkeypatch.setattr(jobs_module, "make_full_backup", make_a_bad_one)
+    for file in folder.iterdir():
+        file.unlink()
+    with closing(UserDirectory(settings)) as directory, directory.transaction() as connection:
+        connection.exec_driver_sql("DELETE FROM job")
+        connection.exec_driver_sql("UPDATE backup_state SET last_folder = NULL")
+    jobs = duckets.run(1, setup=apps.append)
+    assert jobs.get(JobKind.BACKUP, "").result == "ok"
+    assert jobs.get(JobKind.CHECK, "").result == "damage_found"
+    assert warning() == "damaged"
+
+
+def test_the_first_look_comes_before_the_jobs(duckets, settings, tmp_path, monkeypatch):
+    """A read of Quicken can take minutes, and the warning is wanted from the start."""
+    _old_backups(settings, 1)
+    order = []
+
+    def note(name, real):
+        def noted(*args, **kwargs):
+            order.append(name)
+            return real(*args, **kwargs)
+
+        return noted
+
+    for job in ("read_quicken_now", "refresh_prices_now", "check_backups", "daily_backup"):
+        monkeypatch.setattr(app_module, job, note(job, getattr(app_module, job)))
+
+    def setup(app):
+        _with_quicken([], tmp_path)(app)
+        warning = app.state.backup_warning
+        monkeypatch.setattr(warning, "refresh", note("look", warning.refresh))
+
+    duckets.run(setup=setup)
+
+    assert order[:7] == [
+        *("look", "read_quicken_now", "refresh_prices_now"),
+        *("check_backups", "look", "daily_backup", "look"),
+    ]
+
+
 def test_the_backups_of_an_old_install_stay(duckets, settings, tmp_path):
     """A new install with a new key, given the folder an old one backed up to."""
     folder = settings.backup_dir = tmp_path / "nas"
