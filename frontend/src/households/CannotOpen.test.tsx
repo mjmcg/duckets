@@ -1,7 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { resetPageNavigationForTests } from "../api/client";
 import { App } from "../App";
@@ -342,7 +341,7 @@ describe("one that stops opening while it's in use", () => {
   async function openOnce() {
     window.history.replaceState({}, "", "/h/maple");
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(createElement(App, { queryClient }));
+    render(<App queryClient={queryClient} />);
     await screen.findByRole("main");
     await settle();
     await settle();
