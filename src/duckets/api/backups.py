@@ -17,7 +17,7 @@ from duckets import __version__
 from duckets.api.access import check_again, needs
 from duckets.api.encode import respond
 from duckets.api.errors import error_response
-from duckets.auth.directory import record_install
+from duckets.auth.directory import SignedOut, record_install
 from duckets.backups.archive import (
     ACCOUNTS,
     Backup,
@@ -26,11 +26,12 @@ from duckets.backups.archive import (
     Why,
     _name_parts,
     _open_regular_file,
+    backup_files,
     backup_name,
     backup_paths,
 )
 from duckets.backups.check import _folder_is_missing
-from duckets.backups.full import BackupFailed, make_full_backup, same_disk, suddenly_empty
+from duckets.backups.full import BackupFailed, _step, make_full_backup, same_disk
 from duckets.backups.keep import to_delete
 from duckets.backups.state import forget_folder, read_state, save_bad, save_keep
 from duckets.backups.status import AWAY, look
@@ -118,7 +119,11 @@ def back_up_now(request: Request) -> JSONResponse:
         made = make_full_backup(app.households, app.directory, Why.HAND)
         try:
             with app.directory.transaction() as connection:
-                _log(request, connection, "backup_made", "hand")
+                try:
+                    _log(request, connection, "backup_made", "hand")
+                except SignedOut:  # Meanwhile. The backup stays, so the log still says whose it is.
+                    user_id = request.state.principal.user_id
+                    record_install(connection, "backup_made", by_user=user_id, detail="hand")
         except Exception as error:  # The backup is there and good, so it still counts.
             logger.warning("Backup not logged: %s", type(error).__name__)
     app.backup_warning.refresh()
@@ -163,10 +168,14 @@ def delete(request: Request, name: str) -> Response:
     app = request.app.state
     settings = app.settings
     with app.households.maintaining():
+        check_again(request)  # Before anything is said about the folder.
         paths = _paths(settings, name)
         if not paths:
             return _unknown_backup()
         _made_at, why = _name_parts(name)
+        # Before the delete: if the folder drops out after it, nothing could undo that.
+        in_set_folder = _step("folder_unusable", backup_files, settings.backup_folder)
+        is_last = [path.name for path in in_set_folder] == [name]
         with app.directory.transaction() as connection:
             check_again(request)
             bad = read_state(connection).bad
@@ -180,8 +189,7 @@ def delete(request: Request, name: str) -> Response:
                     path.unlink(missing_ok=True)
             except OSError:
                 raise BackupFailed("folder_unusable") from None
-            in_set_folder = paths[0].parent == settings.backup_folder
-            if in_set_folder and suddenly_empty(settings, connection):
+            if is_last:
                 forget_folder(connection)
     app.backup_warning.refresh()
     return Response(status_code=204)

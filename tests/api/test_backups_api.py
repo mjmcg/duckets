@@ -509,12 +509,15 @@ def test_someone_saving_is_not_another_backup(api_app, api_client, nas, monkeypa
 
 
 @LOST_ACCESS
-@pytest.mark.parametrize("method", ["POST", "DELETE"])
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("POST", ""), ("DELETE", "/{name}"), ("DELETE", "/not-there")],
+    ids=["backup", "delete", "delete-unknown"],
+)
 def test_an_admin_who_loses_access_while_waiting_for_another_backup(
-    method, change, refused, api_app, other_admin, make, monkeypatch
+    method, path, change, refused, api_app, other_admin, make, monkeypatch
 ):
-    name = make(why=Why.HAND).name
-    path = "/api/backups" if method == "POST" else f"/api/backups/{name}"
+    path = f"/api/backups{path.format(name=make(why=Why.HAND).name)}"
     with _maintenance_held(api_app, monkeypatch) as lock, ThreadPoolExecutor(1) as pool:
         waiting = pool.submit(other_admin.request, method, path)
         assert lock.arrived.acquire(timeout=5)
@@ -572,6 +575,13 @@ def test_an_admin_who_loses_access_during_the_backup(
     assert _error(answer) == refused
     assert len(list_backups(api_app.state.settings)) == 1
     assert api_app.state.hand_work.last().result == "ok"
+    assert _events(api_app) == [_by(other_admin, "backup_made", "hand")]
+    with api_app.state.directory.read() as connection:
+        columns = "SELECT actor_email, session_id, device FROM security_event WHERE action = ?"
+        email, *session = connection.exec_driver_sql(columns, ("backup_made",)).one()
+    assert email == "waiting@example.test"
+    # Of a sign-in that has ended, nothing is left to name.
+    assert [value is None for value in session] == [change is _sign_out] * 2
 
 
 # Download.
@@ -833,6 +843,33 @@ def test_deleting_the_only_one_does_not_stop_the_daily_one(api_app, api_client, 
 
     assert api_client.delete(f"/api/backups/{last.name}").status_code == 204
 
+    assert _state(api_app).last_folder is None
+    assert _daily(api_app) == "ok"
+
+
+def test_a_folder_that_drops_out_after_a_delete(
+    api_app, api_client, admin_user_id, nas, make, monkeypatch
+):
+    """The file is gone by then, so that it's the last one has to be known before."""
+    made = make(why=Why.HAND)
+    real_unlink, real_scandir = Path.unlink, os.scandir
+    with monkeypatch.context() as patch:
+
+        def scandir(path="."):
+            if path == nas:
+                raise OSError("synthetic")
+            return real_scandir(path)
+
+        def unlink(path, *args, **kwargs):
+            real_unlink(path, *args, **kwargs)
+            if path == made.path:
+                patch.setattr(os, "scandir", scandir)
+
+        patch.setattr(Path, "unlink", unlink)
+        assert api_client.delete(f"/api/backups/{made.name}").status_code == 204
+
+    assert not made.path.exists()
+    assert _events(api_app) == [_by(admin_user_id, "backup_deleted", "20270104T030000Z")]
     assert _state(api_app).last_folder is None
     assert _daily(api_app) == "ok"
 
