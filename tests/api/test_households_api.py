@@ -27,7 +27,7 @@ from duckets.backups.full import make_full_backup
 from duckets.backups.restore import restore_household
 from duckets.db import engine as engine_module
 from duckets.dev.demo import DEMO_TODAY
-from duckets.households.errors import HouseholdUnavailable
+from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import (
     household_today_in_zone,
@@ -155,36 +155,125 @@ def test_household_list_omits_expired_viewer_access(
     assert opened.status_code == 404
 
 
-def test_household_list_omits_unreadable(
-    api_app,
-    api_client,
-    monkeypatch,
-):
-    readable_id = api_client.post("/api/households", json={"name": "Readable"}).json()["id"]
-    unreadable_id = api_client.post(
-        "/api/households",
-        json={"name": "Unreadable"},
-    ).json()["id"]
-    original_open = api_app.state.households.open
+def _cannot_open(monkeypatch, app, failing_id, failure=HouseholdUnavailable, meanwhile=None):
+    """Make one household fail to open, after whatever else happens in that time."""
+    registry = app.state.households
+    real_open = registry.open
 
     def open_household(household_id):
-        if household_id == unreadable_id:
-            raise HouseholdUnavailable("synthetic list failure")
-        return original_open(household_id)
+        if household_id != failing_id:
+            return real_open(household_id)
+        if meanwhile is not None:
+            meanwhile()
+        raise failure("synthetic list failure")
 
-    monkeypatch.setattr(api_app.state.households, "open", open_household)
+    monkeypatch.setattr(registry, "open", open_household)
+
+
+@pytest.mark.parametrize("failure", [HouseholdUnavailable, OSError, SQLAlchemyError])
+def test_household_list_marks_unreadable_for_an_admin(
+    api_app, api_client, monkeypatch, caplog, failure
+):
+    create = api_app.state.households.create
+    first_id, unreadable_id, last_id = create("Readable"), create("North 123456"), create("Last")
+    _cannot_open(monkeypatch, api_app, unreadable_id, failure)
 
     listed = api_client.get("/api/households")
-    opened = api_client.get(f"/api/households/{unreadable_id}/accounts")
 
     assert listed.status_code == 200
     assert listed.json() == {
         "households": [
-            {"id": readable_id, "name": "Readable", "role": "admin"},
+            {"id": first_id, "name": "Readable", "role": "admin"},
+            {"id": unreadable_id, "name": "North …3456", "role": "admin", "unavailable": True},
+            {"id": last_id, "name": "Last", "role": "admin"},
         ]
     }
+    assert caplog.messages == [f"Skipped unreadable household while listing: {failure.__name__}"]
+
+
+def test_a_household_that_cannot_be_opened_still_answers_503(api_app, api_client, monkeypatch, hh):
+    _cannot_open(monkeypatch, api_app, hh.rsplit("/", 1)[1])
+
+    opened = api_client.get(f"{hh}/accounts")
+
     assert opened.status_code == 503
     assert opened.json()["error"]["code"] == "household_unavailable"
+
+
+@pytest.mark.parametrize("another_opens", [False, True])
+def test_a_member_learns_only_that_one_cannot_be_opened(
+    api_app, client_as, household_id, settings, another_opens
+):
+    unreadable_id = api_app.state.households.create("Unreadable")
+    editor = client_as("editor", unreadable_id)
+    if another_opens:
+        api_app.state.directory.add_household(editor.user_id, household_id)
+        _give_role(api_app, household_id, editor.user_id, "viewer")
+    (settings.households_dir / f"{unreadable_id}.sqlite3").write_bytes(b"broken")
+
+    listed = editor.get("/api/households")
+
+    opens = {"id": household_id, "name": "Example household", "role": "viewer"}
+    assert listed.status_code == 200
+    assert listed.json() == {"households": [opens] if another_opens else [], "unavailable": True}
+
+
+@pytest.mark.parametrize("linked", ["never", "until-just-now"])
+def test_someone_without_a_link_learns_nothing(
+    api_app, client_as, household_id, monkeypatch, linked
+):
+    unreadable_id = api_app.state.households.create("Unreadable")
+    editor = client_as("editor")
+    unlink = partial(api_app.state.directory.remove_household, editor.user_id, unreadable_id)
+    if linked == "until-just-now":
+        api_app.state.directory.add_household(editor.user_id, unreadable_id)
+    _cannot_open(monkeypatch, api_app, unreadable_id, meanwhile=unlink)
+
+    assert editor.get("/api/households").json() == {
+        "households": [{"id": household_id, "name": "Example household", "role": "editor"}]
+    }
+
+
+@pytest.mark.parametrize("role", ["admin", "editor"])
+def test_one_deleted_meanwhile_is_not_called_unavailable(
+    api_app, client_as, household_id, monkeypatch, role
+):
+    person = client_as(role)
+    _cannot_open(monkeypatch, api_app, household_id, UnknownHousehold)
+
+    assert person.get("/api/households").json() == {"households": []}
+
+
+def test_a_busy_household_is_not_marked(api_app, client_as, household_id, monkeypatch):
+    admin, editor = client_as("admin"), client_as("editor")
+    household = api_app.state.households.open(household_id)
+    _cannot_open(monkeypatch, api_app, household_id)
+    as_usual = {"id": household_id, "name": "Example household", "role": "admin"}
+
+    with household.writing():
+        assert admin.get("/api/households").json() == {"households": [as_usual]}
+        assert editor.get("/api/households").json() == {"households": [], "unavailable": True}
+
+    marked = {**as_usual, "unavailable": True}
+    assert admin.get("/api/households").json() == {"households": [marked]}
+    with household.writing(timeout=0):  # Looking didn't keep the writer's place.
+        pass
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_a_former_admin_is_told_as_a_member(
+    api_app, client_as, household_id, monkeypatch, admin_user_id, linked
+):
+    admin = client_as("admin")
+    directory = api_app.state.directory
+    directory.set_admin(directory.create_user("other@example.test", "Other"), True)
+    if linked:
+        directory.add_household(admin_user_id, household_id)
+    demote = partial(_demote, api_app, household_id, admin_user_id)
+    _cannot_open(monkeypatch, api_app, household_id, meanwhile=demote)
+
+    told = {"households": [], "unavailable": True} if linked else {"households": []}
+    assert admin.get("/api/households").json() == told
 
 
 def _make_admin(app, _household_id, user_id):
@@ -344,21 +433,16 @@ def test_household_list_goes_through_each_once_when_nothing_changed(list_while, 
     assert opened == ids
 
 
-def test_household_list_omits_unreadable_in_a_repeat_too(api_app, list_while, monkeypatch):
+def test_household_list_marks_unreadable_in_a_repeat_too(api_app, list_while, monkeypatch):
     unreadable_id = api_app.state.households.create("Unreadable")
     last_id = api_app.state.households.create("Last")
-    real_open = api_app.state.households.open
-
-    def open_household(household_id):
-        if household_id == unreadable_id:
-            raise HouseholdUnavailable("synthetic list failure")
-        return real_open(household_id)
-
-    monkeypatch.setattr(api_app.state.households, "open", open_household)
+    _cannot_open(monkeypatch, api_app, unreadable_id)
 
     answer, ids, opened = list_while(_make_admin, member_of=1)
 
-    assert _listed(answer) == dict.fromkeys([*ids, last_id], "admin")
+    assert _listed(answer) == dict.fromkeys([*ids, unreadable_id, last_id], "admin")
+    marked = [each["id"] for each in answer.json()["households"] if "unavailable" in each]
+    assert (marked, set(answer.json())) == ([unreadable_id], {"households"})
     assert unreadable_id in opened
 
 
