@@ -22,6 +22,10 @@ from duckets import app as app_module
 from duckets.api import deps
 from duckets.api.access import needs
 from duckets.app import create_app
+from duckets.backups.archive import Why
+from duckets.backups.full import make_full_backup
+from duckets.backups.restore import restore_household
+from duckets.db import engine as engine_module
 from duckets.dev.demo import DEMO_TODAY
 from duckets.households.errors import HouseholdUnavailable
 from duckets.households.registry import HouseholdRegistry
@@ -41,14 +45,23 @@ from duckets.models import (
     Household,
     ImportRun,
     ReconciliationRow,
+    SecurityEvent,
 )
 from duckets.models.access import Need
 from duckets.prices.provider import Quote
 from duckets.prices.registry import ProviderRegistry
 from duckets.prices.service import PriceRefresh
 from tests.api.conftest import _signed_client
-from tests.api.test_access import _demote, _during_each, _remove_person, _sign_out_everywhere
+from tests.api.test_access import (
+    _demote,
+    _during_each,
+    _remove_person,
+    _sign_out_everywhere,
+    _waiting,
+)
 from tests.api.test_imports_api import _snapshot
+from tests.api.test_security_log_api import REFUSE_ROWS
+from tests.backups.test_update import ask_backup
 
 DbSession = Annotated[Session, Depends(deps.get_session)]
 
@@ -466,6 +479,222 @@ def test_create_household_name_taken(api_client):
     }
     listed = api_client.get("/api/households").json()["households"]
     assert listed == [{"id": listed[0]["id"], "name": "Example", "role": "admin"}]
+
+
+def _named(registry, household_id):
+    """A household's name in the list and inside it, and who its log says renamed it."""
+    [listed] = [entry.name for entry in registry.households() if entry.id == household_id]
+    with registry.open(household_id).factory() as session:
+        renamed = select(SecurityEvent).where(SecurityEvent.action == "household_renamed")
+        rows = session.scalars(renamed).all()
+        assert {(row.subject_id, row.subject_name, row.detail) for row in rows} <= {(None,) * 3}
+        return listed, session.get_one(Household, 1).name, [row.actor_id for row in rows]
+
+
+@pytest.fixture
+def answering_client(api_app, admin_user_id):
+    """An Admin's client that gets the 500 a browser would."""
+    with closing(_signed_client(api_app, admin_user_id)) as signed_in:
+        client = TestClient(
+            api_app,
+            base_url="https://localhost",
+            client=("127.0.0.1", 50000),
+            headers={"X-Duckets-Request": "1"},
+            cookies=signed_in.cookies,
+            raise_server_exceptions=False,
+        )
+        with closing(client):
+            yield client
+
+
+def test_rename_household(api_app, api_client, hh, household_id, admin_user_id, settings):
+    registry = api_app.state.households
+    other_id = registry.create("Another household")
+
+    renamed = api_client.patch(hh, json={"name": " North 123456 "})
+
+    assert renamed.status_code == 200
+    assert renamed.json() == {"id": household_id, "name": "North …3456"}
+    after = ("North 123456", "North 123456", [admin_user_id])
+    assert _named(registry, household_id) == after
+    assert registry.ids() == [household_id, other_id]
+    assert _named(registry, other_id) == ("Another household", "Another household", [])
+
+    registry.close()
+    with closing(HouseholdRegistry(settings)) as restarted:
+        assert _named(restarted, household_id) == after
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{"name": ""}, {"name": "x" * 101}, {"name": 123}, {}, {"name": "Valid", "extra": True}],
+)
+def test_rename_household_name_rules(api_app, api_client, hh, household_id, payload):
+    refused = api_client.patch(hh, json=payload)
+
+    assert (refused.status_code, refused.json()["error"]["code"]) == (422, "invalid")
+    assert _named(api_app.state.households, household_id)[1:] == ("Example household", [])
+
+
+def test_rename_household_refusals(api_app, api_client, hh, household_id, settings):
+    registry = api_app.state.households
+    broken_id = registry.create("Another household")
+    (settings.households_dir / f"{broken_id}.sqlite3").write_bytes(b"broken")
+    before = settings.list_path.read_bytes()
+
+    for path, name, status, code in (
+        (hh, "ANOTHER household", 409, "household_name_taken"),
+        ("/api/households/0123456789abcdef", "Renamed household", 404, "unknown_household"),
+        (f"/api/households/{broken_id}", "Renamed household", 503, "household_unavailable"),
+    ):
+        refused = api_client.patch(path, json={"name": name})
+        assert (refused.status_code, refused.json()["error"]["code"]) == (status, code)
+
+    assert settings.list_path.read_bytes() == before
+    assert _named(registry, household_id) == ("Example household", "Example household", [])
+
+
+@pytest.mark.parametrize("name", ["Example household", "Sam\u3164ple"], ids=["today", "older"])
+def test_the_same_name_again_writes_nothing(api_app, api_client, hh, household_id, settings, name):
+    registry = api_app.state.households
+    with registry.open(household_id).factory() as session:
+        session.get_one(Household, 1).name = name
+        session.commit()
+    listed = settings.list_path.read_text(encoding="utf-8").replace("Example household", name)
+    settings.list_path.write_text(listed, encoding="utf-8")
+    files = settings.list_path, settings.households_dir / f"{household_id}.sqlite3"
+    before = [(file.stat().st_ino, file.stat().st_mtime_ns) for file in files]
+
+    again = api_client.patch(hh, json={"name": name})
+
+    assert (again.status_code, again.json()) == (200, {"id": household_id, "name": name})
+    assert [(file.stat().st_ino, file.stat().st_mtime_ns) for file in files] == before
+    assert _named(registry, household_id) == (name, name, [])
+
+
+def test_a_rename_that_cannot_be_listed_changes_nothing(
+    api_app, api_client, hh, household_id, admin_user_id, settings, monkeypatch
+):
+    before = settings.list_path.read_bytes()
+
+    def fail(*_args):
+        raise OSError("synthetic list failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("duckets.households.store.os.replace", fail)
+        refused = api_client.patch(hh, json={"name": "Renamed household"})
+
+    assert refused.status_code == 503
+    assert refused.json()["error"]["code"] == "household_unavailable"
+    assert settings.list_path.read_bytes() == before
+    registry = api_app.state.households
+    assert _named(registry, household_id) == ("Example household", "Example household", [])
+    assert api_client.patch(hh, json={"name": "Renamed household"}).status_code == 200
+    renamed = ("Renamed household", "Renamed household", [admin_user_id])
+    assert _named(registry, household_id) == renamed
+
+
+def test_a_rename_that_cannot_be_logged_changes_nothing(
+    api_app, answering_client, hh, household_id, settings
+):
+    registry = api_app.state.households
+    with registry.open(household_id).factory() as session:
+        session.execute(text(REFUSE_ROWS))
+        session.commit()
+    before = settings.list_path.read_bytes()
+
+    assert answering_client.patch(hh, json={"name": "Renamed household"}).status_code == 500
+
+    assert settings.list_path.read_bytes() == before
+    assert _named(registry, household_id) == ("Example household", "Example household", [])
+
+
+def test_a_rename_that_cannot_be_committed(
+    api_app, answering_client, hh, household_id, admin_user_id, monkeypatch
+):
+    """Half of it has happened, and sending the same name again does the other half."""
+    registry = api_app.state.households
+    with registry.open(household_id).factory() as reader, monkeypatch.context() as patch:
+        reader.get_one(Household, 1)
+        connect = partial(engine_module.connect_encrypted, timeout=0.1)  # Else it waits 5 seconds.
+        patch.setattr(engine_module, "connect_encrypted", connect)
+        failed = answering_client.patch(hh, json={"name": "Renamed household"})
+
+    assert failed.status_code == 500
+    assert _named(registry, household_id) == ("Renamed household", "Example household", [])
+
+    assert answering_client.patch(hh, json={"name": "Renamed household"}).status_code == 200
+    renamed = ("Renamed household", "Renamed household", [admin_user_id])
+    assert _named(registry, household_id) == renamed
+
+
+def test_a_rename_waiting_for_a_reader_holds_up_no_other_household(
+    api_app, api_client, hh, household_id
+):
+    registry = api_app.state.households
+    other_id = registry.create("Another household")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        with registry.open(household_id).factory() as reader:
+            reader.get_one(Household, 1)
+            waiting = executor.submit(api_client.patch, hh, json={"name": "Renamed household"})
+            deadline = time.monotonic() + 3
+            while registry.households()[0].name != "Renamed household":
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert executor.submit(registry.open, other_id).result(timeout=1).id == other_id
+            assert not waiting.done()
+        assert waiting.result(timeout=5).status_code == 200
+
+
+@pytest.mark.parametrize("role", ["editor", "viewer"])
+def test_only_an_admin_renames_a_household(api_app, client_as, hh, household_id, role):
+    refused = client_as(role).patch(hh, json={"name": "Renamed household"})
+
+    assert (refused.status_code, refused.json()["error"]["code"]) == (403, "not_allowed")
+    registry = api_app.state.households
+    assert _named(registry, household_id) == ("Example household", "Example household", [])
+
+
+def test_an_admin_demoted_while_a_rename_waits_changes_nothing(
+    api_app, api_client, hh, household_id, admin_user_id, monkeypatch
+):
+    def rename():
+        return api_client.patch(hh, json={"name": "Renamed household"})
+
+    api_app.state.directory.set_admin(
+        api_app.state.directory.create_user("other@example.test", "Other"), True
+    )
+    with _waiting(api_app, household_id, monkeypatch, rename) as answer:
+        _demote(api_app, household_id, admin_user_id)
+
+    refused = answer.result(timeout=5)
+    assert (refused.status_code, refused.json()["error"]["code"]) == (403, "not_allowed")
+    registry = api_app.state.households
+    assert _named(registry, household_id) == ("Example household", "Example household", [])
+
+
+def test_backups_and_a_renamed_household(
+    api_app, api_client, hh, household_id, admin_user_id, settings
+):
+    registry, directory = api_app.state.households, api_app.state.directory
+
+    def back_up():
+        with registry.maintaining():
+            return make_full_backup(registry, directory, Why.HAND)
+
+    older = back_up()
+    assert api_client.patch(hh, json={"name": "Renamed household"}).status_code == 200
+    newer = back_up()
+
+    inside = [
+        ask_backup(settings, backup, household_id, "SELECT name FROM household")
+        for backup in (older, newer)
+    ]
+    assert inside == [[("Example household",)], [("Renamed household",)]]
+
+    restore_household(registry, directory, older, household_id)
+    renamed = ("Renamed household", "Renamed household", [admin_user_id])
+    assert _named(registry, household_id) == renamed
 
 
 def test_two_households_never_mix(

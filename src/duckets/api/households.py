@@ -1,11 +1,13 @@
 """Install-wide household list and create routes."""
 
 import logging
+from typing import Annotated
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from duckets.api.access import (
     DirectoryUnavailable,
@@ -14,10 +16,12 @@ from duckets.api.access import (
     household_read_authority,
     needs,
 )
+from duckets.api.deps import get_session
 from duckets.api.encode import respond
 from duckets.api.security_log import actor
 from duckets.auth.directory import SignedOut, _require_session
 from duckets.households.errors import HouseholdUnavailable, UnknownHousehold
+from duckets.models import Household
 from duckets.models.access import Need, NotAllowed
 from duckets.services import people_access
 from duckets.services.security_log import record_household
@@ -32,6 +36,10 @@ class _Input(BaseModel):
 
 
 class _CreateHousehold(_Input):
+    name: str
+
+
+class _RenameHousehold(_Input):
     name: str
 
 
@@ -104,3 +112,27 @@ def create_household(request: Request, body: _CreateHousehold) -> JSONResponse:
             lambda session: record_household(session, actor(request), "household_created"),
         )
     return respond({"id": household_id}, status=201)
+
+
+@router.patch("/households/{household_id}", dependencies=[needs(Need.ADMIN)])
+def rename_household(
+    request: Request,
+    household_id: str,
+    body: _RenameHousehold,
+    session: Annotated[Session, Depends(get_session)],
+) -> JSONResponse:
+    registry = request.app.state.households
+    household = session.get_one(Household, 1)
+    name = body.name.strip()
+    listed = {entry.id: entry.name for entry in registry.households()}
+
+    def save(new_name: str) -> None:
+        household.name = new_name
+        record_household(session, actor(request), "household_renamed")
+        session.flush()
+
+    # If an earlier commit failed, only the list has the name: sending it again then saves it.
+    if not listed.get(household_id) == household.name == name:
+        name = registry.rename(household_id, name, save)
+        session.commit()
+    return respond({"id": household_id, "name": mask_numbers(name)})
