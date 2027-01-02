@@ -6,7 +6,8 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { Outlet, useLocation } from "react-router";
+import { Outlet, useLocation, useNavigationType } from "react-router";
+import { useHouseholds, useOptionalHouseholdId } from "../../households/HouseholdContext";
 import { isTopmostDialog, questionsId } from "../ui/question";
 import { Nav } from "./Nav";
 import { TopBar } from "./TopBar";
@@ -45,7 +46,15 @@ function useMedia(query: string): boolean {
 }
 
 export function AppShell() {
-  const { key } = useLocation();
+  const { key, state } = useLocation();
+  const how = useNavigationType();
+  const householdId = useOptionalHouseholdId();
+  const households = useHouseholds().data?.households;
+  // Said when they switch household, not when they come back to a page later.
+  const switchedTo =
+    how === "PUSH" && state?.switched
+      ? households?.find(({ id }) => id === householdId)?.name
+      : undefined;
   const phone = useMedia("(width < 45rem)"); // the theme's tablet: and desktop:
   const wide = useMedia("(width >= 62.5rem)");
   const [choice, setChoice] = useState(storedMenu);
@@ -148,6 +157,10 @@ export function AppShell() {
           </div>
         </main>
       </div>
+      {/* Outside the menu, which a phone hides. */}
+      <p aria-live="polite" className="sr-only">
+        {switchedTo ? `Now showing ${switchedTo}` : ""}
+      </p>
       <div id={questionsId} />
     </div>
   );

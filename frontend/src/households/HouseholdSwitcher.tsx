@@ -1,9 +1,10 @@
-import { Check, ChevronsUpDown } from "lucide-react";
+import { ChevronsUpDown } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
-import { Link, useLocation, useNavigationType } from "react-router";
+import { useLocation, useNavigationType } from "react-router";
 import { Button } from "../components/ui/button";
-import { Popup, popupRow } from "../components/ui/popup";
-import { householdPath, useHouseholds, useOptionalHouseholdId } from "./HouseholdContext";
+import { Popup } from "../components/ui/popup";
+import { useHouseholds, useOptionalHouseholdId } from "./HouseholdContext";
+import { HouseholdRows } from "./HouseholdRows";
 
 // Only beside the Household page's heading, and only for someone with more than one household. On a
 // phone it has a row of its own, under the heading and the button that adds one.
@@ -17,9 +18,9 @@ export function HouseholdSwitcher() {
   const name = households?.find(({ id }) => id === householdId)?.name;
 
   // The page is drawn afresh for the household just chosen, and the cursor stays on this button.
-  // Not when they come back to it later.
+  // Not when they come back to it later, nor when they chose it under their name.
   useLayoutEffect(() => {
-    if (how === "PUSH" && state?.switched) buttonRef.current?.focus();
+    if (how === "PUSH" && state?.switched === "page") buttonRef.current?.focus();
   }, []);
 
   if (!households || households.length < 2 || name === undefined) return null;
@@ -44,25 +45,13 @@ export function HouseholdSwitcher() {
         place="top-full left-0 mt-1.5 origin-top-left"
         onOpenChange={setOpen}
       >
-        {households.map((household) => (
-          <Link
-            aria-current={household.id === householdId || undefined}
-            className={popupRow}
-            key={household.id}
-            state={{ switched: true }}
-            to={householdPath(household.id, "/settings/household")}
-            onClick={(event) => {
-              if (household.id === householdId) event.preventDefault();
-              setOpen(false);
-              buttonRef.current?.focus();
-            }}
-          >
-            <span className="min-w-0 flex-1 wrap-anywhere">{household.name}</span>
-            {household.id === householdId ? (
-              <Check aria-hidden="true" className="shrink-0" size={18} strokeWidth={1.9} />
-            ) : null}
-          </Link>
-        ))}
+        <HouseholdRows
+          from="page"
+          onChoose={() => {
+            setOpen(false);
+            buttonRef.current?.focus();
+          }}
+        />
       </Popup>
     </div>
   );

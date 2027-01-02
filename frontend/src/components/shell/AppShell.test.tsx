@@ -113,7 +113,8 @@ const bar = () => within(screen.getByRole("banner"));
 const title = () => bar().getByRole("heading", { level: 1 }).textContent;
 const menu = () => within(screen.getByRole("navigation", { name: "Main" }));
 const menuButton = () => bar().getByRole("button", { name: /menu$/ });
-const person = () => screen.getByRole("button", { name: "Alex: your menu" });
+// With more than one household, the open one is in the name too.
+const person = () => screen.getByRole("button", { name: /^Alex\b.*: your menu$/ });
 const personMenu = () => screen.queryByRole("group", { name: "Your menu" });
 const names = (elements: HTMLElement[]) =>
   elements.map((element) => element.getAttribute("aria-label") ?? element.textContent);
@@ -193,7 +194,7 @@ describe("the menu", () => {
     await open("/h/maple");
 
     expect(names(menu().getAllByRole("link"))).toEqual(["Duckets, go to Home", "Home"]);
-    expect(names(menu().getAllByRole("button"))).toEqual(["Alex: your menu"]);
+    expect(names(menu().getAllByRole("button"))).toEqual(["Alex, in Maple Street: your menu"]);
     for (const link of menu().getAllByRole("link")) {
       expect(link.getAttribute("href")).toBe("/h/maple");
     }
