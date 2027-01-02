@@ -1660,14 +1660,17 @@ _DETAILS = {
     *("password", "passkey", "code", "invite", "reset", "setup", "code_needed"),
     *("editor", "viewer", "viewer_until"),
     *("quicken_file_set", "quicken_file_cleared", "price_key_set", "price_key_cleared"),
-    *("read-quicken", "import-snapshot", "refresh-prices", "accounts", "automatic"),
+    *("read-quicken", "import-snapshot", "refresh-prices", "accounts", "automatic", "hand"),
 }
+# A backup's time, or how many were kept and now are.
+_BACKUP_DETAIL = re.compile(r"[0-9]{8}T[0-9]{6}Z|[0-9]{1,2}(,[0-9]{1,2}){3}")
 _INSTALL_ACTIONS = {
     *("signed_in", "signed_out", "session_ended", "signed_out_everywhere", "confirm"),
     *("password_set", "password_removed", "passkey_added", "passkey_removed"),
     *("code_turned_on", "code_turned_off", "admin_invite_created", "admin_invite_removed"),
     *("admin_added", "admin_removed", "reset_link_created", "account_deleted"),
-    "household_deleted",
+    *("household_deleted", "backup_made", "backup_downloaded", "backup_deleted"),
+    "backup_keep_changed",
 }
 _HOUSEHOLD_ACTIONS = {
     *("household_created", "setting_changed", "command_run"),
@@ -1690,7 +1693,8 @@ def _only_expected_values(row, people):
             name: row[name] is None or bool(_ID.fullmatch(row[name]))
             for name in ("actor_id", "session_id", "subject_id")
         },
-        "detail": row["detail"] in {None, *_DETAILS} or bool(_ID.fullmatch(row["detail"])),
+        "detail": row["detail"] in {None, *_DETAILS}
+        or any(shape.fullmatch(row["detail"]) for shape in (_ID, _BACKUP_DETAIL)),
         **{
             name: row.get(name) in {None, *people}
             for name in ("actor_email", "actor_name", "subject_email", "subject_name")
@@ -1750,7 +1754,11 @@ def test_log_has_no_household_data(settings, tmp_path, monkeypatch, capsys):
                 _BackgroundState(threading.Event()), settings, app.state.households, [household_id]
             )
         )
+        backup = f"/api/backups/{admin.post('/api/backups').json()['name']}"
         answers = [
+            admin.get(f"{backup}/file"),
+            admin.delete(backup),
+            admin.put("/api/backups/keep", json={"daily": 5, "weekly": 2}),
             admin.post(f"/api/households/{household_id}/imports/quicken"),
             other.post(f"/api/auth{accepted}", json={}),
             admin.delete(f"{access}/invites/{removed}"),
