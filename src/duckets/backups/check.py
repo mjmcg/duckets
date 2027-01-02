@@ -38,7 +38,7 @@ def check_backups(
     the check ends there and the old marks stay.
     """
     settings = registry.settings
-    bad = {}
+    found: dict[str, set[str | None]] = {}  # Each name's copies: both folders can have one.
     try:
         if _folder_is_missing(settings):
             return "folder_missing"
@@ -48,8 +48,14 @@ def check_backups(
                 return "stopped"
             with registry.maintaining():
                 problem = _problem(backup, registry)
-            if problem is not None and not _is_gone(backup.path):
-                bad[backup.name] = problem
+            if problem is None or not _is_gone(backup.path):
+                found.setdefault(backup.name, set()).add(problem)
+        # The best copy's: a mark can let someone delete them all.
+        bad = {
+            name: "other_key" if "other_key" in problems else "damaged"
+            for name, problems in found.items()
+            if None not in problems
+        }
         with registry.maintaining():  # So nobody deletes one between this look and the save.
             bad = {name: bad[name] for name in bad if find_backup(settings, name) is not None}
             if _folder_is_missing(settings):  # Then its backups only looked deleted.

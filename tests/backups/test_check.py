@@ -5,6 +5,7 @@ import shutil
 import threading
 import zipfile
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -162,6 +163,49 @@ def test_another_key_is_not_damage(install):
     _change_byte(other.path, offset + 1000)
     assert _check(install) == "damage_found"
     assert _marks(install) == {other.name: "damaged"}
+    assert good.path.exists()
+
+
+@pytest.mark.parametrize("first_in", ["set", "default"])
+@pytest.mark.parametrize(
+    ("first", "second", "mark"),
+    [
+        ("good", "damaged", None),
+        ("good", "other_key", None),
+        ("other_key", "damaged", "other_key"),
+        ("damaged", "damaged", "damaged"),
+    ],
+)
+def test_a_name_takes_the_mark_of_its_best_copy(first, second, mark, first_in, install, tmp_path):
+    """A mark makes a backup deletable, in both folders, so one bad copy mustn't give it one."""
+    made = _make(install)
+    folders = [install.folder, install.settings.default_backup_folder]
+    folders[1].mkdir()
+    shutil.copy2(made.path, folders[1])
+    if first_in == "default":
+        folders.reverse()
+    for folder, state in zip(folders, (first, second), strict=True):
+        copy = replace(made, path=folder / made.name)
+        if state == "damaged":
+            copy.path.write_bytes(b"not a ZIP")
+        elif state == "other_key":  # In the first page, so the accounts file opens with no key.
+            _rebuild(copy, ACCOUNTS, lambda path: _change_byte(path, 1000), tmp_path)
+
+    assert _check(install) == ("damage_found" if mark == "damaged" else "ok")
+
+    assert _marks(install) == ({} if mark is None else {made.name: mark})
+
+
+def test_one_folder_reached_by_two_paths(install, tmp_path):
+    install.settings.backup_dir = None
+    good, bad = _make(install), _make(install, 1)
+    bad.path.write_bytes(b"not a ZIP")
+    install.settings.backup_dir = tmp_path / "link"
+    install.settings.backup_dir.symlink_to(install.settings.default_backup_folder)
+
+    assert _check(install) == "damage_found"
+
+    assert _marks(install) == {bad.name: "damaged"}
     assert good.path.exists()
 
 

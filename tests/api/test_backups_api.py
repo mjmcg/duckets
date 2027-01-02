@@ -3,6 +3,7 @@
 import logging
 import os
 import shutil
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from duckets import jobs as jobs_module
 from duckets.api import backups as backups_api
 from duckets.backups import status
 from duckets.backups.archive import ACCOUNTS, Manifest, Why, list_backups, write_archive
+from duckets.backups.check import check_backups
 from duckets.backups.full import BackupFailed
 from duckets.backups.state import read_state, remember_folder, save_bad
 from duckets.households.errors import HouseholdBusy
@@ -766,6 +768,25 @@ def test_one_name_in_both_folders_is_deleted_in_both(api_app, api_client, make):
 
     assert not any(copy.path.exists() for copy in copies)
     assert len(_events(api_app)) == 1
+
+
+@pytest.mark.parametrize("bad_in", ["set", "default"])
+def test_one_damaged_copy_does_not_make_a_good_one_deletable(bad_in, api_app, api_client, make):
+    settings = api_app.state.settings
+    earlier = make()  # With none there, it would look like a drive that's away.
+    assert _daily(api_app) == "ok"
+    earlier.path.unlink()
+    [made] = list_backups(settings)
+    settings.default_backup_folder.mkdir()
+    copies = [made.path, settings.default_backup_folder / made.name]
+    shutil.copy2(*copies)
+    copies[bad_in == "default"].write_bytes(b"not a ZIP")
+    check_backups(api_app.state.households, api_app.state.directory, threading.Event())
+
+    answer = api_client.delete(f"/api/backups/{made.name}")
+
+    assert _error(answer) == (409, "not_deletable")
+    assert all(copy.exists() for copy in copies)
 
 
 def test_one_already_gone_counts_as_deleted(api_app, api_client, make, monkeypatch):
