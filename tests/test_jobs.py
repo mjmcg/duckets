@@ -263,6 +263,52 @@ def test_job_store(directory):
     assert jobs.get(JobKind.BACKUP, "") == saved(40, 41, 41, "ok", 0)
 
 
+def test_ended_stays_while_a_new_run_goes(directory):
+    jobs = JobStore(directory)
+    other = JobKind.CHECK, ""
+    assert jobs.ended(JobKind.BACKUP, "") is None
+    jobs.started(JobKind.BACKUP, "", NOW)
+    assert jobs.is_running(JobKind.BACKUP, "")
+    assert not jobs.is_running(*other)
+    assert jobs.ended(JobKind.BACKUP, "") is None
+
+    jobs.finished(JobKind.BACKUP, "", NOW + MINUTE, "no_space")
+    assert not jobs.is_running(JobKind.BACKUP, "")
+    first = jobs.ended(JobKind.BACKUP, "")
+    assert first == jobs.get(JobKind.BACKUP, "")
+    assert (first.result, first.tries) == ("no_space", 1)
+
+    jobs.started(JobKind.BACKUP, "", NOW + 5 * MINUTE, retry=True)
+    assert jobs.is_running(JobKind.BACKUP, "")
+    assert jobs.ended(JobKind.BACKUP, "") == first
+    assert jobs.get(JobKind.BACKUP, "").result is None
+
+    jobs.finished(JobKind.BACKUP, "", NOW + 6 * MINUTE, "ok")
+    assert jobs.ended(JobKind.BACKUP, "").result == "ok"
+    assert not jobs.is_running(JobKind.BACKUP, "")
+    assert jobs.ended(*other) is None
+
+
+def test_a_run_cut_off_is_stopped(directory):
+    """What the timer goes by stays as it was saved: with no end and no result."""
+    before = JobStore(directory)
+    before.started(JobKind.BACKUP, "", NOW)
+    before.finished(JobKind.BACKUP, "", NOW + MINUTE, "ok")
+    before.started(JobKind.BACKUP, "", NOW + 5 * MINUTE)
+    before.started(JobKind.CHECK, "", NOW)
+    before.finished(JobKind.CHECK, "", NOW + MINUTE, "busy")
+
+    jobs = JobStore(directory)
+
+    assert not jobs.is_running(JobKind.BACKUP, "")
+    cut_off = jobs.ended(JobKind.BACKUP, "")
+    assert (cut_off.result, cut_off.finished_at) == ("stopped", None)
+    assert cut_off.succeeded_at == NOW + MINUTE
+    assert jobs.get(JobKind.BACKUP, "").result is None
+    assert jobs.ended(JobKind.CHECK, "") == jobs.get(JobKind.CHECK, "")
+    assert jobs.ended(JobKind.CHECK, "").result == "busy"
+
+
 def test_a_result_that_cannot_be_saved_is_remembered(directory, monkeypatch, caplog):
     jobs = JobStore(directory)
 

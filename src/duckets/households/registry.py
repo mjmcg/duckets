@@ -33,6 +33,7 @@ from duckets.households.errors import (
     HouseholdBusy,
     HouseholdNameTaken,
     HouseholdUnavailable,
+    MaintenanceBusy,
     ReadOnlyRegistry,
     UnknownHousehold,
 )
@@ -147,7 +148,7 @@ class HouseholdRegistry:
         """
         self._require_writable()
         if not self._maintenance_lock.acquire(timeout=timeout):
-            raise HouseholdBusy("Household is busy.")
+            raise MaintenanceBusy("Duckets is busy.")
         try:
             with self._state_changed:
                 self._wait_for_close()

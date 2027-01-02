@@ -13,6 +13,10 @@ class HouseholdBusy(Exception):
     """A household's write lock could not be acquired."""
 
 
+class MaintenanceBusy(HouseholdBusy):
+    """Another backup, check, restore or delete is under way."""
+
+
 class HouseholdNameTaken(Exception):
     """A household name is already present in the install."""
 

@@ -2383,6 +2383,22 @@ def test_maintaining_is_one_at_a_time(settings):
             pass
 
 
+def test_maintaining_says_it_is_maintenance(settings):
+    """So "another backup is running" isn't told as "someone is saving"."""
+    MaintenanceBusy = household_errors.MaintenanceBusy
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        with _in_another_thread(registry.maintaining):
+            with pytest.raises(MaintenanceBusy), registry.maintaining(timeout=0.1):
+                pass
+        with _in_another_thread(lambda: registry.holding(household_id)):
+            with pytest.raises(HouseholdBusy) as raised:
+                with registry.holding(household_id, timeout=0.1):
+                    pass
+    assert issubclass(MaintenanceBusy, HouseholdBusy)
+    assert raised.type is HouseholdBusy
+
+
 def test_a_read_only_registry_has_nothing_to_maintain(settings):
     HouseholdRegistry(settings).close()
     reader = HouseholdRegistry(settings, read_only=True)

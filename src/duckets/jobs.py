@@ -169,9 +169,21 @@ class JobStore:
             times = [stamp and datetime.fromisoformat(stamp) for stamp in stamps]
             run = JobRun(JobKind(kind), household_id, *times, result, tries)
             self._runs[run.kind, run.household_id] = run
+        self._running: set[tuple[JobKind, str]] = set()
+        self._ended = {
+            key: run if run.finished_at is not None else replace(run, result="stopped")
+            for key, run in self._runs.items()
+        }
 
     def get(self, kind: JobKind, household_id: str) -> JobRun | None:
         return self._runs.get((kind, household_id))
+
+    def is_running(self, kind: JobKind, household_id: str) -> bool:
+        return (kind, household_id) in self._running
+
+    def ended(self, kind: JobKind, household_id: str) -> JobRun | None:
+        """The last run that ended, also while a new one runs. One cut off is `stopped`."""
+        return self._ended.get((kind, household_id))
 
     def started(
         self, kind: JobKind, household_id: str, now: datetime, *, retry: bool = False
@@ -179,6 +191,7 @@ class JobStore:
         last = self.get(kind, household_id)
         succeeded_at = last.succeeded_at if last is not None else None
         tries = last.tries if last is not None and retry else 0
+        self._running.add((kind, household_id))
         self._save(JobRun(kind, household_id, now, None, succeeded_at, None, tries))
 
     def finished(self, kind: JobKind, household_id: str, now: datetime, result: str) -> None:
@@ -187,6 +200,8 @@ class JobStore:
             run = replace(run, succeeded_at=now, tries=0)
         else:
             run = replace(run, tries=run.tries + 1)
+        self._ended[kind, household_id] = run  # Before it stops running: a page reads both.
+        self._running.discard((kind, household_id))
         self._save(run)
 
     def _save(self, run: JobRun) -> None:
