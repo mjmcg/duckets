@@ -14,12 +14,12 @@ from duckets.backups.archive import (
     ACCOUNTS,
     Backup,
     UnreadableBackup,
+    backup_files,
     extract,
-    find_backup,
     list_backups,
 )
 from duckets.backups.databases import DamagedDatabase, check_database
-from duckets.backups.full import _is_full
+from duckets.backups.full import BackupFailed, _is_full, suddenly_empty
 from duckets.backups.state import save_bad
 from duckets.db.engine import connect_encrypted
 from duckets.households.errors import HouseholdBusy
@@ -57,13 +57,21 @@ def check_backups(
             if None not in problems
         }
         with registry.maintaining():  # So nobody deletes one between this look and the save.
-            bad = {name: bad[name] for name in bad if find_backup(settings, name) is not None}
-            if _folder_is_missing(settings):  # Then its backups only looked deleted.
+            folders = {settings.backup_folder, settings.default_backup_folder}
+            there = {path.name for folder in folders for path in backup_files(folder)}
+            # After that look: if its drive went away by then, its backups only looked deleted.
+            if _folder_is_missing(settings):
                 return "folder_missing"
+            with directory.read() as connection:
+                if suddenly_empty(settings, connection):
+                    return "folder_empty"
+            bad = {name: mark for name, mark in bad.items() if name in there}
             with directory.transaction() as connection:
                 save_bad(connection, bad)
     except HouseholdBusy:
         return "busy"
+    except BackupFailed as failed:
+        return failed.code
     except (OSError, sqlcipher.OperationalError) as error:
         return "no_space" if _is_full(error) else "folder_unusable"
     return "damage_found" if "damaged" in bad.values() else "ok"

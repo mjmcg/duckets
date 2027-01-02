@@ -16,7 +16,7 @@ from duckets.backups import archive, check, databases
 from duckets.backups.archive import ACCOUNTS, Why, write_archive
 from duckets.backups.check import check_backups
 from duckets.backups.full import make_full_backup, write_full_backup
-from duckets.backups.state import read_state, save_bad
+from duckets.backups.state import forget_folder, read_state, save_bad
 from duckets.households.errors import HouseholdBusy
 from duckets.households.registry import HouseholdRegistry
 from duckets.settings import Settings
@@ -303,6 +303,63 @@ def test_missing_folder_keeps_the_marks(when, install, monkeypatch):
     assert _check(install) == "folder_missing"
     assert _marks(install) == OLD_MARKS
     assert not install.folder.exists()
+
+
+@pytest.mark.parametrize("when", ["before", "part-way"])
+def test_a_suddenly_empty_folder_keeps_the_marks(when, install, monkeypatch):
+    """A drive that isn't mounted can leave its folder there, with nothing in it."""
+    install.settings.backup_dir = None
+    _make(install, 5)  # In the default folder, which still has its own.
+    install.settings.backup_dir = install.folder
+    _make(install)
+    _make(install, 1)
+
+    def disconnect():
+        for file in install.folder.iterdir():
+            file.unlink()
+
+    if when == "before":
+        disconnect()
+    real = check.extract
+
+    def extract(*args):
+        real(*args)
+        disconnect()
+
+    monkeypatch.setattr(check, "extract", extract)
+
+    assert _check(install) == "folder_empty"
+    assert _marks(install) == OLD_MARKS
+
+
+def test_a_folder_emptied_by_a_delete_is_ok(install):
+    _make(install).path.unlink()
+    with install.directory.transaction() as connection:
+        forget_folder(connection)
+
+    assert _check(install) == "ok"
+    assert _marks(install) == {}
+
+
+@pytest.mark.parametrize("damaged", [1, 4])
+def test_the_last_look_does_not_grow_with_the_marks(damaged, install, monkeypatch):
+    """Nobody can back up or restore while it goes on, and a share can be slow."""
+    for days in range(damaged):
+        _make(install, days).path.write_bytes(b"not a ZIP")
+    real, looks = os.scandir, []
+
+    def scandir(path="."):
+        if path in (install.folder, install.settings.default_backup_folder):
+            looks.append(path)
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+    assert _check(install) == "damage_found"
+    assert len(_marks(install)) == damaged
+    # To list them, for the names still there, and whether the set one is suddenly empty.
+    assert looks.count(install.folder) == 3
+    assert looks.count(install.settings.default_backup_folder) == 2
 
 
 @pytest.mark.parametrize(
