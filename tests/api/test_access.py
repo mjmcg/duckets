@@ -123,6 +123,24 @@ def test_every_route_declares_access(api_app):
             assert level != "public" or (method, route.path) in public_writes
 
 
+def test_every_backup_route_is_for_admins(api_app):
+    """And only the three that a page keeps asking don't count as use."""
+    needed = {
+        (method, route.path.removeprefix("/api/backups")): (need.duckets_need.value, need.touch)
+        for route in _effective_api_routes(api_app)
+        if route.path.startswith("/api/backups")
+        for need in [item.call for item in route.dependant.dependencies]
+        for method in route.methods
+    }
+
+    assert needed == {
+        **{("GET", path): ("admin", False) for path in ("", "/doing", "/warning")},
+        **{("GET", path): ("admin", True) for path in ("/keep/preview", "/{name}/file")},
+        **{route: ("admin", True) for route in (("POST", ""), ("DELETE", "/{name}"))},
+        ("PUT", "/keep"): ("admin", True),
+    }
+
+
 def test_every_household_write_is_checked_again(api_app):
     # These two take the writer themselves: one checks again there, the other never waits.
     takes_its_own_writer = {

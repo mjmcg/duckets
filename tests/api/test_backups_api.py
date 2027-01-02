@@ -1,23 +1,41 @@
 """The Backup page's addresses: what's there, making one, handing one out and deleting one."""
 
+import logging
 import os
 import shutil
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
+from duckets import jobs as jobs_module
 from duckets.api import backups as backups_api
 from duckets.backups import status
-from duckets.backups.archive import ACCOUNTS, Manifest, Why, write_archive
+from duckets.backups.archive import ACCOUNTS, Manifest, Why, list_backups, write_archive
+from duckets.backups.full import BackupFailed
 from duckets.backups.state import read_state, remember_folder, save_bad
-from duckets.jobs import JobKind
+from duckets.households.errors import HouseholdBusy
+from duckets.jobs import JobKind, daily_backup
 from tests.api.conftest import _signed_client
-from tests.api.test_admin_api import _dump
+from tests.api.test_admin_api import _break_household, _dump, _HeldLock
+from tests.api.test_security_log_api import REFUSE_ROWS
 
 NOW = datetime(2027, 1, 4, 3, tzinfo=UTC)
 DAY = timedelta(days=1)
 GONE = "b" * 16
+
+
+@pytest.fixture(autouse=True)
+def _nothing_private_in_duckets_log(caplog):
+    """The folder and a household are called Marmoset here, and neither may reach the log."""
+    caplog.set_level(logging.DEBUG, logger="duckets")
+    yield
+    assert "marmoset" not in caplog.text.casefold()
+    assert "example household" not in caplog.text.casefold()
 
 
 @pytest.fixture
@@ -239,7 +257,7 @@ def test_a_file_that_goes_away_meanwhile_is_left_out(api_client, make, monkeypat
 
 
 @LOST_ACCESS
-@pytest.mark.parametrize("path", [""], ids=["list"])
+@pytest.mark.parametrize("path", ["", "/keep/preview?daily=1&weekly=0"], ids=["list", "preview"])
 def test_what_was_read_is_not_sent_to_someone_who_lost_access(
     path, change, refused, api_app, other_admin, make, monkeypatch
 ):
@@ -312,3 +330,645 @@ def test_polling_does_not_count_as_use(api_app, api_client, admin_user_id):
         assert last_used() == old
     assert api_client.get("/api/admin/users").status_code == 200
     assert last_used() > old  # So this would have shown it.
+
+
+# Every address, with a body that an Admin could send.
+ADDRESSES = [
+    *(("GET", path, None) for path in ("", "/doing", "/warning", "/keep/preview?daily=1&weekly=0")),
+    ("POST", "", None),
+    ("GET", "/{name}/file", None),
+    ("DELETE", "/{name}", None),
+    ("PUT", "/keep", {"daily": 1, "weekly": 0}),
+]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"), ADDRESSES, ids=[" ".join(each[:2]) for each in ADDRESSES]
+)
+def test_only_an_admin_gets_in(method, path, body, api_app, client_as, anon_client, make):
+    path = f"/api/backups{path.format(name=make(why=Why.HAND).name)}"
+    people = [client_as("editor"), client_as("viewer"), anon_client]
+    before = _everything(api_app)
+
+    answers = [_error(person.request(method, path, json=body)) for person in people]
+
+    assert answers == [*[(403, "not_allowed")] * 2, (401, "signed_out")]
+    assert _everything(api_app) == before
+    assert client_as("admin").request(method, path, json=body).status_code in (200, 201, 204)
+
+
+def _events(app):
+    """What was logged about backups: who, what and its detail."""
+    with app.state.directory.read() as connection:
+        rows = connection.exec_driver_sql(
+            "SELECT actor_kind, actor_id, action, outcome, detail FROM security_event "
+            "WHERE action LIKE 'backup%' ORDER BY id"
+        )
+        return [tuple(row) for row in rows]
+
+
+def _by(client_or_id, action, detail):
+    return ("user", getattr(client_or_id, "user_id", client_or_id), action, "ok", detail)
+
+
+@contextmanager
+def _maintenance_held(app, monkeypatch):
+    """Another backup is under way. Gives a count of who has come to wait for it."""
+    lock = _HeldLock()
+    with monkeypatch.context() as patch:
+        patch.setattr(app.state.households, "_maintenance_lock", lock)
+        yield lock
+
+
+def _during_the_wait(app, monkeypatch, act):
+    """Do something while the next request waits to write to the accounts file."""
+    directory = app.state.directory
+    real = directory.transaction
+
+    @contextmanager
+    def waited():
+        monkeypatch.setattr(directory, "transaction", real)
+        act()
+        with real() as connection:
+            yield connection
+
+    monkeypatch.setattr(directory, "transaction", waited)
+
+
+def _refuse_log_rows(app):
+    with app.state.directory.transaction() as connection:
+        connection.exec_driver_sql(REFUSE_ROWS)
+
+
+# Back up now.
+
+
+def test_back_up_now(api_app, api_client, admin_user_id, nas, household_id):
+    jobs = api_app.state.jobs
+    jobs.started(JobKind.BACKUP, "", NOW)
+    jobs.finished(JobKind.BACKUP, "", NOW, "no_space")
+    api_app.state.backup_warning.refresh()
+    assert api_client.get("/api/backups/warning").json() == {"warning": "none_yet"}
+
+    answer = api_client.post("/api/backups")  # Into a folder that's suddenly empty, on purpose.
+
+    [made] = list_backups(api_app.state.settings)
+    assert (answer.status_code, answer.json()) == (201, {"name": made.name, "left_out": []})
+    assert (made.path.parent, made.why, made.manifest.problems) == (nas, Why.HAND, {})
+    assert made.manifest.households == (household_id,)
+    assert _events(api_app) == [_by(admin_user_id, "backup_made", "hand")]
+    last = api_app.state.hand_work.last()
+    assert (last.what, last.household_id, last.result) == ("backup", None, "ok")
+    assert api_app.state.hand_work.current() is None
+    assert api_client.get("/api/backups/warning").json() == {"warning": None}
+
+
+def test_back_up_now_says_who_was_left_out(api_app, api_client, nas, household_id):
+    _break_household(api_app, household_id)
+
+    answer = api_client.post("/api/backups")
+
+    assert answer.status_code == 201
+    assert answer.json()["left_out"] == [{"id": household_id, "name": "Example household"}]
+    assert api_app.state.hand_work.last().result == "ok"
+
+
+def test_a_backup_that_cannot_be_logged_still_counts(api_app, api_client, nas, caplog):
+    _refuse_log_rows(api_app)
+
+    answer = api_client.post("/api/backups")
+
+    assert answer.status_code == 201
+    assert [backup.name for backup in list_backups(api_app.state.settings)] == [
+        answer.json()["name"]
+    ]
+    assert _events(api_app) == []
+    assert [record.getMessage() for record in caplog.records] == [
+        "Backup not logged: IntegrityError"
+    ]
+
+
+@pytest.mark.parametrize(
+    "code", ["folder_missing", "folder_empty", "folder_unusable", "no_space", "copy_failed"]
+)
+def test_back_up_now_fails(code, api_app, api_client, nas, monkeypatch):
+    if code == "folder_missing":
+        nas.rmdir()
+    else:
+
+        def fail(*_args):
+            raise BackupFailed(code)
+
+        monkeypatch.setattr(backups_api, "make_full_backup", fail)
+
+    answer = api_client.post("/api/backups")
+
+    assert _error(answer) == (409, code)
+    assert "nas" not in answer.text
+    assert _events(api_app) == []
+    assert api_app.state.hand_work.last().result == code
+    assert list_backups(api_app.state.settings) == []
+
+
+def test_back_up_now_waits_then_says_busy(api_app, api_client, nas, monkeypatch):
+    registry, hand_work = api_app.state.households, api_app.state.hand_work
+    with _maintenance_held(api_app, monkeypatch) as lock, ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(api_client.post, "/api/backups")
+        assert lock.arrived.acquire(timeout=5)
+        assert api_client.get("/api/backups/doing").json()["doing"] == {
+            "what": "backup",
+            "step": "backing_up",
+            "household_id": None,
+        }
+        # A second press doesn't wait its turn.
+        assert _error(api_client.post("/api/backups")) == (503, "maintenance_busy")
+        assert hand_work.last() is None
+        lock.release()
+        assert waiting.result(timeout=10).status_code == 201
+        assert lock._lock.acquire(blocking=False)  # Under way again.
+
+        monkeypatch.setattr(registry, "maintaining", partial(registry.maintaining, 0.05))
+        assert _error(api_client.post("/api/backups")) == (503, "maintenance_busy")
+        assert hand_work.last().result == "busy"
+        [by_hand] = list_backups(api_app.state.settings)
+        answer = api_client.delete(f"/api/backups/{by_hand.name}")
+        assert _error(answer) == (503, "maintenance_busy")
+    assert by_hand.path.exists()
+
+
+def test_someone_saving_is_not_another_backup(api_app, api_client, nas, monkeypatch):
+    def fail(*_args):
+        raise HouseholdBusy("synthetic")
+
+    monkeypatch.setattr(backups_api, "make_full_backup", fail)
+
+    assert _error(api_client.post("/api/backups")) == (503, "household_busy")
+    assert api_app.state.hand_work.last().result == "busy"
+
+
+@LOST_ACCESS
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+def test_an_admin_who_loses_access_while_waiting_for_another_backup(
+    method, change, refused, api_app, other_admin, make, monkeypatch
+):
+    name = make(why=Why.HAND).name
+    path = "/api/backups" if method == "POST" else f"/api/backups/{name}"
+    with _maintenance_held(api_app, monkeypatch) as lock, ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(other_admin.request, method, path)
+        assert lock.arrived.acquire(timeout=5)
+        change(api_app, other_admin.user_id)
+        before = _everything(api_app)
+        lock.release()
+        answer = waiting.result(timeout=10)
+
+    assert _error(answer) == refused
+    assert _everything(api_app) == before
+
+
+@LOST_ACCESS
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("GET", "/{name}/file", None),
+        ("DELETE", "/{name}", None),
+        ("PUT", "/keep", {"daily": 1, "weekly": 0}),
+    ],
+    ids=["download", "delete", "keep"],
+)
+def test_an_admin_who_loses_access_while_waiting_for_the_accounts_file(
+    method, path, body, change, refused, api_app, other_admin, make, monkeypatch
+):
+    path = f"/api/backups{path.format(name=make(why=Why.HAND).name)}"
+    before = []
+
+    def act():
+        change(api_app, other_admin.user_id)
+        before.append(_everything(api_app))
+
+    _during_the_wait(api_app, monkeypatch, act)
+
+    answer = other_admin.request(method, path, json=body)
+
+    assert _error(answer) == refused
+    assert before == [_everything(api_app)]
+
+
+@LOST_ACCESS
+def test_an_admin_who_loses_access_during_the_backup(
+    change, refused, api_app, other_admin, nas, monkeypatch
+):
+    """It's made by then, so it stays, but the answer has names in it."""
+    _after(
+        monkeypatch,
+        backups_api,
+        "make_full_backup",
+        lambda: change(api_app, other_admin.user_id),
+    )
+
+    answer = other_admin.post("/api/backups")
+
+    assert _error(answer) == refused
+    assert len(list_backups(api_app.state.settings)) == 1
+    assert api_app.state.hand_work.last().result == "ok"
+
+
+# Download.
+
+
+@pytest.mark.parametrize("state", ["good", "incomplete", "damaged", "other_key", "unreadable"])
+def test_download(state, api_app, api_client, admin_user_id, make, household_id):
+    problems = {household_id: "damaged"} if state == "incomplete" else None
+    made = make(problems=problems, readable=state != "unreadable")
+    if state in ("damaged", "other_key"):
+        _mark(api_app, **{state: [made]})
+
+    answer = api_client.get(f"/api/backups/{made.name}/file")
+
+    assert answer.status_code == 200
+    assert answer.content == made.path.read_bytes()
+    headers = answer.headers
+    assert headers["content-type"] == "application/zip"
+    assert headers["content-disposition"] == f'attachment; filename="{made.name}"'
+    assert headers["content-length"] == str(made.path.stat().st_size)
+    assert headers["cache-control"] == "no-store"
+    assert _events(api_app) == [_by(admin_user_id, "backup_downloaded", "20270104T030000Z")]
+
+
+def test_a_big_download_comes_in_pieces(api_client, make, monkeypatch):
+    monkeypatch.setattr(backups_api, "_PIECE", 100)
+    made = make()
+    assert made.path.stat().st_size > 300
+
+    with api_client.stream("GET", f"/api/backups/{made.name}/file") as answer:
+        pieces = list(answer.iter_raw())
+
+    assert b"".join(pieces) == made.path.read_bytes()
+
+
+def test_nothing_is_sent_when_the_download_cannot_be_logged(api_app, api_client, make):
+    made = make()
+    _refuse_log_rows(api_app)
+
+    quiet = TestClient(
+        api_app,
+        base_url="https://localhost",
+        client=("127.0.0.1", 50000),
+        cookies=api_client.cookies,
+        raise_server_exceptions=False,
+    )
+    with closing(quiet):
+        answer = quiet.get(f"/api/backups/{made.name}/file")
+
+    assert (answer.status_code, answer.text) == (500, "Internal Server Error")
+    assert _events(api_app) == []
+
+
+def test_a_download_sends_the_file_it_logged(api_client, make, monkeypatch, tmp_path):
+    """Whatever is put at that path after the log is written doesn't go out."""
+    made = make()
+    contents = made.path.read_bytes()
+    (tmp_path / "private").write_bytes(b"not a backup at all")
+
+    def swap():
+        made.path.unlink()
+        made.path.symlink_to(tmp_path / "private")
+
+    _after(monkeypatch, backups_api, "record_install", swap)
+
+    answer = api_client.get(f"/api/backups/{made.name}/file")
+
+    assert answer.content == contents
+
+
+@pytest.mark.parametrize("becomes", ["a-link", "nothing"])
+def test_a_file_that_changes_before_it_is_opened(
+    becomes, api_app, api_client, make, monkeypatch, tmp_path
+):
+    made = make()
+    (tmp_path / "private").write_bytes(b"not a backup at all")
+
+    def swap():
+        made.path.unlink()
+        if becomes == "a-link":
+            made.path.symlink_to(tmp_path / "private")
+
+    _after(monkeypatch, backups_api, "backup_paths", swap)
+
+    answer = api_client.get(f"/api/backups/{made.name}/file")
+
+    assert _error(answer) == (404, "unknown_backup")
+    assert _events(api_app) == []
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_a_name_is_never_a_path(method, api_app, api_client, nas, make):
+    real = make(why=Why.HAND)
+    (nas / "notes.txt").write_bytes(b"not a backup")
+    (nas / f"{real.name}.part").write_bytes(b"half a backup")
+    linked = real.name.replace("20270104", "20270105")
+    (nas / linked).symlink_to(real.path)
+    unknown = real.name.replace("20270104", "20270106")
+    before = _everything(api_app)
+
+    def ask(name):
+        end = "/file" if method == "GET" else ""
+        return api_client.request(method, f"/api/backups/{name}{end}")
+
+    for name in (unknown, "notes.txt", f"{real.name}.part", linked, "x", "keep", "doing"):
+        assert _error(ask(name)) == (404, "unknown_backup"), name
+    for name in ("%2E%2E%2Fx", f"%2E%2E%2F{nas.name}%2F{real.name}", str(real.path)):
+        assert ask(name.replace("/", "%2F").replace(" ", "%20")).status_code == 404, name
+    assert _everything(api_app) == before
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+@pytest.mark.parametrize("code", ["folder_missing", "folder_unusable"])
+def test_a_folder_that_is_away_is_not_an_unknown_backup(
+    code, method, api_app, api_client, nas, make
+):
+    made = make(why=Why.HAND)
+    shutil.rmtree(nas)
+    if code == "folder_unusable":
+        nas.write_bytes(b"a file")
+
+    end = "/file" if method == "GET" else ""
+    answer = api_client.request(method, f"/api/backups/{made.name}{end}")
+
+    assert _error(answer) == (409, code)
+    assert "nas" not in answer.text
+    assert _events(api_app) == []
+
+
+# Delete.
+
+
+def test_delete_a_manual_one(api_app, api_client, admin_user_id, make):
+    by_hand, other = make(why=Why.HAND), make(1)
+    _mark(api_app, damaged=[other])
+
+    answer = api_client.delete(f"/api/backups/{by_hand.name}")
+
+    assert (answer.status_code, answer.content) == (204, b"")
+    assert [backup.name for backup in list_backups(api_app.state.settings)] == [other.name]
+    assert _events(api_app) == [_by(admin_user_id, "backup_deleted", "20270104T030000Z")]
+    assert _state(api_app).bad == {other.name: "damaged"}
+    assert _error(api_client.delete(f"/api/backups/{by_hand.name}")) == (404, "unknown_backup")
+
+
+def test_deleting_a_damaged_one_ends_its_warning(api_app, api_client, make):
+    damaged, other_key = make(), make(1)
+    _mark(api_app, damaged=[damaged], other_key=[other_key])
+    api_app.state.backup_warning.refresh()
+    assert api_client.get("/api/backups/warning").json() == {"warning": "damaged"}
+
+    assert api_client.delete(f"/api/backups/{damaged.name}").status_code == 204
+
+    assert _state(api_app).bad == {other_key.name: "other_key"}
+    assert api_client.get("/api/backups/warning").json() == {"warning": None}
+
+
+def test_what_cannot_be_deleted(api_app, api_client, make):
+    other_key, unreadable = make(3), make(4, readable=False)
+    automatic = [make(), make(1, Why.UPDATE), make(2, Why.DELETE), other_key, unreadable]
+    _mark(api_app, other_key=[other_key])
+    before = _everything(api_app)
+
+    for backup in automatic:
+        answer = api_client.delete(f"/api/backups/{backup.name}")
+        assert _error(answer) == (409, "not_deletable"), backup.name
+    assert _everything(api_app) == before
+
+    by_hand = make(5, Why.HAND, readable=False)
+    assert api_client.delete(f"/api/backups/{by_hand.name}").status_code == 204
+
+
+def test_a_manual_one_with_another_key_stays(api_app, api_client, make, monkeypatch):
+    """Also when the weekly check finds that out while this waits."""
+    marked, marked_meanwhile = make(why=Why.HAND), make(1, Why.HAND)
+    _mark(api_app, other_key=[marked])
+    assert _error(api_client.delete(f"/api/backups/{marked.name}")) == (409, "not_deletable")
+
+    _during_the_wait(
+        api_app, monkeypatch, lambda: _mark(api_app, other_key=[marked, marked_meanwhile])
+    )
+    answer = api_client.delete(f"/api/backups/{marked_meanwhile.name}")
+
+    assert _error(answer) == (409, "not_deletable")
+    assert marked.path.exists() and marked_meanwhile.path.exists()
+    assert _events(api_app) == []
+
+
+def test_one_name_in_both_folders_is_deleted_in_both(api_app, api_client, make):
+    default = api_app.state.settings.default_backup_folder
+    copies = [make(why=Why.HAND), make(why=Why.HAND, into=default)]
+
+    assert api_client.delete(f"/api/backups/{copies[0].name}").status_code == 204
+
+    assert not any(copy.path.exists() for copy in copies)
+    assert len(_events(api_app)) == 1
+
+
+def test_one_already_gone_counts_as_deleted(api_app, api_client, make, monkeypatch):
+    made = make(why=Why.HAND)
+    _after(monkeypatch, backups_api, "backup_paths", made.path.unlink)
+
+    assert api_client.delete(f"/api/backups/{made.name}").status_code == 204
+    assert len(_events(api_app)) == 1
+
+
+def _fail_to_delete(monkeypatch, *paths):
+    real = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        if path in paths:
+            raise PermissionError("synthetic Marmoset")
+        real(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+def test_a_delete_that_fails_undoes_its_log(api_app, api_client, make, monkeypatch):
+    made = make()
+    _mark(api_app, damaged=[made])
+    before = _everything(api_app)
+    _fail_to_delete(monkeypatch, made.path)
+
+    answer = api_client.delete(f"/api/backups/{made.name}")
+
+    assert _error(answer) == (409, "folder_unusable")
+    assert _everything(api_app) == before
+
+
+def _daily(app):
+    return daily_backup(app.state.households, app.state.directory)
+
+
+def test_deleting_the_only_one_does_not_stop_the_daily_one(api_app, api_client, nas, make):
+    """An emptied folder would otherwise look like a drive that's away."""
+    first, last = make(why=Why.HAND), make(1, Why.HAND)
+    make(2, Why.HAND, into=api_app.state.settings.default_backup_folder)
+    assert api_client.delete(f"/api/backups/{first.name}").status_code == 204
+    assert _state(api_app).last_folder == str(nas)  # One is left, so it's still worth watching.
+
+    assert api_client.delete(f"/api/backups/{last.name}").status_code == 204
+
+    assert _state(api_app).last_folder is None
+    assert _daily(api_app) == "ok"
+
+
+def test_deleting_elsewhere_does_not_hide_a_drive_that_is_away(api_app, api_client, make):
+    """The set folder is suddenly empty, and not because of this."""
+    default = api_app.state.settings.default_backup_folder
+    make().path.unlink()
+    elsewhere = make(1, Why.HAND, into=default)
+
+    assert api_client.delete(f"/api/backups/{elsewhere.name}").status_code == 204
+
+    assert _daily(api_app) == "folder_empty"
+
+
+def test_a_delete_finished_by_a_second_press(api_app, api_client, make, monkeypatch):
+    """The copy in the set folder goes last, so the press that empties it is the one that counts."""
+    default = api_app.state.settings.default_backup_folder
+    made, copy = make(why=Why.HAND), make(why=Why.HAND, into=default)
+    with monkeypatch.context() as patch:
+        _fail_to_delete(patch, made.path)
+        answer = api_client.delete(f"/api/backups/{made.name}")
+        assert _error(answer) == (409, "folder_unusable")
+    assert (made.path.exists(), copy.path.exists()) == (True, False)
+    assert _events(api_app) == []
+
+    assert api_client.delete(f"/api/backups/{made.name}").status_code == 204
+
+    assert _daily(api_app) == "ok"
+
+
+# How many are kept.
+
+
+def test_change_how_many_are_kept(api_app, api_client, admin_user_id):
+    answers = [
+        api_client.put("/api/backups/keep", json={"daily": daily, "weekly": weekly})
+        for daily, weekly in ((7, 3), (5, 2), (5, 2), (1, 0), (90, 52))
+    ]
+
+    assert [(answer.status_code, answer.json()) for answer in answers[1:3]] == [
+        (200, {"daily": 5, "weekly": 2})
+    ] * 2
+    assert {answer.status_code for answer in answers} == {200}
+    state = _state(api_app)
+    assert (state.keep_daily, state.keep_weekly) == (90, 52)
+    assert _events(api_app) == [
+        _by(admin_user_id, "backup_keep_changed", detail)
+        for detail in ("7,3,5,2", "5,2,1,0", "1,0,90,52")
+    ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        *({"daily": daily, "weekly": 3} for daily in (0, 91, -1, 7.0, 1.5, "7", True, None)),
+        *({"daily": 7, "weekly": weekly} for weekly in (-1, 53, 3.0, "3", False, None)),
+        {"daily": 7},
+        {"weekly": 3},
+        {"daily": 7, "weekly": 3, "hourly": 1},
+        [],
+    ],
+)
+def test_numbers_that_are_refused(body, api_app, api_client):
+    before = _everything(api_app)
+
+    assert _error(api_client.put("/api/backups/keep", json=body)) == (422, "invalid")
+
+    assert _everything(api_app) == before
+
+
+@pytest.mark.parametrize("query", ["daily=0&weekly=3", "daily=7&weekly=53", "daily=x&weekly=3", ""])
+def test_a_preview_of_numbers_that_are_refused(query, api_client):
+    assert api_client.get(f"/api/backups/keep/preview?{query}").status_code == 422
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """A fixed time for the preview, and for what the next daily backup deletes."""
+    now = [datetime(2027, 2, 3, 12).astimezone(UTC)]  # A Wednesday, noon for this computer.
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, _tz=None):
+            return now[0]
+
+    real = jobs_module.make_full_backup
+    monkeypatch.setattr(backups_api, "datetime", Clock)
+    monkeypatch.setattr(jobs_module, "datetime", Clock)
+    monkeypatch.setattr(jobs_module, "make_full_backup", lambda *args: real(*args, now=now[0]))
+    return now
+
+
+@pytest.mark.parametrize("days", [10, 35], ids=["ten-days", "five-weeks"])
+@pytest.mark.parametrize("today", [True, False], ids=["one-today", "none-today"])
+@pytest.mark.parametrize("numbers", [(3, 1), (1, 0), (7, 3), (90, 52)])
+def test_lower_numbers_delete_nothing_yet(
+    numbers, today, days, api_app, api_client, nas, make, clock, household_id
+):
+    """And the next daily backup deletes as many as the preview said."""
+    first = 0 if today else 1
+    for ago in range(first, days):
+        # The good copy of a damaged household stays until there's a newer one: the next daily.
+        make(ago, now=clock[0], problems={household_id: "damaged"} if ago < 6 else None)
+    make(29.5, Why.UPDATE, now=clock[0])  # 30 days old before tomorrow's.
+    make(20, Why.HAND, now=clock[0])
+    daily, weekly = numbers
+    before = set(os.listdir(nas))
+
+    preview = api_client.get(f"/api/backups/keep/preview?daily={daily}&weekly={weekly}")
+    saved = api_client.put("/api/backups/keep", json={"daily": daily, "weekly": weekly})
+
+    assert (preview.status_code, saved.status_code) == (200, 200)
+    assert set(os.listdir(nas)) == before
+    if today:
+        clock[0] += DAY
+    assert _daily(api_app) == "ok"
+    deleted = len(before - set(os.listdir(nas)))
+    assert preview.json() == {"deletes": deleted}
+    if numbers == (1, 0):  # All but the new one, and the update's when it's still too new.
+        assert deleted == days - first + (1 if today else 0)
+    if numbers == (90, 52):
+        assert deleted == (1 if today else 0)
+
+
+def test_a_preview_when_the_folder_is_away(api_client, nas, make):
+    def preview():
+        return api_client.get("/api/backups/keep/preview?daily=1&weekly=0")
+
+    for days in range(4):
+        make(days)
+    assert preview().json() == {"deletes": 4}
+    for file in nas.iterdir():
+        file.unlink()
+    assert (preview().status_code, preview().json()) == (200, {"deletes": 0})
+    nas.rmdir()
+    assert _error(preview()) == (409, "folder_missing")
+    nas.write_bytes(b"a file")
+    assert _error(preview()) == (409, "folder_unusable")
+
+
+def test_everything_at_once_finishes(api_app, api_client, make):
+    """Backups, deletes and every page's questions use the same two locks and one file."""
+    by_hand = [make(days, Why.HAND) for days in range(4)]
+    asks = [
+        *(("DELETE", f"/{backup.name}") for backup in by_hand),
+        *(("GET", path) for path in ("", "/doing", "/warning") * 4),
+        ("POST", ""),
+    ]
+    with ThreadPoolExecutor(len(asks)) as pool:
+        answers = [
+            pool.submit(api_client.request, method, f"/api/backups{path}") for method, path in asks
+        ]
+        answers.append(pool.submit(_daily, api_app))
+        *answers, daily = [answer.result(timeout=20) for answer in answers]
+
+    assert daily == "ok"
+    assert {answer.status_code for answer in answers[:4]} == {204}
+    assert {answer.status_code for answer in answers[4:-1]} == {200}
+    assert answers[-1].status_code == 201

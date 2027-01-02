@@ -1,23 +1,48 @@
 """The Backup page's addresses, all for Admins. The folder's path is shown to them, never logged."""
 
-from collections.abc import Mapping
-from datetime import UTC, datetime
+import logging
+import os
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Annotated, BinaryIO
 
-from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import Connection
 
+from duckets import __version__
 from duckets.api.access import check_again, needs
 from duckets.api.encode import respond
-from duckets.backups.archive import ACCOUNTS, Backup, Manifest, Why
-from duckets.backups.full import same_disk
-from duckets.backups.state import read_state
-from duckets.backups.status import look
-from duckets.jobs import JobKind, JobStore
+from duckets.api.errors import error_response
+from duckets.auth.directory import record_install
+from duckets.backups.archive import (
+    ACCOUNTS,
+    Backup,
+    Manifest,
+    UnreadableBackup,
+    Why,
+    _name_parts,
+    _open_regular_file,
+    backup_name,
+    backup_paths,
+)
+from duckets.backups.check import _folder_is_missing
+from duckets.backups.full import BackupFailed, make_full_backup, same_disk, suddenly_empty
+from duckets.backups.keep import to_delete
+from duckets.backups.state import forget_folder, read_state, save_bad, save_keep
+from duckets.backups.status import AWAY, look
+from duckets.jobs import JobKind, JobStore, server_time
 from duckets.models.access import Need
 from duckets.settings import Settings
 from duckets.text import mask_numbers
 
 router = APIRouter(prefix="/backups")
+logger = logging.getLogger("duckets")
+
+_PIECE = 1024 * 1024
 
 
 @router.get("", dependencies=[needs(Need.ADMIN, touch=False)])
@@ -83,6 +108,171 @@ def what_is_being_done(request: Request) -> JSONResponse:
 def warning(request: Request) -> JSONResponse:
     """Asked by every page, so it comes from the last look at the folder."""
     return respond({"warning": request.app.state.backup_warning.current(datetime.now(UTC))})
+
+
+@router.post("", dependencies=[needs(Need.ADMIN)])
+def back_up_now(request: Request) -> JSONResponse:
+    app = request.app.state
+    with app.hand_work.doing("backup"), app.households.maintaining():
+        check_again(request)  # Access can be lost during the wait.
+        made = make_full_backup(app.households, app.directory, Why.HAND)
+        try:
+            with app.directory.transaction() as connection:
+                _log(request, connection, "backup_made", "hand")
+        except Exception as error:  # The backup is there and good, so it still counts.
+            logger.warning("Backup not logged: %s", type(error).__name__)
+    app.backup_warning.refresh()
+    left_out = _left_out(made.manifest, _household_names(request))
+    check_again(request)  # The backup stays, but the names don't go to someone who lost access.
+    return respond({"name": made.name, "left_out": left_out}, status=201)
+
+
+@router.get("/{name}/file", dependencies=[needs(Need.ADMIN)])
+def download(request: Request, name: str) -> Response:
+    app = request.app.state
+    paths = _paths(app.settings, name)
+    try:
+        file = _open_regular_file(paths[0]) if paths else None
+    except (UnreadableBackup, FileNotFoundError):  # A link by now, or gone.
+        file = None
+    except OSError:
+        raise BackupFailed("folder_unusable") from None
+    if file is None:
+        return _unknown_backup()
+    try:
+        size = os.fstat(file.fileno()).st_size
+        with app.directory.transaction() as connection:
+            check_again(request)
+            _log(request, connection, "backup_downloaded", _time_in(name))
+    except BaseException:
+        file.close()
+        raise
+    # The open file, never the path again: something else could be there by now.
+    return StreamingResponse(
+        _pieces(file),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{name}"',
+            "Content-Length": str(size),
+        },
+    )
+
+
+@router.delete("/{name}", dependencies=[needs(Need.ADMIN)])
+def delete(request: Request, name: str) -> Response:
+    app = request.app.state
+    settings = app.settings
+    with app.households.maintaining():
+        paths = _paths(settings, name)
+        if not paths:
+            return _unknown_backup()
+        _made_at, why = _name_parts(name)
+        with app.directory.transaction() as connection:
+            check_again(request)
+            bad = read_state(connection).bad
+            if not _can_delete(name, why, bad):
+                return error_response(409, "not_deletable", "This backup can't be deleted.")
+            _log(request, connection, "backup_deleted", _time_in(name))
+            save_bad(connection, {each: mark for each, mark in bad.items() if each != name})
+            try:
+                # The set folder's goes last: if it fails, the next press still sees it there.
+                for path in reversed(paths):
+                    path.unlink(missing_ok=True)
+            except OSError:
+                raise BackupFailed("folder_unusable") from None
+            in_set_folder = paths[0].parent == settings.backup_folder
+            if in_set_folder and suddenly_empty(settings, connection):
+                forget_folder(connection)
+    app.backup_warning.refresh()
+    return Response(status_code=204)
+
+
+class _Keep(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    daily: int = Field(ge=1, le=90)
+    weekly: int = Field(ge=0, le=52)
+
+
+@router.put("/keep", dependencies=[needs(Need.ADMIN)])
+def change_keep(request: Request, body: _Keep) -> JSONResponse:
+    """Nothing is deleted here. The next daily backup does that."""
+    new = (body.daily, body.weekly)
+    with request.app.state.directory.transaction() as connection:
+        check_again(request)
+        state = read_state(connection)
+        old = (state.keep_daily, state.keep_weekly)
+        if new != old:
+            save_keep(connection, *new)
+            _log(request, connection, "backup_keep_changed", ",".join(map(str, old + new)))
+    return respond({"daily": body.daily, "weekly": body.weekly})
+
+
+@router.get("/keep/preview", dependencies=[needs(Need.ADMIN)])
+def preview_keep(
+    request: Request,
+    daily: Annotated[int, Query(ge=1, le=90)],
+    weekly: Annotated[int, Query(ge=0, le=52)],
+) -> JSONResponse:
+    """How many backups the next daily one would delete with these numbers."""
+    app = request.app.state
+    with app.directory.read() as connection:
+        seen = look(app.settings, connection)
+        state = read_state(connection)
+    if seen.problem in AWAY:
+        raise BackupFailed(seen.problem)
+    deletes = 0
+    if seen.problem is None:
+        ids = app.households.ids()
+        next_daily = _next_daily(seen.backups, ids)
+        state = replace(state, keep_daily=daily, keep_weekly=weekly)
+        backups = [*seen.backups, next_daily]
+        deletes = len(to_delete(backups, state, ids, next_daily.made_at, _server_date))
+    check_again(request)  # The folder can be slow, and access can be lost meanwhile.
+    return respond({"deletes": deletes})
+
+
+def _next_daily(backups: list[Backup], ids: Iterable[str]) -> Backup:
+    """One that's good for everyone, made now, or tomorrow if there's one from today."""
+    made_at = datetime.now(UTC).replace(microsecond=0)
+    today = _server_date(made_at)
+    if any(each.why is Why.DAILY and _server_date(each.made_at) == today for each in backups):
+        made_at += timedelta(days=1)
+    manifest = Manifest(made_at, Why.DAILY, __version__, tuple(ids), {})
+    return Backup(Path(backup_name(made_at, Why.DAILY)), made_at, Why.DAILY, manifest)
+
+
+def _server_date(at: datetime) -> date:
+    return server_time(at).date()
+
+
+def _paths(settings: Settings, name: str) -> list[Path]:
+    """Every backup of this name. A folder that's away is its own answer: nobody can tell then."""
+    try:
+        if _folder_is_missing(settings):
+            raise BackupFailed("folder_missing")
+        return backup_paths(settings, name)
+    except OSError:
+        raise BackupFailed("folder_unusable") from None
+
+
+def _unknown_backup() -> JSONResponse:
+    return error_response(404, "unknown_backup", "No such backup.")
+
+
+def _time_in(name: str) -> str:
+    return name.split("-")[2]
+
+
+def _pieces(file: BinaryIO) -> Iterator[bytes]:
+    with file:
+        while piece := file.read(_PIECE):
+            yield piece
+
+
+def _log(request: Request, connection: Connection, action: str, detail: str) -> None:
+    session = request.state.principal.session_id
+    record_install(connection, action, by_session=session, detail=detail)
 
 
 def _household_names(request: Request) -> dict[str, str]:

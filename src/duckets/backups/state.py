@@ -28,5 +28,16 @@ def remember_folder(connection: Connection, folder: Path) -> None:
     connection.exec_driver_sql("UPDATE backup_state SET last_folder = ?", (str(folder),))
 
 
+def forget_folder(connection: Connection) -> None:
+    """Call it when someone deletes the folder's last backup: it's empty on purpose now."""
+    connection.exec_driver_sql("UPDATE backup_state SET last_folder = NULL")
+
+
+def save_keep(connection: Connection, daily: int, weekly: int) -> None:
+    connection.exec_driver_sql(
+        "UPDATE backup_state SET keep_daily = ?, keep_weekly = ?", (daily, weekly)
+    )
+
+
 def save_bad(connection: Connection, bad: dict[str, str]) -> None:
     connection.exec_driver_sql("UPDATE backup_state SET bad = ?", (json.dumps(bad),))

@@ -10,16 +10,25 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.exceptions import HTTPException
 
 from duckets.api.access import DirectoryUnavailable
+from duckets.backups.full import BackupFailed
 from duckets.households.errors import (
     HouseholdBusy,
     HouseholdNameTaken,
     HouseholdUnavailable,
+    MaintenanceBusy,
     UnknownHousehold,
 )
 from duckets.households.store import HouseholdListError
 from duckets.text import mask_numbers
 
 logger = logging.getLogger("duckets")
+
+_BACKUP_FAILED = {
+    "folder_missing": "The backup folder isn't there.",
+    "folder_empty": "The backup folder is suddenly empty.",
+    "folder_unusable": "The backup folder can't be used.",
+    "no_space": "There isn't enough space for the backup.",
+}
 
 
 def _raised_directly_in_duckets(error: BaseException) -> bool:
@@ -106,6 +115,17 @@ def install(app: FastAPI) -> None:
     @app.exception_handler(HouseholdBusy)
     async def household_busy(_request: Request, _error: HouseholdBusy) -> JSONResponse:
         return error_response(503, "household_busy", "The household is busy. Try again.")
+
+    @app.exception_handler(MaintenanceBusy)
+    async def maintenance_busy(_request: Request, _error: MaintenanceBusy) -> JSONResponse:
+        return error_response(
+            503, "maintenance_busy", "Another backup or restore is under way. Try again."
+        )
+
+    @app.exception_handler(BackupFailed)
+    async def backup_failed(_request: Request, error: BackupFailed) -> JSONResponse:
+        message = _BACKUP_FAILED.get(error.code, "The backup couldn't be made.")
+        return error_response(409, error.code, message)
 
     @app.exception_handler(DirectoryUnavailable)
     async def directory_unavailable(_request: Request, error: DirectoryUnavailable) -> JSONResponse:
