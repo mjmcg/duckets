@@ -7,7 +7,10 @@ Duckets'.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -40,6 +43,9 @@ from duckets.households.settings import set_time_zone
 from duckets.households.store import HouseholdEntry
 from duckets.models import Household
 from duckets.services.security_log import MAINTENANCE, record_household
+
+# SQLCipher takes a passphrase written like this as the key itself, with or without its salt.
+_KEY = re.compile(rb"x'([0-9a-f]{64})(?:[0-9a-f]{32})?'", re.IGNORECASE)
 
 
 class ImportRefused(Exception):
@@ -161,12 +167,31 @@ def _connect_source(data: bytes, passphrase: str | None, file: Path) -> _Connect
     """Connect to the file that was given: in memory if it's plain, so it's never on the disk."""
     if passphrase is None:
         return sqlite3.connect(":memory:", isolation_level=None)
-    file.touch(mode=0o600)
-    file.write_bytes(data)
-    with suppress(sqlcipher.Error):
-        uri = f"{file.as_uri()}?mode=ro"
-        return connect_passphrase(uri, passphrase, uri=True, isolation_level=None)
+    if _opens_first_page(data, passphrase):
+        file.touch(mode=0o600)
+        file.write_bytes(data)
+        with suppress(sqlcipher.Error):
+            uri = f"{file.as_uri()}?mode=ro"
+            return connect_passphrase(uri, passphrase, uri=True, isolation_level=None)
     raise ImportRefused("wrong_passphrase")
+
+
+def _opens_first_page(data: bytes, passphrase: str) -> bool:
+    """Check the passphrase in memory, against the code at the end of the file's first page.
+
+    SQLCipher can't open a file from memory, and a wrong file, which may not be encrypted at all,
+    mustn't reach the disk. This is SQLCipher 4's standard page layout, the one
+    `connect_passphrase` promises.
+    """
+    page, salt = data[:4096], data[:16]
+    typed = passphrase.encode(errors="surrogatepass")  # What isn't text is refused, never quoted.
+    if written_as_key := _KEY.fullmatch(typed):
+        key = bytes.fromhex(written_as_key[1].decode())
+    else:
+        key = hashlib.pbkdf2_hmac("sha512", typed, salt, 256_000, 32)
+    code_key = hashlib.pbkdf2_hmac("sha512", key, bytes(byte ^ 0x3A for byte in salt), 2, 32)
+    code = hmac.digest(code_key, page[16:-64] + (1).to_bytes(4, "little"), "sha512")
+    return len(page) == 4096 and hmac.compare_digest(code, page[-64:])
 
 
 def _begin_reading(source: _Connection) -> None:

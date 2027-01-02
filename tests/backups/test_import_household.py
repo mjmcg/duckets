@@ -24,7 +24,13 @@ from duckets.backups import importing
 from duckets.backups.full import BackupFailed
 from duckets.backups.household import copy_rows, make_household_export
 from duckets.backups.importing import ImportRefused, import_household, needs_passphrase
-from duckets.db.engine import alembic_config, connect_encrypted, engine_on, migrate
+from duckets.db.engine import (
+    alembic_config,
+    connect_encrypted,
+    connect_passphrase,
+    engine_on,
+    migrate,
+)
 from duckets.dev.demo import DEMO_TODAY
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.store import HouseholdList
@@ -181,6 +187,32 @@ def test_nothing_plain_is_on_the_disk_meanwhile(passphrase, taken_out, there, mo
         assert os.name == "nt" or mode == 0o600
 
 
+@pytest.mark.parametrize("kind", ["zip", "damaged-plain", "wrong-passphrase"])
+def test_a_file_that_does_not_open_is_never_on_the_disk(kind, taken_out, there, monkeypatch):
+    """The working folder is emptied either way, so this looks just before that."""
+    passphrase = PASSPHRASE
+    if kind == "zip":
+        made = io.BytesIO()
+        with zipfile.ZipFile(made, "w") as archive:
+            archive.writestr("accounts.csv", NAME * 1000)
+        data = made.getvalue()
+    elif kind == "damaged-plain":
+        data = b"\xff" * 16 + taken_out.files[None][16:]
+    else:
+        data, passphrase = taken_out.files[PASSPHRASE], f"{PASSPHRASE} "
+    real, found = shutil.rmtree, {}
+
+    def look(folder, **kwargs):
+        found.update({file.name: file.read_bytes() for file in folder.iterdir()})
+        real(folder, **kwargs)
+
+    monkeypatch.setattr(importing.shutil, "rmtree", look)
+
+    _refused(there, "wrong_passphrase", data, passphrase=passphrase)
+
+    assert found == {"prepared.sqlite3": b""}
+
+
 def test_a_passphrase_for_a_plain_file_is_ignored(taken_out, there):
     made = import_household(there.registry, taken_out.files[None], passphrase=PASSPHRASE)
 
@@ -318,6 +350,24 @@ def test_an_odd_passphrase_opens_its_file(taken_out, there):
     data = taken_out.files[ODD_PASSPHRASE]
 
     made = import_household(there.registry, data, passphrase=ODD_PASSPHRASE)
+
+    assert _is_whole(there, made, taken_out)
+
+
+@pytest.mark.parametrize("size", [32, 48], ids=["key", "key-and-salt"])
+def test_a_passphrase_that_sqlcipher_takes_as_a_key(size, taken_out, there, tmp_path):
+    """SQLCipher doesn't stretch one that's written like this, so neither may the first check."""
+    passphrase, file = f"x'{'0F' * size}'", tmp_path / "made.sqlite3"
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as source,
+        closing(connect_passphrase(str(file), passphrase)) as target,
+    ):
+        source.deserialize(taken_out.files[None])
+        source.execute("BEGIN")
+        migrate(engine_on(target))
+        copy_rows(source, target)
+
+    made = import_household(there.registry, file.read_bytes(), passphrase=passphrase)
 
     assert _is_whole(there, made, taken_out)
 
@@ -582,6 +632,22 @@ def test_nothing_in_the_file_is_run(passphrase, taken_out, there, tmp_path):
     made = import_household(there.registry, data, passphrase=passphrase)
 
     assert _is_whole(there, made, taken_out)
+
+
+@BOTH
+def test_the_files_own_rules_are_off(passphrase, taken_out, there, monkeypatch):
+    """An encrypted file is opened read-only, where SQLite skips them anyway: nothing else tells."""
+    real, read_back = importing._begin_reading, []
+
+    def begin_then_ask(source):
+        real(source)
+        read_back.extend(source.execute("PRAGMA ignore_check_constraints").fetchall())
+
+    monkeypatch.setattr(importing, "_begin_reading", begin_then_ask)
+
+    import_household(there.registry, taken_out.files[passphrase], passphrase=passphrase)
+
+    assert read_back == [(1,)]
 
 
 # Failing
