@@ -5,7 +5,9 @@ import { useAuth } from "../auth/AuthGate";
 import { api, ApiError, containedPath, pageNavigation } from "../api/client";
 import { Button, linkClasses } from "../components/ui/button";
 
-export type Household = { id: string; name: string; role?: string };
+// `unavailable`: it can't be opened. Only an Admin's list has such a household; anyone else's says
+// that there is one, and not which.
+export type Household = { id: string; name: string; role?: string; unavailable?: boolean };
 export type AdminDirectoryUser = {
   id: string;
   email: string;
@@ -14,7 +16,7 @@ export type AdminDirectoryUser = {
   households: string[];
 };
 
-type HouseholdList = { households: Household[] };
+type HouseholdList = { households: Household[]; unavailable?: boolean };
 type AdminDirectory = { users: AdminDirectoryUser[] };
 
 const lastHouseholdKey = "duckets.lastHousehold";
