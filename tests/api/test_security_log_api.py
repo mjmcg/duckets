@@ -1672,7 +1672,7 @@ _INSTALL_ACTIONS = {
 _HOUSEHOLD_ACTIONS = {
     *("household_created", "setting_changed", "command_run"),
     *("invite_created", "invite_removed", "invite_accepted", "role_changed", "user_removed"),
-    "quicken_sync_started",
+    *("quicken_sync_started", "household_renamed"),
 }
 
 
@@ -1752,6 +1752,7 @@ def test_log_has_no_household_data(settings, tmp_path, monkeypatch, capsys):
         )
         answers = [
             admin.post(f"/api/households/{household_id}/imports/quicken"),
+            admin.patch(f"/api/households/{household_id}", json={"name": f"{name} 3"}),
             other.post(f"/api/auth{accepted}", json={}),
             admin.delete(f"{access}/invites/{removed}"),
             admin.patch(

@@ -188,6 +188,99 @@ def test_household_names_are_unique(settings):
         registry.close()
 
 
+@pytest.mark.parametrize(
+    ("name", "listed", "refusal"),
+    [
+        ("", True, ValueError),
+        ("x" * 101, True, ValueError),
+        ("bad\nname", True, ValueError),
+        (" ANOTHER household ", True, household_errors.HouseholdNameTaken),
+        ("Renamed household", False, UnknownHousehold),
+    ],
+    ids=["empty", "too-long", "control-character", "taken", "not-listed"],
+)
+def test_rename_refuses(settings, name, listed, refusal):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        registry.create("Another household")
+        before, saved = settings.list_path.read_bytes(), []
+
+        with pytest.raises(refusal):
+            registry.rename(household_id if listed else "0123456789abcdef", name, saved.append)
+
+        assert (settings.list_path.read_bytes(), saved) == (before, [])
+
+
+@pytest.mark.parametrize(
+    ("old", "new"), [("Smith", "SMITH"), ("caf\u00e9", "cafe\u0301")], ids=["capitals", "unicode"]
+)
+def test_rename_to_other_capitals(settings, old, new):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id, saved = registry.create(old), []
+
+        assert registry.rename(household_id, f" {new} ", saved.append) == new
+
+        assert saved == [new]
+        assert [entry.name for entry in registry.households()] == [new]
+
+
+@pytest.mark.parametrize("other", ["rename", "create"])
+def test_two_renames_to_one_name_at_once(settings, other):
+    with closing(HouseholdRegistry(settings)) as registry:
+        ids = [registry.create("First household"), registry.create("Second household")]
+        together = threading.Barrier(2)
+
+        def name_it(act, *args):
+            together.wait(2)
+            try:
+                # Long enough for the other to look at the list too, if nothing stops it.
+                act(*args, lambda _given: time.sleep(0.1))
+                return "won"
+            except household_errors.HouseholdNameTaken:
+                return "taken"
+
+        rename = (registry.rename, ids[0], "Example household")
+        rival = (
+            (registry.rename, ids[1], "EXAMPLE household")
+            if other == "rename"
+            else (registry.create, "EXAMPLE household")
+        )
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = [executor.submit(name_it, *asked) for asked in (rename, rival)]
+            assert sorted(outcome.result(timeout=5) for outcome in outcomes) == ["taken", "won"]
+
+        names = [entry.name.casefold() for entry in registry.households()]
+        assert names.count("example household") == 1
+
+
+def test_a_rename_that_fails_leaves_the_list(settings, monkeypatch, caplog):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        before, saved = settings.list_path.read_bytes(), []
+
+        def fail(*_args):
+            raise PermissionError(errno.EACCES, "synthetic", str(settings.data_dir))
+
+        def refuse(_name):
+            raise ZeroDivisionError
+
+        with pytest.raises(ZeroDivisionError):
+            registry.rename(household_id, "Renamed household", refuse)
+        with monkeypatch.context() as patch:
+            patch.setattr("duckets.households.store.os.replace", fail)
+            with pytest.raises(HouseholdUnavailable) as raised:
+                registry.rename(household_id, "Renamed household", saved.append)
+
+        assert saved == ["Renamed household"]  # Inside first, then the list.
+        assert raised.value.__cause__ is raised.value.__context__ is None
+        assert caplog.messages == ["Household rename failed: PermissionError"]
+        assert settings.list_path.read_bytes() == before
+        assert registry.rename(household_id, "Renamed household", saved.append)  # No lock is held.
+    with closing(HouseholdRegistry(settings, read_only=True)) as reader:
+        with pytest.raises(ReadOnlyRegistry):
+            reader.rename(household_id, "Example household", saved.append)
+
+
 def test_create_failure_lists_nothing(settings, monkeypatch):
     name = "Private Example Household"
 

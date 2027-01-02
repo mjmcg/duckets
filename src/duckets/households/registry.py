@@ -301,6 +301,30 @@ class HouseholdRegistry:
             logger.warning("Household creation failed: %s", failure_type)
             raise HouseholdUnavailable("Household is unavailable.") from None
 
+    def rename(self, household_id: str, name: str, save: Callable[[str], object]) -> str:
+        """Name a household: inside it, which is `save`'s, then in the list. Gives the name.
+
+        The caller is its writer, and commits what `save` did only after this: an error means the
+        list is as it was. `save` must never call this registry, whose lock is held meanwhile.
+        """
+        try:
+            with self._state_changed:
+                self._wait_for_close()
+                self._require_writable()
+                name = self._valid_name(name)
+                others = {entry.id: entry.name for entry in self._households.entries()}
+                if others.pop(household_id, None) is None:
+                    raise UnknownHousehold("Unknown household.")
+                if household_name_key(name) in map(household_name_key, others.values()):
+                    raise HouseholdNameTaken()
+                save(name)
+                self._households.rename(household_id, name)
+                return name
+        except OSError as error:
+            failure_type = type(error).__name__
+        logger.warning("Household rename failed: %s", failure_type)
+        raise HouseholdUnavailable("Household is unavailable.") from None
+
     def open(self, household_id: str) -> OpenHousehold:
         with self._state_changed:
             self._wait_for_close()
