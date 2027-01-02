@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from duckets.settings import Settings
@@ -118,6 +118,15 @@ class HouseholdList:
         if any(household_name_key(existing.name) == key for existing in entries):
             raise ValueError("household name is already listed")
         self._write([*entries, entry])
+
+    def rename(self, household_id: str, name: str) -> None:
+        """The registry has checked that it's listed, and that the name is valid and free."""
+        self._write(
+            [
+                replace(entry, name=name) if entry.id == household_id else entry
+                for entry in self.entries()
+            ]
+        )
 
     def remove(self, household_id: str) -> None:
         if not valid_id(household_id):

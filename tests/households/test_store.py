@@ -1,7 +1,7 @@
 import json
 import os
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -51,6 +51,16 @@ def test_store_round_trip(settings):
     assert store.entries() == [FIRST, SECOND]
     assert store.get(FIRST.id) == FIRST
     assert store.get("0000000000000000") is None
+
+
+def test_rename_keeps_the_order_and_the_other_entries(settings):
+    store = HouseholdList(settings)
+    store.add(FIRST)
+    store.add(SECOND)
+
+    store.rename(FIRST.id, "Renamed household")
+
+    assert store.entries() == [replace(FIRST, name="Renamed household"), SECOND]
 
 
 def test_store_absent_file_is_empty(settings):
