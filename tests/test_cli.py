@@ -1,8 +1,11 @@
+import errno
+import getpass
 import io
 import logging
 import os
 import re
 import ssl
+import stat
 import sys
 import time
 import warnings
@@ -29,6 +32,7 @@ from duckets.households.errors import HouseholdBusy, HouseholdUnavailable
 from duckets.households.owner import OwnerLock
 from duckets.households.registry import HouseholdRegistry, OpenHousehold
 from duckets.households.settings import read_settings
+from duckets.households.store import HouseholdList
 from duckets.importers import pipeline
 from duckets.importers.snapshot import parse_snapshot
 from duckets.models.household import Account
@@ -187,6 +191,7 @@ def _seed_demo_run_for_zone(settings, time_zone):
 
 
 def test_households_create_list_remove(cli_env_empty, capsys):
+    _create_admin(cli_env_empty)
     assert main(["households", "create", "First 123456"]) == 0
     first = capsys.readouterr().out.strip()
     assert main(["households", "create", "Second"]) == 0
@@ -201,16 +206,23 @@ def test_households_create_list_remove(cli_env_empty, capsys):
     first_file = cli_env_empty.data_dir / "households" / f"{first}.sqlite3"
     assert main(["households", "remove", first]) == 2
     out = capsys.readouterr()
-    assert out.err == (
-        "This removes the household from the list. Its file is kept. A Full backup that has it "
-        "can bring it back (duckets restore). Run again with --yes.\n"
+    assert (out.out, out.err) == (
+        "",
+        f"This deletes household {first} from this Duckets. Your backups aren't changed. Duckets "
+        "makes one more now and keeps it for 30 days, so make a Household export if you may want "
+        "it later. Run again with --yes.\n",
     )
     assert first_file.is_file()
     assert _household_ids(cli_env_empty) == [first, second]
+    assert list_backups(cli_env_empty) == []
 
     assert main(["households", "remove", first, "--yes"]) == 0
-    assert capsys.readouterr().out == "Removed from the list; the file is kept.\n"
-    assert first_file.is_file()
+    out = capsys.readouterr()
+    [made] = list_backups(cli_env_empty)
+    assert (out.out, out.err) == (f"Deleted. The backup made first: {made.name}\n", "")
+    assert made.why is Why.DELETE
+    assert made.good_for(first)
+    assert not first_file.exists()
     assert _household_ids(cli_env_empty) == [second]
 
 
@@ -289,11 +301,13 @@ def test_household_option_write_targets_second_of_two(cli_env_empty, capsys):
 )
 def test_household_writes_reject_unlisted_valid_id(cli_env_empty, capsys, command):
     household_id = _create_household(cli_env_empty, "Removed")
-    registry = HouseholdRegistry(cli_env_empty)
-    try:
-        registry.remove(household_id)
-    finally:
-        registry.close()
+    if "remove" in command:  # With its file still there, this would delete it.
+        _create_admin(cli_env_empty)
+        with closing(HouseholdRegistry(cli_env_empty)) as registry:
+            with registry.holding(household_id):
+                registry.remove(household_id)
+    else:
+        HouseholdList(cli_env_empty).remove(household_id)
 
     argv = [part.format(id=household_id) for part in command]
     assert main(argv) == 2
@@ -600,6 +614,9 @@ def test_commands_refuse_while_served(cli_env, capsys):
             ["households", "create", "Private household"],
             ["households", "remove", household_id, "--yes"],
             ["households", "set", household_id, "--no-price-key"],
+            ["households", "export", household_id, "missing/holiday.sqlite3"],
+            ["households", "import", "missing/holiday.sqlite3"],
+            ["households", "spreadsheets", household_id, "missing/holiday.zip"],
             ["reset-admin", ADMIN_EMAIL],
             ["backup"],
             ["restore", "holiday.zip", "--household", household_id],
@@ -663,6 +680,10 @@ def test_other_commands_say_the_settings_are_invalid(cli_env, monkeypatch, capsy
     [
         *("serve", "households", "households create", f"reset-admin {ADMIN_EMAIL}", "backup"),
         *("restore holiday.zip --household 0123456789abcdef --yes", "backups holiday.zip", "demo"),
+        "households remove not-an-id",
+        "households export 0123456789abcdef missing/holiday.sqlite3",
+        "households import missing/holiday.sqlite3",
+        "households spreadsheets 0123456789abcdef missing/holiday.zip",
     ],
 )
 def test_commands_need_the_server_key(command, problem, cli_env, tmp_path, monkeypatch, capfd):
@@ -2312,7 +2333,7 @@ def test_removing_a_household_is_logged(cli_env, monkeypatch):
 
     assert main([*remove, "--yes"]) == 0
     assert _household_ids(cli_env) == []
-    assert _accounts_log(cli_env) == [_on_the_accounts_file("household_removed", household_id)]
+    assert _accounts_log(cli_env) == [_on_the_accounts_file("household_deleted", household_id)]
 
 
 BACKUP_NAME = r"duckets-full-\d{8}T\d{6}Z-hand\.zip"
@@ -3121,6 +3142,620 @@ def test_backups_command_says_once_that_the_key_is_another(
     assert not (tmp_path / "other").exists()
 
 
+PASSPHRASE = f"  {OLD_PASSWORD} "  # Its spaces count too.
+
+
+@pytest.fixture
+def taken_out(cli_env, tmp_path):
+    """A command that makes a Household export of the one household, and the file it makes."""
+    file = tmp_path / "holiday.sqlite3"
+    argv = ["households", "export", _one_household_id(cli_env), str(file)]
+    return SimpleNamespace(settings=cli_env, file=file, argv=argv)
+
+
+def _type(monkeypatch, file, *answers):
+    """Answer each hidden prompt. Gives the prompts, and the file's mode at each."""
+    asked, waiting = [], iter(answers)
+
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    def answer(prompt):
+        asked.append((prompt, stat.S_IMODE(file.stat().st_mode)))
+        typed = next(waiting)
+        if isinstance(typed, BaseException):
+            raise typed
+        return typed
+
+    monkeypatch.setattr(sys, "stdin", Terminal())
+    monkeypatch.setattr("duckets.cli.getpass.getpass", answer)
+    return asked
+
+
+def _household_in(file, passphrase):
+    """The household's name, read as another tool would."""
+    from sqlcipher3 import dbapi2 as sqlcipher
+
+    with closing(sqlcipher.connect(str(file))) as connection:
+        if passphrase is not None:
+            connection.execute(f"PRAGMA key = '{passphrase}'")
+        return connection.execute("SELECT name FROM household").fetchall()
+
+
+def _nothing_was_made(taken_out):
+    assert not os.path.lexists(taken_out.file)
+    assert _household_log(taken_out.settings, taken_out.argv[2]) == []
+    OwnerLock.acquire(taken_out.settings).release()
+
+
+def test_household_export_with_a_passphrase(taken_out, monkeypatch, capsys, caplog):
+    caplog.set_level(logging.DEBUG)
+    asked = _type(monkeypatch, taken_out.file, PASSPHRASE, PASSPHRASE)
+
+    assert main(taken_out.argv) == 0
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        f"Household export made: {taken_out.file}\n"
+        "Only its passphrase opens it. Duckets doesn't keep the passphrase.\n",
+        "",
+    )
+    assert [prompt for prompt, _mode in asked] == ["Passphrase: ", "Passphrase again: "]
+    if os.name != "nt":  # The file is there first, and only its owner can read it.
+        assert {mode for _prompt, mode in asked} == {0o600}
+        assert stat.S_IMODE(taken_out.file.stat().st_mode) == 0o600
+    assert _household_in(taken_out.file, PASSPHRASE) == [("Existing household",)]
+    log = _household_log(taken_out.settings, taken_out.argv[2])
+    assert log == [_on_the_server("household_exported", "encrypted")]
+    assert OLD_PASSWORD not in caplog.text + str(log)
+    assert str(taken_out.file) not in caplog.text
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "", "\nAnother line\n"])
+def test_a_passphrase_piped_in_loses_only_its_line_ending(ending, taken_out, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{PASSPHRASE}{ending}", newline="\n"))
+
+    assert main(taken_out.argv) == 0
+
+    assert _household_in(taken_out.file, PASSPHRASE) == [("Existing household",)]
+
+
+def test_household_export_without_encryption(taken_out, monkeypatch, capsys):
+    asked = _type(monkeypatch, taken_out.file)
+
+    assert main([*taken_out.argv, "--no-encryption"]) == 0
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        f"Household export made: {taken_out.file}\n"
+        "It isn't encrypted: anyone with this file can read everything in it.\n",
+        "",
+    )
+    assert asked == []
+    assert _household_in(taken_out.file, None) == [("Existing household",)]
+    log = _household_log(taken_out.settings, taken_out.argv[2])
+    assert log == [_on_the_server("household_exported", "not_encrypted")]
+
+
+@pytest.mark.parametrize(
+    ("typed", "sentence"),
+    [
+        (["short"] * 2, "Use at least 12 characters."),
+        (["x" * 1025] * 2, "Use at most 1,024 characters."),
+        (["PASSWORD1234"] * 2, "Choose a less common passphrase."),
+        ([f"{OLD_PASSWORD}\0"] * 2, "That passphrase can't be used."),
+        ([OLD_PASSWORD, f"{OLD_PASSWORD} "], "The two passphrases don't match."),
+        (
+            [getpass.GetPassWarning("synthetic")],
+            "The passphrase can't be typed here without showing it. Pipe it in instead.",
+        ),
+    ],
+    ids=["short", "long", "common", "nul", "not-the-same", "would-show"],
+)
+def test_a_passphrase_that_is_refused(typed, sentence, taken_out, monkeypatch, capsys):
+    _type(monkeypatch, taken_out.file, *typed)
+
+    assert main(taken_out.argv) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{sentence}\n")
+    _nothing_was_made(taken_out)
+
+
+def test_stopping_at_the_passphrase_leaves_no_file(taken_out, monkeypatch):
+    _type(monkeypatch, taken_out.file, KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        main(taken_out.argv)
+
+    _nothing_was_made(taken_out)
+
+
+@pytest.mark.parametrize("kind", ["file", "link", "folder"])
+def test_household_export_never_writes_over_anything(
+    kind, taken_out, tmp_path, monkeypatch, capsys
+):
+    if kind == "file":
+        taken_out.file.write_bytes(b"kept")
+    elif kind == "folder":
+        taken_out.file.mkdir()
+    elif os.name == "nt":
+        pytest.skip("POSIX links")
+    else:
+        taken_out.file.symlink_to(tmp_path / "elsewhere")
+    asked = _type(monkeypatch, taken_out.file)
+
+    assert main(taken_out.argv) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "That file is already there. Choose another name.\n")
+    assert asked == []
+    assert os.path.lexists(taken_out.file)
+    assert not (tmp_path / "elsewhere").exists()
+    if kind == "file":
+        assert taken_out.file.read_bytes() == b"kept"
+    assert _household_log(taken_out.settings, taken_out.argv[2]) == []
+
+
+@pytest.mark.parametrize("place", ["missing/holiday.sqlite3", "~nosuchuser/holiday.sqlite3"])
+def test_household_export_where_no_file_can_be_made(place, taken_out, tmp_path, capsys):
+    place = place if place.startswith("~") else str(tmp_path / place)
+
+    assert main([*taken_out.argv[:3], place, "--no-encryption"]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "Duckets can't write that file.\n")
+    _nothing_was_made(taken_out)
+
+
+def test_a_household_export_that_cannot_be_written_leaves_no_file(taken_out, monkeypatch, capsys):
+    """A full disk may say so only when it's asked whether everything is there."""
+
+    def fail(_descriptor):
+        raise OSError(errno.ENOSPC, "synthetic", str(taken_out.file))
+
+    monkeypatch.setattr(os, "fsync", fail)
+
+    assert main([*taken_out.argv, "--no-encryption"]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "Duckets can't write that file.\n")
+    assert not taken_out.file.exists()
+
+
+def test_a_household_export_that_cannot_be_closed_is_not_made(taken_out, monkeypatch, capsys):
+    monkeypatch.setattr(os, "fsync", os.close)  # So closing the file itself fails.
+
+    assert main([*taken_out.argv, "--no-encryption"]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "Duckets can't write that file.\n")
+    assert not taken_out.file.exists()
+
+
+def test_a_household_export_stays_when_nothing_can_be_printed(taken_out, monkeypatch):
+    class Closed(io.StringIO):
+        def write(self, _text):
+            raise BrokenPipeError(errno.EPIPE, "synthetic")
+
+    monkeypatch.setattr(sys, "stdout", Closed())
+
+    assert main([*taken_out.argv, "--no-encryption"]) == 1
+
+    assert _household_in(taken_out.file, None) == [("Existing household",)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="an open file can't be removed there")
+def test_a_household_export_that_is_gone_is_not_made(taken_out, capsys):
+    """Duckets empties its own working folder while it makes one."""
+    taken_out.settings.work_dir.mkdir()
+    file = taken_out.settings.work_dir / "holiday.sqlite3"
+
+    assert main([*taken_out.argv[:3], str(file), "--no-encryption"]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "Duckets can't write that file.\n")
+    assert not file.exists()
+
+
+@pytest.mark.parametrize("size", [20_000, 2_000_000])
+def test_a_household_export_that_does_not_fit_leaves_no_file(size, taken_out, monkeypatch, capsys):
+    """Closing the file tries to write the rest again, and that fails too."""
+    resource = pytest.importorskip("resource", reason="POSIX limits")
+    before = resource.getrlimit(resource.RLIMIT_FSIZE)
+
+    def make(*_args):
+        resource.setrlimit(resource.RLIMIT_FSIZE, (10_000, before[1]))
+        return b"x" * size
+
+    monkeypatch.setattr("duckets.backups.household.make_household_export", make)
+
+    try:
+        code = main([*taken_out.argv, "--no-encryption"])
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, before)
+
+    out = capsys.readouterr()
+    assert (code, out.out, out.err) == (2, "", "Duckets can't write that file.\n")
+    assert not taken_out.file.exists()
+
+
+@pytest.mark.parametrize(
+    ("code", "sentence"),
+    [
+        (
+            "household_damaged",
+            "This household is damaged. Restore it from a Full backup first.",
+        ),
+        ("no_space", "There isn't enough free space to export it."),
+        ("copy_failed", "A file couldn't be copied. Try again."),
+        ("not-opened", "This household can't be opened."),
+    ],
+)
+def test_a_failed_household_export_says_why(code, sentence, taken_out, monkeypatch, capsys):
+    from duckets.backups.full import BackupFailed
+
+    def fail(*_args):
+        raise HouseholdUnavailable("synthetic") if code == "not-opened" else BackupFailed(code)
+
+    monkeypatch.setattr("duckets.backups.household.make_household_export", fail)
+
+    assert main([*taken_out.argv, "--no-encryption"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{sentence}\n")
+    _nothing_was_made(taken_out)
+
+
+@pytest.mark.parametrize("limit", [10, 9])
+def test_a_household_export_too_big_to_import_says_so(limit, taken_out, monkeypatch, capsys):
+    from duckets.backups import household
+
+    assert household.MAX_IMPORT_BYTES == 200_000_000
+    monkeypatch.setattr(household, "MAX_IMPORT_BYTES", limit)
+    monkeypatch.setattr(household, "make_household_export", lambda *_args: b"x" * 10)
+
+    assert main([*taken_out.argv, "--no-encryption"]) == 0
+
+    said = "It's over 200 MB, so Duckets can't import it back.\n"
+    assert (said in capsys.readouterr().out) is (limit == 9)
+    assert taken_out.file.read_bytes() == b"x" * 10
+
+
+def test_household_export_of_an_unknown_household(taken_out, capsys):
+    assert main(["households", "export", "a" * 16, str(taken_out.file)]) == 2
+
+    assert capsys.readouterr().err == "No such household.\n"
+    _nothing_was_made(taken_out)
+
+
+@pytest.fixture
+def given(taken_out, monkeypatch, capsys):
+    """Make a Household export, encrypted or not. Gives the command that imports it."""
+
+    def make(passphrase=None):
+        if passphrase is None:
+            assert main([*taken_out.argv, "--no-encryption"]) == 0
+        else:
+            _type(monkeypatch, taken_out.file, passphrase, passphrase)
+            assert main(taken_out.argv) == 0
+        capsys.readouterr()
+        return ["households", "import", str(taken_out.file)]
+
+    return make
+
+
+def _household_names(settings):
+    with closing(HouseholdRegistry(settings, read_only=True)) as registry:
+        return [entry.name for entry in registry.households()]
+
+
+def _imported_as(name, settings):
+    """What the command says, with the id of the newest household."""
+    return (
+        f"Imported as {name} ({_household_ids(settings)[-1]}). Only Admins can open it. Invite "
+        "people to it, and enter its price key and Quicken file again if it had them.\n"
+    )
+
+
+def _not_imported(settings, capsys, sentence):
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{sentence}\n")
+    assert _household_names(settings) == ["Existing household"]
+    OwnerLock.acquire(settings).release()
+
+
+def test_importing_a_household(given, cli_env, monkeypatch, capsys, caplog):
+    caplog.set_level(logging.DEBUG)
+    argv = given(PASSPHRASE)
+    asked = _type(monkeypatch, Path(argv[-1]), PASSPHRASE)
+
+    assert main([*argv, "--name", "Marmoset 000000987654"]) == 0
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (_imported_as("Marmoset …7654", cli_env), "")
+    assert [prompt for prompt, _mode in asked] == ["Passphrase: "]
+    assert _household_names(cli_env) == ["Existing household", "Marmoset 000000987654"]
+    log = _household_log(cli_env, _household_ids(cli_env)[-1])
+    assert log == [_on_the_server("household_imported", "encrypted")]
+    for private in (OLD_PASSWORD, "Marmoset", argv[-1]):
+        assert private not in caplog.text
+
+
+def test_importing_a_plain_household_asks_for_nothing(given, cli_env, monkeypatch, capsys):
+    argv = given()
+    asked = _type(monkeypatch, Path(argv[-1]))
+
+    assert main([*argv, "--name", "New household"]) == 0
+
+    assert capsys.readouterr().out == _imported_as("New household", cli_env)
+    assert asked == []
+
+
+def test_importing_into_a_new_data_folder(given, tmp_path, monkeypatch, capsys):
+    argv = given()
+    settings = SimpleNamespace(data_dir=tmp_path / "new")
+    monkeypatch.setenv("DUCKETS_DATA_DIR", str(settings.data_dir))
+
+    assert main(argv) == 0
+
+    assert capsys.readouterr().out.startswith("Imported as Existing household (")
+
+
+@pytest.mark.parametrize(
+    ("typed", "sentence", "code"),
+    [
+        (
+            f"{OLD_PASSWORD} ",
+            "That passphrase doesn't open this file, or it isn't a Household export.",
+            1,
+        ),
+        (
+            getpass.GetPassWarning("synthetic"),
+            "The passphrase can't be typed here without showing it. Pipe it in instead.",
+            2,
+        ),
+    ],
+    ids=["wrong", "would-show"],
+)
+def test_importing_with_the_wrong_passphrase(
+    typed, sentence, code, given, cli_env, monkeypatch, capsys
+):
+    argv = given(PASSPHRASE)
+    _type(monkeypatch, Path(argv[-1]), typed)
+
+    assert main(argv) == code
+
+    _not_imported(cli_env, capsys, sentence)
+
+
+@pytest.mark.parametrize(
+    ("kind", "sentence"),
+    [
+        ("empty", "That file isn't a Household export, or it's damaged."),
+        ("cut-short", "That file isn't a Household export, or it's damaged."),
+        # So big that it couldn't be read: it's refused by its size.
+        ("too-large", "That file is too big. Duckets imports up to 200 MB."),
+        ("missing", "That file can't be read."),
+        ("folder", "That file can't be read."),
+        ("no-such-home", "That file can't be read."),
+    ],
+)
+def test_importing_what_is_not_an_export(
+    kind, sentence, given, cli_env, tmp_path, monkeypatch, capsys
+):
+    argv = given()
+    file = Path(argv[-1])
+    asked = _type(monkeypatch, file)
+    if kind == "empty":
+        file.write_bytes(b"")
+    elif kind == "cut-short":
+        os.truncate(file, file.stat().st_size // 2)
+    elif kind == "too-large":
+        os.truncate(file, 1 << 40)
+    else:
+        places = {"missing": tmp_path / "missing", "folder": tmp_path}
+        argv[-1] = str(places.get(kind, "~nosuchuser/holiday.sqlite3"))
+
+    assert main(argv) == 1
+
+    _not_imported(cli_env, capsys, sentence)
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    ("code", "sentence"),
+    [
+        ("newer", "This file was made by a newer Duckets. Update Duckets, then try again."),
+        ("name_invalid", "That name can't be used. Give a different one with --name."),
+        ("name_taken", "Another household has that name. Give a different one with --name."),
+        ("no_space", "There isn't enough free space to import it."),
+        ("copy_failed", "It couldn't be imported. Nothing was changed. Try again."),
+    ],
+)
+def test_an_import_that_fails_says_why(code, sentence, given, cli_env, monkeypatch, capsys):
+    from duckets.backups.full import BackupFailed
+    from duckets.backups.importing import ImportRefused
+
+    argv = given()
+
+    def fail(*_args, **_kwargs):
+        raise (BackupFailed if code in ("no_space", "copy_failed") else ImportRefused)(code)
+
+    if code != "name_taken":  # It is: the household it was made from is still there.
+        monkeypatch.setattr("duckets.backups.importing.import_household", fail)
+
+    assert main(argv) == 1
+
+    _not_imported(cli_env, capsys, sentence)
+
+
+@pytest.fixture
+def sheets(cli_env, tmp_path):
+    """A command that makes the one household's spreadsheets, and the file it makes."""
+    file = tmp_path / "holiday.zip"
+    argv = ["households", "spreadsheets", _one_household_id(cli_env), str(file)]
+    return SimpleNamespace(settings=cli_env, file=file, argv=argv)
+
+
+def test_households_spreadsheets(sheets, capsys, caplog):
+    import zipfile
+
+    caplog.set_level(logging.DEBUG)
+
+    assert main(sheets.argv) == 0
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        f"Exported to {sheets.file}. It isn't encrypted: anyone with this file can read it. "
+        "Duckets can't read it back.\n",
+        "",
+    )
+    with zipfile.ZipFile(sheets.file) as made:
+        names = ["accounts.csv", "transactions.csv", "holdings.csv", "prices.csv"]
+        assert made.namelist() == names
+    if os.name != "nt":
+        assert stat.S_IMODE(sheets.file.stat().st_mode) == 0o600
+    log = _household_log(sheets.settings, sheets.argv[2])
+    assert log == [_on_the_server("spreadsheets_exported", "csv")]
+    assert str(sheets.file) not in caplog.text
+    OwnerLock.acquire(sheets.settings).release()
+
+
+def test_spreadsheets_hold_the_household_until_the_log_is_saved(sheets, monkeypatch):
+    from duckets import cli
+    from duckets.services import spreadsheets
+
+    opened, held = [], []
+    real_open = HouseholdRegistry.open
+
+    def open_and_keep(registry, household_id):
+        opened.append(real_open(registry, household_id))
+        return opened[-1]
+
+    def watch(module, name):
+        real = getattr(module, name)
+
+        def look(*args, **kwargs):
+            held.append((name, opened[-1].write_lock.locked()))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, look)
+
+    monkeypatch.setattr(HouseholdRegistry, "open", open_and_keep)
+    watch(spreadsheets, "make_spreadsheets")
+    watch(cli, "record_household")
+
+    assert main(sheets.argv) == 0
+
+    assert held == [("make_spreadsheets", True), ("record_household", True)]
+
+
+def test_households_spreadsheets_never_write_over_a_file(sheets, capsys):
+    sheets.file.write_bytes(b"kept")
+
+    assert main(sheets.argv) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "That file is already there. Choose another name.\n")
+    assert sheets.file.read_bytes() == b"kept"
+    assert _household_log(sheets.settings, sheets.argv[2]) == []
+
+
+def test_spreadsheets_that_cannot_be_written_leave_no_file(sheets, monkeypatch, capsys):
+    def fail(_descriptor):
+        raise OSError(errno.ENOSPC, "synthetic", str(sheets.file))
+
+    monkeypatch.setattr(os, "fsync", fail)
+
+    assert main(sheets.argv) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "Duckets can't write that file.\n")
+    assert not sheets.file.exists()
+    log = _household_log(sheets.settings, sheets.argv[2])
+    assert log == [_on_the_server("spreadsheets_exported", "csv")]  # Saved before the writing.
+
+
+@pytest.mark.parametrize("byte", [-2000, 2000], ids=["opens", "does-not-open"])
+def test_a_damaged_household_gives_no_spreadsheets(byte, sheets, capsys):
+    path = sheets.settings.households_dir / f"{sheets.argv[2]}.sqlite3"
+    data = bytearray(path.read_bytes())
+    data[byte] ^= 1
+    path.write_bytes(data)
+
+    assert main(sheets.argv) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        "This household is damaged. Restore it from a Full backup first.\n",
+    )
+    assert not sheets.file.exists()
+
+
+def test_households_spreadsheets_of_an_unknown_household(sheets, capsys):
+    assert main(["households", "spreadsheets", "a" * 16, str(sheets.file)]) == 2
+
+    assert capsys.readouterr().err == "No such household.\n"
+    _nothing_was_made(sheets)
+
+
+def test_a_large_household_in_time(cli_env, tmp_path):
+    """16,000 transactions and 150,000 prices."""
+    import zipfile
+    from decimal import Decimal
+
+    from sqlalchemy import insert
+
+    from duckets.dev.demo import seed_demo
+    from duckets.models.portfolio import Activity, Price
+
+    day = date(1950, 1, 1)
+    with _db_write_session(cli_env) as session:
+        seed_demo(session)
+        account = session.scalar(select(func.min(Account.id)))
+        session.execute(
+            insert(Activity),
+            [
+                {
+                    "account_id": account,
+                    "security_id": 1,
+                    "date": day + timedelta(days=number),
+                    "activity_type": "buy",
+                    "quantity": Decimal("1"),
+                    "amount": Decimal("10"),
+                    "payee": "Example payee",
+                    "source": "manual",
+                }
+                for number in range(16_000)
+            ],
+        )
+        session.execute(
+            insert(Price),
+            [
+                {
+                    "security_id": 1 + number % 4,
+                    "date": day + timedelta(days=number // 4),
+                    "close": Decimal("100.25"),
+                    "provider": "example",
+                }
+                for number in range(150_000)
+            ],
+        )
+        session.commit()
+    file = tmp_path / "holiday.zip"
+
+    started = time.monotonic()
+    assert main(["households", "spreadsheets", _one_household_id(cli_env), str(file)]) == 0
+
+    assert time.monotonic() - started < 30
+    with zipfile.ZipFile(file) as made:
+        for name, fewest in (("transactions.csv", 16_000), ("prices.csv", 150_000)):
+            assert made.read(name).count(b"\r\n") > fewest
+
+
 @pytest.fixture
 def older_env(cli_env, monkeypatch):
     """One household and an Admin, both in files an older Duckets made. `serve` ends at once."""
@@ -3150,6 +3785,9 @@ def _run(argv):
         ("households create New", 0),
         ("households set ID --no-price-key", 0),
         ("households remove ID --yes", 0),
+        ("households export ID FILE", 2),  # A file with that name is already there.
+        ("households spreadsheets ID FILE", 2),  # So is that.
+        ("households import missing/holiday.sqlite3", 1),
         (f"reset-admin {ADMIN_EMAIL}", 0),
         ("backup", 0),
         ("demo", 0),
@@ -3182,10 +3820,131 @@ def test_no_command_updates_what_it_cannot_back_up(command, older_env, capsys):
     OwnerLock.acquire(older_env).release()
 
 
-def test_removing_a_household_without_an_accounts_file_creates_none(cli_env):
+@pytest.mark.parametrize("accounts", ["missing", "empty"])
+def test_removing_a_household_without_an_accounts_file_creates_none(accounts, cli_env, capsys):
     household_id = _one_household_id(cli_env)
+    if accounts == "empty":
+        cli_env.install_db_path.write_bytes(b"")
+    before = snapshot(cli_env.data_dir)
+
+    for more in ([], ["--yes"]):
+        assert main(["households", "remove", household_id, *more]) == 1
+        out = capsys.readouterr()
+        assert (out.out, out.err) == (
+            "",
+            "No one has set up sign-in in this data folder. Check DUCKETS_DATA_DIR.\n",
+        )
+
+    assert snapshot(cli_env.data_dir) == before
+
+
+@pytest.mark.parametrize("more", [[], ["--yes"]])
+@pytest.mark.parametrize("asked", ["../x", "0123456789abcdef"])
+def test_removing_a_household_that_is_not_there(asked, more, backup_env, capsys):
+    """An id that could be one is looked for; either way, nothing is made or said first."""
+    assert main(["households", "remove", asked, *more]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "No such household.\n")
+    assert os.listdir(backup_env.backup_dir) == []
+    assert _accounts_log(backup_env) == []
+
+
+def test_removing_a_damaged_household(backup_env, capsys):
+    household_id = _one_household_id(backup_env)
+    file = backup_env.households_dir / f"{household_id}.sqlite3"
+    file.write_bytes(file.read_bytes()[:5000])
+
+    assert main(["households", "remove", household_id]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == (
+        "",
+        f"This deletes household {household_id} from this Duckets. It's damaged, so it can't be "
+        "backed up, and what's in it will be gone for good. Run again with --yes.\n",
+    )
+    assert file.exists()
+    assert os.listdir(backup_env.backup_dir) == []
 
     assert main(["households", "remove", household_id, "--yes"]) == 0
 
-    assert _household_ids(cli_env) == []
-    assert not cli_env.install_db_path.exists()
+    out = capsys.readouterr()
+    [made] = os.listdir(backup_env.backup_dir)
+    assert (out.out, out.err) == (
+        f"Deleted. The backup made first: {made}\n",
+        f"Damaged or missing, so not in this backup: {household_id}\n",
+    )
+    assert not file.exists()
+    assert _household_ids(backup_env) == []
+
+
+def test_removing_a_household_whose_file_stays(backup_env, monkeypatch, capsys):
+    household_id = _one_household_id(backup_env)
+    file, unlink = backup_env.households_dir / f"{household_id}.sqlite3", Path.unlink
+
+    def refuse(path, **kwargs):
+        if path == file:
+            raise PermissionError(13, "synthetic", str(path))
+        unlink(path, **kwargs)
+
+    with monkeypatch.context() as failing:
+        failing.setattr(Path, "unlink", refuse)
+        assert main(["households", "remove", household_id, "--yes"]) == 1
+
+    out = capsys.readouterr()
+    [made] = os.listdir(backup_env.backup_dir)
+    assert (out.out, out.err) == (
+        f"Deleted. The backup made first: {made}\n",
+        "Deleted, but its file couldn't be removed. Run this again.\n",
+    )
+    assert _household_ids(backup_env) == []
+    assert file.exists()
+
+    assert main(["households", "remove", household_id, "--yes"]) == 0  # As it says.
+    assert not file.exists()
+    OwnerLock.acquire(backup_env).release()
+
+
+@pytest.mark.parametrize(
+    ("code", "sentence"),
+    [
+        ("folder_missing", "The backup folder isn't there. Is its drive connected?"),
+        ("no_space", "There isn't enough free space for a backup."),
+    ],
+)
+def test_removing_a_household_that_cannot_be_backed_up(
+    code, sentence, backup_env, monkeypatch, capsys
+):
+    from duckets.backups.full import BackupFailed
+
+    household_id = _one_household_id(backup_env)
+    if code == "folder_missing":
+        backup_env.backup_dir.rmdir()
+    else:
+
+        def fail(*_args, **_kwargs):
+            raise BackupFailed(code)
+
+        monkeypatch.setattr("duckets.backups.full.write_full_backup", fail)
+
+    assert main(["households", "remove", household_id, "--yes"]) == 1
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", f"{sentence}\n")
+    assert _household_ids(backup_env) == [household_id]
+    assert (backup_env.households_dir / f"{household_id}.sqlite3").is_file()
+    assert _accounts_log(backup_env) == []
+    OwnerLock.acquire(backup_env).release()
+
+
+def test_removing_a_household_never_empties_a_folder_through_a_link(
+    linked_work, backup_env, capsys
+):
+    household_id, before = _one_household_id(backup_env), snapshot(linked_work)
+
+    assert main(["households", "remove", household_id, "--yes"]) == 2
+
+    out = capsys.readouterr()
+    assert (out.out, out.err) == ("", "The data folder can't be used.\n")
+    assert snapshot(linked_work) == before
+    assert _household_ids(backup_env) == [household_id]

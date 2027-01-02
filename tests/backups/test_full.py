@@ -24,6 +24,7 @@ from duckets.db.engine import connect_encrypted
 from duckets.households.errors import HouseholdBusy
 from duckets.households.registry import HouseholdRegistry
 from duckets.households.settings import set_finnhub_api_key
+from duckets.households.store import HouseholdList
 from duckets.models.household import Person
 from duckets.settings import Settings
 from tests.conftest import write_key_file
@@ -283,7 +284,7 @@ def test_held_and_extra_households(install, monkeypatch):
     """A restore or a delete already holds its household, which may be off the list by then."""
     registry = install.registry
     monkeypatch.setattr(registry, "holding", partial(registry.holding, timeout=0.1))
-    registry.remove(install.second)
+    HouseholdList(install.settings).remove(install.second)
 
     with registry.holding(install.first):
         with pytest.raises(HouseholdBusy):

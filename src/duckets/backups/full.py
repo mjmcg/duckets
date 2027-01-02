@@ -39,9 +39,10 @@ logger = logging.getLogger("duckets")
 
 
 class BackupFailed(Exception):
-    """No backup was made.
+    """No backup or export was made.
 
-    `code` is `folder_missing`, `folder_empty`, `folder_unusable`, `no_space` or `copy_failed`.
+    `code` is `folder_missing`, `folder_empty`, `folder_unusable`, `no_space` or `copy_failed`; for
+    a Household export `household_damaged`, `no_space` or `copy_failed`.
     """
 
     def __init__(self, code: str) -> None:

@@ -5,15 +5,17 @@ from __future__ import annotations
 import argparse
 import getpass
 import ipaddress
+import os
 import re
 import ssl
 import sys
 import tempfile
 import warnings
+from collections.abc import Callable
 from contextlib import ExitStack, closing
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
@@ -67,7 +69,16 @@ BACKUP_FAILED = {
     "folder_unusable": "Duckets can't write to the backup folder.",
     "no_space": "There isn't enough free space for a backup.",
     "copy_failed": "A file couldn't be copied. Try again.",
+    "household_damaged": "This household is damaged. Restore it from a Full backup first.",
 }
+EXPORT_FAILED = BACKUP_FAILED | {"no_space": "There isn't enough free space to export it."}
+PASSPHRASE_REFUSED = {
+    "too_short": "Use at least 12 characters.",
+    "too_long": "Use at most 1,024 characters.",
+    "too_common": "Choose a less common passphrase.",
+    "invalid": "That passphrase can't be used.",
+}
+FILE_NOT_WRITTEN = "Duckets can't write that file."
 BACKUP_FOLDER_UNREADABLE = "Duckets can't read the backup folder."
 BACKUP_ON_THE_SAME_DISK = (
     "This backup is on the same disk as your data, so losing that disk loses both. "
@@ -100,6 +111,16 @@ RESTORE_EVERYTHING_REFUSED = RESTORE_REFUSED | {
         "This data folder already has data in it. Rename it, or set DUCKETS_DATA_DIR to a new "
         "folder, then try again."
     ),
+}
+IMPORT_REFUSED = RESTORE_REFUSED | {
+    "too_large": "That file is too big. Duckets imports up to 200 MB.",
+    "wrong_passphrase": "That passphrase doesn't open this file, or it isn't a Household export.",
+    "newer": "This file was made by a newer Duckets. Update Duckets, then try again.",
+    "unreadable": "That file isn't a Household export, or it's damaged.",
+}
+IMPORT_FAILED = {
+    "no_space": "There isn't enough free space to import it.",
+    "copy_failed": "It couldn't be imported. Nothing was changed. Try again.",
 }
 RESTORED_NOT_OPENED = "Restored, but it can't be opened yet. Start Duckets and look at it."
 _MAX_ACCOUNT_ID = 2**63 - 1
@@ -289,27 +310,69 @@ def _create_household(args, registry: HouseholdRegistry) -> int:
     return 0
 
 
-def _remove_household(args, settings: Settings, registry: HouseholdRegistry) -> int:
-    from duckets.auth.directory import UserDirectory, record_install
+def _remove_household(args, settings: Settings) -> int:
+    from duckets.auth.directory import UserDirectory
+    from duckets.backups.delete import delete_household, is_there
+    from duckets.backups.full import BackupFailed
+    from duckets.backups.restore import is_damaged
 
-    household_id = _listed_id(registry, args.household_id)
-    if household_id is None:
+    household_id = args.household_id
+    key = load_server_key(settings)
+    if not valid_id(household_id):
+        print(NO_HOUSEHOLD, file=sys.stderr)
         return 2
-    if not args.yes:
-        print(
-            "This removes the household from the list. Its file is kept. A Full backup that has it "
-            "can bring it back (duckets restore). Run again with --yes.",
-            file=sys.stderr,
-        )
-        return 2
-    if settings.install_db_path.exists():
-        with closing(UserDirectory(settings)) as directory, directory.transaction() as connection:
-            record_install(connection, "household_removed", maintenance=True, detail=household_id)
-            registry.remove(household_id)
-    else:
-        registry.remove(household_id)
-    print("Removed from the list; the file is kept.")
+    accounts = settings.install_db_path
+    # As in _backup: opening an empty one, or none, would fill it in as if it were new.
+    if not accounts.exists() or accounts.stat().st_size == 0:
+        print(NOT_SET_UP, file=sys.stderr)
+        return 1
+    with ExitStack() as stack:
+        try:
+            registry = HouseholdRegistry(settings)
+            stack.callback(registry.close)
+            if not is_there(registry, household_id):
+                print(NO_HOUSEHOLD, file=sys.stderr)
+                return 2
+            if not args.yes:
+                file = settings.households_dir / f"{household_id}.sqlite3"
+                then = (
+                    "It's damaged, so it can't be backed up, and what's in it will be gone for "
+                    "good."
+                    if is_damaged(file, key.for_household(household_id))
+                    else "Your backups aren't changed. Duckets makes one more now and keeps it for "
+                    "30 days, so make a Household export if you may want it later."
+                )
+                print(
+                    f"This deletes household {household_id} from this Duckets. {then} Run again "
+                    "with --yes.",
+                    file=sys.stderr,
+                )
+                return 2
+            directory = UserDirectory(settings)
+        except (HouseholdUnavailable, OSError):
+            print(DATA_FOLDER_UNUSABLE, file=sys.stderr)
+            return 2
+        stack.callback(directory.close)
+        try:
+            deleted = delete_household(registry, directory, household_id)
+        except HouseholdUnavailable:
+            print(DATA_FOLDER_UNUSABLE, file=sys.stderr)
+            return 2
+        except BackupFailed as failed:
+            print(BACKUP_FAILED[failed.code], file=sys.stderr)
+            return 1
+    print(f"Deleted. The backup made first: {deleted.backup.name}")
+    _say_what_was_left_out(deleted.backup)
+    if deleted.file_left:
+        print("Deleted, but its file couldn't be removed. Run this again.", file=sys.stderr)
+        return 1
     return 0
+
+
+def _say_what_was_left_out(backup: Backup) -> None:
+    if backup.manifest.problems:
+        ids = ", ".join(backup.manifest.problems)
+        print(f"Damaged or missing, so not in this backup: {ids}", file=sys.stderr)
 
 
 def _read_price_key() -> str | None:
@@ -384,13 +447,181 @@ def _set_household(args, registry: HouseholdRegistry) -> int:
     return 0
 
 
+def _read_passphrase(*, twice: bool) -> str | None:
+    """A passphrase exactly as typed, or None once it has said why there isn't one."""
+    if not sys.stdin.isatty():
+        return sys.stdin.readline().removesuffix("\n").removesuffix("\r")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            passphrase = getpass.getpass("Passphrase: ")
+            if not twice or getpass.getpass("Passphrase again: ") == passphrase:
+                return passphrase
+        print("The two passphrases don't match.", file=sys.stderr)
+    except getpass.GetPassWarning:
+        print(
+            "The passphrase can't be typed here without showing it. Pipe it in instead.",
+            file=sys.stderr,
+        )
+    return None
+
+
+def _into_new_file(requested: str, fill: Callable[[BinaryIO], int]) -> int:
+    """Make a file only its owner can read, then fill it. Unless `fill` gives 0, it's removed.
+
+    0 means it's finished and there. Say so after this, never in `fill`.
+    """
+    try:
+        path = Path(requested).expanduser()
+        file = open(path, "xb", opener=partial(os.open, mode=0o600))
+    except FileExistsError:
+        print("That file is already there. Choose another name.", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError):  # RuntimeError: there's no such home folder.
+        print(FILE_NOT_WRITTEN, file=sys.stderr)
+        return 2
+    code = 1
+    try:
+        with file:
+            code = fill(file)
+        if code == 0:
+            path.stat()  # Duckets may have emptied the folder it's in: then this fails.
+    except OSError:  # Closing it can fail too: that writes what an earlier failure left.
+        print(FILE_NOT_WRITTEN, file=sys.stderr)
+        code = 2
+    finally:
+        if code != 0:
+            path.unlink(missing_ok=True)
+    return code
+
+
+def _export_household(args, registry: HouseholdRegistry) -> int:
+    household_id = _listed_id(registry, args.household_id)
+    if household_id is None:
+        return 2
+    output: list[str] = []
+    code = _into_new_file(args.file, partial(_fill_household_export, args, registry, output))
+    if code == 0:
+        print("\n".join(output))
+    return code
+
+
+def _fill_household_export(
+    args, registry: HouseholdRegistry, output: list[str], file: BinaryIO
+) -> int:
+    """Write the export. What to say goes in `output`, for once the file is finished."""
+    from duckets.auth.passwords import WeakPassword
+    from duckets.backups import household
+    from duckets.backups.full import BackupFailed
+
+    passphrase = None
+    if not args.no_encryption:
+        passphrase = _read_passphrase(twice=True)
+        if passphrase is None:
+            return 2
+    try:
+        made = household.make_household_export(registry, args.household_id, passphrase)
+    except WeakPassword as weak:
+        print(PASSPHRASE_REFUSED[weak.code], file=sys.stderr)
+        return 2
+    except BackupFailed as failed:
+        print(EXPORT_FAILED[failed.code], file=sys.stderr)
+        return 1
+    file.write(made)
+    file.flush()
+    os.fsync(file.fileno())  # A full disk may not say so before this.
+    output.append(f"Household export made: {args.file}")
+    if passphrase is None:
+        output.append("It isn't encrypted: anyone with this file can read everything in it.")
+    else:
+        output.append("Only its passphrase opens it. Duckets doesn't keep the passphrase.")
+    if len(made) > household.MAX_IMPORT_BYTES:
+        output.append("It's over 200 MB, so Duckets can't import it back.")
+    return 0
+
+
+def _import_household(args, registry: HouseholdRegistry) -> int:
+    from duckets.backups import importing
+    from duckets.backups.full import BackupFailed
+
+    try:
+        path = Path(args.file).expanduser()
+        if path.stat().st_size > importing.MAX_IMPORT_BYTES:  # Before it's all in memory.
+            print(IMPORT_REFUSED["too_large"], file=sys.stderr)
+            return 1
+        data = path.read_bytes()
+    except (OSError, RuntimeError):  # RuntimeError: there's no such home folder.
+        print("That file can't be read.", file=sys.stderr)
+        return 1
+    passphrase = None
+    if data and importing.needs_passphrase(data):
+        passphrase = _read_passphrase(twice=False)
+        if passphrase is None:
+            return 2
+    try:
+        made = importing.import_household(registry, data, name=args.name, passphrase=passphrase)
+    except importing.ImportRefused as refused:
+        print(IMPORT_REFUSED[refused.code], file=sys.stderr)
+        return 1
+    except BackupFailed as failed:
+        print(IMPORT_FAILED[failed.code], file=sys.stderr)
+        return 1
+    print(
+        f"Imported as {mask_numbers(made.name)} ({made.id}). Only Admins can open it. Invite "
+        "people to it, and enter its price key and Quicken file again if it had them."
+    )
+    return 0
+
+
+def _make_spreadsheets(args, registry: HouseholdRegistry) -> int:
+    household_id = _listed_id(registry, args.household_id)
+    if household_id is None:
+        return 2
+    code = _into_new_file(args.file, partial(_fill_spreadsheets, registry, household_id))
+    if code == 0:
+        print(
+            f"Exported to {args.file}. It isn't encrypted: anyone with this file can read it. "
+            "Duckets can't read it back."
+        )
+    return code
+
+
+def _fill_spreadsheets(registry: HouseholdRegistry, household_id: str, file: BinaryIO) -> int:
+    from duckets.backups import household
+    from duckets.backups.full import BackupFailed
+    from duckets.backups.restore import is_damaged
+    from duckets.households.settings import household_today
+    from duckets.services.spreadsheets import make_spreadsheets
+
+    try:
+        opened = household._open(registry, household_id)  # Damage gets its own code.
+        with opened.writing():
+            if is_damaged(*household._file_and_key(registry, household_id)):
+                raise BackupFailed("household_damaged")
+            with opened.factory() as session:
+                made = make_spreadsheets(session, household_today(session))
+                record_household(session, MAINTENANCE, "spreadsheets_exported", detail="csv")
+                session.commit()
+    except BackupFailed as failed:
+        print(EXPORT_FAILED[failed.code], file=sys.stderr)
+        return 1
+    file.write(made)
+    file.flush()
+    os.fsync(file.fileno())  # A full disk may not say so before this.
+    return 0
+
+
 def _write_households(args, settings: Settings) -> int:
     registry = HouseholdRegistry(settings)
     try:
         if args.household_command == "create":
             return _create_household(args, registry)
-        if args.household_command == "remove":
-            return _remove_household(args, settings, registry)
+        if args.household_command == "export":
+            return _export_household(args, registry)
+        if args.household_command == "import":
+            return _import_household(args, registry)
+        if args.household_command == "spreadsheets":
+            return _make_spreadsheets(args, registry)
         return _set_household(args, registry)
     finally:
         registry.close()
@@ -463,9 +694,7 @@ def _backup(settings: Settings) -> int:
             return 1
         # These before the log, which can fail, and the look at the disks after it: so can that.
         print(f"Backup made: {made.name}")
-        if made.manifest.problems:
-            ids = ", ".join(made.manifest.problems)
-            print(f"Damaged or missing, so not in this backup: {ids}", file=sys.stderr)
+        _say_what_was_left_out(made)
         with directory.transaction() as connection:
             record_install(connection, "backup_made", maintenance=True, detail=Why.HAND.value)
         if same_disk(made.path.parent, settings.data_dir):
@@ -951,6 +1180,16 @@ def main(argv: list[str] | None = None) -> int:
     household_set.add_argument("--no-quicken-file", action="store_true")
     household_set.add_argument("--price-key-stdin", action="store_true")
     household_set.add_argument("--no-price-key", action="store_true")
+    household_export = household_sub.add_parser("export", allow_abbrev=False)
+    household_export.add_argument("household_id")
+    household_export.add_argument("file")
+    household_export.add_argument("--no-encryption", action="store_true")
+    household_import = household_sub.add_parser("import", allow_abbrev=False)
+    household_import.add_argument("file")
+    household_import.add_argument("--name")
+    household_spreadsheets = household_sub.add_parser("spreadsheets", allow_abbrev=False)
+    household_spreadsheets.add_argument("household_id")
+    household_spreadsheets.add_argument("file")
     reset = sub.add_parser(
         "reset-admin",
         help="print a link that resets an Admin's sign-in",
@@ -981,6 +1220,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "households":
             if args.household_command is None:
                 return _list_households(settings)
+            if args.household_command == "remove":
+                return _remove_household(args, settings)
             return _write_households(args, settings)
         if args.command == "reset-admin":
             return _reset_admin(args, settings)

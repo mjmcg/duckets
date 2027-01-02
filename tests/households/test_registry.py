@@ -49,6 +49,11 @@ def _digest(path):
     return hashlib.sha256(path.read_bytes()).digest()
 
 
+def _remove(registry, household_id):
+    with registry.holding(household_id):
+        return registry.remove(household_id)
+
+
 def _household_key(settings, household_id):
     return load_server_key(settings).for_household(household_id)
 
@@ -155,7 +160,7 @@ def test_a_household_with_an_old_name_still_opens(settings):
         assert _row(registry.open(old_id)).uid == old_id
         other_id = registry.create("Another household")
         assert [entry.name for entry in registry.households()] == [old_name, "Another household"]
-        registry.remove(other_id)
+        _remove(registry, other_id)
         assert [entry.name for entry in registry.households()] == [old_name]
         assert _row(registry.open(old_id)).uid == old_id
     finally:
@@ -638,9 +643,10 @@ def test_reader_handle_observes_unlisting_on_next_open(settings):
     try:
         household_id = writer.create("Current household")
         reader_handle = reader.open(household_id)
-        writer.remove(household_id)
+        _remove(writer, household_id)
 
-        assert _row(reader_handle).uid == household_id
+        with pytest.raises(HouseholdUnavailable):  # Its file is gone.
+            _row(reader_handle)
         with pytest.raises(UnknownHousehold):
             reader.open(household_id)
     finally:
@@ -857,20 +863,139 @@ def test_registry_refuses_bad_ids(settings, household_id):
         registry.close()
 
 
-def test_remove_keeps_the_file(settings):
+def test_remove_deletes_the_file_and_its_journal(settings):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Example household")
+    other_id = registry.create("Another household")
     path = settings.households_dir / f"{household_id}.sqlite3"
+    other = settings.households_dir / f"{other_id}.sqlite3"
+    before = _digest(other)
     registry.open(household_id)
+    path.with_name(f"{path.name}-journal").write_bytes(b"left by a crash")
     try:
-        registry.remove(household_id)
+        assert _remove(registry, household_id) is True
 
-        assert path.exists()
-        assert household_id not in registry.ids()
+        assert list(settings.households_dir.iterdir()) == [other]
+        assert _digest(other) == before
+        assert registry.ids() == [other_id]
         with pytest.raises(UnknownHousehold):
             registry.open(household_id)
+        assert _row(registry.open(other_id)).uid == other_id
     finally:
         registry.close()
+
+
+@pytest.mark.parametrize("which", ["journal", "file"])
+def test_a_file_that_cannot_be_deleted_is_only_logged(settings, monkeypatch, caplog, which):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        opened = registry.open(household_id)
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        refused = path if which == "file" else path.with_name(f"{path.name}-journal")
+        real = type(path).unlink
+
+        def refuse(asked, **kwargs):
+            if asked == refused:
+                raise PermissionError(errno.EACCES, "synthetic", str(asked))
+            real(asked, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(path), "unlink", refuse)
+            assert _remove(registry, household_id) is False
+
+        assert caplog.messages == ["Household file not deleted: PermissionError"]
+        assert registry.ids() == []
+        assert path.exists()
+        with pytest.raises(UnknownHousehold):
+            registry.open(household_id)
+        with pytest.raises(HouseholdUnavailable), opened.writing(timeout=0.1):
+            pass
+
+        assert _remove(registry, household_id) is True  # Trying again finishes it.
+        assert not path.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX links")
+@pytest.mark.parametrize("linked", ["folder", "file"])
+def test_remove_deletes_nothing_through_a_link(settings, tmp_path, caplog, linked):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        ours = settings.households_dir if linked == "folder" else path
+        outside = ours.rename(tmp_path / "outside")
+        ours.symlink_to(outside, target_is_directory=linked == "folder")
+
+        removed = _remove(registry, household_id)
+
+        assert registry.ids() == []
+        if linked == "folder":
+            assert removed is False
+            assert caplog.messages == ["Household file not deleted: HouseholdUnavailable"]
+            assert (outside / path.name).is_file()
+        else:  # Only the link goes.
+            assert removed is True
+            assert not path.is_symlink()
+            assert outside.is_file()
+
+
+@pytest.mark.parametrize("state", ["damaged", "missing", "gone"])
+def test_remove_of_an_unavailable_household(settings, state):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        if state == "damaged":
+            path.write_bytes(b"broken")
+        elif state == "missing":
+            path.unlink()
+        else:
+            registry.open(household_id)
+            by_hand = settings.data_dir / "by-hand.sqlite3"
+            shutil.copyfile(path, by_hand)
+            os.replace(by_hand, path)
+        with pytest.raises(HouseholdUnavailable):
+            registry.open(household_id)
+
+        assert _remove(registry, household_id) is True
+
+        assert registry.ids() == []
+        assert not path.exists()
+
+
+@pytest.mark.parametrize("file_there", [True, False])
+def test_remove_what_is_not_listed(settings, file_there):
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household")
+        other_id = registry.create("Another household")
+        path = settings.households_dir / f"{household_id}.sqlite3"
+        HouseholdList(settings).remove(household_id)
+        if not file_there:
+            path.unlink()
+
+        assert _remove(registry, household_id) is True
+
+        assert not path.exists()
+        assert registry.ids() == [other_id]
+        assert _row(registry.open(other_id)).uid == other_id
+
+
+def test_a_reader_during_a_removal(settings):
+    """A read under way finishes or is refused, and nothing makes the file again."""
+    with closing(HouseholdRegistry(settings)) as registry:
+        household_id = registry.create("Example household", _add_person)
+        old = registry.open(household_id)
+
+        with old.factory() as under_way, old.factory() as not_begun:
+            assert under_way.scalar(select(Household.name)) == "Example household"
+            assert _remove(registry, household_id) is True
+
+            assert under_way.scalar(select(Person.name)) == "Example household"
+            with pytest.raises(HouseholdUnavailable):
+                not_begun.scalar(select(Person.name))
+            under_way.commit()
+            with pytest.raises(HouseholdUnavailable):
+                under_way.scalar(select(Person.name))
+
+        assert list(settings.households_dir.iterdir()) == []
 
 
 def test_remove_unlists_when_households_dir_is_broken(settings):
@@ -883,7 +1008,7 @@ def test_remove_unlists_when_households_dir_is_broken(settings):
     marker = b"database directory is temporarily unavailable"
     settings.households_dir.write_bytes(marker)
     try:
-        registry.remove(household_id)
+        assert _remove(registry, household_id) is False
 
         assert household_id not in registry.ids()
         assert backup.exists()
@@ -903,7 +1028,7 @@ def test_remove_failure_keeps_cached_handle(settings, monkeypatch):
     monkeypatch.setattr(registry._households, "remove", fail_remove)
     try:
         with pytest.raises(OSError, match="^synthetic list failure$"):
-            registry.remove(household_id)
+            _remove(registry, household_id)
 
         assert registry.open(household_id) is opened
         with opened.writing():
@@ -930,7 +1055,7 @@ def test_remove_succeeds_when_dispose_fails(settings, monkeypatch, caplog):
     monkeypatch.setattr(opened.engine, "dispose", fail_dispose)
     try:
         with caplog.at_level(logging.WARNING, logger="duckets"):
-            registry.remove(household_id)
+            _remove(registry, household_id)
 
         assert dispose_calls == 1
         assert household_id not in registry.ids()
@@ -950,7 +1075,7 @@ def test_removed_handle_cannot_write_again(settings):
     household_id = registry.create("Example household")
     opened = registry.open(household_id)
     try:
-        registry.remove(household_id)
+        _remove(registry, household_id)
 
         with pytest.raises(HouseholdUnavailable):
             with opened.writing():
@@ -967,7 +1092,7 @@ def test_retired_handle_refuses_new_sessions(settings, retirement):
     opened = registry.open(household_id)
     try:
         if retirement == "remove":
-            registry.remove(household_id)
+            _remove(registry, household_id)
         elif retirement == "close":
             registry.close()
         else:
@@ -1323,16 +1448,18 @@ def test_missing_cached_file_stays_unavailable(settings):
         fresh.close()
 
 
-def test_create_skips_gone_household_ids(settings, monkeypatch):
+@pytest.mark.parametrize("state", ["gone", "never-opened"])
+def test_create_skips_gone_household_ids(settings, monkeypatch, state):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Gone household")
     path = settings.households_dir / f"{household_id}.sqlite3"
-    registry.open(household_id)
-    path.unlink()
     try:
-        with pytest.raises(HouseholdUnavailable):
+        if state == "gone":
             registry.open(household_id)
-        registry.remove(household_id)
+            path.unlink()
+            with pytest.raises(HouseholdUnavailable):
+                registry.open(household_id)
+        _remove(registry, household_id)
         replacements = iter([household_id, "abcdef0123456789"])
         monkeypatch.setattr(registry_module.secrets, "token_hex", lambda _size: next(replacements))
 
@@ -1426,7 +1553,7 @@ def test_remove_waits_for_writer_after_replacement(settings):
                 os.replace(replacement, path)
                 with pytest.raises(HouseholdUnavailable):
                     registry.open(household_id)
-                removal = executor.submit(registry.remove, household_id)
+                removal = executor.submit(_remove, registry, household_id)
 
                 with pytest.raises(TimeoutError):
                     removal.result(timeout=0.1)
@@ -1435,7 +1562,7 @@ def test_remove_waits_for_writer_after_replacement(settings):
                 writer.result(timeout=1)
             removal.result(timeout=1)
         assert household_id not in registry.ids()
-        assert path.exists()
+        assert not path.exists()
     finally:
         release.set()
         registry.close()
@@ -1464,7 +1591,7 @@ def test_remove_waits_for_writer_after_cache_retirement(settings):
                 with pytest.raises(HouseholdUnavailable):
                     registry.open(household_id)
                 aside.rename(path)
-                removal = executor.submit(registry.remove, household_id)
+                removal = executor.submit(_remove, registry, household_id)
 
                 with pytest.raises(TimeoutError):
                     removal.result(timeout=0.1)
@@ -1473,7 +1600,7 @@ def test_remove_waits_for_writer_after_cache_retirement(settings):
                 writer.result(timeout=1)
             removal.result(timeout=1)
         assert household_id not in registry.ids()
-        assert path.exists()
+        assert not path.exists()
     finally:
         release.set()
         if not path.exists() and aside.exists():
@@ -1501,7 +1628,7 @@ def test_remove_waits_for_writer_after_unlisted_retirement(settings):
                 HouseholdList(settings).remove(household_id)
                 with pytest.raises(UnknownHousehold):
                     registry.open(household_id)
-                removal = executor.submit(registry.remove, household_id)
+                removal = executor.submit(_remove, registry, household_id)
 
                 with pytest.raises(TimeoutError):
                     removal.result(timeout=0.1)
@@ -1533,7 +1660,7 @@ def test_remove_survives_open_during_wait(settings):
             self.remove_acquisitions = 0
 
         def acquire(self, *args, **kwargs):
-            if kwargs.get("timeout") == 30:
+            if "timeout" in kwargs:  # Only `holding` has one here.
                 self.remove_acquisitions += 1
                 self.removal_waiting.set()
             return self._lock.acquire(*args, **kwargs)
@@ -1560,7 +1687,7 @@ def test_remove_survives_open_during_wait(settings):
                     registry.open(household_id)
                 assert registry._open.get(household_id) is None
                 aside.rename(path)
-                removal = executor.submit(registry.remove, household_id)
+                removal = executor.submit(_remove, registry, household_id)
                 assert gate.removal_waiting.wait(1)
                 with pytest.raises(HouseholdUnavailable):
                     registry.open(household_id)
@@ -1622,24 +1749,6 @@ def test_remove_refuses_bad_ids_without_reading_list(settings, household_id):
         registry.close()
 
 
-def test_remove_unlisted_household_does_not_make_gate(settings):
-    registry = HouseholdRegistry(settings)
-
-    class RejectGateCreation(dict):
-        def setdefault(self, _key, _default):
-            raise AssertionError("remove made a gate for an unlisted id")
-
-    registry._write_locks = RejectGateCreation()
-    try:
-        registry.remove("0123456789abcdef")
-        assert registry._write_locks == {}
-        assert settings.data_dir.exists()
-        assert not settings.list_path.exists()
-        assert not settings.households_dir.exists()
-    finally:
-        registry.close()
-
-
 def test_writing_times_out(settings):
     registry = HouseholdRegistry(settings)
     household_id = registry.create("Example household")
@@ -1686,13 +1795,13 @@ def test_remove_waits_for_writer(settings):
             writer = executor.submit(hold_writer)
             try:
                 assert holding.wait(1)
-                removal = executor.submit(registry.remove, household_id)
+                removal = executor.submit(_remove, registry, household_id)
                 assert not removal.done()
             finally:
                 release.set()
             writer.result(timeout=1)
             removal.result(timeout=1)
-        assert path.exists()
+        assert not path.exists()
         assert household_id not in registry.ids()
     finally:
         release.set()
@@ -1712,7 +1821,7 @@ def test_remove_does_not_hold_registry_lock_while_waiting(settings):
             self._lock = lock
 
         def acquire(self, *args, **kwargs):
-            if kwargs.get("timeout") == 30:
+            if "timeout" in kwargs:  # Only `holding` has one here.
                 waiting.set()
             return self._lock.acquire(*args, **kwargs)
 
@@ -1733,7 +1842,7 @@ def test_remove_does_not_hold_registry_lock_while_waiting(settings):
             writer = executor.submit(hold_writer)
             try:
                 assert holding.wait(1)
-                removal = executor.submit(registry.remove, household_id)
+                removal = executor.submit(_remove, registry, household_id)
                 assert waiting.wait(1)
                 listed = executor.submit(registry.ids)
                 assert listed.result(timeout=0.5) == [household_id]
@@ -1753,10 +1862,10 @@ def test_remove_and_close_keep_write_lock_table_accurate(settings):
     registry.open(first_id)
     registry.open(second_id)
     try:
-        registry.remove(first_id)
+        _remove(registry, first_id)
         assert set(registry._write_locks) == {second_id}
 
-        registry.remove(second_id)
+        _remove(registry, second_id)
         assert registry._write_locks == {}
         registry.close()
     finally:
@@ -2345,7 +2454,7 @@ def test_holding_blocks_writers_and_works_on_a_broken_household(settings, state)
             with pytest.raises(HouseholdUnavailable):
                 registry.open(household_id)
         if state == "unlisted":
-            registry.remove(household_id)
+            HouseholdList(settings).remove(household_id)
 
         with _in_another_thread(lambda: registry.holding(household_id)):
             with pytest.raises(HouseholdBusy), registry.holding(household_id, timeout=0.1):
@@ -2413,7 +2522,7 @@ def test_holding_while_the_household_is_removed(settings):
         with ThreadPoolExecutor(max_workers=1) as executor:
             waiter = executor.submit(wait_for_it)
             assert waiting.wait(2)
-            registry.remove(household_id)
+            _remove(registry, household_id)
             with registry.holding(household_id):
                 removed.set()
                 assert not inside.wait(0.2)
@@ -2521,86 +2630,6 @@ def test_a_working_folder_that_cannot_be_used_is_refused(
 
     assert (outside / "folder" / "kept").read_bytes() == b"kept"
     assert (outside / "kept").read_bytes() == b"kept"
-
-
-def test_a_late_remove_leaves_a_newer_lock_alone(settings):
-    """Two removals of one household: the second mustn't drop a lock made after the first."""
-    registry = HouseholdRegistry(settings)
-    household_id = registry.create("Example household")
-    waiting, removed = threading.Event(), threading.Event()
-
-    class LateLock:
-        """Hands the waiting thread the lock only once the household has been removed."""
-
-        def __init__(self):
-            self._lock = threading.Lock()
-
-        def acquire(self, *args, **kwargs):
-            if threading.current_thread() is not threading.main_thread():
-                waiting.set()
-                assert removed.wait(2)
-            return self._lock.acquire(*args, **kwargs)
-
-        def release(self):
-            self._lock.release()
-
-    registry._write_locks[household_id] = LateLock()
-    try:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            late = executor.submit(registry.remove, household_id)
-            assert waiting.wait(2)
-            registry.remove(household_id)
-            with registry.holding(household_id):
-                removed.set()
-                late.result(timeout=2)
-                with pytest.raises(HouseholdBusy):
-                    with registry.holding(household_id, timeout=0.1):
-                        pass
-    finally:
-        removed.set()
-        registry.close()
-
-
-def test_a_late_remove_leaves_a_restored_household_alone(settings):
-    """Two removals of one household, and a restore that finishes before the second goes on."""
-    registry = HouseholdRegistry(settings)
-    household_id = registry.create("Example household")
-    prepared = _prepared_copy(settings, household_id, "Restored household")
-    waiting, restored = threading.Event(), threading.Event()
-
-    class LateLock:
-        """Hands the waiting thread the lock only once the household has been restored."""
-
-        def __init__(self):
-            self._lock = threading.Lock()
-
-        def acquire(self, *args, **kwargs):
-            if threading.current_thread() is not threading.main_thread():
-                waiting.set()
-                assert restored.wait(5)
-            return self._lock.acquire(*args, **kwargs)
-
-        def release(self):
-            self._lock.release()
-
-    registry._write_locks[household_id] = LateLock()
-    try:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            late = executor.submit(registry.remove, household_id)
-            assert waiting.wait(2)
-            registry.remove(household_id)
-            _swap(registry, household_id, prepared, "Restored household")
-            opened = registry.open(household_id)
-            restored.set()
-            late.result(timeout=2)
-
-        assert registry.ids() == [household_id]
-        assert registry.open(household_id) is opened
-        with opened.writing(timeout=0.1):
-            pass
-    finally:
-        restored.set()
-        registry.close()
 
 
 def _prepared_copy(settings, household_id, name):
@@ -2722,7 +2751,7 @@ def test_replace_lists_a_household_that_was_not(settings):
         household_id = registry.create("Example household")
         other = registry.create("Another household")
         prepared = _prepared_copy(settings, household_id, "Restored household")
-        registry.remove(household_id)
+        HouseholdList(settings).remove(household_id)
         path = settings.households_dir / f"{household_id}.sqlite3"
         before = _digest(path)
 
@@ -2770,7 +2799,7 @@ def test_replace_that_cannot_be_listed_has_still_happened(settings, monkeypatch,
     with closing(HouseholdRegistry(settings)) as registry:
         household_id = registry.create("Example household")
         prepared = _prepared_copy(settings, household_id, "Restored household")
-        registry.remove(household_id)
+        HouseholdList(settings).remove(household_id)
 
         def fail(_list, _entry):
             raise OSError(errno.EIO, "synthetic", str(settings.data_dir))

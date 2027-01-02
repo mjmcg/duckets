@@ -47,7 +47,7 @@ duckets backup
 
 A backup is one ZIP file with everyone's sign-ins and every household, encrypted as they are on disk. Without the key it shows only when and why it was made, Duckets' version, and each household's id and whether it was copied cleanly. A damaged household is left out, and the backup says so. `duckets backups` lists the backups you have, and `duckets backups BACKUP` lists the households in one, whether Duckets is running or not.
 
-After each daily backup, Duckets deletes the old ones. It keeps the last 7 daily ones and 3 weekly ones from before those, and the newest good copy of every household however old it is. Backups made before an update or a restore are deleted after 30 days. Duckets never deletes one you made yourself. Once a week it checks that every backup still opens.
+After each daily backup, Duckets deletes the old ones. It keeps the last 7 daily ones and 3 weekly ones from before those, and the newest good copy of every household however old it is. Backups made before an update, a restore or a delete are deleted after 30 days. Duckets never deletes one you made yourself. Once a week it checks that every backup still opens.
 
 Backups go in the data folder unless you choose another place, and there a failed disk takes them too. Set `DUCKETS_BACKUP_DIR` to a folder on another disk or a NAS:
 
@@ -57,9 +57,47 @@ export DUCKETS_BACKUP_DIR=/mnt/nas/duckets-backups
 
 For a Docker install, put it in the `.env` file, as the path Duckets sees inside the container. The folder must exist: Duckets doesn't make it, because a missing folder usually means its drive isn't connected. If you run more than one Duckets, give each a backup folder of its own: sharing one, they can overwrite or delete each other's backups. Never keep a backup in the data folder's `work` folder: Duckets empties it.
 
-The server key is never in a backup, and no backup opens without it. Keep a copy somewhere else, such as a password manager, and never in the backup folder.
+The server key is never in a backup, and no Full backup opens without it. Keep a copy somewhere else, such as a password manager, and never in the backup folder.
 
 Duckets doesn't tell you yet when a backup fails: look for `Job backup:` in its log.
+
+## Taking a household with you
+
+A Household export is one household in one file, to move to another Duckets, open in another program or keep for yourself. Stop Duckets, find the household's id with `duckets households`, then run this with the same settings:
+
+```bash
+duckets households export ID FILE
+```
+
+It asks twice for a passphrase of at least 12 characters. The file is an SQLite database encrypted with it (SQLCipher 4, standard settings), and needs no server key. Duckets doesn't keep the passphrase: if you lose it, nobody can open the file. To give the passphrase from a script, pipe it in as one line.
+
+To open the file in any SQLite program, make it without encryption. Anyone who gets that file can read everything in it:
+
+```bash
+duckets households export ID FILE --no-encryption
+```
+
+It holds all the household's data: people, accounts, transactions, holdings, prices, and everything you've typed, notes included. It leaves out who can sign in, invites, the household's security log, the saved price key and where the Quicken file is. It isn't a Full backup, and `duckets restore` can't read it.
+
+To bring one in, stop the Duckets it's going to, then run this there. It asks for the passphrase if the file has one:
+
+```bash
+duckets households import FILE
+```
+
+It always makes a new household, so nothing that's there is changed. If its name is taken, give another with `--name`. Only Admins can open it until you invite people. Enter its price key and Quicken file again if it had them. The file can be up to 200 MB, and the Duckets it's going to must be the same version or newer.
+
+For spreadsheets instead, run this. It too needs Duckets stopped:
+
+```bash
+duckets households spreadsheets ID FILE
+```
+
+`FILE` is a ZIP of four CSV files, `accounts.csv`, `transactions.csv`, `holdings.csv` and `prices.csv`, for Excel or Numbers. It isn't encrypted: anyone who gets it can read it, whole account numbers in names and memos included. Duckets can't read it back.
+
+Text that could run as a formula has a `'` in front. Unzip the file first. In Excel, don't open a CSV file with a double-click. Import each one with Data, then From Text/CSV. If the preview isn't split at commas, choose Comma as the delimiter. In Numbers, check that it's split at commas too. Otherwise the `'` may not protect you.
+
+An account's amounts don't always add up to its balance. Some accounts start from Quicken's tax lots, ignoring earlier transactions. Others show the holdings Quicken has, which the transactions needn't add up to. Balances and holdings count transactions up to `balance_date` and use the newest prices, but `transactions.csv` has later transactions too.
 
 ## Restoring
 
@@ -92,6 +130,22 @@ People, roles and passwords are as they were when the backup was made, so check 
 If the command stops with an error before it says "Restored", there's nothing to delete. Fix what it says, then run it again. If it says the data folder already has data in it, keep that folder: it holds your data. Rename it, or set `DUCKETS_DATA_DIR` to a new folder.
 
 If the computer stops during a restore, don't start Duckets: part of your data could be missing. If there's a backup in the new data folder, move it out. Then delete that folder and run the command again.
+
+## Deleting a household
+
+Stop Duckets first, and use the same settings. Find the household's id with `duckets households`, then run this. Without `--yes`, it only says what it would do.
+
+```bash
+duckets households remove ID --yes
+```
+
+Duckets backs everything up, then deletes the household's file and everyone's access to it. If the backup fails, nothing is deleted. A damaged household can't be backed up, so what's in it is gone for good: the command says so if you run it without `--yes` first.
+
+People keep their sign-ins, other households aren't touched, and your backups stay. The one made first is deleted after 30 days, and the daily and weekly ones go as they always do. After that the household is only in a Household export or a Full backup you made yourself. If you may want it later, first make a Household export (see "Taking a household with you") or run `duckets backup`.
+
+To bring it back, import the Household export, or restore that one household from a Full backup that has it, as above. Only Admins can open it until you invite people again.
+
+If Duckets says the household's file couldn't be removed, run the command again.
 
 ## Going back after an update
 
