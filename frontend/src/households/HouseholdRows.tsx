@@ -4,13 +4,14 @@ import { popupRow } from "../components/ui/popup";
 import { useHouseholds, useOptionalHouseholdId } from "./HouseholdContext";
 import { afterSwitch } from "./switching";
 
-// Every household someone can open, the open one marked: under their name, and on Settings ›
-// Household. `from` says which, as each puts the cursor back on itself.
+// Every household in someone's list, the open one marked: under their name, on Settings ›
+// Household, and on the card for one that can't be opened. `from` says which, as it decides where
+// the cursor goes after a switch.
 export function HouseholdRows({
   from,
   onChoose,
 }: {
-  from: "name" | "page";
+  from: "name" | "page" | "card";
   onChoose: () => void;
 }) {
   const householdId = useOptionalHouseholdId();

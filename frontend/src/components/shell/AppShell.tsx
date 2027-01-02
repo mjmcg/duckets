@@ -63,6 +63,7 @@ export function AppShell() {
   const slidingRef = useRef(sliding);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const personRef = useRef<HTMLButtonElement>(null);
 
   function slide(out: boolean, tapped = false) {
     setTapped(tapped);
@@ -82,9 +83,12 @@ export function AppShell() {
   // The key changes with every page chosen, a redirect and Back, and for the page that's open too.
   useLayoutEffect(() => slide(false), [key, phone]);
 
-  // The page of a household just chosen starts at its top.
+  // The page of a household just chosen starts at its top. One chosen on the card took the card
+  // with it, so the cursor goes where it does from under their name.
   useLayoutEffect(() => {
-    if (switched) document.documentElement.scrollTop = 0;
+    if (!switched) return;
+    document.documentElement.scrollTop = 0;
+    if (state.switched === "card") (phone ? menuButtonRef : personRef).current?.focus();
   }, [key]);
 
   useLayoutEffect(() => {
@@ -145,7 +149,11 @@ export function AppShell() {
         ref={menuRef}
         role={sliding ? "dialog" : undefined}
       >
-        <Nav icons={icons} onClose={phone ? (tapped) => slide(false, tapped) : undefined} />
+        <Nav
+          icons={icons}
+          personRef={personRef}
+          onClose={phone ? (tapped) => slide(false, tapped) : undefined}
+        />
       </div>
       <div className="min-w-0 flex-1" inert={sliding}>
         <TopBar

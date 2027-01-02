@@ -1,5 +1,5 @@
 import { ChevronsUpDown, LogOut } from "lucide-react";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { type RefObject, useId, useLayoutEffect, useState } from "react";
 import { useLocation } from "react-router";
 import { useAuth } from "../../auth/AuthGate";
 import { useSignOut } from "../../auth/SignOutButton";
@@ -8,11 +8,16 @@ import { HouseholdRows } from "../../households/HouseholdRows";
 import { Popup, popupRow } from "../ui/popup";
 import { menuName, menuRow } from "./Nav";
 
-export function PersonMenu({ icons }: { icons: boolean }) {
+export function PersonMenu({
+  buttonRef,
+  icons,
+}: {
+  buttonRef: RefObject<HTMLButtonElement | null>;
+  icons: boolean;
+}) {
   const { user } = useAuth();
   const signOut = useSignOut();
   const [open, setOpen] = useState(false);
-  const buttonRef = useRef<HTMLButtonElement>(null);
   const name = user?.display_name ?? "You";
   const { key } = useLocation();
   const householdId = useOptionalHouseholdId();

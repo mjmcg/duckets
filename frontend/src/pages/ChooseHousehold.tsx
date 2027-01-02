@@ -2,6 +2,7 @@ import { Navigate } from "react-router";
 import { useAuth } from "../auth/AuthGate";
 import { useSignOut } from "../auth/SignOutButton";
 import { Button } from "../components/ui/button";
+import { CannotOpen } from "../households/CannotOpen";
 import { householdPath, useHouseholds } from "../households/HouseholdContext";
 
 function storedHouseholdId(): string | null {
@@ -34,6 +35,8 @@ export function ChooseHousehold() {
   const households = query.data?.households ?? [];
   if (households.length === 0) {
     if (!user?.is_admin) {
+      // They're in one: it can't be opened.
+      if (query.data?.unavailable) return <CannotOpen />;
       return (
         <section className="max-w-[40rem] rounded-card border border-line bg-card p-3.5 shadow-card">
           <h2 className="text-title font-bold">You're not in a household yet</h2>
@@ -48,6 +51,10 @@ export function ChooseHousehold() {
   }
 
   const storedId = storedHouseholdId();
-  const selected = households.find(({ id }) => id === storedId) ?? households[0];
+  // The one used last, even if it can't be opened now: not another in its place, unasked.
+  const selected =
+    households.find(({ id }) => id === storedId) ??
+    households.find(({ unavailable }) => !unavailable) ??
+    households[0];
   return <Navigate to={householdPath(selected.id)} replace />;
 }

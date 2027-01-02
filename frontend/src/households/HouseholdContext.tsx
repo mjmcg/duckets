@@ -1,9 +1,10 @@
-import { type QueryClient, useQuery } from "@tanstack/react-query";
+import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Link, Outlet, useParams } from "react-router";
+import { Link, Navigate, Outlet, useParams } from "react-router";
 import { useAuth } from "../auth/AuthGate";
 import { api, ApiError, containedPath, pageNavigation } from "../api/client";
 import { Button, linkClasses } from "../components/ui/button";
+import { CannotOpen } from "./CannotOpen";
 
 // `unavailable`: it can't be opened. Only an Admin's list has such a household; anyone else's says
 // that there is one, and not which.
@@ -107,30 +108,49 @@ export function useHouseholds() {
 }
 
 // The household the frame's links lead to. Not one the list doesn't have: they'd lead back to
-// "No such household".
+// "No such household". Nor one that can't be opened: it has no pages.
 export function useLinkedHouseholdId(): string | undefined {
   const householdId = useOptionalHouseholdId();
   const households = useHouseholds().data?.households;
-  if (households && !households.some(({ id }) => id === householdId)) return undefined;
+  const household = households?.find(({ id }) => id === householdId);
+  if (households && (!household || household.unavailable)) return undefined;
   return householdId;
 }
 
 // For what to show: the server checks every request. A missing or unknown role is a Viewer's.
 export function useCanImport(): boolean {
   const householdId = useOptionalHouseholdId();
-  const role = useHouseholds().data?.households.find(({ id }) => id === householdId)?.role;
-  return role === "admin" || role === "editor";
+  const household = useHouseholds().data?.households.find(({ id }) => id === householdId);
+  if (household?.unavailable) return false;
+  return household?.role === "admin" || household?.role === "editor";
 }
 
 export function HouseholdLayout() {
   const householdId = useHouseholdId();
+  const queryClient = useQueryClient();
   const query = useHouseholds();
-  const listed = query.data?.households.some(({ id }) => id === householdId) ?? false;
+  const household = query.data?.households.find(({ id }) => id === householdId);
+  const listed = household !== undefined;
   const [listFailed, setListFailed] = useState(false);
 
   useEffect(() => {
     if (listed) rememberLastHousehold(householdId);
   }, [householdId, listed]);
+
+  // It can stop opening while it's in use, before the list says so. Asked once: a list that still
+  // has it as fine isn't asked over and over.
+  useEffect(() => {
+    let asked = false;
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (asked || event.type !== "updated" || event.action.type !== "error") return;
+      const [scope, id] = event.query.queryKey;
+      const { error } = event.action;
+      if (scope !== "household" || id !== householdId) return;
+      if (!(error instanceof ApiError) || error.code !== "household_unavailable") return;
+      asked = true;
+      void queryClient.invalidateQueries({ queryKey: ["households"] });
+    });
+  }, [householdId, queryClient]);
 
   useEffect(() => {
     if (query.isError) setListFailed(true);
@@ -162,7 +182,10 @@ export function HouseholdLayout() {
     return <p>Loading…</p>;
   }
 
-  if (!listed) {
+  if (!household) {
+    // Anyone but an Admin isn't told which one can't be opened, so it isn't in their list. `/`
+    // opens another, or says so.
+    if (query.data?.unavailable) return <Navigate to="/" replace />;
     return (
       <div>
         <h1>No such household</h1>
@@ -174,5 +197,6 @@ export function HouseholdLayout() {
   }
 
   // Drawn afresh for each household: nothing typed or read in one shows in another.
+  if (household.unavailable) return <CannotOpen key={householdId} name={household.name} />;
   return <Outlet key={householdId} />;
 }

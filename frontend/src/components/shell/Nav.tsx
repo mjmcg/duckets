@@ -1,9 +1,11 @@
 import { House, X } from "lucide-react";
+import type { RefObject } from "react";
 import { Link } from "react-router";
 import {
   householdPath,
   useHouseholds,
   useLinkedHouseholdId,
+  useOptionalHouseholdId,
 } from "../../households/HouseholdContext";
 import { PersonMenu } from "./PersonMenu";
 import { usePageTitle } from "./TopBar";
@@ -22,13 +24,18 @@ export const menuName = (icons: boolean) =>
 export function Nav({
   icons,
   onClose,
+  personRef,
 }: {
   icons: boolean;
   onClose?: (tapped: boolean) => void; // on a phone; or from the keyboard
+  personRef: RefObject<HTMLButtonElement | null>;
 }) {
   const householdId = useLinkedHouseholdId();
+  const openId = useOptionalHouseholdId();
   const { data, isSuccess } = useHouseholds();
-  const noHousehold = isSuccess && data.households.length === 0;
+  const noPages =
+    (isSuccess && data.households.length === 0) ||
+    data?.households.find(({ id }) => id === openId)?.unavailable;
   const home = householdId ? householdPath(householdId) : "/";
   const onHome = usePageTitle() === "Home";
 
@@ -59,7 +66,7 @@ export function Nav({
         ) : null}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-1">
-        {noHousehold ? null : (
+        {noPages ? null : (
           <Link
             aria-current={onHome ? "page" : undefined}
             className={menuRow(onHome)}
@@ -77,7 +84,7 @@ export function Nav({
         )}
       </div>
       <div className="border-t border-line px-3 py-px max-tablet:py-1.5">
-        <PersonMenu icons={icons} />
+        <PersonMenu buttonRef={personRef} icons={icons} />
       </div>
     </nav>
   );
